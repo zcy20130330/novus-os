@@ -34,6 +34,8 @@ static UINT32 g_deadline;
 static UINT8  g_tries;
 static UINT8  g_sent;    /* the request segment has been pushed once */
 static UINT32 g_txlen;
+static UINT32 g_tx_seq;  /* sequence number of g_tx[0]; lets a retransmit skip
+                          * the part the peer already acknowledged */
 static UINT32 g_rxlen;
 static UINT8  g_tx[NET_TCP_TX_CAP];
 static UINT8  g_rx[NET_TCP_RX_CAP];
@@ -191,6 +193,7 @@ int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
   g_iss = 0x10000u + (sched_ticks() << 8);
   g_snd = g_iss + 1u;
   g_snd_una = g_iss + 1u;
+  g_tx_seq = g_snd; /* first byte of g_tx sits here, after the SYN */
   g_rcv = 0;
   g_rxlen = 0;
   g_sent = 0;
@@ -268,25 +271,56 @@ void net_tcp_tick(void) {
   if (now < g_deadline) {
     return;
   }
-  if (++g_tries > 3u) {
-    g_phase = NET_TCP_FAIL;
-    kputs("[NET] tcp timeout\n");
+  if (g_phase == NET_TCP_WAIT) {
+    if (++g_tries > 3u) {
+      g_phase = NET_TCP_FAIL;
+      kputs("[NET] tcp timeout\n");
+      return;
+    }
+    g_deadline = now + 100u;
+    (void)tcp_emit(g_iss, TF_SYN, 0, 0);
     return;
   }
-  g_deadline = now + 100u;
-  if (g_phase == NET_TCP_WAIT) {
-    (void)tcp_emit(g_iss, TF_SYN, 0, 0);
-  } else if (!g_sent) {
+  if (!g_sent) {
+    g_deadline = now + 100u;
     if (g_txlen != 0u) {
       (void)tcp_emit(g_snd, TF_ACK | TF_PSH, g_tx, g_txlen);
     } else {
       (void)tcp_emit(g_snd, TF_ACK, 0, 0);
     }
-  } else if (g_snd_una != g_snd) {
-    (void)tcp_emit(g_snd_una, TF_ACK | TF_PSH, g_tx, g_txlen);
+    return;
   }
-  /* Otherwise the request is acknowledged and we are only waiting for the
-   * reply, which may legitimately take longer than one retransmit period. */
+  if (g_snd_una == g_snd) {
+    /* The request is acknowledged and the client is only waiting for the
+     * reply. Counting these empty periods as failed retries tore down a
+     * connection whose reply simply took longer than the retransmit period;
+     * the caller's own clock owns that timeout. */
+    g_deadline = now + 100u;
+    g_tries = 0;
+    return;
+  }
+  {
+    /* Only the request bytes left in g_tx can be resent. The old code pushed
+     * g_tx from byte zero at g_snd_una, so after a partial ACK the peer saw the
+     * head of the request again in place of the tail it was missing, and bytes
+     * handed to net_tcp_send() (TLS records) were replaced by stale ones. */
+    UINT32 off = g_snd_una - g_tx_seq;
+
+    if (++g_tries > 3u) {
+      g_phase = NET_TCP_FAIL;
+      kputs("[NET] tcp timeout\n");
+      return;
+    }
+    g_deadline = now + 100u;
+    if (off < g_txlen) {
+      (void)tcp_emit(g_snd_una, TF_ACK | TF_PSH, g_tx + off, g_txlen - off);
+    } else {
+      /* Outstanding bytes came from net_tcp_send(): the buffer is gone, so
+       * there is nothing to resend. A bare ACK at the edge still prods the
+       * peer's retransmit timer instead of injecting unrelated payload. */
+      (void)tcp_emit(g_snd_una, TF_ACK, 0, 0);
+    }
+  }
 }
 
 /*
