@@ -169,6 +169,31 @@ flowchart TB
 
 ---
 
+### 3.6 ThinkPad L430（Ivy Bridge，2012）逐项状态
+
+L430 是当前在跟的一台真机目标：i3/i5 Ivy Bridge + HM76/QM77、HD 4000（可选 NVIDIA NVS 5400M Optimus）、82579LM 千兆、Centrino Wireless-N 2200/2230、3×USB 2.0 + 1×USB 3.0、Conexant/PCH HDA、PS/2 键盘 + 小红点 + 触摸板、4 合 1 读卡器、指纹、720p 摄像头、蓝牙。
+
+下表的“现状”只写代码里能核对的事实，不写预期。
+
+| 部件 | 现状 | 依据 / 说明 |
+|---|---|---|
+| 引导 | 可用 | 仅 UEFI（`Makefile` 产出 PE32+ `NOVUS.EFI`，El Torito no-emulation）；需要在 BIOS 关掉 CSM/Legacy 才能启动 |
+| 显示 | 可用（软件绘制） | GOP 帧缓冲 1366×768 直接沿用；HD 4000（`8086:0166`）本轮加入识别表，gen=7；ring/GGTT 只对 Gen8/Gen9 启用（`kernel/gpu_intel.c` 的门限），所以不提交任何 GPU 命令，不存在把 Ivy Bridge 当 Haswell 驱动的风险 |
+| 硬盘 | 可用 | HM76/QM77 走 AHCI（`kernel/ahci.c`）；NCQ、多 command slot、IRQ 完成未实现，顺序轮询 |
+| 有线网 | 可用 | 82579LM = `8086:1502`，已在 `kernel/net_ids.c` 的 e1000 家族；DHCP/DNS/NCSI 可用 |
+| 无线 | 不可用 | 2200（`0890/0891`）、2230（`0887/0888`）、1000（`0083/0084`）本轮补进识别表，但内核没有 802.11 关联/WPA2/固件加载，只枚举成 `wlanN` + NODRV |
+| 音频 | 部分 | `kernel/hda.c` 按 codec 无关的方式枚举 widget、找第一个输出 converter + pin，能出提示音；没有混音器、没有应用层 PCM 流 |
+| 键盘 / 小红点 / 触摸板 | 可用 | PS/2 路径（`graphics/nd_input.c`，IRQ1/IRQ12，含 Synaptics/ALPS 识别与 4 字节包）；TouchPad 的 I²C-HID 路径与本机无关 |
+| USB 3.0（1 口） | 可用 | xHCI（`kernel/usb.c`，1.1 命令/事件环 + BOT + HID） |
+| USB 2.0（3 口） | 不可用 | 没有 EHCI 驱动（`kernel/uhci.c` 开头明确写 EHCI 0C/03/20 被忽略）；L430 的 USB2 口后挂 Rate Matching Hub，需要 EHCI + hub + split 事务 |
+| 内置蓝牙 / 摄像头 / 指纹 | 不可用 | 三者都挂在那三个 USB2 口后面，先卡在 EHCI；即使通了也还分别缺 HCI/UVC/指纹协议 |
+| 读卡器（RTS5229） | 不可用 | 无 PCIe SDHCI 驱动 |
+| 亮度 / Fn 热键 | 未验证 | 没有走 ACPI EC 的背光通路，`kernel/acpi.c` 未处理 `_BCM` |
+
+**结论**：L430 现在可以装、可以进桌面、可以用有线网、键盘/小红点/触摸板、USB3 口；**但“全部兼容”还差无线、USB2（连带蓝牙/摄像头/指纹）、读卡器、背光四块驱动**，其中 USB2 是唯一卡住多个设备的那一环。
+
+---
+
 ## 4. 介质与镜像兼容性
 
 | 介质/格式 | 状态 | 约束 |

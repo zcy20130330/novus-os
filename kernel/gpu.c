@@ -17,6 +17,13 @@ typedef struct {
 } gpu_name_t;
 
 static const gpu_name_t g_intel_names[] = {
+  /* Ivy Bridge (Gen7). The HD 4000 in a 2012 ThinkPad L430 (and the rest of
+   * that generation) has no entry here, so the one machine someone boots this
+   * on named it "Intel 显示控制器" and left the owner guessing whether the chip
+   * had been seen at all. */
+  {0x0162u, "Intel HD Graphics 4000 (Ivy Bridge)"},
+  {0x0166u, "Intel HD Graphics 4000 (Ivy Bridge)"},
+  {0x016Au, "Intel HD Graphics (Ivy Bridge GT1)"},
   {0x7D67u, "Intel Graphics (Meteor/Arrow Lake)"},
   {0x7D55u, "Intel Arc Graphics (Meteor Lake)"},
   {0x3E9Bu, "Intel UHD Graphics 630"},
