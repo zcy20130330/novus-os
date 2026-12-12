@@ -27,6 +27,8 @@ pub const REQ_SPAWN_NAME: u16 = 0x030E;
 pub const REQ_LANG: u16 = 0x030F;
 pub const REQ_DISPLAY: u16 = 0x0318;
 pub const REQ_NCSI: u16 = 0x031A;
+pub const REQ_INSTALL: u16 = 0x031F;
+pub const RSP_INSTALL: u16 = 0x0320;
 
 /// One graphics output, as the firmware described it.
 #[repr(C)]
@@ -193,6 +195,11 @@ pub fn lang(port: u64) -> Option<Lang> {
     query(port, REQ_LANG, &[], RSP_OK)?.read::<Lang>()
 }
 
+/// Language for the periodic refresh: never waits, same contract as theme_now.
+pub fn lang_now(port: u64) -> Option<Lang> {
+    query_now(port, REQ_LANG, &[], RSP_OK)?.read::<Lang>()
+}
+
 pub fn set_lang(port: u64, lang: u32) -> Option<Lang> {
     let q = LangReq { set: 1, value: lang };
 
@@ -331,7 +338,7 @@ fn named(bytes: &[u8]) -> &str {
     while n < bytes.len() && bytes[n] != 0 {
         n += 1;
     }
-    unsafe { core::str::from_utf8_unchecked(&bytes[..n]) }
+    core::str::from_utf8(&bytes[..n]).unwrap_or("")
 }
 
 impl TaskRec {
@@ -349,21 +356,63 @@ impl FileRec {
 /// Send a request and wait for the reply with `want`. Any other queued
 /// message (a stray event) is discarded - the apps only ever wait for
 /// their own reply here.
-fn query(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
+/// How long a service query may hold the caller, in timer ticks (10 ms each).
+/// A window loop refreshes the theme and the language every 60 iterations, so
+/// waiting for the reply without a bound parked the whole client - keyboard
+/// and mouse included - for the full 5 s receive timeout, and every key typed
+/// in that window was stashed until it expired: that is why a character in the
+/// address bar only showed up after the next click. A slow or silent service
+/// now costs at most a third of a second, and the next refresh retries.
+const QUERY_WAIT_TICKS: u32 = 30;
+
+/// Same wire exchange without ever giving up a tick. A cosmetic refresh (the
+/// accent colour, the language) is not worth blocking a repaint for: the
+/// window polls once a second, and a service that answers from another task
+/// puts its reply in the inbox for the next poll to pick up. Waiting here made
+/// every keystroke behind a refresh wait too, which is what the 30-tick bound
+/// above only shortened.
+fn query_now(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
     if ipc::send(port, ty, ipc::F_SYNC, payload) != 0 {
         return None;
     }
-    loop {
-        let Some(m) = ipc::recv(0, true) else {
-            return None;
-        };
-
+    while let Some(m) = ipc::recv(0, false) {
         if m.ty == want {
             return Some(m);
         }
         if m.ty == RSP_ERR {
             return None;
         }
+        let _ = ipc::stash_push(m);
+    }
+    None
+}
+
+fn query(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
+    if ipc::send(port, ty, ipc::F_SYNC, payload) != 0 {
+        return None;
+    }
+    let mut waited = 0u32;
+    loop {
+        /* Drain what is already queued before sleeping. A kernel-side service
+         * (sysinfo) posts its reply inside the send above, so the common case
+         * answers here without giving up a tick at all. */
+        while let Some(m) = ipc::recv(0, false) {
+            if m.ty == want {
+                return Some(m);
+            }
+            if m.ty == RSP_ERR {
+                return None;
+            }
+            /* The WM sends its events to this same inbox. Keep them for the
+             * window loop instead of eating a close or focus change while a
+             * query is in flight. */
+            let _ = ipc::stash_push(m);
+        }
+        if waited >= QUERY_WAIT_TICKS {
+            return None;
+        }
+        waited += 1;
+        crate::sys::sleep_ticks(1);
     }
 }
 
@@ -420,6 +469,18 @@ pub fn theme(port: u64) -> Option<Theme> {
     };
 
     query(port, REQ_THEME, ipc::bytes_of(&req), RSP_THEME)?.read()
+}
+
+/// Theme for the periodic refresh: answered inline by the kernel-side service,
+/// or picked up by the next poll. Never waits.
+pub fn theme_now(port: u64) -> Option<Theme> {
+    let req = ThemeReq {
+        id: 0,
+        pad: [0; 3],
+        value: 0,
+    };
+
+    query_now(port, REQ_THEME, ipc::bytes_of(&req), RSP_THEME)?.read()
 }
 
 /// Apply one theme value: THEME_ACCENT (rgb) or THEME_WALLPAPER (index).
@@ -503,7 +564,7 @@ impl NetDev {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 }
 
@@ -548,13 +609,18 @@ pub fn tcp_test(port: u64, ip: u32, tcp_port: u16) -> Option<i32> {
 
 /* ---- rich task records ------------------------------------------------ */
 
+/// Rich task record for the task manager, 40 bytes to fit three records in one
+/// 128-byte IPC payload. `disk_kb`/`net_rx_kb`/`net_tx_kb` are cumulative KB.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Task2 {
-    pub pid: u64,
+    pub pid: u32,
+    pub ppid: u32,
     pub cpu_ticks: u32,
     pub mem_pages: u32,
-    pub started: u32,
+    pub disk_kb: u32,
+    pub net_rx_kb: u32,
+    pub net_tx_kb: u32,
     pub state: u8,
     pub prio: u8,
     pub name: [u8; 10],
@@ -566,7 +632,7 @@ impl Task2 {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 }
 
@@ -578,6 +644,14 @@ pub struct Tasks2Rsp {
     pub pad: u8,
     pub rec: [Task2; 3],
 }
+
+/// The kernel's `sysinfo_tasks2_t` is `u16 total, u8 n, u8 pad` followed by
+/// three `sched_info2_t` (40 bytes each) - no padding word in between, so the
+/// first record sits at byte 4. It used to carry an extra `UINT32 pad0` and
+/// every field arrived one field late (empty name column, state read as 0).
+/// kernel/sysinfo.c asserts the same numbers from its side.
+const _: () = assert!(core::mem::size_of::<Tasks2Rsp>() == 4 + 3 * 40);
+const _: () = assert!(core::mem::size_of::<Task2>() == 40);
 
 pub const TACT_KILL: u8 = 0;
 pub const TACT_SUSPEND: u8 = 1;
@@ -619,4 +693,14 @@ pub fn spawn_name(port: u64, name: &str) -> Option<i32> {
     }
     p[..n].copy_from_slice(&bytes[..n]);
     query(port, REQ_SPAWN_NAME, &p, RSP_OK)?.read::<i32>()
+}
+
+/// Whether the boot stage staged SYSTEM.IMG and ESP.IMG. Callers use this
+/// before offering the installer, so an installed disk never shows an entry
+/// that can only fail.
+pub fn install_available(port: u64) -> bool {
+    match query(port, REQ_INSTALL, &[], RSP_INSTALL) {
+        Some(m) => m.read::<u32>().unwrap_or(0) != 0,
+        None => false,
+    }
 }

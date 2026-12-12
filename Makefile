@@ -26,8 +26,25 @@
 #                     prints the artifact again when it is already current
 #   make iso-force    delete and rebuild the ISO unconditionally
 #   make run-iso      build the ISO and boot it in QEMU as a CD-ROM
+#   make iso-testapp  build out/novus-testapp.iso with /testapp published
+#                     on the disc; `run` inside the shell can start its PE32
+#   make run-testapp  boot that ISO in QEMU
+#   make test-testapp verify the ISO contains every testapp file
 #   make disk-img     build a bootable disk image (out/novus-disk.img)
 #   make install      write that disk image to a device: DEVICE=/dev/sdX
+#   make check        fast source checks (syntax, generated drift, cargo check)
+#   make check-lint   clippy/rustfmt gate against the committed baseline
+#   make precheck     pre-commit gate: environment, changed files, static
+#                     analysis (incl. pointer bounds), file integrity, summary;
+#                     the same five stages the CI Precheck workflow runs
+#   make precheck-all the same five stages over the whole tracked tree
+#   make smoke        300 s bounded QEMU boot of the live ISO
+#   make pipeline     run check, check-lint, build and smoke in order
+#   make module-list  list build modules, enable state and object counts
+#   make modules      compile every enabled module's objects independently
+#   make module-<name> compile one module, e.g. make module-kernel
+#   make ENABLE_fs=0 all build without the fs module's sources
+#   make core         build the core image without graphics/wm/apps/win32/novusd
 #   make clean        remove build/, out/ and esp/
 #
 # The image targets (iso / run-iso / disk-img / install / novus-img) are
@@ -48,7 +65,8 @@ WINDRES := $(CROSS)windres
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
-else ifneq ($(filter-out clean cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools,$(MAKECMDGOALS)),)
+else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
+          precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -61,6 +79,17 @@ endif
 # configs/novus_defconfig in sync with the top-level Kconfig file.
 -include configs/novus_defconfig
 
+# Host-side resource paths (OVMF, build and output directories). Every value
+# is overridable, so a host installation can be relocated without editing
+# any launcher or recipe. See configs/host_paths.mk.
+-include configs/host_paths.mk
+
+# Reproducible builds: __DATE__/__TIME__ in the kernel sources would make
+# every rebuild differ. GCC honours SOURCE_DATE_EPOCH, so pin it here;
+# override it (or the environment variable) to stamp a real release date.
+SOURCE_DATE_EPOCH ?= 1767225600
+export SOURCE_DATE_EPOCH
+
 # When enabled, `make run` also builds and stages the C++98 smoke program.
 CPPCC_RUN_DEP := $(if $(filter y,$(CONFIG_USER_CPPCC)),cppcc-demo,)
 
@@ -71,6 +100,12 @@ MEM ?= 4G
 # the serial console) for end-to-end verification against a local updatesrv.
 E2E ?= 0
 
+# Late PAT reprogramming is an optional speed-up. On some firmware the
+# CR4.PAT write / framebuffer invalidation path stops the boot before the
+# kernel stage, so keep it opt-in; pass PATLATE=1 to try it on known-good
+# hardware.
+PATLATE ?= 0
+
 # ---------------------------------------------------------------------------
 # Sources and flags
 # ---------------------------------------------------------------------------
@@ -79,15 +114,21 @@ SRC := arch/x86_64/boot/main.c \
        arch/x86_64/boot/stage3.c \
        arch/x86_64/boot/scanout.c \
        kernel/kmain.c \
+       kernel/usblog.c \
        kernel/fbcon.c \
+       kernel/klog.c \
        kernel/vga.c \
        kernel/serial.c \
+       kernel/panic.c \
        kernel/novuslib.c \
        kernel/shared_mem.c \
        kernel/pmm.c \
        kernel/mm.c \
        kernel/vmm.c \
        kernel/heap.c \
+       kernel/uid.c \
+       kernel/prog.c \
+       kernel/svc.c \
        kernel/lapic.c \
        kernel/smp.c \
        kernel/gdt.c \
@@ -95,9 +136,12 @@ SRC := arch/x86_64/boot/main.c \
         kernel/irq.c \
         kernel/acpi.c \
         kernel/touchpad.c \
+        kernel/i2c_hid.c \
+        kernel/hda.c \
         kernel/hid.c \
         kernel/power.c \
     kernel/trap.c \
+    kernel/bsod.c \
     kernel/session.c \
     kernel/con.c \
     kernel/boot_menu.c \
@@ -106,6 +150,8 @@ SRC := arch/x86_64/boot/main.c \
        kernel/nuc.c \
        kernel/pe.c \
        kernel/win32.c \
+       kernel/pe32.c \
+       kernel/wow32.c \
        kernel/blkdev.c \
          kernel/ahci.c \
          kernel/nvme.c \
@@ -121,6 +167,7 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nd_ime_dict.c \
        graphics/nd_ime.c \
        graphics/nd_core.c \
+       graphics/nd_liquid.c \
        graphics/nd_hal.c \
        graphics/nd_boot.c \
        graphics/nd_oemlogo.c \
@@ -135,6 +182,7 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nd_demo.c \
        kernel/ipc.c \
        kernel/apps.c \
+kernel/sysapps.c \
        kernel/install.c \
        kernel/lang.c \
        kernel/mountcfg.c \
@@ -143,7 +191,12 @@ SRC := arch/x86_64/boot/main.c \
        kernel/rtc.c \
        kernel/pci.c \
        kernel/gpu.c \
+       kernel/gpu_intel.c \
        kernel/gpu2d.c \
+       kernel/gfx3d.c \
+       kernel/vidmem.c \
+       kernel/crtc.c \
+       kernel/dwmsys.c \
        kernel/net.c \
        kernel/net_dhcp.c \
        kernel/net_tcp.c \
@@ -169,17 +222,24 @@ SRC := arch/x86_64/boot/main.c \
        fs/novusfs/rootfs.c \
        fs/vfs.c \
        fs/vfs_mount.c \
+       fs/exfat/exfat.c \
        fs/fat/fat.c \
        fs/fat/vfs_fat.c \
        fs/iso9660/iso9660.c \
        fs/iso9660/vfs_iso9660.c \
        fs/ext4/volume.c \
        fs/ext4/alloc.c \
+       fs/ext4/csum.c \
        fs/ext4/mount.c \
        fs/ext4/format.c \
        fs/ext4/inode.c \
        fs/ext4/dir.c \
        fs/ext4/vfs_ext4.c \
+       fs/ntfs/ntfs_core.c \
+       fs/ntfs/ntfs_dir.c \
+       fs/ntfs/ntfs_format.c \
+       fs/ntfs/ntfs_selftest.c \
+       fs/ntfs/vfs_ntfs.c \
        security/nkm/nkm.c \
        security/novu/novu_verify.c \
        security/novu/novu_queue.c \
@@ -197,6 +257,8 @@ SRC := arch/x86_64/boot/main.c \
        security/tls/chacha20poly1305.c \
        security/tls/rsa.c \
        security/tls/p256.c \
+       security/tls/p384.c \
+       security/tls/sha512.c \
        security/tls/csprng.c \
        security/tls/x509.c \
        security/tls/hmac.c \
@@ -218,8 +280,14 @@ endif
 # preprocessor over the file first; gcc invokes the assembler itself.
 ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kernel/chkstk.S
 
+# Explicit module registry. Included after SRC/ASM_SRC are assembled and
+# before OBJS is derived, so ENABLE_* switches and per-module targets apply
+# to the same source set the kernel image links.
+include tools/modules.mk
+
 INC := -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs \
-       -Ifs/fat -Ifs/iso9660 -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
+       -Ifs/fat -Ifs/iso9660 -Ifs/ext4 -Ifs/ntfs -Ifs/exfat -Ilib \
+       -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
 
 # Freestanding UEFI environment: no libc, no host runtime, no stack
 # protector, no PIC, no Red Zone (interrupts may clobber it), small code
@@ -230,6 +298,18 @@ CFLAGS := $(INC) -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
 
 # Kconfig-derived preprocessor switches: config 'y' becomes 1, 'n'/unset
 # becomes 0, so sources can test them with #if CONFIG_NOVUS_XXX.
+# ENABLE_* is authoritative: a disabled module gets a 0 macro even when the
+# defconfig still says y, otherwise guarded kernel code keeps calling symbols
+# whose sources were dropped from SRC.
+NOVUS_CFG_DISPLAY := $(if $(filter 1,$(ENABLE_graphics)),$(CONFIG_NOVUS_DISPLAY),n)
+NOVUS_CFG_GUI     := $(if $(filter 1,$(ENABLE_graphics)),$(CONFIG_NOVUS_GUI),n)
+NOVUS_CFG_WM      := $(if $(filter 1,$(ENABLE_wm)),$(CONFIG_NOVUS_WM),n)
+NOVUS_CFG_DWM     := $(if $(filter 1,$(ENABLE_graphics)),$(if $(filter 1,$(ENABLE_apps)),$(CONFIG_NOVUS_DWM),n),n)
+NOVUS_CFG_DWM_HW  := $(if $(filter y,$(NOVUS_CFG_DWM)),$(CONFIG_NOVUS_DWM_HW),n)
+NOVUS_CFG_WIN32   := $(if $(filter 1,$(ENABLE_win32)),$(CONFIG_NOVUS_WIN32),n)
+NOVUS_CFG_APPS    := $(if $(filter 1,$(ENABLE_apps)),y,n)
+NOVUS_CFG_NOVUSD  := $(if $(filter 1,$(ENABLE_apps)),$(if $(filter 1,$(ENABLE_novusd)),y,n),n)
+
 CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DISABLE)),1,0) \
           -DCONFIG_NOVUS_SMP=$(if $(filter y,$(CONFIG_NOVUS_SMP)),1,0) \
           -DCONFIG_NOVUS_NOVUSFS=$(if $(filter y,$(CONFIG_NOVUS_NOVUSFS)),1,0) \
@@ -239,21 +319,35 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_INSTALLER=$(if $(filter y,$(CONFIG_NOVUS_INSTALLER)),1,0) \
           -DCONFIG_NOVUS_SCHED=$(if $(filter y,$(CONFIG_NOVUS_SCHED)),1,0) \
           -DCONFIG_NOVUS_IRQ=$(if $(filter y,$(CONFIG_NOVUS_IRQ)),1,0) \
-          -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(CONFIG_NOVUS_DISPLAY)),1,0) \
-          -DCONFIG_NOVUS_GUI=$(if $(filter y,$(CONFIG_NOVUS_GUI)),1,0) \
-          -DCONFIG_NOVUS_WM=$(if $(filter y,$(CONFIG_NOVUS_WM)),1,0) \
+          -DCONFIG_NOVUS_SMEP_SMAP=$(if $(filter y,$(CONFIG_NOVUS_SMEP_SMAP)),1,0) \
+          -DCONFIG_NOVUS_ASLR=$(if $(filter y,$(CONFIG_NOVUS_ASLR)),1,0) \
+          -DCONFIG_NOVUS_STACK_CANARY=$(if $(filter y,$(CONFIG_NOVUS_STACK_CANARY)),1,0) \
+          -DCONFIG_NOVUS_TRAP_PF_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_TRAP_PF_SELFTEST)),1,0) \
+          -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(NOVUS_CFG_DISPLAY)),1,0) \
+          -DCONFIG_NOVUS_GUI=$(if $(filter y,$(NOVUS_CFG_GUI)),1,0) \
+          -DCONFIG_NOVUS_WM=$(if $(filter y,$(NOVUS_CFG_WM)),1,0) \
+          -DCONFIG_NOVUS_DWM=$(if $(filter y,$(NOVUS_CFG_DWM)),1,0) \
+          -DCONFIG_NOVUS_DWM_HW=$(if $(filter y,$(NOVUS_CFG_DWM_HW)),1,0) \
+          -DCONFIG_NOVUS_GPU_RING_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_GPU_RING_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_IPC=$(if $(filter y,$(CONFIG_NOVUS_IPC)),1,0) \
           -DCONFIG_NOVUS_PCI=$(if $(filter y,$(CONFIG_NOVUS_PCI)),1,0) \
           -DCONFIG_NOVUS_NET=$(if $(filter y,$(CONFIG_NOVUS_NET)),1,0) \
           -DCONFIG_NOVUS_NTP=$(if $(filter y,$(CONFIG_NOVUS_NTP)),1,0) \
-          -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(CONFIG_NOVUS_WIN32)),1,0) \
+          -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(NOVUS_CFG_WIN32)),1,0) \
+          -DCONFIG_NOVUS_APPS=$(if $(filter y,$(NOVUS_CFG_APPS)),1,0) \
+          -DCONFIG_NOVUS_NOVUSD=$(if $(filter y,$(NOVUS_CFG_NOVUSD)),1,0) \
           -DNOVUS_HTTPS_E2E_PROBE=$(E2E) \
+          -DNOVUS_HDA_SELFTEST=$(if $(filter 1,$(HDA)),1,0) \
+          -DNOVUS_PAT_LATE=$(if $(filter 0,$(PATLATE)),0,1) \
           $(if $(filter 1,$(E2E)),-DTLS13_KERN_DEBUG=1,)
 
 # Link as a PE32+ EFI application: subsystem 10 = EFI application,
 # image entry point is efi_main.
+# --no-insert-timestamp keeps the PE/COFF header timestamp at zero, so a
+# rebuild of the same sources produces byte-identical images.
 LDFLAGS := -shared -nostdlib -Wl,-dll -Wl,--subsystem,10 -Wl,-e,efi_main \
-           -Wl,--strip-debug
+           -Wl,--strip-debug -Wl,--no-insert-timestamp \
+           -Wl,-Map=build/novus.map
 
 # Flat object naming: path separators become underscores, e.g.
 #   arch/x86_64/boot/main.c -> build/arch_x86_64_boot_main.o
@@ -307,7 +401,7 @@ endif
 # find(1) instead of $(wildcard) so a not-yet-populated RUST_DIR yields an
 # empty prerequisite list (expected while sources land) instead of a fatal
 # "No rule to make target".
-RUST_DEPS := $(shell find $(RUST_DIR) -type f -not -path '$(RUST_DIR)/target/*' 2>/dev/null)
+RUST_DEPS := $(shell find $(RUST_DIR) -type f -not -path '$(RUST_DIR)/target/*' 2>/dev/null | sort)
 
 # ---------------------------------------------------------------------------
 # 16-bit AP trampoline and its embedded binary blob
@@ -327,13 +421,19 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
-.PHONY: all run clean banner
+.PHONY: all core run clean banner
 
 all: banner out/NOVUS.EFI
 
+# Bootable core image: keep arch/kernel/fs/security and drop the optional
+# user-facing layers. The switches are passed to a sub-make so every derived
+# object and generated header uses the same configuration.
+core:
+	$(MAKE) ENABLE_graphics=0 ENABLE_wm=0 ENABLE_apps=0 ENABLE_win32=0 ENABLE_novusd=0 all
+
 # Configuration summary printed before anything is built.
 banner:
-	@echo "Novus OS build: arch=$(CONFIG_NOVUS_ARCH) min_mem=$(CONFIG_NOVUS_MIN_MEMORY_MB)MB smp=$(CONFIG_NOVUS_SMP) a_core_disable=$(CONFIG_NOVUS_A_CORE_DISABLE) novusfs=$(CONFIG_NOVUS_NOVUSFS) wal=$(CONFIG_NOVUS_WAL) merkle=$(CONFIG_NOVUS_MERKLE) nkm=$(CONFIG_NOVUS_NKM) installer=$(CONFIG_NOVUS_INSTALLER) display=$(CONFIG_NOVUS_DISPLAY) gui=$(CONFIG_NOVUS_GUI) ipc=$(CONFIG_NOVUS_IPC) wm=$(CONFIG_NOVUS_WM) cppcc=$(CONFIG_USER_CPPCC) win32=$(CONFIG_NOVUS_WIN32)"
+	@echo "Novus OS build: arch=$(CONFIG_NOVUS_ARCH) min_mem=$(CONFIG_NOVUS_MIN_MEMORY_MB)MB smp=$(CONFIG_NOVUS_SMP) a_core_disable=$(CONFIG_NOVUS_A_CORE_DISABLE) novusfs=$(CONFIG_NOVUS_NOVUSFS) wal=$(CONFIG_NOVUS_WAL) merkle=$(CONFIG_NOVUS_MERKLE) nkm=$(CONFIG_NOVUS_NKM) installer=$(CONFIG_NOVUS_INSTALLER) display=$(NOVUS_CFG_DISPLAY) gui=$(NOVUS_CFG_GUI) ipc=$(CONFIG_NOVUS_IPC) wm=$(NOVUS_CFG_WM) cppcc=$(CONFIG_USER_CPPCC) win32=$(NOVUS_CFG_WIN32) apps=$(NOVUS_CFG_APPS) novusd=$(NOVUS_CFG_NOVUSD)"
 
 # ---------------------------------------------------------------------------
 # Wallpaper photos (assets/backgrounds)
@@ -367,12 +467,19 @@ WP_IMGS := $(WP_DIR)/novus-paper-polar.jpg \
            $(WP_DIR)/treptoweralex-usa-9889580.jpg \
            $(WP_DIR)/pexels-snapsbyclark-12981877.jpg
 
-FONT_UI_SOURCES := $(wildcard graphics/*.c kernel/*.c wm/novus-wm/*.c) \
-                   $(shell find apps/src -name '*.rs' -type f)
+# Cross-layer glyph inputs are explicit, one entry per owning module, so a
+# disabled module never leaves a dangling prerequisite and no wildcard can
+# silently pull another layer into the font generator.
+FONT_UI_SOURCES := $(if $(filter 1,$(ENABLE_graphics)),$(wildcard graphics/*.c)) \
+                   $(if $(filter 1,$(ENABLE_kernel)),$(wildcard kernel/*.c)) \
+                   $(if $(filter 1,$(ENABLE_wm)),$(wildcard wm/novus-wm/*.c)) \
+                   $(if $(filter 1,$(ENABLE_apps)),$(shell find apps/src -name '*.rs' -type f))
 build/nd_font_fallback.h: tools/fontgen/fallback.py graphics/nd_font_data.bin $(FONT_UI_SOURCES) | build
 	python3 tools/fontgen/fallback.py $@
 
+ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_font.o: build/nd_font_fallback.h
+endif
 
 # ---------------------------------------------------------------------------
 # Shell icons (assets/icons)
@@ -381,39 +488,43 @@ build/graphics_nd_font.o: build/nd_font_fallback.h
 # committed; the Makefile only needs to turn those ICO files into C blobs so
 # the decoder in graphics/nd_icon.c has a built-in set on a medium with no
 # system partition. A matching file in /Novus/icons/<name>.ico still wins at
-# runtime - see graphics/nd_icon.h.
+# runtime - see graphics/nd_icon.h. On hosts without librsvg (e.g. WSL),
+# python3 tools/icons/draw_color_icons.py regenerates the same multi-colour
+# set directly with PIL.
 ICON_DIR  := assets/icons
-ICON_IMGS := $(wildcard $(ICON_DIR)/*.ico)
+ICON_IMGS := $(sort $(wildcard $(ICON_DIR)/*.ico))
 ICON_BLOB_H := build/icons_blobs.h
 
 $(ICON_BLOB_H): $(ICON_IMGS) | build
 	@{ \
-	  echo '/* generated from assets/icons by the Makefile - do not edit */'; \
-	  echo '#ifndef NOVUS_ICONS_BLOBS_H'; \
-	  echo '#define NOVUS_ICONS_BLOBS_H'; \
-	  for f in $(ICON_IMGS); do \
-	    n=`basename $$f .ico`; \
-	    c=`echo $$n | tr '-' '_'`; \
-	    echo '/* '"$$n"'.ico */'; \
-	    xxd -i -n k_ico_$$c $$f; \
-	  done; \
-	  echo 'typedef struct {'; \
-	  echo '  const char        *name;'; \
-	  echo '  const unsigned char *data;'; \
-	  echo '  unsigned int       len;'; \
-	  echo '} nd_icon_blob_row_t;'; \
-	  echo 'static const nd_icon_blob_row_t g_icon_blob_rows[] = {'; \
-	  for f in $(ICON_IMGS); do \
-	    n=`basename $$f .ico`; \
-	    c=`echo $$n | tr '-' '_'`; \
-	    echo '  {"'"$$n"'", k_ico_'"$$c"', (unsigned int)sizeof(k_ico_'"$$c"')},'; \
-	  done; \
-	  echo '};'; \
-	  echo '#define ND_ICON_BLOB_COUNT (sizeof(g_icon_blob_rows) / sizeof(g_icon_blob_rows[0]))'; \
-	  echo '#endif'; \
+	echo '/* generated from assets/icons by the Makefile - do not edit */'; \
+	echo '#ifndef NOVUS_ICONS_BLOBS_H'; \
+	echo '#define NOVUS_ICONS_BLOBS_H'; \
+	for f in $(ICON_IMGS); do \
+	n=`basename $$f .ico`; \
+	c=`echo $$n | tr '-' '_'`; \
+	echo '/* '"$$n"'.ico */'; \
+	python3 tools/gen_cblob.py k_ico_$$c $$f; \
+	done; \
+	echo 'typedef struct {'; \
+	echo '  const char        *name;'; \
+	echo '  const unsigned char *data;'; \
+	echo '  unsigned int       len;'; \
+	echo '} nd_icon_blob_row_t;'; \
+	echo 'static const nd_icon_blob_row_t g_icon_blob_rows[] = {'; \
+	for f in $(ICON_IMGS); do \
+	n=`basename $$f .ico`; \
+	c=`echo $$n | tr '-' '_'`; \
+	echo '  {"'"$$n"'", k_ico_'"$$c"', (unsigned int)sizeof(k_ico_'"$$c"')},'; \
+	done; \
+	echo '};'; \
+	echo '#define ND_ICON_BLOB_COUNT (sizeof(g_icon_blob_rows) / sizeof(g_icon_blob_rows[0]))'; \
+	echo '#endif'; \
 	} > $@
 
+ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_icon.o: $(ICON_BLOB_H)
+endif
 
 # Boot logo: the splash runs before the heap and before any image decoder, so
 # boot.png is baked into a plain ARGB blob that nd_boot.c can blit directly.
@@ -423,7 +534,25 @@ BOOT_LOGO_H   := build/boot_logo.h
 $(BOOT_LOGO_H): $(BOOT_LOGO_PNG) tools/splash/mkbootlogo.py | build
 	python3 tools/splash/mkbootlogo.py $@
 
+ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_boot.o: $(BOOT_LOGO_H)
+endif
+
+# EDK II splash: keep the PNG alpha channel for the standalone GOP app. This
+# header is an input to the EDK II build, not to the normal kernel build, so
+# it is generated on demand rather than pulled into $(OBJS).
+EFI_LOGO_H    := edk2/NovusSplash/LogoPixels.h
+EFI_SPINNER_H := edk2/NovusSplash/SpinnerFrames.h
+
+.PHONY: efi-logo efi-spinner
+efi-logo: $(EFI_LOGO_H)
+efi-spinner: $(EFI_SPINNER_H)
+
+$(EFI_LOGO_H): $(BOOT_LOGO_PNG) tools/splash/mkefilogo.py
+	python3 tools/splash/mkefilogo.py $@
+
+$(EFI_SPINNER_H): tools/splash/mkspinner.py
+	python3 tools/splash/mkspinner.py $@
 
 # Link the final EFI image. Static archives go after the plain objects so
 # the linker extracts members on demand; the tramp_blob object carries the
@@ -436,12 +565,12 @@ out/NOVUS.EFI: $(OBJS) $(TRAMP_BLOB_OBJ) $(RUST_LIB) | out
 # the recipe cd's into RUST_DIR first.
 $(RUST_LIB): $(RUST_DEPS)
 	@test -n "$(CARGO)" || { \
-	    echo "ERROR: cargo not found in PATH; cannot build $(RUST_LIB)." >&2; \
-	    echo "Install Rust: curl https://sh.rustup.rs | sh -s -- -y && rustup target add x86_64-pc-windows-msvc" >&2; \
-	    exit 1; }
+	echo "ERROR: cargo not found in PATH; cannot build $(RUST_LIB)." >&2; \
+	echo "Install Rust: curl https://sh.rustup.rs | sh -s -- -y && rustup target add x86_64-pc-windows-msvc" >&2; \
+	exit 1; }
 	@test -f $(RUST_DIR)/Cargo.toml || { \
-	    echo "ERROR: $(RUST_DIR)/Cargo.toml not found; cannot build $(RUST_LIB)." >&2; \
-	    exit 1; }
+	echo "ERROR: $(RUST_DIR)/Cargo.toml not found; cannot build $(RUST_LIB)." >&2; \
+	exit 1; }
 	cd $(RUST_DIR) && CARGO_TARGET_DIR=$(CURDIR)/$(CARGO_TARGET_DIR) $(CARGO) build --release --target $(RUST_TARGET)
 
 # ---------------------------------------------------------------------------
@@ -456,12 +585,15 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello imgview nuspython oobe browser
+APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
 APPS_BINS   := $(addprefix out/apps/,$(addsuffix .bin,$(APPS_NAMES)))
 APPS_BLOB_H := build/apps_blobs.h
-APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null) \
+APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null | sort) \
                $(APPS_DIR)/Cargo.toml $(APPS_DIR)/link.ld \
-               $(APPS_DIR)/.cargo/config.toml
+               $(APPS_DIR)/.cargo/config.toml $(APPS_DIR)/build.rs \
+               $(APPS_DIR)/imgview_jpeg.c graphics/nd_jpeg.c graphics/nd_jpeg.h \
+               graphics/nd.h kernel/kernel.h kernel/heap.h arch/x86_64/include/uefi.h
 
 # NovusDefender is a separate no_std workspace so its host tests and C core
 # stay isolated from the shell crate; only the final flat binary is embedded.
@@ -471,7 +603,7 @@ NOVUSD_STAMP  := build/novusd.stamp
 NOVUSD_DEPS   := $(shell find $(NOVUSD_DIR)/c $(NOVUSD_DIR)/rust -type f \
                    \( -name '*.rs' -o -name '*.c' -o -name '*.h' \
                       -o -name '*.toml' -o -name '*.ld' \) \
-                   -not -path '*/target/*' 2>/dev/null) \
+                   -not -path '*/target/*' 2>/dev/null | sort) \
                  $(NOVUSD_DIR)/Cargo.toml $(NOVUSD_DIR)/Cargo.lock \
                  $(NOVUSD_DIR)/link.ld \
                  $(NOVUSD_DIR)/rust/nd-platform-novus/.cargo/config.toml
@@ -479,7 +611,7 @@ NOVUSD_DEPS   := $(shell find $(NOVUSD_DIR)/c $(NOVUSD_DIR)/rust -type f \
 $(APPS_STAMP): $(APPS_DEPS) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(APPS_DIR) && CARGO_TARGET_DIR=$(APPS_TARGET) $(CARGO) build --release \
-	    --target x86_64-unknown-none
+	--target x86_64-unknown-none
 	@touch $@
 
 out/apps/%.bin: $(APPS_STAMP) | out
@@ -487,10 +619,10 @@ out/apps/%.bin: $(APPS_STAMP) | out
 	$(OBJCOPY) -O binary $(APPS_TARGET)/x86_64-unknown-none/release/$* $@
 	@printf 'apps: %s %s bytes\n' $* "$$(wc -c < $@)"
 
-$(NOVUSD_STAMP): $(NOVUSD_DEPS) $(APPS_STAMP) | build
+$(NOVUSD_STAMP): $(NOVUSD_DEPS) $(if $(filter 1,$(ENABLE_apps)),$(APPS_STAMP)) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(NOVUSD_DIR)/rust/nd-platform-novus && \
-	    CARGO_TARGET_DIR=$(NOVUSD_TARGET) $(CARGO) build --release --features app
+	CARGO_TARGET_DIR=$(NOVUSD_TARGET) $(CARGO) build --release --features app
 	@touch $@
 
 out/apps/novusd.bin: $(NOVUSD_STAMP) | out
@@ -501,10 +633,10 @@ out/apps/novusd.bin: $(NOVUSD_STAMP) | out
 
 $(APPS_BLOB_H): $(APPS_BINS) | build
 	@{ echo '/* Generated by the build: M8 application blobs. */'; \
-	   echo '#ifndef NOVUS_APPS_BLOBS_H'; \
-	   echo '#define NOVUS_APPS_BLOBS_H'; \
-	   for n in $(APPS_NAMES); do xxd -i -n k_app_$$n out/apps/$$n.bin; done; \
-	   echo '#endif'; } > $@
+	echo '#ifndef NOVUS_APPS_BLOBS_H'; \
+	echo '#define NOVUS_APPS_BLOBS_H'; \
+	for n in $(APPS_NAMES); do python3 tools/gen_cblob.py k_app_$$n out/apps/$$n.bin; done; \
+	echo '#endif'; } > $@
 
 # ---------------------------------------------------------------------------
 # M9 Win32 compatibility sample: mingw PE32+ -> embedded C array
@@ -514,10 +646,15 @@ $(APPS_BLOB_H): $(APPS_BINS) | build
 # process. It is linked at 0x400000 while the kernel maps it at 0x50000000,
 # which forces the base relocation path that M9 exists to exercise.
 WIN32_BINS   := out/win32/hello.exe out/win32/window.exe out/win32/tlsdemo.exe out/win32/msgdemo.exe out/win32/fileio.exe out/win32/wsdemo.exe out/win32/ctrldemo.exe out/win32/menudemo.exe out/win32/cpp98test.exe out/win32/resdemo.exe out/win32/editdemo.exe out/win32/verdemo.exe
+WIN32_BINS   := $(if $(filter 1,$(ENABLE_win32)),$(WIN32_BINS))
 # Not compilable here: this toolchain has no 32-bit target, and a .COM is
 # 16-bit real mode rather than a container. Both are written byte for byte by
 # tools/mkpe32.py so the loader's refusal path has real inputs.
 WIN32_GEN    := out/win32/hello32.exe out/win32/dosdemo.com
+# A genuine 32-bit PE built by the mingw i686 target. Unlike hello32.exe,
+# wowdemo32.exe is meant to run: it exercises CS.L=0, int 0x80 and stdcall.
+WOW32_CC     := i686-w64-mingw32-gcc
+WOW32_DEMO   := out/win32/wowdemo32.exe
 WIN32_BLOB_H := build/win32_blobs.h
 
 # hello.exe proves the console and memory calls; window.exe proves the
@@ -527,12 +664,13 @@ WIN32_BLOB_H := build/win32_blobs.h
 out/win32/%.exe: user/win32compat/samples/%.c | out
 	@mkdir -p $(@D)
 	$(CC) -O2 -ffreestanding -fno-stack-protector \
-	    -fno-asynchronous-unwind-tables -mno-stack-arg-probe \
-	    -nostdlib -nostartfiles \
-	    -Wl,--subsystem,console -Wl,--image-base,0x400000 \
-	    -Wl,--dynamicbase -Wl,--enable-reloc-section \
-	    -Wl,--disable-auto-import -Wl,-e,novus_win32_main \
-	    -o $@ $< -lkernel32 -ladvapi32 -luser32 -lgdi32 -lws2_32
+	-fno-asynchronous-unwind-tables -mno-stack-arg-probe \
+	-nostdlib -nostartfiles \
+	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
+	-Wl,--dynamicbase -Wl,--enable-reloc-section \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,novus_win32_main \
+	-o $@ $< -lkernel32 -ladvapi32 -luser32 -lgdi32 -lws2_32
 
 # Self-hosted C++98 sample: the G++ frontend compiles the unmodified test
 # against the project's own standard library headers (no libstdc++, no CRT),
@@ -548,10 +686,11 @@ out/win32/cpp98test.exe: $(CPP98_SRC) $(CPP98_INC)/novus_entry.cpp | out
 	$(CXX) $(CPP98_FLAGS) -c $(CPP98_SRC) -o $(@D)/cpp98test.o
 	$(CXX) $(CPP98_FLAGS) -c $(CPP98_INC)/novus_entry.cpp -o $(@D)/cpp98test_entry.o
 	$(CXX) -nostdlib -nostartfiles \
-	    -Wl,--subsystem,console -Wl,--image-base,0x400000 \
-	    -Wl,--dynamicbase -Wl,--enable-reloc-section \
-	    -Wl,--disable-auto-import -Wl,-e,novus_win32_main \
-	    -o $@ $(@D)/cpp98test.o $(@D)/cpp98test_entry.o -lkernel32
+	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
+	-Wl,--dynamicbase -Wl,--enable-reloc-section \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,novus_win32_main \
+	-o $@ $(@D)/cpp98test.o $(@D)/cpp98test_entry.o -lkernel32
 
 # resdemo.exe carries a .rsrc section: windres turns the .rc into a COFF
 # object and the linker puts it in the image, which is how a Windows program
@@ -561,13 +700,14 @@ out/win32/resdemo.res.o: user/win32compat/samples/resdemo.rc | out
 
 out/win32/resdemo.exe: user/win32compat/samples/resdemo.c out/win32/resdemo.res.o | out
 	$(CC) -O2 -ffreestanding -fno-stack-protector \
-	    -fno-asynchronous-unwind-tables -mno-stack-arg-probe \
-	    -nostdlib -nostartfiles \
-	    -Wl,--subsystem,console -Wl,--image-base,0x400000 \
-	    -Wl,--dynamicbase -Wl,--enable-reloc-section \
-	    -Wl,--disable-auto-import -Wl,-e,novus_win32_main \
-	    -o $@ $< out/win32/resdemo.res.o \
-	    -lkernel32 -ladvapi32 -luser32 -lgdi32 -lws2_32
+	-fno-asynchronous-unwind-tables -mno-stack-arg-probe \
+	-nostdlib -nostartfiles \
+	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
+	-Wl,--dynamicbase -Wl,--enable-reloc-section \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,novus_win32_main \
+	-o $@ $< out/win32/resdemo.res.o \
+	-lkernel32 -ladvapi32 -luser32 -lgdi32 -lws2_32
 
 # Two images that exist to be recognised and refused rather than run:
 # a PE32 (32-bit) image and a raw 16-bit .COM. Written by the script because
@@ -576,28 +716,42 @@ $(WIN32_GEN): tools/mkpe32.py | out
 	@mkdir -p out/win32
 	python3 tools/mkpe32.py out/win32
 
-$(WIN32_BLOB_H): $(WIN32_BINS) $(WIN32_GEN) | build
+$(WOW32_DEMO): user/win32compat/samples/wowdemo32.c | out
+	@test -n "$$(command -v $(WOW32_CC))" || { \
+	echo "ERROR: $(WOW32_CC) not found; cannot build the WOW32 demo." >&2; \
+	exit 1; }
+	@mkdir -p $(@D)
+	$(WOW32_CC) -O2 -ffreestanding -fno-stack-protector \
+	-fno-asynchronous-unwind-tables -nostdlib -nostartfiles \
+	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,__start \
+	-o $@ $< -lkernel32
+
+$(WIN32_BLOB_H): $(WIN32_BINS) $(WIN32_GEN) $(WOW32_DEMO) | build
 	@{ echo '/* Generated by the build: M9 Win32 sample images. */'; \
-	   echo '#ifndef NOVUS_WIN32_BLOBS_H'; \
-	   echo '#define NOVUS_WIN32_BLOBS_H'; \
-	   xxd -i -n k_app_hello_exe out/win32/hello.exe; \
-	   xxd -i -n k_app_window_exe out/win32/window.exe; \
-	   xxd -i -n k_app_tlsdemo_exe out/win32/tlsdemo.exe; \
-	   xxd -i -n k_app_msgdemo_exe out/win32/msgdemo.exe; \
-	   xxd -i -n k_app_fileio_exe out/win32/fileio.exe; \
-	   xxd -i -n k_app_wsdemo_exe out/win32/wsdemo.exe; \
-	   xxd -i -n k_app_ctrldemo_exe out/win32/ctrldemo.exe; \
-	   xxd -i -n k_app_menudemo_exe out/win32/menudemo.exe; \
-	   xxd -i -n k_app_resdemo_exe out/win32/resdemo.exe; \
-	   xxd -i -n k_app_editdemo_exe out/win32/editdemo.exe; \
-	   xxd -i -n k_app_verdemo_exe out/win32/verdemo.exe; \
-	   xxd -i -n k_app_cpp98test_exe out/win32/cpp98test.exe; \
-	   xxd -i -n k_app_hello32_exe out/win32/hello32.exe; \
-	   xxd -i -n k_app_dosdemo_com out/win32/dosdemo.com; \
-	   echo '#endif'; } > $@
+	echo '#ifndef NOVUS_WIN32_BLOBS_H'; \
+	echo '#define NOVUS_WIN32_BLOBS_H'; \
+	python3 tools/gen_cblob.py k_app_hello_exe out/win32/hello.exe; \
+	python3 tools/gen_cblob.py k_app_window_exe out/win32/window.exe; \
+	python3 tools/gen_cblob.py k_app_tlsdemo_exe out/win32/tlsdemo.exe; \
+	python3 tools/gen_cblob.py k_app_msgdemo_exe out/win32/msgdemo.exe; \
+	python3 tools/gen_cblob.py k_app_fileio_exe out/win32/fileio.exe; \
+	python3 tools/gen_cblob.py k_app_wsdemo_exe out/win32/wsdemo.exe; \
+	python3 tools/gen_cblob.py k_app_ctrldemo_exe out/win32/ctrldemo.exe; \
+	python3 tools/gen_cblob.py k_app_menudemo_exe out/win32/menudemo.exe; \
+	python3 tools/gen_cblob.py k_app_resdemo_exe out/win32/resdemo.exe; \
+	python3 tools/gen_cblob.py k_app_editdemo_exe out/win32/editdemo.exe; \
+	python3 tools/gen_cblob.py k_app_verdemo_exe out/win32/verdemo.exe; \
+	python3 tools/gen_cblob.py k_app_cpp98test_exe out/win32/cpp98test.exe; \
+	python3 tools/gen_cblob.py k_app_hello32_exe out/win32/hello32.exe; \
+	python3 tools/gen_cblob.py k_app_dosdemo_com out/win32/dosdemo.com; \
+	python3 tools/gen_cblob.py k_app_wowdemo32_exe out/win32/wowdemo32.exe; \
+	echo '#endif'; } > $@
 
 # apps.c includes the generated headers; nothing else does.
-build/kernel_apps.o: $(APPS_BLOB_H) $(WIN32_BLOB_H)
+build/kernel_apps.o: $(if $(filter 1,$(ENABLE_apps)),$(APPS_BLOB_H)) \
+                     $(if $(filter 1,$(ENABLE_win32)),$(WIN32_BLOB_H))
 
 # 16-bit AP trampoline: real-mode code, so dedicated flags (no -mcmodel,
 # no -fshort-wchar, no unwind tables, no stack protector).
@@ -620,6 +774,13 @@ $(TRAMP_BLOB_S): $(TRAMPOLINE_BIN)
 $(TRAMP_BLOB_OBJ): $(TRAMP_BLOB_S) | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# The AP trampoline is arch-owned even though it is built from generated
+# artifacts rather than an arch/ source path. Declare the cross-step edge
+# explicitly so `make modules` covers every object the kernel image links.
+ifeq ($(ENABLE_arch),1)
+module-arch: $(TRAMPOLINE_OBJ) $(TRAMP_BLOB_OBJ)
+endif
+
 # Compile every C/asm source into a flat object under build/. One explicit
 # rule per source is generated from $(SRC) and $(ASM_SRC) (a single pattern
 # rule cannot portably reverse the flattened stem back to the real source
@@ -641,7 +802,11 @@ $(foreach src,$(SRC) $(ASM_SRC),$(eval $(call COMPILE_rule,$(src))))
 # nkm.c embeds the generated test module array. Without this edge a
 # regenerated module (make nkm-test-module) leaves the object untouched
 # and the kernel keeps carrying a module image that exists nowhere else.
+ifeq ($(ENABLE_security),1)
+ifeq ($(CONFIG_NOVUS_NKM),y)
 build/security_nkm_nkm.o: security/nkm/nkm_test_module.h
+endif
+endif
 
 # Output directories.
 out build:
@@ -660,6 +825,12 @@ run: all $(CPPCC_RUN_DEP) out/wallpapers.pkg
     fi
 	scripts/run.sh "$(MEM)"
 
+# Boot the testapp ISO: the disc exposes /media/cdrom0/testapp/*.exe to the
+# shell, where `run /media/cdrom0/testapp/<name>.exe` starts a PE32 image
+# through the WOW32 executor.
+run-testapp: iso-testapp
+	scripts/run-iso.sh "$(MEM)" "" out/novus-testapp.iso
+
 # Remove all build artifacts.
 clean:
 	rm -rf build out esp
@@ -671,3 +842,6 @@ clean:
 # sees as the default, and 'all' must stay that target. The host rules
 # reuse CARGO, RUST_DIR and RUST_DEPS from the section above.
 include tools/tools.mk
+
+# Test pipeline: check / check-lint / smoke / pipeline (see tools/ci.mk).
+include tools/ci.mk

@@ -300,6 +300,31 @@ static blkdev_t blkpart_dev[BLKDEV_MAX_DEVICES];
 static char blkpart_name[BLKDEV_MAX_DEVICES][16];
 static UINTN blkpart_used;
 
+/* Which static slot a device lives in, or -1. The firmware devices and the
+ * partition views are both fixed pools, and every caller that has to reach
+ * a backend's own context needs the same arithmetic; keeping it in two
+ * helpers means the pointer-range comparison is written once per pool.
+ *
+ * The UEFI pool is declared here rather than next to its probe so this
+ * predicate can see it; its contexts (uefi_ctx_t) live with the probe. */
+static blkdev_t uefi_devs[BLKDEV_MAX_DEVICES];
+
+static int uefi_slot(const blkdev_t *dev) {
+  if (dev == NULL || dev < &uefi_devs[0] ||
+      dev >= &uefi_devs[BLKDEV_MAX_DEVICES]) {
+    return -1;
+  }
+  return (int)(dev - &uefi_devs[0]);
+}
+
+static int blkpart_slot(const blkdev_t *dev) {
+  if (dev == NULL || dev < &blkpart_dev[0] ||
+      dev >= &blkpart_dev[BLKDEV_MAX_DEVICES]) {
+    return -1;
+  }
+  return (int)(dev - &blkpart_dev[0]);
+}
+
 static int blkpart_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
   blkpart_ctx_t *part = (blkpart_ctx_t *)ctx;
   if (part == NULL || sector > part->sector_count ||
@@ -317,6 +342,15 @@ static int blkpart_write(void *ctx, UINT64 sector, UINTN count,
     return -1;
   }
   return blkdev_write(part->parent, part->first_sector + sector, count, buf);
+}
+
+/* Flush the backing device, not just the partition view. */
+static int blkpart_flush(void *ctx) {
+  blkpart_ctx_t *part = (blkpart_ctx_t *)ctx;
+  if (part == NULL) {
+    return -1;
+  }
+  return blkdev_flush(part->parent);
 }
 
 blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
@@ -365,6 +399,7 @@ blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
   dev->ctx = ctx;
   dev->read = blkpart_read;
   dev->write = blkpart_write;
+  dev->flush = blkpart_flush;
   if (blkdev_register(dev) < 0) {
     memset(ctx, 0, sizeof(*ctx));
     memset(dev, 0, sizeof(*dev));
@@ -398,14 +433,16 @@ int blkdev_release(blkdev_t *dev) {
   /* Partition views live in a bump-allocated static pool. Freeing the
    * newest one restores the bump pointer; older ones are detached and
    * unusable until the next boot. */
-  if (dev >= &blkpart_dev[0] && dev < &blkpart_dev[BLKDEV_MAX_DEVICES]) {
-    UINTN idx = (UINTN)(dev - &blkpart_dev[0]);
+  {
+    int idx = blkpart_slot(dev);
 
-    memset(&blkpart_ctx[idx], 0, sizeof(blkpart_ctx[idx]));
-    memset(blkpart_name[idx], 0, sizeof(blkpart_name[idx]));
-    memset(&blkpart_dev[idx], 0, sizeof(blkpart_dev[idx]));
-    if (idx + 1u == blkpart_used) {
-      blkpart_used = idx;
+    if (idx >= 0) {
+      memset(&blkpart_ctx[idx], 0, sizeof(blkpart_ctx[idx]));
+      memset(blkpart_name[idx], 0, sizeof(blkpart_name[idx]));
+      memset(&blkpart_dev[idx], 0, sizeof(blkpart_dev[idx]));
+      if ((UINTN)idx + 1u == blkpart_used) {
+        blkpart_used = (UINTN)idx;
+      }
     }
   }
   return 0;
@@ -479,7 +516,7 @@ static int ramdisk_write(void *ctx, UINT64 sector, UINTN count,
   return ramdisk_xfer(rd, sector, count, (void *)buf, 1);
 }
 
-blkdev_t *ramdisk_init(UINT64 bytes) {
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes) {
   UINT64 page_count;
   UINT64 i;
 
@@ -567,25 +604,30 @@ static int memimg_write(void *ctx, UINT64 sector, UINTN count,
   return memimg_xfer((memimg_ctx_t *)ctx, sector, count, (void *)buf, 1);
 }
 
-blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
-                             UINT64 bytes) {
+blkdev_t *blkdev_memimg_init_va(const char *name, void *base, UINT64 bytes) {
   memimg_ctx_t *m;
   blkdev_t     *d;
+  UINT64        rounded;
 
-  if (name == NULL || bytes == 0 ||
-      (bytes % (UINT64)BLKDEV_SECTOR_SIZE) != 0 ||
+  if (name == NULL || base == NULL || bytes == 0 ||
       memimg_used >= MEMIMG_MAX_DEVICES) {
     return NULL;
   }
+  /* The published length is the file's byte count, not a sector multiple
+   * (SYSTEM.IMG is 8 MiB today, but a future image may not be). The boot
+   * stage allocated whole 4 KiB reserved pages, so rounding the window up
+   * to the next sector only exposes padding inside memory it already owns. */
+  rounded = (bytes + (UINT64)BLKDEV_SECTOR_SIZE - 1u) &
+            ~((UINT64)BLKDEV_SECTOR_SIZE - 1u);
 
   m = &memimg_ctxs[memimg_used];
   d = &memimg_devs[memimg_used];
 
-  m->base = (UINT8 *)phys_to_virt(phys_base);
-  m->bytes = bytes;
+  m->base = (UINT8 *)base;
+  m->bytes = rounded;
 
   d->name = name;
-  d->sector_count = bytes / (UINT64)BLKDEV_SECTOR_SIZE;
+  d->sector_count = rounded / (UINT64)BLKDEV_SECTOR_SIZE;
   d->block_size = BLKDEV_SECTOR_SIZE; /* memory: any granularity */
   d->flags = 0;
   d->ctx = m;
@@ -597,6 +639,14 @@ blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
   }
   memimg_used++;
   return d;
+}
+
+blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
+                             UINT64 bytes) {
+  if (bytes == 0) {
+    return NULL;
+  }
+  return blkdev_memimg_init_va(name, phys_to_virt(phys_base), bytes);
 }
 
 /* ------------------------------------------------------------------ */
@@ -616,7 +666,7 @@ typedef struct {
 } uefi_ctx_t;
 
 static uefi_ctx_t uefi_ctxs[BLKDEV_MAX_DEVICES];
-static blkdev_t   uefi_devs[BLKDEV_MAX_DEVICES];
+/* uefi_devs is declared above, where uefi_slot() can see it. */
 
 static const char *const uefi_names[BLKDEV_MAX_DEVICES] = {
     "uefi0",  "uefi1",  "uefi2",  "uefi3",  "uefi4",  "uefi5",
@@ -677,9 +727,16 @@ static int uefi_xfer(uefi_ctx_t *u, UINT64 sector, UINTN count, void *buf,
        * one call. This is the common case - a filesystem reads in block-sized
        * runs - and it is the fast one. Cap the request: some firmware /
        * controller pairs silently truncate or drop the tail of large transfers,
-       * so the first part succeeds while later sectors come back stale. 8 KiB
-       * is well under every real limit. */
-      UINTN cap_blocks = (UINTN)(8192ULL / block);
+       * so the first part succeeds while later sectors come back stale. The
+       * cap used to be 8 KiB, which turned every payload read into hundreds of
+       * small transfers and made a 8 MiB SYSTEM.IMG cost ~11 s on OVMF's IDE
+       * path. 256 KiB is the size the payload reader asks for; a firmware
+       * truncating that shows up immediately as a bad payload hash, not as a
+       * subtly corrupt kernel. */
+      UINTN cap_blocks = (UINTN)(262144ULL / block);
+      if (cap_blocks == 0u) {
+        cap_blocks = 1u;
+      }
       moved = (UINTN)((bytes - done) / block);
       if (moved > cap_blocks) {
         moved = cap_blocks;
@@ -858,4 +915,41 @@ int blkdev_uefi_probe(EFI_SYSTEM_TABLE *st, EFI_HANDLE image) {
 
   st->BootServices->FreePool(handles);
   return (int)registered;
+}
+
+/* B-47: whether a write to this device can be attempted at all.
+ *
+ * The flag word is not enough. OVMF publishes BlockIo handles whose Media
+ * says ReadOnly for a pressed optical disc, and a boot stage that wrote to
+ * one of those took the machine down with #GP before the kernel ever
+ * started. So ask the backend that owns the medium: the firmware record for
+ * a UEFI device, the parent's record for a partition view, and the flags
+ * only for backends that have no medium record of their own. */
+int blkdev_medium_writable(const blkdev_t *dev) {
+  int slot;
+
+  if (dev == 0 || dev->write == 0) {
+    return 0;
+  }
+  slot = uefi_slot(dev);
+  if (slot >= 0) {
+    uefi_ctx_t *u = &uefi_ctxs[slot];
+
+    return (u->bio != 0 && u->bio->Media != 0 &&
+            u->bio->Media->ReadOnly == 0) ? 1 : 0;
+  }
+  slot = blkpart_slot(dev);
+  if (slot >= 0) {
+    return blkdev_medium_writable(blkpart_ctx[slot].parent);
+  }
+  return ((dev->flags & BLKDEV_FLAG_READONLY) == 0) ? 1 : 0;
+}
+
+blkdev_t *blkdev_partition_parent(const blkdev_t *dev) {
+  int slot = blkpart_slot(dev);
+
+  if (slot < 0) {
+    return 0;
+  }
+  return blkpart_ctx[slot].parent;
 }

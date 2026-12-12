@@ -10,10 +10,10 @@
 
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
-const CW: i16 = 520;
-const CH: i16 = 524;
 const TEST_BUTTON_Y: i16 = 470;
-const CARD: u32 = 0x00FAFAFC;
+
+/// The test row is drawn and clicked in the same space; keep the two in step.
+fn btn_y() -> i16 { ui::px(TEST_BUTTON_Y) }
 
 fn ip_str(ip: u32, buf: &mut [u8; 16]) -> &str {
     let mut n = 0;
@@ -45,7 +45,7 @@ fn ip_str(ip: u32, buf: &mut [u8; 16]) -> &str {
         }
         part += 1;
     }
-    unsafe { core::str::from_utf8_unchecked(&buf[..n]) }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 fn link_name(link: u8) -> &'static str {
@@ -82,15 +82,22 @@ fn ncsi_name(state: u8) -> &'static str {
     }
 }
 
+/// Rows are authored against a 520x524 draft; both the card box and the text
+/// inside it have to travel through the same scale, or the rows drift out of
+/// the cards and the last card loses its content.
 fn card(w: &mut wm::Win, y: i16, h: i16, title: &str) {
-    w.fill(10, y, CW - 20, h, CARD);
-    w.frame(10, y, CW - 20, h, ui::line());
-    w.text(24, y + 10, ui::text(), title);
+    /* The fill is the theme card, not a frozen near-white. Against the dark
+     * palette every label on this card is drawn in ui::text(), so a hard
+     * coded 0xFAFAFC put white text on a white card and the whole panel
+     * went blank whenever the user picked the dark theme. */
+    w.fill(ui::px(10), ui::px(y), ui::cw() - ui::px(20), ui::px(h), ui::card_bg());
+    w.frame(ui::px(10), ui::px(y), ui::cw() - ui::px(20), ui::px(h), ui::line());
+    w.text(ui::px(24), ui::px(y) + ui::px(10), ui::text(), title);
 }
 
 fn kv(w: &mut wm::Win, y: i16, key: &str, value: &str) {
-    w.text(24, y, ui::dim(), key);
-    w.text(110, y, ui::text(), value);
+    w.text(ui::px(24), ui::px(y), ui::dim(), key);
+    w.text(ui::px(110), ui::px(y), ui::text(), value);
 }
 
 fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
@@ -99,10 +106,10 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
     let mut g = [0u8; 16];
 
     w.clear();
-    w.fill(0, 0, CW, CH, ui::bg());
-    w.fill(0, 0, CW, 28, ui::card_bg());
-    w.shape(wm::OP_HLINE, 0, 28, CW, 1, ui::line());
-    w.text(12, 9, ui::text(), "网络");
+    w.fill(0, ui::px(0), ui::cw(), ui::ch(), ui::bg());
+    w.fill(0, ui::px(0), ui::cw(), ui::px(28), ui::card_bg());
+    w.shape(wm::OP_HLINE, 0, ui::px(28), ui::cw(), 1, ui::line());
+    w.text(ui::px(12), ui::px(9), ui::text(), "网络");
 
     card(w, 40, 140, "链路");
     kv(w, 70, "类型", link_name(n.link));
@@ -133,7 +140,7 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
 
         line.s("收 ").num(n.rx_pkts as u32).s("  发 ").num(n.tx_pkts as u32)
             .s("  错 ").num((n.rx_err + n.tx_err) as u32);
-        w.text(24, 336, ui::dim(), line.str());
+        w.text(ui::px(24), ui::px(336), ui::dim(), line.str());
     }
     {
         let mut line = ui::Buf::new();
@@ -153,7 +160,7 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
                 line.s("未测试");
             }
         }
-        w.text(24, 356, ui::dim(), line.str());
+        w.text(ui::px(24), ui::px(356), ui::dim(), line.str());
     }
 
     card(w, 394, 68, "联网检测");
@@ -175,23 +182,23 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
                 line.s("ncsi.novus-os.ryzn.pro/connecttest.txt");
             }
         }
-        w.text(24, 444, ui::dim(), line.str());
+        w.text(ui::px(24), ui::px(444), ui::dim(), line.str());
     }
 
     /* Buttons. */
-    w.fill(24, TEST_BUTTON_Y, 110, 26, ui::row_sel());
-    w.frame(24, TEST_BUTTON_Y, 110, 26, ui::accent());
-    w.text(34, TEST_BUTTON_Y + 6, ui::text(), "Ping 网关");
+    w.fill(ui::px(24), btn_y(), ui::px(110), ui::px(26), ui::row_sel());
+    w.frame(ui::px(24), btn_y(), ui::px(110), ui::px(26), ui::accent());
+    w.text(ui::px(34), btn_y() + ui::px(6), ui::text(), "Ping 网关");
 
-    w.fill(146, TEST_BUTTON_Y, 130, 26, ui::row_sel());
-    w.frame(146, TEST_BUTTON_Y, 130, 26, ui::accent());
-    w.text(156, TEST_BUTTON_Y + 6, ui::text(), "TCP 回显测试");
+    w.fill(ui::px(146), btn_y(), ui::px(130), ui::px(26), ui::row_sel());
+    w.frame(ui::px(146), btn_y(), ui::px(130), ui::px(26), ui::accent());
+    w.text(ui::px(156), btn_y() + ui::px(6), ui::text(), "TCP 回显测试");
 
-    w.fill(288, TEST_BUTTON_Y, 110, 26, ui::row_sel());
-    w.frame(288, TEST_BUTTON_Y, 110, 26, ui::accent());
-    w.text(298, TEST_BUTTON_Y + 6, ui::text(), "NCSI 检测");
+    w.fill(ui::px(288), btn_y(), ui::px(110), ui::px(26), ui::row_sel());
+    w.frame(ui::px(288), btn_y(), ui::px(110), ui::px(26), ui::accent());
+    w.text(ui::px(298), btn_y() + ui::px(6), ui::text(), "NCSI 检测");
 
-    w.text(24, TEST_BUTTON_Y + 34, ui::dim(), if note.is_empty() { "ncsi.novus-os.ryzn.pro" } else { note });
+    w.text(ui::px(24), btn_y() + ui::px(34), ui::dim(), if note.is_empty() { "ncsi.novus-os.ryzn.pro" } else { note });
     menu.draw(w);
     w.invalidate();
 }
@@ -219,13 +226,16 @@ pub extern "C" fn _start() -> ! {
     let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
         sys::exit(2);
     };
-    let Some(mut win) = wm::Win::create(wm_port, 380, 160, CW as i32 + 2,
-                                    CH as i32 + wm::FRAME_H, "网络")
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 520, 524);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "网络")
     else {
         sys::exit(3);
     };
 
     ui::init(sys_port);
+    ui::set_layout(cw, ch, 520, 524);
     let mut note: &str = "";
     let mut n = sinfo::net(sys_port).unwrap_or(sinfo::Net {
         ndev: 0, dhcp: 0, ping_state: 0, tcp_state: 0,
@@ -261,7 +271,7 @@ pub extern "C" fn _start() -> ! {
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_RIGHT =>
                 {
-                    netman_menu(&mut menu, m.x, m.y, CW, CH);
+                    netman_menu(&mut menu, m.x, m.y, ui::cw(), ui::ch());
                     draw(&mut win, &n, note, &menu);
                 }
                 wm::Ev::Mouse(m)
@@ -286,7 +296,7 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Mouse(m)
                     if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
                 {
-                    netman_menu(&mut menu, m.x, m.y, CW, CH);
+                    netman_menu(&mut menu, m.x, m.y, ui::cw(), ui::ch());
                     draw(&mut win, &n, note, &menu);
                 }
                 wm::Ev::Key(k, _) if k == wm::KEY_ESC && menu.is_open() => {
@@ -298,15 +308,24 @@ pub extern "C" fn _start() -> ! {
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
-                    if m.x >= 24 && m.x < 134 && m.y >= TEST_BUTTON_Y as i32 && m.y < (TEST_BUTTON_Y + 26) as i32 {
+                    let by0 = btn_y() as i32;
+                    let by1 = (btn_y() + ui::px(26)) as i32;
+                    let bx0 = ui::px(24) as i32;
+                    let bx1 = bx0 + ui::px(110) as i32;
+                    let tx0 = ui::px(146) as i32;
+                    let tx1 = tx0 + ui::px(130) as i32;
+                    let nx0 = ui::px(288) as i32;
+                    let nx1 = nx0 + ui::px(110) as i32;
+
+                    if m.x >= bx0 && m.x < bx1 && m.y >= by0 && m.y < by1 {
                         let gw = n.gw;
                         let _ = sinfo::ping(sys_port, gw);
                         note = "已发出 ping";
-                    } else if m.x >= 146 && m.x < 276 && m.y >= TEST_BUTTON_Y as i32 && m.y < (TEST_BUTTON_Y + 26) as i32 {
+                    } else if m.x >= tx0 && m.x < tx1 && m.y >= by0 && m.y < by1 {
                         let gw = n.gw;
                         let _ = sinfo::tcp_test(sys_port, gw, 9000);
                         note = "连接 10.0.2.2:9000";
-                    } else if m.x >= 288 && m.x < 398 && m.y >= TEST_BUTTON_Y as i32 && m.y < (TEST_BUTTON_Y + 26) as i32 {
+                    } else if m.x >= nx0 && m.x < nx1 && m.y >= by0 && m.y < by1 {
                         let _ = sinfo::ncsi(sys_port);
                         note = "NCSI 检测中…";
                     }
@@ -325,6 +344,9 @@ pub extern "C" fn _start() -> ! {
             n = sinfo::net(sys_port).unwrap_or(n);
             draw(&mut win, &n, note, &menu);
         }
-        sys::yield_now();
+        /* B-39: the 0.4 s refresh cadence above only means 0.4 s if this
+         * loop actually blocks; with yield_now() `idle >= 40` was hit in
+         * microseconds. */
+        sys::sleep_ticks(1);
     }
 }

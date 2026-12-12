@@ -5,9 +5,12 @@
  * built on the host, a freshly formatted target partition and the ramdisk
  * used by the NovusFS self test all start with exactly the same tree.
  *
- * novusfs_dir_add() deliberately does not reject duplicate names, so every
- * create here is preceded by a lookup. That also makes seeding idempotent:
+ * Every create here is preceded by a lookup, which keeps seeding idempotent:
  * a partially seeded image can be finished without producing duplicates.
+ * dir_add() itself now refuses a name that is already stored (the scan it does
+ * for a free slot is also where it looks for the name), so the lookups below
+ * decide what still has to be built, and cannot turn a failed read into a
+ * second entry if one of them ever answers 0 for the wrong reason.
  */
 #include "novusfs.h"
 
@@ -57,6 +60,7 @@ UINT32 novusfs_mkdir_p(novusfs_fs_t *fs, const char *path) {
   while (*p != '\0') {
     UINTN n = 0;
     UINT32 next;
+    int over = 0;
 
     while (*p == '/') {
       p++;
@@ -64,14 +68,21 @@ UINT32 novusfs_mkdir_p(novusfs_fs_t *fs, const char *path) {
     while (*p != '\0' && *p != '/') {
       if (n < NOVUSFS_NAME_MAX) {
         comp[n++] = *p;
+      } else {
+        over = 1; /* the name is longer than the volume can store */
       }
       p++;
     }
     if (n == 0) {
       continue;
     }
-    /* Overlong components would have been silently truncated. */
-    if (n >= NOVUSFS_NAME_MAX + 1u) {
+    /* The copies above stop at NAME_MAX, so the length check has to come from
+     * the run itself: the old `n >= NAME_MAX + 1` test could never be true and
+     * every over-long component was silently cut down to its first 56 bytes,
+     * which created (and then looked up) a directory under a name nobody
+     * asked for. A tree that cannot be named is worse than a refused seed. */
+    if (over != 0) {
+      kputs("[NOVS] mkdir_p: name longer than NOVUSFS_NAME_MAX refused\n");
       return 0;
     }
     comp[n] = '\0';

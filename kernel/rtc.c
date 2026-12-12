@@ -8,8 +8,11 @@
  */
 
 #include "kernel.h"
+#include <stddef.h>
 #include "cpu.h"
+#include "irq.h"
 #include "rtc.h"
+#include "../fs/vfs.h"
 
 #define CMOS_INDEX 0x70u
 #define CMOS_DATA  0x71u
@@ -27,6 +30,81 @@ static UINT8 bcd_to_bin(UINT8 v) { return (UINT8)((v & 0x0Fu) + ((v >> 4) * 10u)
 /* Correction from NTP, in seconds, applied on top of the CMOS clock. The
  * hardware keeps ticking; only the offset changes when a sync succeeds. */
 static volatile INT64 g_clock_adj;
+
+/* Display offset east of UTC, in whole hours. The CMOS clock and NTP both
+ * carry UTC; only the presentation is shifted. This used to be a two entry
+ * table ({0, 8}) with its index held in RAM, which meant the choice made in
+ * the first-boot wizard was gone after the next reboot - the taskbar clock,
+ * the calendar and the automatic light/dark switch all fell back to UTC. */
+static INT32 g_tz_offset;
+
+#define RTC_TZ_FILE  "/Novus/kernel/core/timezone.cfg"
+#define RTC_TZ_MAGIC 0x425A5456u /* "VTZB" */
+#define RTC_TZ_MAX   14
+
+typedef struct {
+  UINT32 magic;
+  INT32  hours;
+} rtc_tz_cfg_t;
+
+int rtc_tz_hours(void) { return (int)g_tz_offset; }
+
+static void rtc_tz_save(void) {
+  rtc_tz_cfg_t cfg;
+  vfs_fs_t    *fs;
+
+  if (!vfs_root_persistent()) {
+    return;
+  }
+  fs = vfs_root();
+  if (fs == NULL) {
+    return;
+  }
+  cfg.magic = RTC_TZ_MAGIC;
+  cfg.hours = g_tz_offset;
+  if (vfs_write_file(fs, RTC_TZ_FILE, &cfg, sizeof(cfg)) != 0) {
+    kputs("[RTC] timezone: could not be saved\n");
+  }
+}
+
+void rtc_tz_init(void) {
+  rtc_tz_cfg_t cfg;
+  vfs_fs_t    *fs;
+
+  g_tz_offset = 0;
+  if (!vfs_root_persistent()) {
+    kputs("[RTC] live session: timezone kept in memory\n");
+    return;
+  }
+  fs = vfs_root();
+  if (fs == NULL) {
+    return;
+  }
+  if (vfs_read_file(fs, RTC_TZ_FILE, &cfg, sizeof(cfg)) != 0 ||
+      cfg.magic != RTC_TZ_MAGIC || cfg.hours < -RTC_TZ_MAX ||
+      cfg.hours > RTC_TZ_MAX) {
+    return;
+  }
+  g_tz_offset = cfg.hours;
+  kputs("[RTC] timezone: UTC");
+  if (g_tz_offset < 0) {
+    kputs("-");
+    kputs_dec((UINT32)(-g_tz_offset));
+  } else {
+    kputs("+");
+    kputs_dec((UINT32)g_tz_offset);
+  }
+  kputs("\n");
+}
+
+int rtc_tz_set(UINT64 hours) {
+  if ((INT64)hours > RTC_TZ_MAX || (INT64)hours < -RTC_TZ_MAX) {
+    return -1;
+  }
+  g_tz_offset = (INT32)hours;
+  rtc_tz_save();
+  return 0;
+}
 
 /* Days since 1970-01-01 (Howard Hinnant's civil-from-days), 32-bit years. */
 static UINT64 rtc_days_from_civil(int y, int m, int d) {
@@ -56,57 +134,69 @@ static void rtc_civil_from_days(UINT64 z, INT32 *year, UINT32 *month,
   *year = (INT32)yoe + (INT32)era * 400 + ((*month <= 2u) ? 1 : 0);
 }
 
-/* Wall-clock reads derive from rtc_unix() so an NTP correction is visible
- * everywhere, including the taskbar and the Win32 compatibility layer. */
-int rtc_now(UINT8 *hour, UINT8 *minute) {
-  UINT64 t;
-  UINT64 sod;
+int rtc_calendar_read(int local, rtc_calendar_t *out) {
+  UINT64 t = rtc_unix();
+  INT32 year;
+  UINT32 month, day;
+  UINT64 tod;
 
-  if (hour == 0 || minute == 0) {
-    return 0;
+  if (t == 0u || out == NULL) return 0;
+  if (local) {
+    /* Shifting by whole hours can leave the Unix epoch on the west side of
+     * zero, so the adjustment is signed and clamped before the unsigned
+     * day split. */
+    INT64 shifted = (INT64)t + (INT64)rtc_tz_hours() * 3600;
+
+    t = (shifted > 0) ? (UINT64)shifted : 0u;
+    if (t == 0u) return 0;
   }
-  t = rtc_unix();
-  if (t == 0u) {
-    return 0;
-  }
-  sod = t % 86400u;
-  *hour = (UINT8)(sod / 3600u);
-  *minute = (UINT8)((sod % 3600u) / 60u);
+  rtc_civil_from_days(t / 86400u, &year, &month, &day);
+  if (year < 1970 || year > 65535) return 0;
+  tod = t % 86400u;
+  out->year = (UINT16)year;
+  out->month = (UINT8)month;
+  out->day = (UINT8)day;
+  out->hour = (UINT8)(tod / 3600u);
+  out->minute = (UINT8)((tod / 60u) % 60u);
+  out->second = (UINT8)(tod % 60u);
+  out->weekday = (UINT8)((t / 86400u + 4u) % 7u);
+  return 1;
+}
+
+int rtc_now(UINT8 *hour, UINT8 *minute) {
+  rtc_calendar_t now;
+
+  if (hour == NULL || minute == NULL || !rtc_calendar_read(1, &now)) return 0;
+  *hour = now.hour;
+  *minute = now.minute;
   return 1;
 }
 
 int rtc_now_date(UINT16 *year, UINT8 *month, UINT8 *day) {
-  INT32 y;
-  UINT32 m;
-  UINT32 d;
-  UINT64 t;
+  rtc_calendar_t now;
 
-  if (year == 0 || month == 0 || day == 0) {
-    return 0;
-  }
-  t = rtc_unix();
-  if (t == 0u) {
-    return 0;
-  }
-  rtc_civil_from_days(t / 86400u, &y, &m, &d);
-  if (y < 1970 || y > 65535 || m < 1u || m > 12u || d < 1u || d > 31u) {
-    return 0;
-  }
-  *year = (UINT16)y;
-  *month = (UINT8)m;
-  *day = (UINT8)d;
+  if (year == NULL || month == NULL || day == NULL ||
+      !rtc_calendar_read(1, &now)) return 0;
+  *year = now.year;
+  *month = now.month;
+  *day = now.day;
   return 1;
 }
 
 /* Raw CMOS time, before any NTP correction. */
 static UINT64 rtc_unix_raw(void) {
-  UINT8 s, mi, h, d, mo, y, c, b;
+  UINT8 s, mi, h, d, mo, y, c, b, pm;
   UINT32 spins;
+  UINT64 flags = irq_save();
 
   for (spins = 0; spins < 100000u; spins++) {
     if ((cmos_read(RTC_STAT_A) & 0x80u) == 0u) {
       break;
     }
+  }
+  if (spins == 100000u) {
+    irq_restore(flags);
+    return 0;
   }
   s = cmos_read(0x00);
   mi = cmos_read(0x02);
@@ -116,19 +206,21 @@ static UINT64 rtc_unix_raw(void) {
   y = cmos_read(0x09);
   c = cmos_read(0x32);          /* century register (0x20 => 2000s) */
   b = cmos_read(RTC_STAT_B);
+  irq_restore(flags);
+  pm = h & 0x80u;
+  if ((b & 0x02u) == 0u) h &= 0x7fu;
 
   if ((b & 0x04u) == 0u) {     /* BCD mode */
     s = bcd_to_bin(s);
     mi = bcd_to_bin(mi);
-    h = bcd_to_bin((UINT8)(h & 0x7Fu));
+    h = bcd_to_bin(h);
     d = bcd_to_bin(d);
     mo = bcd_to_bin(mo);
     y = bcd_to_bin(y);
     c = bcd_to_bin(c);
   }
   if ((b & 0x02u) == 0u) {     /* 12 hour mode */
-    UINT8 pm = (UINT8)(h & 0x80u);
-    h = (UINT8)(h & 0x7Fu);
+    if (h < 1u || h > 12u) return 0;
     if (h == 12u) {
       h = 0;
     }
@@ -142,6 +234,7 @@ static UINT64 rtc_unix_raw(void) {
   }
   {
     int yy = (c == 0u ? 20 : (int)c) * 100 + (int)y;
+    if (yy < 1970) return 0;
     UINT64 days = rtc_days_from_civil(yy, (int)mo, (int)d);
     return days * 86400u + (UINT64)h * 3600u + (UINT64)mi * 60u +
            (UINT64)s;

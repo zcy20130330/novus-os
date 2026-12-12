@@ -53,8 +53,22 @@ fn path_arg(path: &str) -> Option<[u8; PATH_MAX]> {
 }
 
 pub fn open(path: &str, create: bool) -> Option<u64> {
+    open_flags(path, if create { CREATE } else { 0 })
+}
+
+/// Bit 0 is not O_CREAT's POSIX value: the kernel's open() takes "create when
+/// missing" in the lowest bit and O_TRUNC at 0x200 (see FS_OPEN_CREATE in
+/// kernel/trap.c). Keeping the two numbers named here stops a caller from
+/// passing O_CREAT (0x40) and silently getting a read-only open.
+pub const CREATE: u32 = 1;
+pub const TRUNC: u32 = 0x200;
+
+/// Open `path` with explicit flags. `CREATE | TRUNC` is what a rewrite wants:
+/// the file is emptied in place, so a shorter document does not keep the tail
+/// of the longer one, and the entry survives if the open then fails.
+pub fn open_flags(path: &str, flags: u32) -> Option<u64> {
     let bytes = path_arg(path)?;
-    let fd = sys::call(8, bytes.as_ptr() as u64, create as u64, 0, 0);
+    let fd = sys::call(8, bytes.as_ptr() as u64, flags as u64, 0, 0);
     let _keep_alive = bytes;
     if fd < 3 { None } else { Some(fd as u64) }
 }
@@ -70,8 +84,57 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     sys::call(10, fd, buf.as_ptr() as u64, buf.len() as u64, 0)
 }
 
+/// One file call moves at most this many bytes: the kernel copies every
+/// payload through a fixed 4 KiB staging buffer (FS_IO_MAX in kernel/trap.c)
+/// and returns the short count. A caller that passes a larger slice in one go
+/// and only tests the result for "not negative" silently loses the tail - the
+/// shell did exactly that with `cp` and `>>`, which dropped everything past
+/// the first block of any file bigger than 4 KiB.
+pub const IO_MAX: usize = 4096;
+
+/// Write every byte of `buf`, in kernel-sized pieces.
+pub fn write_all(fd: u64, buf: &[u8]) -> bool {
+    let mut off = 0usize;
+
+    while off < buf.len() {
+        let end = (off + IO_MAX).min(buf.len());
+        let n = write(fd, &buf[off..end]);
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    sys::call(62, fd, offset as u64, whence, 0)
+}
+
 pub fn close(fd: u64) -> bool {
     sys::call(11, fd, 0, 0, 0) == 0
+}
+
+/// The kernel refuses a file call with -2 when the desktop has no session
+/// (see the session gate in kernel/trap.c). -1 keeps its old meaning: the
+/// path is not there. The shell needs the difference: a locked file system
+/// is not an empty disk.
+pub const ERR_DENIED: i64 = -2;
+
+/// The raw result of a stat: 0 on success, ERR_DENIED when the session gate
+/// refused the call, -1 when the path does not exist.
+pub fn stat_code(path: &str) -> i64 {
+    let Some(bytes) = path_arg(path) else {
+        return -1;
+    };
+    let mut out = Stat { size: 0, mode: 0, pad: [0; 6] };
+    let rc = sys::call(12, bytes.as_ptr() as u64, &mut out as *mut Stat as u64, 0, 0);
+    let _keep_alive = bytes;
+    if rc == 0 { 0 } else { rc }
 }
 
 pub fn stat(path: &str) -> Option<Stat> {
@@ -119,19 +182,45 @@ pub fn unlink(path: &str) -> bool {
     rc == 0
 }
 
-/* Rename/move `from` to `to`. Returns false when the file system back end
- * lacks rename support (e.g. an ext4 mount) or either path is invalid. */
+/* Rename/move `from` to `to`. Returns false when the move did not happen:
+ * the file system back end lacks rename support (FAT, ISO9660, exFAT), the two
+ * paths are on different mounts, or either path is invalid. Use
+ * `rename_code` when the difference matters. */
 pub fn rename(from: &str, to: &str) -> bool {
-    let a = match path_arg(from) { Some(value) => value, None => return false };
-    let b = match path_arg(to) { Some(value) => value, None => return false };
+    rename_code(from, to) == 0
+}
+
+/// The two paths are on different mounts. Nothing is wrong with either one:
+/// the move needs copy + delete. (kernel/trap.c FS_EXDEV)
+pub const ERR_EXDEV: i64 = -3;
+
+/// Same mount, but the back end has no rename (FAT/ISO9660/exFAT) or the mount
+/// is read-only. (kernel/trap.c FS_ENOTSUP)
+pub const ERR_NOSYS: i64 = -4;
+
+/// Raw answer of SYS_RENAME: 0, or one of the codes above / -1.
+pub fn rename_code(from: &str, to: &str) -> i64 {
+    let a = match path_arg(from) { Some(value) => value, None => return -1 };
+    let b = match path_arg(to) { Some(value) => value, None => return -1 };
     let rc = sys::call(21, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0);
     let _keep_alive = (a, b);
+    rc
+}
+
+/* Run a PE32 (i386) image directly from the VFS through the WOW32 executor. */
+pub fn pe32_exec(path: &str) -> bool {
+    let bytes = match path_arg(path) { Some(value) => value, None => return false };
+    let rc = sys::call(41, bytes.as_ptr() as u64, 0, 0, 0);
+    let _keep_alive = bytes;
     rc == 0
 }
 
 /* ---- mount points (calls 22-24, ABI mirrors kernel/mountcfg.h) -------- */
 
-pub const MOUNT_MAX: usize = 8;
+/* Mirrors VFS_MOUNT_MAX in fs/vfs_mount.h: the kernel refuses a buffer with
+ * more rows than its own table, and a shell that asked for only 8 would stop
+ * seeing mounts once the root layout publishes more than that. */
+pub const MOUNT_MAX: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

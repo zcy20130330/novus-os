@@ -43,7 +43,14 @@
 #define SECTORS_PER_CLUS 1u
 #define CLUSTER_SIZE     (SECTOR_SIZE * SECTORS_PER_CLUS)
 #define RESERVED_SECTORS 32u
-#define NUM_FATS         2u
+/* One FAT, not two. The live ESP has run out of room inside the El Torito
+ * 16-bit sector count: NOVUS.EFI (4.2), SYSTEM.IMG (8), ESP.IMG (16) and
+ * WPAPERS.PKG (3.7) leave about 30 KB for the FAT itself, and a second copy
+ * costs 255 sectors (130 KB) that the volume does not have. BPB.NumFats is
+ * 1 here, which is what EDK2's FatPkg, Linux, mtools and this kernel's own
+ * FAT reader all accept. These images are build artefacts regenerated from
+ * source, so there is nothing a mirrored FAT would protect. */
+#define NUM_FATS         1u
 #define DIRENT_SIZE      32u
 #define DIRENTS_PER_CLUS (CLUSTER_SIZE / DIRENT_SIZE)
 #define ROOT_DIRENTS     512u        /* FAT16 fixed root directory */
@@ -207,10 +214,19 @@ static uint8_t *dir_slot(dir_t *d, uint32_t idx) {
   uint32_t in_clus = idx % DIRENTS_PER_CLUS;
   uint32_t i;
 
-  if (d->first_cluster == 0u) {
+  /* FAT16 root is a fixed sector area; FAT32 root is a cluster chain
+   * starting at cluster 2. Both carry first_cluster == 0 as a sentinel
+   * from the caller so that only dir_slot needs to know which type we
+   * are — other code always uses the same dir_t struct. */
+  if (d->first_cluster == 0u && fat_type == 16) {
     return root_dir_slot(idx);
   }
-  clus = d->first_cluster;
+
+  if (d->first_cluster == 0u && fat_type == 32) {
+    clus = 2u; /* FAT32 root lives in cluster 2 */
+  } else {
+    clus = d->first_cluster;
+  }
   for (i = 0; i < skip; i++) {
     uint32_t next = fat_get(clus);
     if (next >= (fat_type == 16 ? 0xfff8u : 0x0ffffff8u)) {
@@ -837,13 +853,22 @@ int main(int argc, char **argv) {
   write_bpb();
 
   /* Root directory is fixed on FAT16 and starts at cluster 2 on FAT32. */
-  root.first_cluster = 0;
-  root.tail_cluster = 0;
-  root.used_dirents = 0;
   if (fat_type == 16) {
+    root.first_cluster = 0;
+    root.tail_cluster = 0;
+    root.used_dirents = 0;
+    next_free_cluster = 2u;
     memset(sector_ptr(root_dir_start), 0,
            (size_t)ROOT_DIR_SECTORS * SECTOR_SIZE);
   } else {
+    /* FAT32: root directory is a real cluster chain from cluster 2. We'll
+     * update root.tail_cluster as entries push past DIRENTS_PER_CLUS. */
+    root.first_cluster = 2u;
+    root.tail_cluster = 2u;
+    root.used_dirents = 0;
+    next_free_cluster = 3u; /* cluster 2 is reserved for root */
+    /* Mark cluster 2 as the start of the root chain (end-of-chain marker). */
+    fat_set(2u, 0x0fffffffu);
     memset(cluster_ptr(2), 0, CLUSTER_SIZE);
   }
 

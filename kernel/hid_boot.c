@@ -8,6 +8,7 @@
 
 #include "hid_boot.h"
 #include "kernel.h"
+#include "bsod.h"
 #include "nd_input.h"
 #include <stddef.h>
 
@@ -42,13 +43,23 @@ static UINT32 hid_key(UINT8 usage, UINT8 mods, UINT8 caps) {
   case 0x29: return ND_KEY_ESC;
   case 0x2A: return ND_KEY_BACK;
   case 0x2B: return ND_KEY_TAB;
+  /* The navigation cluster is numbered by HID usage ID, *not* by the PS/2
+   * set-1 scancode of the same key: usage 0x4F is Right, 0x50 Left, 0x51
+   * Down, 0x52 Up (HID 1.11 Keyboard/Keypad page 0x07; Linux hid-input
+   * KEY_RIGHT=0x4F ... KEY_UP=0x52). Set-1 instead puts Right at 0x4D, Left
+   * at 0x4B, Down at 0x50 and Up at 0x48, and this table was written in that
+   * order: Right had no mapping at all, Down arrived as Right and Num Lock
+   * (0x53) arrived as Down, while the PS/2 keyboard beside it stayed
+   * correct. PageUp/PageDown/Insert were missing for the same reason. */
   case 0x4A: return ND_KEY_HOME;
+  case 0x4B: return ND_KEY_PGUP;
   case 0x4C: return ND_KEY_DELETE;
   case 0x4D: return ND_KEY_END;
+  case 0x4E: return ND_KEY_PGDN;
+  case 0x4F: return ND_KEY_RIGHT;
   case 0x50: return ND_KEY_LEFT;
-  case 0x51: return ND_KEY_RIGHT;
+  case 0x51: return ND_KEY_DOWN;
   case 0x52: return ND_KEY_UP;
-  case 0x53: return ND_KEY_DOWN;
   default: break;
   }
   if (usage >= 0x04u && usage <= 0x38u) {
@@ -106,6 +117,14 @@ void hid_boot_kbd_decode(hid_boot_kbd_t *s, const UINT8 *rep, UINT8 src) {
   if (ctrl)  { mods |= ND_MOD_CTRL; }
   if (alt)   { mods |= ND_MOD_ALT; }
 
+  /* Shift is a modifier bit in byte 0, not a key code in bytes 2..7. Turn
+   * its edges into the synthetic scancode the stop-screen state machine
+   * understands, otherwise USB keyboards can never finish Tab x5 + Shift x2. */
+  if (((mods ^ s->bsod_mods) & ND_MOD_SHIFT) != 0u) {
+    bsod_key_hook_mods(BSOD_SCAN_SHIFT_L, (mods & ND_MOD_SHIFT) != 0u, mods);
+  }
+  s->bsod_mods = mods;
+
   for (k = 2; k < HID_BOOT_KBD_REPORT; k++) {
     UINT8 code = rep[k];
 
@@ -119,6 +138,21 @@ void hid_boot_kbd_decode(hid_boot_kbd_t *s, const UINT8 *rep, UINT8 src) {
     }
     if (i < 6) {
       continue;
+    }
+    /* USB keyboards carry the same global hotkeys. Map the few usages the
+     * stop screen cares about onto the PS/2 scancode space; modifiers come
+     * directly from the boot report's byte 0. */
+    {
+      UINT8 hook_sc = 0u;
+
+      if (code == 0x2Bu) {
+        hook_sc = BSOD_SCAN_TAB;
+      } else if (code == 0x15u) {
+        hook_sc = BSOD_SCAN_R;
+      }
+      if (hook_sc != 0u) {
+        bsod_key_hook_mods(hook_sc, 1, mods);
+      }
     }
     if (code == 0x39u) { /* Caps Lock: toggle on press */
       s->caps ^= 1u;

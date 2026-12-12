@@ -67,6 +67,28 @@
 #define EXT4_RO_COMPAT_HUGE_FILE        0x00000008u
 #define EXT4_RO_COMPAT_DIR_NLINK        0x00000020u
 #define EXT4_RO_COMPAT_EXTRA_ISIZE      0x00000040u
+#define EXT4_RO_COMPAT_GDT_CSUM         0x00000010u
+#define EXT4_RO_COMPAT_METADATA_CSUM    0x00000400u
+#define EXT4_INCOMPAT_CSUM_SEED         0x00002000u
+
+/* Offsets inside the superblock the checksum code needs. */
+#define EXT4_SB_UUID_OFF      0x68u
+#define EXT4_SB_CSUM_SEED_OFF 0x270u
+
+/* Features this driver can read and write without changing on-disk layout.
+ * Anything outside these masks makes the volume read-only (ro_compat) or
+ * is refused outright (incompat). */
+#define EXT4_INCOMPAT_KNOWN (EXT4_INCOMPAT_FILETYPE | EXT4_INCOMPAT_RECOVER | \
+                             EXT4_INCOMPAT_EXTENTS | EXT4_INCOMPAT_64BIT |  \
+                             EXT4_INCOMPAT_FLEX_BG | EXT4_INCOMPAT_CSUM_SEED)
+#define EXT4_RO_COMPAT_KNOWN (EXT4_RO_COMPAT_SPARSE_SUPER |                  \
+                              EXT4_RO_COMPAT_LARGE_FILE |                    \
+                              EXT4_RO_COMPAT_BTREE_DIR |                     \
+                              EXT4_RO_COMPAT_HUGE_FILE |                     \
+                              EXT4_RO_COMPAT_DIR_NLINK |                     \
+                              EXT4_RO_COMPAT_EXTRA_ISIZE |                   \
+                              EXT4_RO_COMPAT_GDT_CSUM |                      \
+                              EXT4_RO_COMPAT_METADATA_CSUM)
 #define EXT4_RO_COMPAT_METADATA_CSUM    0x00000400u
 
 /* File types in a directory entry. */
@@ -74,6 +96,9 @@
 #define EXT4_FT_REG_FILE  1u
 #define EXT4_FT_DIR       2u
 #define EXT4_FT_SYMLINK   7u
+
+/* The 12-byte tail every directory block carries on a metadata_csum volume. */
+#define EXT4_DIR_TAIL_SIZE 12u
 
 /* The inode flag that says "i_block holds an extent tree". */
 #define EXT4_INODE_FLAG_EXTENTS 0x00080000u
@@ -99,6 +124,7 @@ typedef struct {
   UINT32 blocks;      /* 512-byte units, as the format counts them */
   UINT64 size;        /* bytes */
   UINT16 extra_isize;
+  UINT32 gen;         /* i_generation: part of the inode and dir checksums */
   UINT8  i_block[60]; /* extent tree root */
 } ext4_inode_t;
 
@@ -110,6 +136,15 @@ typedef struct {
   UINT32 free_blocks;
   UINT32 free_inodes;
   UINT32 used_dirs;
+  /* The crc32c of the flex group's bitmaps (metadata_csum). They live in the
+   * descriptor that owns the bitmap - the first group of a flex group - and
+   * have to travel with every descriptor write. */
+  UINT32 block_bitmap_csum;
+  UINT32 inode_bitmap_csum;
+  /* High-water mark: inodes with an index at or past this point have never
+   * been used. e2fsck refuses an inode the bitmap hands out beyond the mark
+   * ("found in group N's unused inodes area"). */
+  UINT32 itable_unused;
 } ext4_group_t;
 
 typedef struct {
@@ -133,7 +168,18 @@ typedef struct {
   UINT32      free_blocks;
   UINT32      free_inodes;
   ext4_group_t groups[EXT4_MAX_GROUPS];
+  /* metadata_csum state: the volume uuid, the seed every checksum starts
+   * from, and whether the feature is on at all. Without the seed the driver
+   * cannot write a single inode without breaking the volume's checksums. */
+  UINT8       uuid[16];
+  UINT32      csum_seed;
+  UINT8       metadata_csum;
   UINT8       mounted;
+  /* Set when the volume was left with a journal that still needs replaying.
+   * This driver has no replayer, and writing underneath an unreplayed journal
+   * is how a mount corrupts a clean-looking file system, so such a volume is
+   * mounted read-only and every mutating call refuses. */
+  UINT8       read_only;
 } ext4_fs_t;
 
 /* ---- API --------------------------------------------------------------- */
@@ -168,12 +214,21 @@ int    ext4_readdir(ext4_fs_t *fs, UINT32 dir_ino,
 UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name);
 UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name);
 int    ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name);
+/* Rename one entry, within a directory or into another one. Returns 0 on
+ * success and -1 when the move is refused (a directory into its own subtree,
+ * a directory replacing a name) or cannot be written. */
+int    ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
+                   UINT32 newdir, const char *newname);
 
 /* Metadata of one inode: size and the file type in the POSIX mode bits. */
 int    ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);
 
 /* Write the metadata back to the volume. */
 int    ext4_sync(ext4_fs_t *fs);
+
+/* Recount the free blocks from the bitmaps, bounded by blocks_count. Used by
+ * the mount path when the medium is smaller than the volume claims to be. */
+int    ext4_recount_free(ext4_fs_t *fs);
 
 /* Format a ramdisk, mount it and exercise the read/write/lookup/readdir/
  * unlink paths end to end. Returns 0 on success, -1 on failure. Runs at boot

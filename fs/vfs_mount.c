@@ -237,26 +237,74 @@ int vfs_resolve_parent(char *path, vfs_fs_t **out_fs, UINT32 *parent,
 /* Path-level operations on the resolved back end                       */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-  UINT32 count;
-} mount_emp_ctx_t;
-
-static void mount_emp_count(void *arg, UINT32 ino, const char *name) {
-  (void)ino;
-  (void)name;
-  ((mount_emp_ctx_t *)arg)->count++;
-}
-
-static void bounded_copy(char *dst, const char *src, UINTN cap) {
+/* One spelling for every comparison in this file.
+ *
+ * The path reaching the remove/rename entry points is the raw content of a
+ * syscall buffer, so `/Novus/x`, `//Novus/x`, `///Novus//x` and `Novus/x`
+ * (relative to the root) all name the same entry. The mount table and the
+ * /Novus guard keep canonical strings, and a raw comparison against them
+ * lets `//Novus/sh.bin` through the guard - the guard then resolves it and
+ * deletes a program out of the boot root. The shell happens to fold slashes
+ * before it calls in, which is exactly why the hole stayed invisible: the
+ * protection has to hold for programs that do not.
+ *
+ * Canonical form: absolute, single slashes, no trailing slash, no component
+ * folding - "." and ".." are directory entries to a back end, not spelling,
+ * and resolving them here would invent a lookup the file system may not
+ * have. A bare "/" is refused: it is not a removable entry and not a move
+ * target. */
+static int canon_path(char *dst, UINTN cap, const char *src) {
+  UINTN o = 0;
   UINTN i = 0;
 
-  if (src != NULL) {
-    while (i + 1u < cap && src[i] != '\0') {
-      dst[i] = src[i];
+  if (dst == NULL || src == NULL || cap < 2u) {
+    return -1;
+  }
+  while (src[i] != '\0') {
+    UINTN start;
+
+    if (src[i] == '/') {
+      i++;
+      continue;
+    }
+    start = i;
+    while (src[i] != '\0' && src[i] != '/') {
       i++;
     }
+    dst[o++] = '/';
+    if (o + (i - start) >= cap) {
+      return -1; /* would be cut short: refuse instead of acting on a prefix */
+    }
+    while (start < i) {
+      dst[o++] = src[start++];
+    }
   }
-  dst[i] = '\0';
+  if (o == 0u) {
+    return -1;
+  }
+  dst[o] = '\0';
+  return 0;
+}
+
+/* /Novus is the system tree: programs may read it, run what is in it, and
+ * the installer (writing through the filesystem directly, not through this
+ * layer) may populate it. What they may not do is remove or move parts of
+ * it - the built-in applications and the kernel's own files live there, and
+ * a desktop where a mis-click in the file manager can delete the file
+ * manager is not one worth shipping. */
+static int path_is_system(const char *p) {
+  static const char sys[] = "/Novus";
+  UINT32 i;
+
+  if (p == NULL) {
+    return 0;
+  }
+  for (i = 0u; sys[i] != '\0'; i++) {
+    if (p[i] != sys[i]) {
+      return 0;
+    }
+  }
+  return (p[i] == '\0' || p[i] == '/') ? 1 : 0;
 }
 
 int vfs_mount_unlink_path(const char *path) {
@@ -267,14 +315,30 @@ int vfs_mount_unlink_path(const char *path) {
   char           *leaf;
   UINT64          size = 0;
   UINT16          mode = 0;
-  mount_emp_ctx_t emp;
+  UINT32          entries = 0u;
 
-  if (path == NULL || vfs_mount_find_path(path) != NULL) {
+  if (path == NULL) {
     return -1;
   }
-  bounded_copy(copy, path, sizeof(copy));
+  if (canon_path(copy, sizeof(copy), path) != 0) {
+    return -1;
+  }
+  if (vfs_mount_find_path(copy) != NULL || path_is_system(copy)) {
+    return -1;
+  }
   if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
       fs->readonly != 0u) {
+    return -1;
+  }
+  /* A leaf of "." or ".." names an entry of the directory itself. NovusFS
+   * keeps both on disk, so this used to clear the record and return success:
+   * `rmdir /d/..` removed /d's parent link (its next move then failed in the
+   * back end with "no .. anywhere") and `rmdir /d/.` reported deleting
+   * something it only damaged. See vfs_name_is_dot(). */
+  if (vfs_name_is_dot(leaf)) {
+    kputs("[VFS] unlink_path: refusing \".\" or \"..\": ");
+    kputs(path);
+    kputs("\n");
     return -1;
   }
   ino = fs->lookup(fs, parent, leaf);
@@ -282,9 +346,10 @@ int vfs_mount_unlink_path(const char *path) {
     return -1;
   }
   if (mode == VFS_MODE_DIR) {
-    emp.count = 0u;
-    if (fs->readdir(fs, ino, mount_emp_count, &emp) != 0 ||
-        emp.count != 0u) {
+    /* Count through the shared filter: back ends that report "." and ".."
+     * would otherwise make every empty directory look non-empty and no
+     * `rmdir` / `rm -r` could ever finish at the bottom of a tree. */
+    if (vfs_dir_entry_count(fs, ino, &entries) != 0 || entries != 0u) {
       return -1;
     }
   }
@@ -301,20 +366,35 @@ int vfs_mount_rename_path(const char *old_path, const char *new_path) {
   char     *oleaf;
   char     *nleaf;
 
-  if (old_path == NULL || new_path == NULL ||
-      vfs_mount_find_path(old_path) != NULL ||
-      vfs_mount_find_path(new_path) != NULL) {
+  if (old_path == NULL || new_path == NULL) {
     return -1;
   }
-  bounded_copy(oc, old_path, sizeof(oc));
-  bounded_copy(nc, new_path, sizeof(nc));
+  if (canon_path(oc, sizeof(oc), old_path) != 0 ||
+      canon_path(nc, sizeof(nc), new_path) != 0) {
+    return -1;
+  }
+  if (path_is_system(oc) || path_is_system(nc) ||
+      vfs_mount_find_path(oc) != NULL || vfs_mount_find_path(nc) != NULL) {
+    return -1;
+  }
   if (vfs_resolve_parent(oc, &ofs, &oparent, &oleaf) != 0 ||
       vfs_resolve_parent(nc, &nfs, &nparent, &nleaf) != 0) {
     return -1;
   }
-  /* Inodes are only meaningful inside their own back end. */
-  if (ofs != nfs || ofs->readonly != 0u || ofs->rename == NULL) {
+  if (vfs_name_is_dot(oleaf) || vfs_name_is_dot(nleaf)) {
+    kputs("[VFS] rename_path: refusing \".\" or \"..\": ");
+    kputs(old_path);
+    kputs(" -> ");
+    kputs(new_path);
+    kputs("\n");
     return -1;
+  }
+  /* Inodes are only meaningful inside their own back end. */
+  if (ofs != nfs) {
+    return VFS_RENAME_EXDEV;
+  }
+  if (ofs->readonly != 0u || ofs->rename == NULL) {
+    return VFS_RENAME_NOSYS;
   }
   return ofs->rename(ofs, oparent, oleaf, nparent, nleaf);
 }

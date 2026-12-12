@@ -15,6 +15,11 @@
 #define NOVU_TICK_INTERVAL 40u
 /* Retry a failed job up to 3 times before marking it incompatible. */
 #define NOVU_MAX_RETRY 3u
+/* A check that nothing ever answers is a failure, not a state to sit in.
+ * 1200 scheduler ticks: the 10 ms tick makes that 12 s, longer than a DHCP
+ * lease wait plus one HTTPS index fetch, short enough that a user who
+ * pressed the button sees a verdict instead of "checking" forever. */
+#define NOVU_CHECK_TIMEOUT 1200u
 
 typedef struct {
     UINT8  state;      /* NOVU_SVC_*                          */
@@ -34,6 +39,15 @@ void novu_service_set_state(UINT8 state);
 void novu_service_advance(UINT32 progress);
 void novu_service_fail(void);
 const novu_service_t *novu_service_get(void);
+
+/* The CHECK scan reads package files and drives TCP, so it cannot run in the
+ * tick that raises it. These two run from a syscall entry, i.e. from a task
+ * with interrupts on: `work` performs a pending check, `persist` flushes the
+ * journal once a state change has been made. */
+void novu_service_work(void);
+void novu_service_persist(void);
+/* Read the journal back after mount (needs the root file system mounted). */
+void novu_service_restore(void);
 
 /* Journal codec (wire format: "<state> <retry> <uuidhex> <level> <step>
  * <progress> <last_tick>\n"). */

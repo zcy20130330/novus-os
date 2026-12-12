@@ -14,10 +14,14 @@
 
 #include "kernel.h"
 #include "cpu.h"
+#include "bsod.h"
 #include "nd.h"
 #include "nd_input.h"
 #include "irq.h"
+#include "sched.h"
+#include "serial.h"
 #include "usb.h"
+#include "i2c_hid.h"
 
 #define PS2_DATA   0x60
 #define PS2_STATUS 0x64
@@ -46,9 +50,23 @@
 /* Device (aux port) commands. */
 #define PS2_DEV_RESET     0xFF
 #define PS2_DEV_SET_RATE  0xF3
+#define PS2_DEV_GET_ID    0xF2
 #define PS2_DEV_SET_RES   0xE8
-#define PS2_DEV_SCALE_1_1 0xE7
+/* PS/2 Set Scaling: 0xE6 = 1:1, 0xE7 = 2:1. Sending 0xE7 here doubled
+ * every delta on devices that obey the command, which is the jump this
+ * comment was trying to prevent. */
+#define PS2_DEV_SCALE_1_1 0xE6
 #define PS2_DEV_ENABLE    0xF4
+
+/* What the AUX port turned out to be. The packet width is the part that
+ * matters downstream: an IntelliMouse-class device sends a fourth byte with
+ * the wheel in its low nibble, everything else sends three. */
+#define PS2_PAD_UNKNOWN   0u
+#define PS2_PAD_PLAIN     1u
+#define PS2_PAD_IMPS      2u   /* IntelliMouse: 4 bytes, wheel */
+#define PS2_PAD_SYNAPTICS 3u
+#define PS2_PAD_ELANTECH  4u
+#define PS2_PAD_ALPS      5u
 
 #define PS2_ACK    0xFA
 #define PS2_RESEND 0xFE
@@ -87,31 +105,75 @@ static UINT8 g_irq_logged;
  * A dropped byte (ring full, parity error, controller timeout) leaves a
  * `gap` mark on the next stored slot so the decoder can resynchronise the
  * mouse packet state instead of decoding a shifted byte stream. */
-static void ps2_irq(void *ctx) {
+/* One controller byte into the raw ring. It is a function of its own because
+ * the keyboard probe below can have to take a mouse byte out of the shared
+ * output buffer while it waits for an answer: that byte belongs to the pointer
+ * and goes here instead of being thrown away. */
+static void ps2_ring_store(UINT8 data, UINT8 aux) {
+  UINT32 next = (g_raw_head + 1u) % ND_RAW_QUEUE;
+
+  if (next == g_raw_tail) {
+    g_raw_dropped++;
+    g_raw_gap = 1u;
+    return;
+  }
+  g_raw[g_raw_head].data = data;
+  g_raw[g_raw_head].aux = aux;
+  g_raw[g_raw_head].gap = g_raw_gap;
+  g_raw_gap = 0u;
+  g_raw_head = next;
+}
+
+/* Which entry point drained the controller: the real IRQ handler or the
+ * poll-time fallback that exists for machines whose aux line never reaches
+ * the IOAPIC. The two used to share one code path with no marker, so "a
+ * keyboard byte arrived" and "IRQ1 is actually being delivered" were
+ * indistinguishable on the wire - and on a wedged session that difference is
+ * the whole question. Bytes are counted where they are taken, not where they
+ * are decoded, so a full ring cannot hide a live interrupt. */
+static UINT32 g_stat_hw_kbd;
+static UINT32 g_stat_hw_aux;
+static UINT32 g_stat_poll_kbd;
+static UINT32 g_stat_poll_aux;
+
+static void ps2_drain(int from_poll) {
   UINT32 guard = ND_SCAN_LIMIT;
 
-  (void)ctx;
   while (guard-- != 0u) {
     UINT8 status = io_in8(PS2_STATUS);
     UINT8 data;
-    UINT32 next;
+    UINT8 aux;
 
     if ((status & PS2_ST_OUT_FULL) == 0u) {
       break;
     }
     data = io_in8(PS2_DATA);
-    next = (g_raw_head + 1u) % ND_RAW_QUEUE;
-    if ((status & PS2_ST_ERR) != 0u || next == g_raw_tail) {
+    if ((status & PS2_ST_ERR) != 0u) {
       g_raw_dropped++;
       g_raw_gap = 1u;
       continue;
     }
-    g_raw[g_raw_head].data = data;
-    g_raw[g_raw_head].aux = (UINT8)(status & PS2_ST_AUX);
-    g_raw[g_raw_head].gap = g_raw_gap;
-    g_raw_gap = 0u;
-    g_raw_head = next;
+    aux = (UINT8)(status & PS2_ST_AUX);
+    ps2_ring_store(data, aux);
+    if (from_poll != 0) {
+      if (aux != 0u) {
+        g_stat_poll_aux++;
+      } else {
+        g_stat_poll_kbd++;
+      }
+    } else {
+      if (aux != 0u) {
+        g_stat_hw_aux++;
+      } else {
+        g_stat_hw_kbd++;
+      }
+    }
   }
+}
+
+static void ps2_irq(void *ctx) {
+  (void)ctx;
+  ps2_drain(0);
 }
 
 static nd_event_t g_queue[ND_EVENT_QUEUE];
@@ -153,6 +215,7 @@ typedef struct {
 static nd_src_moves_t g_src_moves[ND_INPUT_SRC_COUNT];
 static UINT32 g_arb_stamp;
 static int g_absolute_frame;
+static UINT32 g_absolute_src = 0xFFFFFFFFu;
 static struct {
   UINT32 key;
   UINT8  src;
@@ -174,7 +237,111 @@ static UINT32 g_arb_keys;  /* cumulative suppressed KEY events */
 #define ND_DIAG_BURST  4u
 #define ND_DIAG_PERIOD 300u
 
-static UINT32 g_diag_polls;   /* polls that drained at least one raw byte */
+static UINT32 g_diag_polls;
+static UINT32 g_stat_aux;
+static UINT32 g_stat_kbd;
+/* What the bring-up found, kept so the one diagnostic the splash shows last
+ * can say it without a serial port: 0 = unknown, 1 = pass/yes, 2 = fail,
+ * 3 = no reply. */
+static UINT8  g_ps2_ctl;      /* an 8042 answered at 0x64 */
+static UINT8  g_ps2_aux;      /* 0xA9 aux port test */
+static UINT8  g_ps2_reset;    /* 0xFF mouse reset acknowledged */
+static UINT8  g_ps2_devid;    /* device id read after the reset, 0xFF unknown */
+static UINT8  g_ps2_cfg;      /* controller config byte actually written */
+static UINT8  g_ps2_irq;      /* IRQ1/IRQ12 handlers registered */
+static UINT8  g_ps2_enable;   /* 0xF4 enable-reporting was acknowledged */
+/* What the AUX port turned out to be (PS2_PAD_*) and how long its packets
+ * are. The width changes the decode: an IntelliMouse-class device always
+ * sends four bytes, the fourth carrying the wheel. */
+static UINT8  g_ps2_pad;
+static UINT8  g_mouse_pkt_len = 3u; /* the standard three-byte packet until
+                                       * the AUX device reports otherwise: a byte
+                                       * can arrive before nd_input_init() runs,
+                                       * and a width of zero decoded every byte
+                                       * as a complete one-byte packet */
+/* B-45: 0 = not tried yet, 1 = the device acknowledged 0xF4, 2 = it never did
+ * (dropped command, silence, or an unexpected reply). Distinct from
+ * `g_ps2_irq` and from `g_stat_kbd`: "the interface is enabled and no byte
+ * ever arrived" is the shape a scanning-disabled keyboard has, and it needs
+ * its own bit. */
+static UINT8  g_ps2_kbd_enable;
+/* Keyboard watchdog. A keyboard that acknowledged 0xF4 can still fall silent
+ * later (firmware re-runs its own POST, a hot-plug event closes the port, a
+ * dropped re-arm at resume), and the only symptom is that no byte ever
+ * arrives again. After this many poll passes without a byte the keyboard is
+ * probed with the 0xEE echo; silence triggers a re-arm, at most
+ * ND_KBD_REPAIR_MAX times per boot so a machine with no keyboard at all does
+ * not spend the session retrying. */
+#define ND_KBD_SILENT_POLLS 600u
+/* Long enough that only a real pause qualifies: a user reading the screen
+ * rather than typing does not produce a line per keystroke. */
+#define ND_KBD_WAKE_POLLS   200u
+#define ND_KBD_REPAIR_MAX   3u
+/* A re-arm only re-opens the controller's keyboard port and sets the device's
+ * scanning bit, and it is the only repair the watchdog used to have. Two
+ * states survive it: a keyboard whose own state machine is wedged (it ignores
+ * both 0xEE and 0xF4) and a controller left with the keyboard interrupt bit
+ * cleared by a firmware POST. Both used to end the session with a dead
+ * keyboard and a "leaving it alone" line, which is the report this ladder
+ * answers: one device reset, then one controller re-init, then give up. */
+#define ND_KBD_RESET_MAX    1u
+#define ND_KBD_REINIT_MAX   1u
+/* The ladder is budgeted per boot, but a budget is not a schedule. With the
+ * 10 ms timer tick the 600-poll window above is six seconds, so the whole
+ * ladder used to burn through inside the first minute - a firmware POST that
+ * still owned the controller then cost a keyboard for the rest of the
+ * session, and after the "gave up" line not even the 0xEE probe ran again.
+ * Rungs are now spaced by wall time, the first one waits out the boot, and an
+ * exhausted ladder keeps one slow re-arm going so a wedge that clears later
+ * (a re-run POST, a hot-plug event, an EC re-opening the port) recovers
+ * without a reboot. */
+#define ND_KBD_GRACE_TICKS   1500u  /* 15 s after input init before rung #1 */
+#define ND_KBD_RUNG_GAP_TICKS 1500u /* 15 s of silence between two rungs */
+#define ND_KBD_SLOW_TICKS   18000u  /* 3 min between slow re-arms */
+/* Bit 0 of the 8042 configuration byte: keyboard interrupt enable. */
+#define PS2_CFG_KBD_IRQ     0x01
+/* Bit 2: the system flag, set on every booted machine. */
+#define PS2_CFG_SYS_FLAG    0x04
+/* Bit 3: "ignore keyboard clock". 0 on every controller this driver meets, and
+ * the one bit that tells a make code apart from a configuration byte. */
+#define PS2_CFG_IGNORE_KBD_CLK 0x08
+/* Bits 4/5: disable the keyboard/aux clock line. Setting either leaves the
+ * device silent without a single error, which is what a config byte written
+ * back unexamined can do. */
+#define PS2_CFG_KBD_CLK_OFF 0x10
+#define PS2_CFG_AUX_CLK_OFF 0x20
+/* Bit 6: translate set 2 scancodes to set 1. The decoder in this file reads set
+ * 1, so a cleared translation bit garbles every key. */
+#define PS2_CFG_TRANSLATE   0x40
+/* What this driver is willing to write: ports open, translation on, no bit 7. */
+#define PS2_CFG_SAFE_MASK   0xC7u
+/* What the 0xEE probe said. */
+#define ND_KBD_DEAD         1   /* answered nothing: re-arm or escalate */
+#define ND_KBD_ALIVE        2   /* echoed 0xEE, or spoke at all */
+#define ND_KBD_CANNOT_ASK   3   /* 0xEE never left: the controller is stuck */
+static UINT32 g_kbd_silent;   /* poll passes since the last keyboard byte */
+static UINT32 g_kbd_repairs;  /* re-arms performed after bring-up */
+static UINT32 g_kbd_resets;   /* device resets (0xFF) since bring-up */
+static UINT32 g_kbd_reinits;  /* controller config rewrites since bring-up */
+static UINT32 g_kbd_slow_retries; /* slow re-arms after the ladder ran out */
+static UINT8  g_kbd_gaveup;   /* the deep ladder is spent; slow re-arms remain */
+static UINT8  g_kbd_ladder_used; /* a rung ran since the last 0xEE answer */
+static UINT64 g_kbd_next_retry; /* sched tick before which no rung may run */
+/* Keystrokes rescued out of the output buffer by ps2_flush_keep(): a repair
+ * rung can run while the user is typing, and the old flush threw those make
+ * codes away with the stale replies. */
+static UINT32 g_kbd_flush_kept;
+/* Controller input buffer: total timeouts plus the current run of them. A
+ * run is the only shape that matters - one full buffer between a command and
+ * its ACK is normal, a buffer that never empties is a wedged controller and
+ * used to be completely silent. */
+static UINT32 g_in_busy;
+static UINT32 g_in_busy_total;
+/* nd_input_init() runs once for the boot menu and once for the desktop, and
+ * resets every counter above. Counting the runs is what tells a session where
+ * kbd= really was zero from one where the counters were merely reset under a
+ * second bring-up. */
+static UINT32 g_init_runs;
 static UINT32 g_diag_frames;  /* arbitration frames that carried movement */
 static UINT32 g_diag_pkt_ok;  /* complete PS/2 mouse packets decoded */
 static UINT32 g_diag_pkt_bad; /* resyncs: bytes that could not form a packet */
@@ -214,10 +381,20 @@ static vm_mouse_regs_t vm_mouse_call(UINT32 command, UINT32 value) {
   return r;
 }
 
-static void vm_mouse_init(void) {
+static void vm_mouse_init(int ps2_present) {
   UINT32 c;
   vm_mouse_regs_t r;
   g_absolute_mouse = 0;
+  /* Two pointer sources fight each other: the backdoor pointer reports an
+   * absolute position while the PS/2 mouse reports a relative one, and the
+   * cursor ends up wherever the older report put it - in a virtual machine
+   * that is the top-left corner, and the click lands nowhere. The PS/2
+   * mouse is the primary device; the backdoor pointer is the fallback for
+   * a guest that has none. */
+  if (ps2_present) {
+    kputs("[ND] PS/2 mouse present: backdoor pointer left off\n");
+    return;
+  }
   cpuid(1, 0, 0, 0, &c, 0);
   if ((c & (1u << 31)) == 0) return;
   r = vm_mouse_call(10, ~0x564D5868u);
@@ -236,7 +413,7 @@ static void vm_mouse_init(void) {
   kputs("[ND] absolute pointer ready (VMware mouse protocol)\n");
 }
 
-static UINT8 g_mouse_packet[3];
+static UINT8 g_mouse_packet[4];
 static UINT8 g_mouse_bytes;
 /* Poll passes during which the open packet made no progress; a packet that
  * survives PS2_PKT_STALLS + 1 passes lost bytes. */
@@ -258,11 +435,42 @@ static UINT8  g_uni_digits;
 
 /* ---- queue ------------------------------------------------------------ */
 
+/* Remove the oldest queued mouse move, if there is one. A move is the only
+ * event the system can afford to lose: a dropped button edge leaves a
+ * capture behind and swallows the next click. */
+static int nd_queue_drop_move(void) {
+  UINT32 i = g_tail;
+  UINT32 j;
+
+  while (i != g_head) {
+    if (g_queue[i].type == ND_EV_MOUSE_MOVE) {
+      /* Walk the ring modulo its size. The old `j + 1 != g_head` form ran
+       * past the array whenever the head had wrapped to 0. */
+      for (j = i; (j + 1u) % ND_EVENT_QUEUE != g_head;
+           j = (j + 1u) % ND_EVENT_QUEUE) {
+        g_queue[j] = g_queue[(j + 1u) % ND_EVENT_QUEUE];
+      }
+      g_head = (g_head + ND_EVENT_QUEUE - 1u) % ND_EVENT_QUEUE;
+      return 1;
+    }
+    i = (i + 1u) % ND_EVENT_QUEUE;
+  }
+  return 0;
+}
+
 void nd_input_push(const nd_event_t *ev) {
   UINT32 next = (g_head + 1u) % ND_EVENT_QUEUE;
 
   if (next == g_tail) {
-    return; /* full: drop the newest, never block the tick handler */
+    if (ev->type == ND_EV_MOUSE_MOVE) {
+      return; /* full: a stale position is the cheapest thing to lose */
+    }
+    if (!nd_queue_drop_move()) {
+      /* Nothing movable in the queue: drop the oldest event rather than
+       * the button edge that is arriving now. */
+      g_tail = (g_tail + 1u) % ND_EVENT_QUEUE;
+    }
+    next = (g_head + 1u) % ND_EVENT_QUEUE;
   }
   g_queue[g_head] = *ev;
   g_head = next;
@@ -380,13 +588,33 @@ static void ps2_dec(UINT32 v) {
   kputs(buf);
 }
 
+/* Wait for the controller's input buffer to empty, so a command or data byte
+ * can be written. A full buffer is not an error by itself - the 8042 holds a
+ * byte for a moment while it clocks it out to a device - but a buffer that
+ * never empties is a controller with a byte it cannot deliver, and from then
+ * on every command times out. That state used to leave no trace at all: the
+ * callers logged "dropped" per attempt and the watchdog kept retrying into
+ * silence. The run length is counted and the third consecutive timeout prints
+ * one line, so a wedged port is visible on the wire instead of being inferred
+ * from a keyboard that never works again. */
 static int ps2_wait_in(void) {
   UINT32 spins;
 
   for (spins = 0; spins < 100000u; spins++) {
     if ((io_in8(PS2_STATUS) & PS2_ST_IN_FULL) == 0u) {
+      g_in_busy = 0u;
       return 1;
     }
+  }
+  g_in_busy++;
+  g_in_busy_total++;
+  if (g_in_busy == 3u) {
+    kputs("[PS2] controller input buffer stuck: three writes in a row timed "
+          "out (a device byte is not being clocked out)\n");
+  } else if (g_in_busy > 3u && (g_in_busy & 63u) == 0u) {
+    kputs("[PS2] controller input buffer still stuck after ");
+    ps2_dec(g_in_busy);
+    kputs(" write attempts\n");
   }
   return 0;
 }
@@ -419,26 +647,343 @@ static int ps2_read_byte(UINT8 *out, UINT8 aux_only, UINT32 spins) {
   return 0;
 }
 
-static void ps2_cmd(UINT8 cmd) {
-  if (ps2_wait_in()) {
-    io_out8(PS2_CMD, cmd);
-    io_wait(); /* the 8042 needs a settling delay between bytes */
+/* Read one byte from the *keyboard* side of the controller.
+ *
+ * The keyboard and the pointer share one output buffer, so a plain read
+ * returns whichever device spoke last. Asking the keyboard a question and
+ * taking the pointer's next packet byte for an answer is how a dead keyboard
+ * used to look alive for the rest of a session: the hand on the mouse kept
+ * feeding the probe replies the keyboard never sent. Mouse bytes met here are
+ * therefore handed to the raw ring - the pointer's packet is not damaged, and
+ * only a byte with the aux bit clear can become a keyboard answer. */
+static int ps2_read_kbd(UINT8 *out, UINT32 spins) {
+  UINT32 i;
+
+  for (i = 0; i < spins; i++) {
+    UINT8 status = io_in8(PS2_STATUS);
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      io_wait();
+      continue;
+    }
+    if ((status & PS2_ST_ERR) != 0u) {
+      (void)io_in8(PS2_DATA);
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      ps2_ring_store(io_in8(PS2_DATA), PS2_ST_AUX);
+      continue;
+    }
+    *out = io_in8(PS2_DATA);
+    return 1;
   }
+  return 0;
 }
 
-static void ps2_write(UINT8 data) {
-  if (ps2_wait_in()) {
-    io_out8(PS2_DATA, data);
-    io_wait();
+/* Read the controller's configuration byte.
+ *
+ * 0x20 is answered by the 8042 itself, but the answer comes through the same
+ * one-byte output buffer the devices use, and every other byte in that buffer
+ * is not a config byte. Rung three of the keyboard ladder is the worst moment
+ * to forget it: it runs right behind a 0xFF reset and a failed 0xF4, so a 0xFA,
+ * the slow BAT 0xAA or a make code can be waiting when the read goes out.
+ *
+ * Two rules tell the answer apart. Every device reply (0xFA, 0xFE, 0xEE, 0xAA,
+ * 0xFC) has bit 7 set and a config byte never does, so those are stale bytes of
+ * commands already given up on and are dropped. A make code with bit 3 set is a
+ * real keystroke that happened to be in front of the answer: it goes back to
+ * the raw ring. Bit 3 of the config byte itself ("ignore keyboard clock") is
+ * also 0 on every controller that matters, which is what makes a make code
+ * distinguishable at all. */
+static int ps2_read_cfg(UINT8 *out, UINT32 spins) {
+  UINT32 i;
+
+  for (i = 0; i < spins; i++) {
+    UINT8 status = io_in8(PS2_STATUS);
+    UINT8 b;
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      io_wait();
+      continue;
+    }
+    b = io_in8(PS2_DATA);
+    if ((status & PS2_ST_ERR) != 0u) {
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      ps2_ring_store(b, PS2_ST_AUX);
+      continue;
+    }
+    if ((b & 0x80u) != 0u) {
+      continue; /* a device reply: stale by the time it is read */
+    }
+    if ((b & PS2_CFG_IGNORE_KBD_CLK) != 0u) {
+      ps2_ring_store(b, 0u); /* a make code, not the configuration */
+      continue;
+    }
+    *out = b;
+    return 1;
   }
+  return 0;
 }
 
-static void ps2_flush(void) {
+/* Both writers used to be void: when the command buffer stayed full for the
+ * whole wait they returned without writing and without a trace. 0xAD/0xAE/
+ * 0xF4 are the bytes that decide whether the keyboard reports at all, so a
+ * silently dropped one leaves a dead keyboard and a log that says nothing.
+ * They now report whether the byte actually went out. */
+static int ps2_cmd(UINT8 cmd) {
+  if (!ps2_wait_in()) {
+    return 0;
+  }
+  io_out8(PS2_CMD, cmd);
+  io_wait(); /* the 8042 needs a settling delay between bytes */
+  return 1;
+}
+
+static int ps2_write(UINT8 data) {
+  if (!ps2_wait_in()) {
+    return 0;
+  }
+  io_out8(PS2_DATA, data);
+  io_wait();
+  return 1;
+}
+
+/* Empty the controller's output buffer. Two jobs share this loop and they want
+ * opposite things from a byte that is already there:
+ *
+ * - bring-up: everything waiting was produced before the driver owned the
+ *   ports, so all of it goes (keep_keys == 0);
+ * - after a repair rung: the user may have typed while the watchdog worked,
+ *   and a make code thrown away here is a keystroke that never appears - a
+ *   successful repair then still reads as "the keyboard is half dead"
+ *   (keep_keys != 0).
+ *
+ * Device replies (bit 7 set: 0xFA/0xFE/0xAA/0xEE/0xFC/0xFF) answer commands
+ * already given up on and are dropped either way; 0xE0/0xE1 are extended-key
+ * prefixes and count as keystrokes. A pointer byte dropped in keep mode marks
+ * a gap so the mouse decoder resynchronises instead of taking the rest of a
+ * half packet for a header. */
+static void ps2_flush_keep(int keep_keys) {
   UINT32 guard = 64;
 
-  while (guard-- > 0 && (io_in8(PS2_STATUS) & PS2_ST_OUT_FULL) != 0u) {
-    (void)io_in8(PS2_DATA);
+  while (guard-- > 0) {
+    UINT8 status = io_in8(PS2_STATUS);
+    UINT8 b;
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      break;
+    }
+    b = io_in8(PS2_DATA);
+    if (keep_keys == 0) {
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      g_raw_gap = 1u; /* the pointer's packet lost a byte here */
+      continue;
+    }
+    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
+      continue; /* a reply to a command that is already gone */
+    }
+    ps2_ring_store(b, 0u);
+    g_kbd_flush_kept++;
   }
+}
+
+static void ps2_flush(void) { ps2_flush_keep(0); }
+
+/* Open the controller's keyboard port (0xAE). Every byte addressed to the
+ * keyboard *device* has to go out through an open port: with the port closed
+ * (0xAD, a firmware POST, an 0xAE that was itself dropped) a 0x60 write is
+ * not clocked anywhere, the byte simply stays in the controller's input
+ * buffer, and from then on every command - including the 0x60 write that
+ * would clear the keyboard clock gate - times out. That is a keyboard that is
+ * gone until the next reboot, and rung two of the ladder used to walk into it
+ * by writing 0xFF to a port it had not opened.
+ *
+ * 0xAE is idempotent, so the repair path opens the port before every device
+ * byte instead of trusting a state bit that a firmware POST can invalidate
+ * behind the driver's back. Returns 0 when the command byte could not be
+ * written, which is also the signal that says "do not write the data byte". */
+static int ps2_kbd_open(void) {
+  if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
+    return 0;
+  }
+  io_wait();
+  return 1;
+}
+
+/* Open the keyboard: 0xAE opens the controller's keyboard port, 0xF4 turns
+ * scanning on inside the device. Both are one-shot bytes and either one can
+ * be lost - the 8042 input buffer may still be full (command dropped), or a
+ * device that came out of reset at 0xF5 answers nothing at all. A single lost
+ * ACK used to leave a keyboard that reports nothing for the rest of the boot
+ * while every other 8042 command still ACKs, which reads exactly like "the
+ * keyboard stopped working until a reboot". Retry the pair and report every
+ * attempt that does not land. Returns 1 when the device acknowledged 0xF4. */
+static int ps2_kbd_arm(const char *why) {
+  UINT32 attempt;
+  UINT8  ack = 0u;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    if (!ps2_kbd_open()) {
+      ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_write(PS2_DEV_ENABLE)) {
+      ps2_log(why, "0xF4 dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (ps2_read_kbd(&ack, PS2_TMO_CMD) == 0) {
+      ps2_log(why, "no reply", 0u, 0);
+      continue;
+    }
+    if (ack == PS2_ACK) {
+      ps2_log(why, attempt == 0u ? "ACK" : "ACK after retry", ack, 1);
+      return 1;
+    }
+    ps2_log(why, ack == PS2_RESEND ? "resend requested" : "unexpected", ack, 1);
+    if (ack != PS2_RESEND) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/* B-45 echo probe: a keyboard that answers 0xEE is alive and simply has
+ * nothing to report, which is what an idle desktop looks like. Silence means
+ * the device stopped scanning (or the port was closed under it) and only a
+ * re-arm brings it back. Runs with interrupts parked so a live IRQ1 handler
+ * cannot steal the reply out of the output buffer. A late 0xEE that reaches
+ * the decoder instead is harmless: set 1 has no make code for it.
+ *
+ * "Could not ask" is its own answer. The old code returned "alive" when the
+ * 0xEE byte never left the controller, so a wedged controller - input buffer
+ * full for the rest of the boot - made every later probe look like a healthy
+ * idle keyboard and the watchdog never fired again. */
+static int ps2_kbd_alive(void) {
+  UINT8 reply = 0u;
+
+  /* The echo is a device byte like any other: sending it through a closed
+   * port is exactly how the controller's input buffer gets wedged, and this
+   * probe runs on every silence window - the one place where that would
+   * happen before any repair rung could have tried to help. */
+  if (!ps2_kbd_open()) {
+    return ND_KBD_CANNOT_ASK;
+  }
+  if (!ps2_write(0xEEu)) {
+    return ND_KBD_CANNOT_ASK;
+  }
+  if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
+    return ND_KBD_DEAD;
+  }
+  if (reply == 0xEEu) {
+    return ND_KBD_ALIVE;
+  }
+  if (reply != PS2_ACK) {
+    return ND_KBD_ALIVE; /* the device spoke, even if not with the echo */
+  }
+  if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
+    return ND_KBD_ALIVE; /* ACKed but the echo was lost: alive */
+  }
+  return ND_KBD_ALIVE;
+}
+
+/* Ladder rung two: the device's own reset. 0xFF answers 0xFA and then 0xAA
+ * when the self-test passes; a device that ignores it is gone, but the re-arm
+ * that follows is what actually proves movement.
+ *
+ * The port is opened first. 0xFF is a device byte and the controller only
+ * clocks it out while the keyboard port is open; behind a closed port it
+ * occupies the input buffer and the controller then refuses every later
+ * command, including the re-init that would have reopened the port. The old
+ * order - 0xFF straight to 0x60 - turned "the ladder is about to rescue a
+ * silent keyboard" into "no keyboard until reboot". */
+static int ps2_kbd_reset(void) {
+  UINT32 attempt;
+  UINT8  reply = 0u;
+
+  if (!ps2_kbd_open()) {
+    ps2_log("keyboard reset", "0xAE dropped; 0xFF not sent", 0u, 0);
+    return 0;
+  }
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    if (!ps2_write(PS2_DEV_RESET)) {
+      ps2_log("keyboard reset", "0xFF dropped (input buffer busy)", 0u, 0);
+      return 0;
+    }
+    if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
+      ps2_log("keyboard reset", "no ack", 0u, 0);
+      return 0;
+    }
+    if (reply == PS2_RESEND) {
+      continue; /* 0xFE: the device wants the command again */
+    }
+    if (reply != PS2_ACK) {
+      ps2_log("keyboard reset", "unexpected reply", reply, 1);
+      return 0;
+    }
+    /* The BAT result can be slow on old hardware, and losing it is not proof
+     * of anything: the re-arm afterwards is the real test. */
+    if (ps2_read_kbd(&reply, PS2_TMO_BAT) != 0) {
+      ps2_log("keyboard reset",
+              reply == 0xAAu ? "self-test passed" : "self-test failed",
+              reply, 1);
+      return reply == 0xAAu;
+    }
+    ps2_log("keyboard reset", "self-test reply lost", 0u, 0);
+    return 1;
+  }
+  return 0;
+}
+
+/* Ladder rung three: the controller. 0xAE re-opens the keyboard port and bit 0
+ * of the configuration byte is the keyboard interrupt enable - the two pieces
+ * of state a firmware POST can leave cleared, which leaves a keyboard that
+ * answers commands but never raises IRQ1. The mouse keeps its own port, so
+ * nothing here disturbs the pointer.
+ *
+ * The byte that goes back is never the byte that was read. 0x1E/0x1F (make
+ * codes) and 0xFA/0xFB (device replies) are all values this register must not
+ * take: bit 4 gates the keyboard clock. Writing one back turned a keyboard
+ * whose re-arm failed into one that could not be rescued at all until reboot,
+ * with the pointer - USB on the machine that reported it - still alive. The
+ * read below refuses those bytes and this write forces the bits the driver
+ * needs, so a misread can only ever cost the two interrupt bits. */
+static int ps2_kbd_reinit(void) {
+  UINT8 cfg = 0u;
+  UINT8 want;
+
+  if (!ps2_kbd_open()) {
+    ps2_log("keyboard reinit", "0xAE dropped (input buffer busy)", 0u, 0);
+    return 0;
+  }
+  if (!ps2_cmd(PS2_CMD_READ_CFG)) {
+    ps2_log("keyboard reinit", "0x20 dropped (input buffer busy)", 0u, 0);
+    return 0;
+  }
+  if (ps2_read_cfg(&cfg, PS2_TMO_CMD) == 0) {
+    ps2_log("keyboard reinit", "config byte unreadable", 0u, 0);
+    return 0;
+  }
+  want = (UINT8)((cfg | PS2_CFG_KBD_IRQ | PS2_CFG_TRANSLATE) &
+                 PS2_CFG_SAFE_MASK);
+  if (cfg == want) {
+    ps2_log("keyboard reinit", "config already correct", cfg, 1);
+    return 1;
+  }
+  if (!ps2_cmd(PS2_CMD_WRITE_CFG)) {
+    ps2_log("keyboard reinit", "0x60 dropped (input buffer busy)", 0u, 0);
+    return 0;
+  }
+  if (!ps2_write(want)) {
+    ps2_log("keyboard reinit", "config write dropped", 0u, 0);
+    return 0;
+  }
+  io_wait();
+  ps2_log("keyboard reinit", "config repaired", want, 1);
+  return 1;
 }
 
 /* One byte through the 8042 gate to the mouse, plus its acknowledgement.
@@ -467,6 +1012,149 @@ static UINT8 ps2_mouse_byte(const char *what, UINT8 value, UINT32 spins) {
     }
   }
   return reply;
+}
+
+/* ---- pointer identification ---------------------------------------------
+ *
+ * A laptop's built-in pad answers to the plain mouse reset exactly like a
+ * 3-byte mouse, so on a machine with no external mouse the cursor moves but
+ * the wheel byte and every multi-finger gesture are missing. The three
+ * identification sequences below are the classic ones: they cost a handful
+ * of ACKs at boot and leave the device in its plain reporting mode unless the
+ * sequence is followed through, except for IntelliMouse, where the 4-byte
+ * format is the point. */
+
+/* One command byte with no logging: these sequences send dozens of bytes
+ * whose individual ACKs are noise. */
+static UINT8 ps2_mouse_quiet(UINT8 value) {
+  UINT32 attempt;
+  UINT8  reply = 0;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    ps2_cmd(PS2_CMD_NEXT_MOUSE);
+    ps2_write(value);
+    if (ps2_read_byte(&reply, 1u, PS2_TMO_CMD) == 0) {
+      return 0u;
+    }
+    if (reply == PS2_ACK) {
+      return reply;
+    }
+    if (reply != PS2_RESEND) {
+      return reply;
+    }
+  }
+  return reply;
+}
+
+/* 0xF2 followed by the id byte. 0xFF on silence. */
+static UINT8 ps2_mouse_id_read(void) {
+  UINT8 id = 0xFFu;
+
+  if (ps2_mouse_quiet(PS2_DEV_GET_ID) != PS2_ACK) {
+    return 0xFFu;
+  }
+  if (ps2_read_byte(&id, 1u, PS2_TMO_CMD) == 0) {
+    return 0xFFu;
+  }
+  return id;
+}
+
+/* Reset, consume BAT (0xAA) and the id that follows it. Returns 0xFF when
+ * the device does not complete the sequence, which is also the answer for a
+ * port with no device behind it. */
+static UINT8 ps2_mouse_reset_id(void) {
+  UINT8 b = 0u;
+
+  if (ps2_mouse_quiet(PS2_DEV_RESET) != PS2_ACK) {
+    return 0xFFu;
+  }
+  if (ps2_read_byte(&b, 1u, PS2_TMO_BAT) == 0 || b != 0xAAu) {
+    return 0xFFu;
+  }
+  if (ps2_read_byte(&b, 1u, PS2_TMO_CMD) == 0) {
+    return 0xFFu;
+  }
+  return b;
+}
+
+/* Send SET_RATE for each rate in turn, then ask for the id. */
+static UINT8 ps2_mouse_id_after(const UINT8 *rates, UINT32 n) {
+  UINT32 i;
+
+  for (i = 0; i < n; i++) {
+    if (ps2_mouse_quiet(PS2_DEV_SET_RATE) != PS2_ACK) {
+      return 0xFFu;
+    }
+    if (ps2_mouse_quiet(rates[i]) != PS2_ACK) {
+      return 0xFFu;
+    }
+  }
+  return ps2_mouse_id_read();
+}
+
+static void ps2_log_pointer(UINT8 kind, UINT8 id) {
+  const char *name = "plain mouse";
+
+  if (kind == PS2_PAD_SYNAPTICS) {
+    name = "Synaptics touchpad";
+  } else if (kind == PS2_PAD_ELANTECH) {
+    name = "Elantech touchpad";
+  } else if (kind == PS2_PAD_ALPS) {
+    name = "ALPS touchpad";
+  } else if (kind == PS2_PAD_IMPS) {
+    name = "IntelliMouse (wheel)";
+  }
+  kputs("[PS2] pointer: ");
+  kputs(name);
+  kputs(" id=");
+  kputs_hex(id);
+  kputs(", packets=");
+  ps2_dec((UINT32)((kind == PS2_PAD_IMPS) ? 4u : 3u));
+  kputs(" bytes\n");
+}
+
+static UINT8 ps2_mouse_identify(void) {
+  static const UINT8 synaptics_rates[4] = { 0xC8u, 0xC8u, 0xC8u, 0xC8u };
+  static const UINT8 elantech_rates[3] = { 0x0Au, 0x0Au, 0x0Au };
+  static const UINT8 imps_rates[3] = { 200u, 100u, 80u };
+  UINT8 id;
+
+  /* Synaptics and ALPS both answer this one: four 200 Hz writes, then the id
+   * reads 0x47 for Synaptics and 0x73 for ALPS. */
+  id = ps2_mouse_id_after(synaptics_rates, 4u);
+  if (id == 0x47u) {
+    ps2_log_pointer(PS2_PAD_SYNAPTICS, id);
+    return PS2_PAD_SYNAPTICS;
+  }
+  if (id == 0x73u) {
+    ps2_log_pointer(PS2_PAD_ALPS, id);
+    return PS2_PAD_ALPS;
+  }
+
+  /* Elantech answers three 10 Hz writes with an id of 0x03 or 0x04. It keeps
+   * reporting 3-byte packets, so only the log line changes. */
+  if (ps2_mouse_reset_id() != 0xFFu) {
+    id = ps2_mouse_id_after(elantech_rates, 3u);
+    if (id == 0x03u || id == 0x04u) {
+      ps2_log_pointer(PS2_PAD_ELANTECH, id);
+      return PS2_PAD_ELANTECH;
+    }
+  }
+
+  /* IntelliMouse: 200, 100, 80 Hz, then 0x03 (wheel) or 0x04 (wheel and two
+   * extra buttons). From here on the device sends a fourth byte, which the
+   * decoder below reads as the wheel. */
+  if (ps2_mouse_reset_id() != 0xFFu) {
+    id = ps2_mouse_id_after(imps_rates, 3u);
+    if (id == 0x03u || id == 0x04u) {
+      ps2_log_pointer(PS2_PAD_IMPS, id);
+      return PS2_PAD_IMPS;
+    }
+  }
+
+  id = ps2_mouse_reset_id();
+  ps2_log_pointer(PS2_PAD_PLAIN, id);
+  return PS2_PAD_PLAIN;
 }
 
 void nd_input_init(void) {
@@ -501,6 +1189,7 @@ void nd_input_init(void) {
   }
   g_arb_stamp = 0u;
   g_absolute_frame = 0;
+  g_absolute_src = 0xFFFFFFFFu;
   g_frame_key_count = 0u;
   g_frame_dropped_moves = 0u;
   g_frame_dropped_keys = 0u;
@@ -510,6 +1199,38 @@ void nd_input_init(void) {
   g_diag_frames = 0u;
   g_diag_pkt_ok = 0u;
   g_diag_pkt_bad = 0u;
+  g_ps2_ctl = 0u;
+  g_ps2_aux = 0u;
+  g_ps2_reset = 0u;
+  g_ps2_devid = 0xFFu;
+  g_ps2_pad = PS2_PAD_UNKNOWN;
+  g_mouse_pkt_len = 3u;
+  g_ps2_cfg = 0xFFu;
+  g_ps2_irq = 0u;
+  g_ps2_enable = 0u;
+  g_ps2_kbd_enable = 0u;
+  g_kbd_silent = 0u;
+  g_kbd_repairs = 0u;
+  g_kbd_resets = 0u;
+  g_kbd_reinits = 0u;
+  g_kbd_gaveup = 0u;
+  g_kbd_ladder_used = 0u;
+  g_kbd_slow_retries = 0u;
+  g_kbd_flush_kept = 0u;
+  g_in_busy = 0u;
+  g_in_busy_total = 0u;
+  /* No rung may run until the boot has settled; see nd_kbd_watchdog(). */
+  g_kbd_next_retry = sched_ticks() + ND_KBD_GRACE_TICKS;
+  /* The counters above are per bring-up, and this function legitimately runs
+   * twice a boot (boot menu, then the desktop). Without a fingerprint, the
+   * second run makes [NDX] kbd=0 read as "not one byte ever arrived" when it
+   * only means "counting restarted here". */
+  g_init_runs++;
+  kputs("[NDI] init#");
+  ps2_dec(g_init_runs);
+  kputs(" ticks=");
+  ps2_dec((UINT32)sched_ticks());
+  kputs("\n");
   g_diag_pop = 0u;
   {
     UINT32 i;
@@ -537,10 +1258,13 @@ void nd_input_init(void) {
    * whole sequence instead of burning time on timeouts; USB HID and the
    * absolute pointer are unaffected. */
   if (io_in8(PS2_STATUS) == 0xFFu) {
+    g_ps2_ctl = 2u;
     kputs("[PS2] no 8042 controller; PS/2 input skipped\n");
   } else {
     UINT8 b = 0;
     int aux_test = 0;
+
+    g_ps2_ctl = 1u;
     /* This function runs again for the desktop after the boot menu already
      * armed IRQ1/12. With the lines live, the handler would pull an ACK out
      * of the output buffer into the ring and the read below would time out,
@@ -570,9 +1294,11 @@ void nd_input_init(void) {
     ps2_cmd(PS2_CMD_ENABLE_M);
     ps2_cmd(PS2_CMD_TEST_AUX);
     if (ps2_read_byte(&b, 0u, PS2_TMO_CMD) == 0) {
+      g_ps2_aux = 3u;
       ps2_log("aux port test", "no reply", 0u, 0);
     } else {
       aux_test = (b == PS2_AUX_TEST_PASS) ? 1 : 0;
+      g_ps2_aux = (UINT8)(aux_test != 0 ? 1u : 2u);
       ps2_log("aux port test", aux_test != 0 ? "pass" : "FAIL", b, 1);
     }
 
@@ -586,8 +1312,13 @@ void nd_input_init(void) {
     } else {
       UINT8 raw = cfg;
 
-      cfg = (UINT8)((cfg | 0x40u) & 0xCCu);
+      /* Canonical 0x44: both clocks ON (bits 3/4/5 clear), translation on,
+       * the system flag bit 2 set - firmware that left the aux clock gated is
+       * exactly why an HP touchpad acknowledged every command and then never
+       * sent a single report. */
+      cfg = (UINT8)((cfg | 0x44u) & 0xC7u);
       cfg_valid = 1;
+      g_ps2_cfg = cfg;
       ps2_log("config read", "value", raw, 1);
       ps2_cmd(PS2_CMD_WRITE_CFG);
       ps2_write(cfg);
@@ -598,6 +1329,7 @@ void nd_input_init(void) {
      * BAT (0xAA) and the device id (0x00 = plain 3-byte mouse). */
     if (ps2_mouse_byte("mouse reset (0xFF)", PS2_DEV_RESET, PS2_TMO_CMD) !=
         PS2_ACK) {
+      g_ps2_reset = 2u;
       if (aux_test == 0) {
         kputs("[PS2] aux port did not answer; mouse programming skipped\n");
       } else {
@@ -605,20 +1337,29 @@ void nd_input_init(void) {
       }
     } else {
       mouse_ok = 1;
+      g_ps2_reset = 1u;
       if (ps2_read_byte(&b, 1u, PS2_TMO_BAT) == 0) {
         ps2_log("mouse self-test", "no reply (still probing)", 0u, 0);
       } else if (b == 0xAAu) {
         ps2_log("mouse self-test", "pass", b, 1);
         if (ps2_read_byte(&b, 1u, PS2_TMO_CMD) != 0) {
+          g_ps2_devid = b;
           ps2_log("mouse device id", b == 0x00u ? "plain 3-byte" : "id", b, 1);
         }
       } else {
         /* No BAT byte: this device went straight to the id. */
+        g_ps2_devid = b;
         ps2_log("mouse device id", "id", b, 1);
       }
     }
 
     if (mouse_ok != 0) {
+      /* What is actually on the AUX port decides the packet width. This runs
+       * before the sample-rate block so a device that was left in a vendor
+       * mode by the identification sequence gets its reporting rate set
+       * again afterwards. */
+      g_ps2_pad = ps2_mouse_identify();
+      g_mouse_pkt_len = (UINT8)((g_ps2_pad == PS2_PAD_IMPS) ? 4u : 3u);
       /* 100 reports/s. That is the streaming default, but firmware on old
        * boards leaves the device at 40 Hz, which reads as a sluggish pointer. */
       if (ps2_mouse_byte("set sample rate (0xF3)", PS2_DEV_SET_RATE,
@@ -636,29 +1377,68 @@ void nd_input_init(void) {
                            PS2_TMO_CMD);
       /* Streaming on. This is the last byte that returns an ACK; packets
        * begin with the next movement. */
-      (void)ps2_mouse_byte("enable reporting (0xF4)", PS2_DEV_ENABLE,
-                           PS2_TMO_CMD);
+      if (ps2_mouse_byte("enable reporting (0xF4)", PS2_DEV_ENABLE,
+                         PS2_TMO_CMD) == PS2_ACK) {
+        g_ps2_enable = 1u;
+      }
     }
 
-    ps2_cmd(PS2_CMD_ENABLE_K);
+    /* B-45: enabling the 8042's keyboard *interface* (0xAE) says nothing to
+     * the keyboard itself. A device that firmware left at 0xF5 keeps scanning
+     * off and never sends a byte - on the board that reported
+     * "aux_bytes=0 kbd_bytes=0 pkts=0" that is indistinguishable from a
+     * keyboard that is not there, because every 8042 command still ACKs.
+     * Linux's atkbd sends 0xF4 for exactly this reason after its own
+     * self-test. Both bytes are retried inside ps2_kbd_arm(). */
+    g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard enable (0xAE/0xF4)") != 0
+                                   ? 1u
+                                   : 2u);
     ps2_flush(); /* drop reports queued while the interrupt lines were off */
 
-    if (cfg_valid != 0 &&
-        irq_register(1u, 0u, ps2_irq, NULL, "ps2-keyboard") >= 0 &&
-        irq_register(12u, 0u, ps2_irq, NULL, "ps2-mouse") >= 0) {
-      cfg = (UINT8)((cfg | 0x43u) & 0xCFu);
-      ps2_cmd(PS2_CMD_WRITE_CFG);
-      ps2_write(cfg);
-      ps2_log("IRQ enable", "config", cfg, 1);
-      kputs("[PS2] keyboard IRQ1 + mouse IRQ12 enabled\n");
+    /* One IRQ line failing must not take the other with it: on boards whose
+     * ACPI marks IRQ12 level-triggered the aux registration is refused, and
+     * the old code then unregistered the keyboard's IRQ1 as well, killing a
+     * working keyboard to punish a mouse. */
+    if (cfg_valid != 0) {
+      int kbd_irq = irq_register(1u, 0u, ps2_irq, NULL, "ps2-keyboard");
+      int aux_irq = irq_register(12u, 0u, ps2_irq, NULL, "ps2-mouse");
+
+      if (aux_irq < 0) {
+        (void)irq_unregister(12u, ps2_irq, NULL);
+        kputs("[PS2] WARN mouse IRQ12 unavailable; keyboard IRQ1 kept\n");
+        /* bit0 keyboard IRQ, bit2 system flag, bit6 translation; bit1 (mouse
+         * IRQ) stays clear because nothing is behind it. */
+        cfg = (UINT8)((cfg | 0x45u) & 0xC7u);
+      } else {
+        cfg = (UINT8)((cfg | 0x47u) & 0xC7u);
+      }
+      if (kbd_irq >= 0) {
+        if (!ps2_cmd(PS2_CMD_WRITE_CFG) || !ps2_write(cfg)) {
+          ps2_log("IRQ enable", "config write dropped", 0u, 0);
+        }
+        ps2_log("IRQ enable", "config", cfg, 1);
+        g_ps2_irq = (UINT8)(aux_irq >= 0 ? 1u : 2u);
+        kputs("[PS2] keyboard IRQ1 enabled");
+        kputs(aux_irq >= 0 ? " + mouse IRQ12\n" : ", mouse IRQ12 missing\n");
+      } else {
+        (void)irq_unregister(12u, ps2_irq, NULL);
+        kputs("[PS2] WARN keyboard IRQ1 unavailable: polling only\n");
+      }
     } else {
       (void)irq_unregister(1u, ps2_irq, NULL);
       (void)irq_unregister(12u, ps2_irq, NULL);
-      kputs("[PS2] WARN PS/2 IRQ unavailable: input disabled\n");
+      kputs("[PS2] WARN config byte unreadable: PS/2 IRQ not enabled\n");
     }
     irq_restore(ps2_flags);
   }
-  vm_mouse_init();
+  nd_input_selftest_ps2();
+  /* The argument is "a PS/2 mouse answered", not "it failed to". The caller
+   * used to pass `mouse_ok == 0`, so a perfectly working PS/2 mouse had the
+   * VMware backdoor pointer switched on next to it. Under QEMU that pointer
+   * has no host position to report and keeps answering (0,0), which pinned
+   * the cursor in the top-left corner: the desktop looked alive, the pointer
+   * never moved, and every click landed on whatever is drawn at (0,0). */
+  vm_mouse_init(mouse_ok != 0);
 }
 
 /* ---- scancode set 1 --------------------------------------------------- */
@@ -690,13 +1470,29 @@ static const char g_keymap_shift[128] = {
     [0x34] = '>', [0x35] = '?', [0x39] = ' ',
 };
 
+/* Keys the decoder has produced, and swallowed bytes it has already
+ * reported. A byte that arrives but produces no key is invisible from every
+ * other counter (the controller delivered, the queue stayed empty); see
+ * kbd_byte(). */
+static UINT32 g_diag_key_pushes;
+/* Tick at which the last key event was produced. The WM stamps its own side
+ * of the keystroke ladder from here, so "the key reached the decoder" and "the
+ * key reached the glass" stop being the same claim. */
+static UINT32 g_key_push_tick;
+static UINT32 g_kbd_swallow_log;
+
 static void push_key(UINT32 key) {
   UINT8 mods = (UINT8)((g_shift ? ND_MOD_SHIFT : 0u) |
                        (g_ctrl ? ND_MOD_CTRL : 0u) |
                        (g_alt ? ND_MOD_ALT : 0u));
 
+  g_diag_key_pushes++;
+  g_key_push_tick = (UINT32)sched_ticks();
   nd_input_feed_key(ND_INPUT_SRC_PS2_KBD, key, mods);
 }
+
+/* Read by the WM's keystroke ladder; defined here so the static stays private. */
+UINT32 nd_input_key_tick(void) { return g_key_push_tick; }
 
 static void key_down(UINT8 code) {
   char ch;
@@ -775,6 +1571,9 @@ static void key_down(UINT8 code) {
   case 0x1C:
     push_key(ND_KEY_ENTER);
     return;
+  case 0x3F:
+    push_key(ND_KEY_F5);
+    return;
   default:
     break;
   }
@@ -801,6 +1600,12 @@ static void key_down(UINT8 code) {
       break;
     case 0x4F:
       push_key(ND_KEY_END);
+      break;
+    case 0x49:
+      push_key(ND_KEY_PGUP);
+      break;
+    case 0x51:
+      push_key(ND_KEY_PGDN);
       break;
     case 0x1C:
       push_key(ND_KEY_ENTER);
@@ -836,6 +1641,9 @@ static void key_up(UINT8 code) {
 }
 
 static void kbd_byte(UINT8 b) {
+  UINT32 before = g_diag_key_pushes;
+  UINT8  was_extended = g_extended;
+
   if (b == 0xE0) {
     g_extended = 1;
     return;
@@ -843,11 +1651,52 @@ static void kbd_byte(UINT8 b) {
   if (b == 0xE1) {
     return; /* pause key: its multi-byte sequence is ignored */
   }
+  /* Global stop-screen hotkeys see raw scancodes: Shift/Alt/Ctrl never
+   * become key events in key_down(), so they must be observed here. */
   if ((b & 0x80u) != 0u) {
-    key_up((UINT8)(b & 0x7Fu));
+    UINT8 sc = (UINT8)(b & 0x7Fu);
+
+    bsod_key_hook(sc, 0);
+    key_up(sc);
+    /* A break byte closes whatever key the 0xE0 prefix introduced, so the
+     * prefix state ends here as well. Only the make path used to clear it:
+     * the release of an arrow/Home/End/Delete key (E0 48 then E0 C8) left
+     * `g_extended` set, the next ordinary keystroke took the extended
+     * branch, matched none of the arrow codes and was dropped - every
+     * arrow press silently ate the character typed after it. */
+    if (was_extended != 0u) {
+      g_extended = 0;
+    }
   } else {
+    bsod_key_hook(b, 1);
     key_down(b);
     g_extended = 0;
+  }
+  /* A byte the decoder swallowed is the one case a "dead keyboard" report
+   * cannot be answered from the outside: the controller is delivering, the
+   * queue never sees a key, and neither counter moves. Report a printable
+   * make code that produced nothing (modifier and unmapped codes are
+   * legitimately silent) with the state that ate it, for the first few only -
+   * a whole keyboard of these would bury the console. */
+  if (g_diag_key_pushes == before && (b & 0x80u) == 0u &&
+      (g_keymap[b] != 0 || g_keymap_shift[b] != 0) &&
+      g_kbd_swallow_log < 24u) {
+    g_kbd_swallow_log++;
+    kputs("[KBD] byte ");
+    kputs_hex((UINT64)b);
+    kputs(" made no key ext=");
+    ps2_dec((UINT32)was_extended);
+    kputs(" shift=");
+    ps2_dec((UINT32)g_shift);
+    kputs(" ctrl=");
+    ps2_dec((UINT32)g_ctrl);
+    kputs(" alt=");
+    ps2_dec((UINT32)g_alt);
+    kputs(" caps=");
+    ps2_dec((UINT32)g_caps);
+    kputs(" uni=");
+    ps2_dec((UINT32)g_uni_mode);
+    kputs("\n");
   }
 }
 
@@ -884,7 +1733,7 @@ static void mouse_byte(UINT8 b) {
   }
   g_mouse_stall = 0u; /* progress: this packet is not stalled */
   g_mouse_packet[g_mouse_bytes++] = b;
-  if (g_mouse_bytes < 3u) {
+  if (g_mouse_bytes < g_mouse_pkt_len) {
     return;
   }
   g_mouse_bytes = 0;
@@ -909,7 +1758,42 @@ static void mouse_byte(UINT8 b) {
       dy = 0;
     }
     /* PS/2 counts Y upward; the shared feed counts it downward. */
+    /* A delta this large is never a hand movement: it is either an overflow
+     * the flags did not mark or a packet that started mid-stream. Log the
+     * three bytes so a desync can be recognised instead of guessed at. */
+    if (dx > 60 || dx < -60 || dy > 60 || dy < -60) {
+      kputs("[NDJ] jump ");
+      ps2_dec((UINT32)(INT32)dx);
+      kputs(",");
+      ps2_dec((UINT32)(INT32)dy);
+      kputs(" raw=");
+      kputs_hex((UINT64)g_mouse_packet[0]);
+      kputs(" ");
+      kputs_hex((UINT64)g_mouse_packet[1]);
+      kputs(" ");
+      kputs_hex((UINT64)g_mouse_packet[2]);
+      kputs(" len=");
+      ps2_dec(g_mouse_pkt_len);
+      kputs("\n");
+    }
     nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, dx, -dy, buttons, 0);
+    if (g_mouse_pkt_len == 4u) {
+      /* The wheel lives in the low nibble of the fourth byte, in two's
+       * complement: 0x01 is one notch away from the user. */
+      INT32 z = (INT32)(g_mouse_packet[3] & 0x0Fu);
+
+      if ((z & 0x08) != 0) {
+        z -= 16;
+      }
+      if (z != 0) {
+        nd_event_t ev;
+
+        memset(&ev, 0, sizeof(ev));
+        ev.type = ND_EV_WHEEL;
+        ev.dy = (INT16)z;
+        nd_input_push(&ev);
+      }
+    }
   }
 }
 
@@ -918,6 +1802,14 @@ static void vm_mouse_poll(void) {
   const nd_display_t *d = nd_display();
   INT32 w = d && d->available ? (INT32)d->width : 1024;
   INT32 h = d && d->available ? (INT32)d->height : 768;
+  /* Do not fight the relative device in the same frame. A stale absolute
+   * report (in a VM that is often the top-left corner) would otherwise
+   * cancel the PS/2 movement just collected. The gate is per frame, not
+   * sticky: when the PS/2 mouse goes quiet the absolute pointer works
+   * again, and the arbiter still de-duplicates the two sources. */
+  if (g_src_moves[ND_INPUT_SRC_PS2_MOUSE].count != 0u) {
+    return;
+  }
   while (g_absolute_mouse && guard-- != 0) {
     vm_mouse_regs_t r = vm_mouse_call(40, 0);
     UINT8 buttons;
@@ -942,6 +1834,29 @@ static void vm_mouse_poll(void) {
     }
     x = (INT32)(((UINT64)(r.b & 0xFFFFu) * (w - 1) + 32767) / 65535);
     y = (INT32)(((UINT64)(r.c & 0xFFFFu) * (h - 1) + 32767) / 65535);
+    /* A virtual machine with no focused window keeps answering (0,0).
+     * Accepting that as a real position teleports the pointer to the
+     * corner the moment the relative mouse goes quiet. Once the pointer
+     * is already near the corner, (0,0) is a legitimate position again.
+     *
+     * The button mask must not enter this decision. A click is exactly when
+     * the virtual machine answers (0,0) again - QEMU has no host pointer to
+     * report, so the button event carries the corner - and gating the check
+     * on "no button held" let every press teleport the cursor to (0,0). A
+     * shell that acts on the release (dock icons, buttons, checkboxes) then
+     * saw the release arrive half a screen away from the press and did
+     * nothing, which reads as "clicking the dock icon does nothing". */
+    if (x == 0 && y == 0 && (g_mx > 8 || g_my > 8)) {
+      /* The position is not real, the buttons still are. In this setup the
+       * virtual machine answers (0,0) for every pointer report - there is no
+       * host pointer - and QEMU's PS/2 device here delivers no button bytes
+       * of its own, so this report is the only carrier of the press and the
+       * release. Dropping it whole is what made the dock icons dead; taking
+       * its position is what teleported the pointer to the corner on every
+       * click. Forward the edges, discard the position. */
+      nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, 0, 0, buttons, 1);
+      continue;
+    }
     nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, x - g_mx, y - g_my, buttons,
                             1);
   }
@@ -1036,6 +1951,7 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
      * in this same frame read the real cursor coordinates. */
     s->count = 0u;
     g_absolute_frame = 1;
+    g_absolute_src = src;
     nd_commit_move(dx, dy);
     return;
   }
@@ -1097,6 +2013,7 @@ static void nd_arb_frame_begin(void) {
   g_frame_dropped_moves = 0u;
   g_frame_dropped_keys = 0u;
   g_absolute_frame = 0;
+  g_absolute_src = 0xFFFFFFFFu;
 }
 
 static void nd_arb_frame_end(void) {
@@ -1107,28 +2024,25 @@ static void nd_arb_frame_end(void) {
   UINT32 dropped = 0u;
   nd_src_moves_t *s;
 
-  if (g_absolute_frame != 0) {
-    /* The absolute device already placed the cursor. Relative deltas from
-     * this frame would push it a second time. */
-    for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
-      g_frame_dropped_moves += g_src_moves[i].count;
+  for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
+    s = &g_src_moves[i];
+    if (s->count == 0u) {
+      continue;
     }
-  } else {
-    for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
-      s = &g_src_moves[i];
-      if (s->count == 0u) {
-        continue;
-      }
-      if (winner == ND_INPUT_SRC_COUNT) {
-        winner = i;
-        best = s->stamp;
-      } else if (s->stamp > best) {
-        g_frame_dropped_moves += g_src_moves[winner].count;
-        winner = i;
-        best = s->stamp;
-      } else {
-        g_frame_dropped_moves += s->count;
-      }
+    /* The absolute device already placed the cursor. Skip only that source:
+     * a touchpad report must not silence the USB mouse for the whole frame. */
+    if (g_absolute_frame != 0 && i == g_absolute_src) {
+      continue;
+    }
+    if (winner == ND_INPUT_SRC_COUNT) {
+      winner = i;
+      best = s->stamp;
+    } else if (s->stamp > best) {
+      g_frame_dropped_moves += g_src_moves[winner].count;
+      winner = i;
+      best = s->stamp;
+    } else {
+      g_frame_dropped_moves += s->count;
     }
   }
 
@@ -1177,6 +2091,336 @@ void nd_input_arbitration_stats(UINT32 *moves, UINT32 *keys) {
   }
 }
 
+/* One line that says whether any byte reached the decoder at all. A pointer
+ * that will not move is either a source that never delivered (aux=0) or a
+ * decoder that received and discarded (aux>0, pkts=0), and those are two
+ * completely different bugs. */
+void nd_input_report(void) {
+  UINT32 mice = 0u;
+  UINT32 reports = 0u;
+
+  kputs("[INP] ps2 ctl=");
+  ps2_dec(g_ps2_ctl);
+  kputs(" aux=");
+  ps2_dec(g_ps2_aux);
+  kputs(" reset=");
+  ps2_dec(g_ps2_reset);
+  kputs(" id=");
+  kputs_hex((UINT64)g_ps2_devid);
+  kputs(" cfg=");
+  kputs_hex((UINT64)g_ps2_cfg);
+  kputs(" irq=");
+  ps2_dec(g_ps2_irq);
+  kputs("\n");
+  kputs("[INP] ps2 aux_bytes=");
+  ps2_dec(g_stat_aux);
+  kputs(" kbd_bytes=");
+  ps2_dec(g_stat_kbd);
+  kputs(" kbd_hw=");
+  ps2_dec(g_stat_hw_kbd);
+  kputs(" kbd_pl=");
+  ps2_dec(g_stat_poll_kbd);
+  kputs(" kbd_en=");
+  ps2_dec(g_ps2_kbd_enable);
+  kputs(" kbd_fix=");
+  ps2_dec(g_kbd_repairs);
+  kputs(" pkts=");
+  ps2_dec(g_diag_pkt_ok);
+  kputs(" bad=");
+  ps2_dec(g_diag_pkt_bad);
+  kputs(" moves=");
+  ps2_dec(g_arb_moves);
+  kputs("\n");
+  usb_hid_stats(&mice, &reports);
+  kputs("[INP] usb mice=");
+  ps2_dec(mice);
+  kputs(" reports=");
+  ps2_dec(reports);
+  kputs(" i2c=");
+  ps2_dec((UINT32)(i2c_hid_state() < 0 ? 3u : (UINT32)i2c_hid_state()));
+  kputs("\n");
+}
+
+/* One line that answers "why is the pointer stuck": where the last position
+ * is, what the button mask says, how many bytes the controller handed over,
+ * how many of them the ring still holds (tail != head means the drain is not
+ * running), and how many events the router popped. A pointer that freezes
+ * after a click is indistinguishable from a pointer that never moved until
+ * these counters are on the wire.
+ *
+ * The tuple still suppresses repeats, but a heartbeat now prints the same
+ * line every ND_TRACE_HEARTBEAT_TICKS even when nothing moved. Without it a
+ * session where the keyboard has gone quiet and a session where the whole
+ * shell has stopped ticking look identical on the wire - which is exactly the
+ * ambiguity the long-session keyboard reports ran into. `t=` is the sched
+ * tick, `src=` splits controller bytes by entry point (hardware IRQ vs
+ * poll-time fallback), `irq1=`/`irq12=` are the dispatcher's own counts, and
+ * `kb=` carries the watchdog's silence window and what it has spent. */
+#define ND_TRACE_HEARTBEAT_TICKS 3000u /* 30 s at 10 ms per tick */
+
+void nd_input_trace(void) {
+  static UINT32 last[12];
+  static int shown;
+  static UINT32 last_emit;
+  UINT32 now[12];
+  UINT32 i;
+  UINT32 tick = (UINT32)sched_ticks();
+  irq_info_t irq1;
+  irq_info_t irq12;
+
+  now[0] = (UINT32)g_mx;
+  now[1] = (UINT32)g_my;
+  now[2] = g_buttons;
+  now[3] = g_raw_tail;
+  now[4] = g_raw_head;
+  now[5] = g_raw_dropped;
+  now[6] = g_stat_aux;
+  now[7] = g_stat_kbd;
+  now[8] = g_diag_pkt_ok;
+  now[9] = g_diag_pkt_bad;
+  now[10] = g_diag_pop;
+  now[11] = (UINT32)g_absolute_mouse;
+  if (shown != 0) {
+    int same = 1;
+    for (i = 0u; i < 12u; i++) {
+      if (now[i] != last[i]) {
+        same = 0;
+        break;
+      }
+    }
+    if (same != 0 && (tick - last_emit) < ND_TRACE_HEARTBEAT_TICKS) {
+      return;
+    }
+  }
+  for (i = 0u; i < 12u; i++) {
+    last[i] = now[i];
+  }
+  shown = 1;
+  last_emit = tick;
+  kputs("[NDX] t=");
+  ps2_dec(tick);
+  kputs(" at ");
+  ps2_dec((UINT32)g_mx);
+  kputs(",");
+  ps2_dec((UINT32)g_my);
+  kputs(" btn=");
+  ps2_dec(g_buttons);
+  kputs(" raw=");
+  ps2_dec(g_raw_tail);
+  kputs("/");
+  ps2_dec(g_raw_head);
+  kputs(" dropped=");
+  ps2_dec(g_raw_dropped);
+  kputs(" aux=");
+  ps2_dec(g_stat_aux);
+  kputs(" kbd=");
+  ps2_dec(g_stat_kbd);
+  kputs(" hw=");
+  ps2_dec(g_stat_hw_kbd);
+  kputs("/");
+  ps2_dec(g_stat_hw_aux);
+  kputs(" pl=");
+  ps2_dec(g_stat_poll_kbd);
+  kputs("/");
+  ps2_dec(g_stat_poll_aux);
+  if (irq_query(1u, &irq1) == 0) {
+    kputs(" irq1=");
+    ps2_dec((UINT32)irq1.count);
+    kputs("/");
+    ps2_dec((UINT32)irq1.unhandled);
+  }
+  if (irq_query(12u, &irq12) == 0) {
+    kputs(" irq12=");
+    ps2_dec((UINT32)irq12.count);
+    kputs("/");
+    ps2_dec((UINT32)irq12.unhandled);
+  }
+  kputs(" pkt=");
+  ps2_dec(g_diag_pkt_ok);
+  kputs(" bad=");
+  ps2_dec(g_diag_pkt_bad);
+  kputs(" pop=");
+  ps2_dec(g_diag_pop);
+  kputs(" abs=");
+  ps2_dec((UINT32)g_absolute_mouse);
+  kputs(" kb=");
+  ps2_dec(g_kbd_silent);
+  kputs("/");
+  ps2_dec(g_kbd_repairs);
+  kputs("/");
+  ps2_dec(g_kbd_resets);
+  kputs("/");
+  ps2_dec(g_kbd_reinits);
+  kputs("/");
+  ps2_dec((UINT32)g_kbd_gaveup);
+  kputs(" ken=");
+  ps2_dec(g_ps2_kbd_enable);
+  kputs(" flk=");
+  ps2_dec(g_kbd_flush_kept); /* keystrokes rescued from a repair's flush */
+  kputs(" ib=");
+  ps2_dec(g_in_busy); /* current run of write timeouts on the input buffer */
+  kputs("/");
+  ps2_dec(g_in_busy_total);
+  kputs("\n");
+}
+
+int nd_input_pointer_missing(void) {
+  UINT32 mice = 0u;
+
+  usb_hid_stats(&mice, 0);
+  return (g_ps2_reset != 1u && mice == 0u) ? 1 : 0;
+}
+
+/* Bring back a keyboard that stopped reporting. Runs once every
+ * ND_KBD_SILENT_POLLS passes with no byte at all: an idle keyboard still
+ * answers 0xEE, so the echo separates "nobody is typing" from "the device is
+ * not scanning" without re-arming on every quiet desktop. The probe is only
+ * sent when no *keyboard* byte is waiting, so it cannot swallow a scan code
+ * that is already there; a waiting mouse byte is not evidence either way and
+ * is parked in the ring while the probe reads the keyboard's answer.
+ *
+ * The ladder is re-arm, device reset, controller re-init - cheapest first -
+ * and each rung reports itself, so a machine that loses its keyboard can be
+ * read off the log instead of needing a reboot to find out.
+ *
+ * Two rules keep the ladder from being spent before it can help. No rung runs
+ * before ND_KBD_GRACE_TICKS have passed since input init, so a firmware POST
+ * that still owns the controller cannot consume the budget in the first
+ * minute of boot; and two rungs are at least ND_KBD_RUNG_GAP_TICKS apart, so
+ * the last rung gets time to work before the next one tramples it. Once the
+ * deep ladder is spent the watchdog keeps asking with one slow re-arm every
+ * ND_KBD_SLOW_TICKS rather than walking away for the rest of the boot - a
+ * port an embedded controller re-opens half an hour later then recovers by
+ * itself. A keyboard that answers 0xEE again after a rung hands the budget
+ * back, so the next wedge in the same session gets the whole ladder. */
+/* The ladder only ever speaks when something is wrong, and it speaks in
+ * exactly the long sessions where the boot's serial budget is long gone - the
+ * state where the sink admits whole lines through the trickle at a crawl. A
+ * repair nobody can see on the wire is the situation this ladder exists to
+ * end, so its lines take the B-34 urgent path (bounded per boot by the sink
+ * itself) instead of queueing behind a trickle. */
+static void nd_kbd_watchdog_body(void);
+
+static void nd_kbd_watchdog(void) {
+  int marked = serial_urgent_begin();
+
+  nd_kbd_watchdog_body();
+  if (marked != 0) {
+    serial_urgent_end();
+  }
+}
+
+static void nd_kbd_watchdog_body(void) {
+  UINT64 flags;
+  UINT64 now;
+  int    state;
+  UINT8  status;
+
+  if (g_ps2_ctl != 1u) {
+    return;
+  }
+  if (g_kbd_silent < ND_KBD_SILENT_POLLS) {
+    return;
+  }
+  flags = irq_save();
+  status = io_in8(PS2_STATUS);
+  /* Only a *keyboard* byte waiting proves the keyboard is alive. The pointer
+   * shares the output buffer, and clearing the aux bit's absence here used to
+   * hand a dead keyboard a free pass: with a hand on the mouse one mouse byte
+   * is nearly always waiting, the window restarted before the probe could run,
+   * and the ladder never climbed. */
+  if ((status & PS2_ST_OUT_FULL) != 0u && (status & PS2_ST_ERR) == 0u &&
+      (status & PS2_ST_AUX) == 0u) {
+    g_kbd_silent = 0u;
+    irq_restore(flags);
+    return;
+  }
+  g_kbd_silent = 0u;
+  now = sched_ticks();
+  if (now < g_kbd_next_retry) {
+    irq_restore(flags);
+    return; /* still in the post-init grace or in the gap between two rungs */
+  }
+  state = ps2_kbd_alive();
+  if (state == ND_KBD_ALIVE) {
+    if (g_kbd_ladder_used != 0u) {
+      g_kbd_ladder_used = 0u;
+      g_kbd_gaveup = 0u;
+      g_kbd_repairs = 0u;
+      g_kbd_resets = 0u;
+      g_kbd_reinits = 0u;
+      kputs("[PS2] keyboard answered again; repair budget restored\n");
+    }
+    irq_restore(flags);
+    return;
+  }
+  g_kbd_ladder_used = 1u;
+  /* A stuck input buffer means the question never reached the device, so the
+   * keyboard is unproven rather than dead: skip straight to the controller,
+   * which is the half that is actually wedged. */
+  if (state == ND_KBD_DEAD && g_kbd_repairs < ND_KBD_REPAIR_MAX) {
+    g_kbd_repairs++;
+    g_kbd_next_retry = now + ND_KBD_RUNG_GAP_TICKS;
+    kputs("[PS2] keyboard silent (0xEE unanswered), re-arm #");
+    ps2_dec(g_kbd_repairs);
+    kputs("\n");
+    g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard re-arm") != 0 ? 1u : 2u);
+    ps2_flush_keep(1); /* keep anything typed while the rung ran */
+    irq_restore(flags);
+    return;
+  }
+  if (state == ND_KBD_DEAD && g_kbd_resets < ND_KBD_RESET_MAX) {
+    g_kbd_resets++;
+    g_kbd_next_retry = now + ND_KBD_RUNG_GAP_TICKS;
+    kputs("[PS2] keyboard still silent after ");
+    ps2_dec(g_kbd_repairs);
+    kputs(" re-arms, resetting the device\n");
+    (void)ps2_kbd_reset();
+    g_ps2_kbd_enable =
+        (UINT8)(ps2_kbd_arm("re-arm after device reset") != 0 ? 1u : 2u);
+    ps2_flush_keep(1);
+    irq_restore(flags);
+    return;
+  }
+  if (g_kbd_reinits < ND_KBD_REINIT_MAX) {
+    g_kbd_reinits++;
+    g_kbd_next_retry = now + ND_KBD_RUNG_GAP_TICKS;
+    kputs("[PS2] keyboard silent after re-arms and a reset, re-initialising "
+          "the controller\n");
+    (void)ps2_kbd_reinit();
+    g_ps2_kbd_enable =
+        (UINT8)(ps2_kbd_arm("re-arm after controller re-init") != 0 ? 1u : 2u);
+    ps2_flush_keep(1);
+    irq_restore(flags);
+    return;
+  }
+  if (g_kbd_gaveup == 0u) {
+    g_kbd_gaveup = 1u;
+    /* The last rung was a controller re-init; give it the slow interval to
+     * work before touching the port again. */
+    g_kbd_next_retry = now + ND_KBD_SLOW_TICKS;
+    kputs("[PS2] keyboard: deep ladder spent (");
+    ps2_dec(g_kbd_repairs);
+    kputs(" re-arms, ");
+    ps2_dec(g_kbd_resets);
+    kputs(" resets, ");
+    ps2_dec(g_kbd_reinits);
+    kputs(" controller re-inits); slow re-arm every ");
+    ps2_dec(ND_KBD_SLOW_TICKS / 100u);
+    kputs(" s from now on\n");
+    irq_restore(flags);
+    return;
+  }
+  g_kbd_slow_retries++;
+  kputs("[PS2] keyboard still silent, slow re-arm #");
+  ps2_dec(g_kbd_slow_retries);
+  kputs("\n");
+  g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("slow re-arm") != 0 ? 1u : 2u);
+  ps2_flush_keep(1);
+  g_kbd_next_retry = now + ND_KBD_SLOW_TICKS;
+  irq_restore(flags);
+}
+
 /* Copy and release each raw slot with interrupts briefly masked, then
  * restore them before decoding or publishing higher-level events. This keeps
  * the IRQ producer's critical path independent of keyboard/mouse handling. */
@@ -1189,6 +2433,17 @@ void nd_input_poll(void) {
   UINT32 bad_before = g_diag_pkt_bad;
 
   nd_arb_frame_begin();
+  /* Drain the controller here as well as in the IRQ handler. On a laptop
+   * whose touchpad sits behind the embedded controller, bytes can arrive
+   * without IRQ12 ever being raised (the line is shared with the EC and
+   * nothing routes it to the IOAPIC), which left the pointer frozen while
+   * the keyboard - IRQ1 - kept working. This is the same drain the handler
+   * does, serialised against it by masking interrupts. */
+  {
+    UINT64 poll_flags = irq_save();
+    ps2_drain(1);
+    irq_restore(poll_flags);
+  }
   while (guard-- > 0) {
     UINT64 saved = irq_save();
     UINT8 data;
@@ -1220,9 +2475,11 @@ void nd_input_poll(void) {
     }
     if (aux != 0u) {
       aux_bytes++;
+      g_stat_aux++;
       mouse_byte(data);
     } else {
       kbd_bytes++;
+      g_stat_kbd++;
       kbd_byte(data);
     }
   }
@@ -1238,6 +2495,33 @@ void nd_input_poll(void) {
   } else {
     g_mouse_stall++;
   }
+  /* A keyboard byte resets the silence counter; the watchdog then only fires
+   * on a keyboard that has genuinely stopped delivering. A keyboard that was
+   * quiet for long and then spoke is the one line worth having: "kbd=N" alone
+   * cannot show whether the keys in between were lost or never pressed. */
+  if (kbd_bytes != 0u) {
+    if (g_kbd_silent >= ND_KBD_WAKE_POLLS) {
+      /* Same reason as the ladder: this is the line that says the repair (or
+       * the user) brought the keyboard back, and it lands long after the boot
+       * budget is gone. */
+      int marked = serial_urgent_begin();
+
+      kputs("[KBD] first byte after ");
+      ps2_dec(g_kbd_silent);
+      kputs(" idle polls, kbd=");
+      ps2_dec(g_stat_kbd);
+      kputs(" push=");
+      ps2_dec(g_diag_key_pushes);
+      kputs("\n");
+      if (marked != 0) {
+        serial_urgent_end();
+      }
+    }
+    g_kbd_silent = 0u;
+  } else if (g_ps2_ctl == 1u) {
+    g_kbd_silent++;
+  }
+  nd_kbd_watchdog();
   /* (a) Bytes that reached the decoder and what they became. kbd=N without a
    * matching (c) pop line means the decoder is fine and the queue side is
    * not; aux=N with pkts=0 means a packet never completed. */
@@ -1264,6 +2548,49 @@ void nd_input_poll(void) {
     }
   }
   vm_mouse_poll();
+  /* Commit PS/2 first. USB enumeration or an I2C-HID transfer can take far
+   * longer than one tick on real hardware; if that happens the PS/2 pointer
+   * must already have moved instead of waiting behind it. */
+  nd_arb_frame_end();
+  nd_arb_frame_begin();
   usb_hid_poll();    /* collect USB keyboard/mouse reports, if any */
+  i2c_hid_poll();    /* the laptop touchpad behind the PCH's I2C block */
   nd_arb_frame_end(); /* one cursor move per source: arbitrate the frame */
+}
+/* Self test for the one thing a mouse-only host cannot prove from outside:
+ * an IntelliMouse packet carries wheel notches in the low nibble of its
+ * fourth byte. Feeds two synthetic packets straight into the decoder so the
+ * handshake has a checked counterpart - QEMU's emulated mouse answers the
+ * magic but its monitor cannot inject a wheel notch. */
+void nd_input_selftest_ps2(void) {
+  nd_event_t ev;
+  UINT8  saved_len = g_mouse_pkt_len;
+  UINT8  saved_bytes = g_mouse_bytes;
+  UINT8  saved_buttons = g_buttons;
+  INT32  notches[4];
+  UINT32 wheels = 0;
+  UINT32 guard = 12u;
+
+  g_mouse_pkt_len = 4u;
+  g_mouse_bytes = 0u;
+  /* +1 notch, then -1 notch (0x0F is minus one in the 4-bit field). */
+  mouse_byte(0x09u); mouse_byte(0x00u); mouse_byte(0x00u); mouse_byte(0x01u);
+  mouse_byte(0x09u); mouse_byte(0x00u); mouse_byte(0x00u); mouse_byte(0x0Fu);
+  while (guard-- != 0u && nd_input_pop(&ev) != 0) {
+    if (ev.type == ND_EV_WHEEL && wheels < 4u) {
+      notches[wheels++] = (INT32)ev.dy;
+    }
+  }
+  g_mouse_pkt_len = saved_len;
+  g_mouse_bytes = saved_bytes;
+  g_buttons = saved_buttons;
+  while (nd_input_pop(&ev) != 0) { /* drop the synthetic clicks */ }
+  kputs("[PS2] wheel selftest: ");
+  if (wheels == 2u && notches[0] == 1 && notches[1] == -1) {
+    kputs("2 notches decoded (+1,-1)\n");
+  } else {
+    kputs("FAIL, decoded ");
+    ps2_dec(wheels);
+    kputs(" notches\n");
+  }
 }

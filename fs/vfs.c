@@ -11,6 +11,10 @@
 #include "vfs.h"
 #include "novusfs.h"
 
+/* Bounded length, defined below the dispatch table; mkdir_path needs the
+ * bound before that point. */
+static UINTN vfs_strlen(const char *s, UINTN cap);
+
 /* ------------------------------------------------------------------ */
 /* NovusFS adapter                                                      */
 /* ------------------------------------------------------------------ */
@@ -59,6 +63,10 @@ static int nv_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                         newname);
 }
 
+static int nv_trunc(vfs_fs_t *fs, UINT32 ino) {
+  return novusfs_truncate((novusfs_fs_t *)fs->ctx, ino);
+}
+
 void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   memset(v, 0, sizeof(*v));
   v->kind = VFS_KIND_NOVUSFS;
@@ -74,6 +82,7 @@ void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   v->readdir = nv_readdir;
   v->sync = nv_sync;
   v->rename = nv_rename;
+  v->trunc = nv_trunc;
   v->persistent = (UINT8)(novusfs_root_persistent() ? 1u : 0u);
 }
 
@@ -134,6 +143,7 @@ const char *vfs_kind_name(vfs_kind_t kind) {
   case VFS_KIND_EXT4: return "ext4";
   case VFS_KIND_NTFS: return "NTFS";
   case VFS_KIND_FAT: return "FAT";
+  case VFS_KIND_EXFAT: return "exFAT";
   case VFS_KIND_ISO9660: return "ISO9660";
   default: return "unknown";
   }
@@ -189,12 +199,139 @@ int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {
   if (fs == NULL || path == NULL || buf == NULL) {
     return -1;
   }
+  if (fs->lookup == NULL || fs->read == NULL) {
+    return -1; /* a back end without these cannot answer a read */
+  }
   ino = vfs_lookup_path(fs, path);
   if (ino == 0u) {
     return -1;
   }
   n = fs->read(fs, ino, 0, buf, len);
   return (n == (INT64)len) ? 0 : -1;
+}
+
+/* Create every missing component of `path` and leave the last one as a
+ * directory. A caller that wants a file at /A/B/C writes /A/B here first:
+ * vfs_write_file only creates the leaf, so on a freshly formatted root
+ * (which holds nothing but /Novus) the intermediate directories do not
+ * exist and the write fails with a bare -1.
+ *
+ * Returns 0, or the step that failed: -1 bad argument, -2 a component is
+ * longer than the backend accepts, -3 the backend has no mkdir, -4 mkdir
+ * itself refused, -5 the path does not fit VFS_PATH_MAX. A caller that only
+ * sees -1 cannot tell a name-length problem from a filesystem that has gone
+ * read-only.
+ *
+ * -5 exists because this function walks components and never bounded the
+ * total: it happily created /a/a/a/... past VFS_PATH_MAX, a tree that no
+ * later call can name (lookup, write, unlink and rename all stop at the
+ * buffer). Those directories can then only be removed by walking them one
+ * component at a time from above. */
+int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
+  UINT32      cur;
+  const char *p;
+
+  if (fs == NULL || path == NULL) {
+    return -1;
+  }
+  if (vfs_strlen(path, VFS_PATH_MAX) >= VFS_PATH_MAX) {
+    kputs("[VFS] mkdir_path: path too long: ");
+    kputs(path);
+    kputs("\n");
+    return -5;
+  }
+  cur = fs->root;
+  p = path;
+  while (*p != '\0') {
+    char  comp[VFS_NAME_MAX + 1u];
+    UINTN n = 0;
+    UINT32 next;
+
+    while (*p == '/') {
+      p++;
+    }
+    while (*p != '\0' && *p != '/') {
+      if (n >= VFS_NAME_MAX) {
+        kputs("[VFS] mkdir_path: component too long\n");
+        return -2;
+      }
+      comp[n++] = *p;
+      p++;
+    }
+    if (n == 0u) {
+      continue;
+    }
+    comp[n] = '\0';
+    next = fs->lookup(fs, cur, comp);
+    if (next == 0u) {
+      if (fs->mkdir == NULL) {
+        kputs("[VFS] mkdir_path: backend has no mkdir\n");
+        return -3;
+      }
+      next = fs->mkdir(fs, cur, comp);
+      if (next == 0u) {
+        kputs("[VFS] mkdir_path: mkdir failed\n");
+        return -4;
+      }
+    }
+    cur = next;
+  }
+  return 0;
+}
+
+/* Write `len` bytes at offset 0, creating the leaf if it does not exist.
+ * Returns 0, or the step that failed: -1 for a bad argument or a volume the
+ * VFS cannot write at all (read-only mount, or a back end with no creat /
+ * write), -2 when the parent directory cannot be resolved, -3 when the file
+ * cannot be created, -4 when the write itself comes back short or negative,
+ * -5 when the path does not fit VFS_PATH_MAX, -6 when the file being replaced
+ * is longer than `len` and the back end cannot give its tail blocks back.
+ * The caller cannot tell those apart from a single -1, and "the account could
+ * not be saved" with no branch named is what a bug report cannot use.
+ *
+ * -5 is not a formality: the path is copied into a fixed buffer because
+ * vfs_parent_path() splits it in place, and the copy used to stop at the
+ * buffer end without a word. A path one byte too long then named the
+ * *prefix* instead. When nothing sat there the write created a file under a
+ * truncated name and returned success, so the caller believed the long name
+ * had been written - a kernel component saving its state under a name that
+ * the next boot never looks up. When something did sit there the back end's
+ * creat refused and the caller got a "creat refused" that named neither the
+ * real problem nor the real path. vfs_unlink_path() and vfs_rename_path()
+ * already refuse instead of shortening; the write path was the one that
+ * still acted on a prefix.
+ *
+ * The read-only check is here rather than only in the syscall layer because
+ * kernel callers (timezone, language, account database, registry) come
+ * through this function, and a root mounted `ro` was still being written.
+ *
+ * "The whole file is these bytes" also has to hold when the new image is
+ * *shorter* than the old one. Writing at offset 0 alone never removes the old
+ * tail: the file keeps its previous size and every byte past `len`. The
+ * syscalls got this fixed with open(O_TRUNC), but the kernel's own writers
+ * (the update service journal is the variable-length one: 60..120 bytes
+ * depending on the message) still ended up with a file longer than what they
+ * wrote. The journal's reader trusts the size it reads back, so a shorter
+ * record followed by the old tail was parsed as one longer record and either
+ * rejected or, worse, half-accepted. -6 is "this back end cannot shrink a
+ * file", which only a back end without truncate (NTFS today) can produce. */
+static INT64 write_shorter(vfs_fs_t *fs, UINT32 ino, const void *buf,
+                           UINT32 len) {
+  /* NovusFS hands the blocks back in the same transaction that moves the
+   * size, so a failure leaves the old file whole. Doing it as truncate +
+   * write would empty the file first and lose it if the write then failed. */
+  if (fs->kind == VFS_KIND_NOVUSFS && fs->ctx != NULL) {
+    return novusfs_replace_tail((novusfs_fs_t *)fs->ctx, ino, 0, buf, len);
+  }
+  if (fs->trunc == NULL) {
+    kputs("[VFS] write_file: back end cannot shrink a shorter rewrite\n");
+    return -6;
+  }
+  if (fs->trunc(fs, ino) != 0) {
+    kputs("[VFS] write_file: truncate refused, file left as it was\n");
+    return -1;
+  }
+  return fs->write(fs, ino, 0, buf, len);
 }
 
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
@@ -204,34 +341,121 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
   char  *leaf;
   char   copy[VFS_PATH_MAX];
   UINTN  n = 0;
+  UINT64 old_size = 0u;
+  UINT16 old_mode = 0u;
   INT64  w;
 
   if (fs == NULL || path == NULL || buf == NULL) {
     return -1;
   }
+  if (fs->readonly != 0u || fs->lookup == NULL || fs->creat == NULL ||
+      fs->write == NULL) {
+    kputs("[VFS] write_file: read-only volume or no back-end write: ");
+    kputs(path);
+    kputs("\n");
+    return -1;
+  }
   ino = vfs_lookup_path(fs, path);
   if (ino == 0u) {
     /* Create it: the path is copied because vfs_parent_path splits it in
-     * place. */
-    while (path[n] != '\0' && n < sizeof(copy) - 1u) {
+     * place. A path that does not fit is refused here - the loop below stops
+     * at the buffer end, so continuing would write the shortened prefix. */
+    while (path[n] != '\0') {
+      if (n + 1u >= sizeof(copy)) {
+        kputs("[VFS] write_file: path too long: ");
+        kputs(path);
+        kputs("\n");
+        return -5;
+      }
       copy[n] = path[n];
       n++;
     }
     copy[n] = '\0';
     if (vfs_parent_path(fs, copy, &parent, &leaf) != 0) {
-      return -1;
+      kputs("[VFS] write_file: parent path not found: ");
+      kputs(path);
+      kputs("\n");
+      return -2;
     }
     ino = fs->creat(fs, parent, leaf);
     if (ino == 0u) {
-      return -1;
+      kputs("[VFS] write_file: creat refused: ");
+      kputs(path);
+      kputs("\n");
+      return -3;
     }
   }
-  w = fs->write(fs, ino, 0, buf, len);
+  /* A rewrite into an existing, longer file is a whole-file replace too: the
+   * tail past `len` has to go, or the next reader gets this record followed by
+   * whatever the previous, longer one left. */
+  old_size = 0u;
+  old_mode = 0u;
+  if (fs->stat != NULL && fs->stat(fs, ino, &old_size, &old_mode) == 0 &&
+      old_mode == VFS_MODE_FILE && old_size > (UINT64)len) {
+    w = write_shorter(fs, ino, buf, len);
+    if (w == -6) {
+      kputs("[VFS] write_file: cannot shrink a longer file: ");
+      kputs(path);
+      kputs("\n");
+      return -6;
+    }
+  } else {
+    w = fs->write(fs, ino, 0, buf, len);
+  }
   if (w != (INT64)len) {
+    /* A short or failed write is the one error a caller cannot explain on
+     * its own: the fs layer already printed its own branch, this line ties
+     * it to the path and the count. */
+    kputs("[VFS] write_file: write returned ");
+    kputs_hex((UINT64)(w < 0 ? (UINT64)(-w) : (UINT64)w));
+    kputs(w < 0 ? " (negative) for " : " of ");
+    kputs_hex(len);
+    kputs(" bytes: ");
+    kputs(path);
+    kputs("\n");
+    return -4;
+  }
+  /* The bytes being in the back end's hands is not the file being on the
+   * medium. Every caller of this function is saving something it expects to
+   * survive a power cut (timezone, language, account database, registry, the
+   * update journal), and on NovusFS the commit point is the superblock pair
+   * plus the device flush: the redo is durable but the mount pointer that
+   * makes it visible is not, so a remount would resolve the old version and
+   * the record would be lost even though the write "succeeded". Swallowing
+   * that error was the one place the whole save path could report success
+   * for data it no longer had. -7 says exactly that: written, not durable. */
+  if (fs->sync != NULL && fs->sync(fs) != 0) {
+    kputs("[VFS] write_file: written but the commit flush failed: ");
+    kputs(path);
+    kputs("\n");
+    return -7;
+  }
+  return 0;
+}
+
+/* Empty a file through the back end. See fs/vfs.h for why a write cannot do
+ * this job and why the entry is not removed instead. */
+int vfs_truncate(vfs_fs_t *fs, UINT32 ino) {
+  UINT64 size = 0;
+  UINT16 mode = 0;
+
+  if (fs == NULL || fs->readonly != 0u || fs->stat == NULL) {
     return -1;
   }
-  if (fs->sync != NULL) {
-    (void)fs->sync(fs);
+  if (fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_FILE) {
+    kputs("[VFS] truncate: not a file\n");
+    return -1;
+  }
+  if (size == 0u) {
+    return 0; /* already empty */
+  }
+  if (fs->trunc == NULL) {
+    kputs("[VFS] truncate: back end has no truncate\n");
+    return -1;
+  }
+  if (fs->trunc(fs, ino) != 0) {
+    kputs("[VFS] truncate: back end refused\n");
+    return -1;
   }
   return 0;
 }
@@ -288,16 +512,41 @@ int vfs_parent_path(vfs_fs_t *fs, char *path, UINT32 *parent, char **leaf) {
 /* Path-level remove / rename                                          */
 /* ------------------------------------------------------------------ */
 
-/* Count the entries of a directory; NovusFS has no "." / ".." entries, so
- * any entry at all means the directory is non-empty. */
+/* Count the entries of a directory. NTFS directories carry "." and "..",
+ * NovusFS does not; either way they are not user files and must not make
+ * an empty directory undeletable. */
 typedef struct {
   UINT32 count;
 } vfs_emp_ctx_t;
 
 static void vfs_emp_count(void *arg, UINT32 ino, const char *name) {
   (void)ino;
-  (void)name;
+  if (name == NULL || name[0] == '\0') {
+    return;
+  }
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+    return;
+  }
   ((vfs_emp_ctx_t *)arg)->count++;
+}
+
+/* Share the filter above with the mount-aware delete in vfs_mount.c. The two
+ * used to count separately, and the mount copy counted the "." and ".."
+ * records too, so `rmdir` on an empty directory failed on every back end
+ * that reports them - which is what `rm -r` does at the bottom of a tree. */
+int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count) {
+  vfs_emp_ctx_t emp;
+
+  if (fs == NULL || fs->readdir == NULL || count == NULL) {
+    return -1;
+  }
+  emp.count = 0u;
+  if (fs->readdir(fs, ino, vfs_emp_count, &emp) != 0) {
+    return -1;
+  }
+  *count = emp.count;
+  return 0;
 }
 
 int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
@@ -307,10 +556,19 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   UINT32        ino;
   UINT64        size = 0;
   UINT16        mode = 0;
-  vfs_emp_ctx_t emp;
   UINTN         n = 0;
 
   if (fs == NULL || path == NULL) {
+    return -1;
+  }
+  /* Same reason as vfs_write_file: a read-only mount (FAT/ISO/exFAT, or `ro`)
+   * must refuse here too, and exFAT leaves unlink NULL, so a caller that
+   * reached this point used to jump through a null pointer. */
+  if (fs->readonly != 0u || fs->lookup == NULL || fs->stat == NULL ||
+      fs->unlink == NULL) {
+    kputs("[VFS] unlink_path: read-only volume or no back-end unlink: ");
+    kputs(path);
+    kputs("\n");
     return -1;
   }
   while (path[n] != '\0') {
@@ -324,6 +582,17 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   if (vfs_parent_path(fs, copy, &parent, &leaf) != 0) {
     return -1;
   }
+  /* "." and ".." are entries of the directory itself, not names a caller may
+   * remove: NovusFS stores both on disk, so `rmdir /d/..` used to clear the
+   * ".." record of /d and report success - the directory then had no parent
+   * link, and the next move of it failed in the back end. See
+   * vfs_name_is_dot(). */
+  if (vfs_name_is_dot(leaf)) {
+    kputs("[VFS] unlink_path: refusing \".\" or \"..\": ");
+    kputs(path);
+    kputs("\n");
+    return -1;
+  }
   ino = fs->lookup(fs, parent, leaf);
   if (ino == 0u) {
     return -1;
@@ -332,11 +601,8 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
     return -1;
   }
   if (mode == VFS_MODE_DIR) {
-    emp.count = 0u;
-    if (fs->readdir(fs, ino, vfs_emp_count, &emp) != 0) {
-      return -1;
-    }
-    if (emp.count != 0u) {
+    UINT32 entries = 0u;
+    if (vfs_dir_entry_count(fs, ino, &entries) != 0 || entries != 0u) {
       return -1; /* refuse to delete a non-empty directory */
     }
   }
@@ -355,8 +621,8 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path) {
   if (fs == NULL || old_path == NULL || new_path == NULL) {
     return -1;
   }
-  if (fs->rename == NULL) {
-    return -1; /* back end does not support rename */
+  if (fs->rename == NULL || fs->readonly != 0u || fs->lookup == NULL) {
+    return -1; /* back end does not support rename, or the volume is read-only */
   }
   while (old_path[n] != '\0') {
     if (n + 1u >= sizeof(oc)) {
@@ -377,6 +643,19 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path) {
   nc[n] = '\0';
   if (vfs_parent_path(fs, oc, &oparent, &oleaf) != 0 ||
       vfs_parent_path(fs, nc, &nparent, &nleaf) != 0) {
+    return -1;
+  }
+  /* Neither side may end in a dot entry: renaming onto "." points the
+   * target directory's own "." record at the source inode, and renaming
+   * *from* "." moves the directory through a name that is not an entry the
+   * caller owns. Both used to be handed straight to the back end, which has
+   * no way to see that the name is special. */
+  if (vfs_name_is_dot(oleaf) || vfs_name_is_dot(nleaf)) {
+    kputs("[VFS] rename_path: refusing \".\" or \"..\": ");
+    kputs(old_path);
+    kputs(" -> ");
+    kputs(new_path);
+    kputs("\n");
     return -1;
   }
   return fs->rename(fs, oparent, oleaf, nparent, nleaf);
@@ -452,6 +731,56 @@ int vfs_selftest(void) {
       ok = 0;
     }
   }
+  /* O_TRUNC is how `>` and every "write this file" caller asks for an empty
+   * file. The check is here because this is the only path that runs the
+   * back end's truncate against the real root at boot: a dispatch that is
+   * wired to the wrong operation would show up as a FAIL here, not as a
+   * corrupt file days later. */
+  {
+    UINT32 ino = vfs_lookup_path(fs, VFS_TEST_FILE);
+    UINT64 size = 64;
+    UINT16 mode = 0;
+
+    if (ino == 0u || vfs_truncate(fs, ino) != 0 ||
+        fs->stat(fs, ino, &size, &mode) != 0 || size != 0u ||
+        fs->read(fs, ino, 0, back, sizeof(back)) != 0) {
+      kputs("[VFS] selftest FAIL (truncate)\n");
+      ok = 0;
+    } else {
+      /* An emptied file has to take a write again, at the same size. */
+      memset(back, 0, sizeof(back));
+      if (vfs_write_file(fs, VFS_TEST_FILE, pattern, sizeof(pattern)) != 0 ||
+          vfs_read_file(fs, VFS_TEST_FILE, back, sizeof(back)) != 0 ||
+          memcmp(back, pattern, sizeof(pattern)) != 0) {
+        kputs("[VFS] selftest FAIL (truncate+write)\n");
+        ok = 0;
+      }
+    }
+  }
+  /* A path that does not fit must be refused, not shortened. The copy that
+   * vfs_parent_path() splits used to stop at the buffer end, so a write with
+   * one byte too many landed on the prefix - an existing entry there was
+   * overwritten and the caller was told the long name had been written. */
+  {
+    char  longp[VFS_PATH_MAX + 64u];
+    UINTN n = 0;
+
+    while (n + 6u < sizeof(longp) - 1u) {
+      longp[n++] = '/';
+      longp[n++] = 'l';
+      longp[n++] = 'o';
+      longp[n++] = 'n';
+      longp[n++] = 'g';
+      longp[n++] = 'p';
+    }
+    longp[n] = '\0';
+    if (vfs_write_file(fs, longp, pattern, sizeof(pattern)) != -5) {
+      kputs("[VFS] selftest FAIL (long path)\n");
+      ok = 0;
+    } else {
+      kputs("[VFS] selftest: over-long path refused, not shortened\n");
+    }
+  }
   {
     vfs_ls_ctx_t ctx;
 
@@ -473,6 +802,21 @@ int vfs_selftest(void) {
         fs->unlink(fs, parent, leaf) != 0) {
       kputs("[VFS] selftest FAIL (unlink)\n");
       ok = 0;
+    }
+  }
+  /* "." and ".." are records of the directory itself, never a removable
+   * leaf. Handed to the back end they were not harmless: NovusFS stores both,
+   * so `rmdir /d/.` removed the last entry of /d, the inode was freed with
+   * the name still in the parent, and the next file to reuse that number
+   * appeared as /d. Refused here before anything is touched. */
+  if (fs->readonly != 0u) {
+    kputs("[VFS] selftest: dot-leaf check skipped (read-only root)\n");
+  } else {
+    if (vfs_unlink_path(fs, "/.") != -1 || vfs_unlink_path(fs, "/..") != -1) {
+      kputs("[VFS] selftest FAIL (dot leaf)\n");
+      ok = 0;
+    } else {
+      kputs("[VFS] selftest: \".\" and \"..\" refused as leaves\n");
     }
   }
   if (ok) {

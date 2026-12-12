@@ -1,5 +1,6 @@
 #include "ahci.h"
 #include "blkdev.h"
+#include "irq.h"
 #include "kernel.h"
 #include "mm.h"
 #include "pci.h"
@@ -44,9 +45,25 @@
 #define AHCI_CMD_IDENTIFY 0xECu
 #define AHCI_CMD_READ_DMA_EXT 0x25u
 #define AHCI_CMD_WRITE_DMA_EXT 0x35u
+#define AHCI_CMD_READ_DMA     0x28u
+#define AHCI_CMD_WRITE_DMA    0x2Au
 #define AHCI_CMD_FLUSH_EXT 0xEAu
 #define AHCI_CMD_FLUSH 0xE7u
 #define AHCI_CMD_STANDBY_IMM 0xE0u
+#define AHCI_PXSIG 0x24u
+
+/* PxSIG (AHCI 1.3 3.3.9) says what answered on the link, and it is the only
+ * thing that does: the DET bits only claim "something is there". Only 0x101 is
+ * an ATA disk. */
+#define AHCI_SIG_ATA   0x00000101u
+#define AHCI_SIG_ATAPI 0xEB140101u
+#define AHCI_SIG_SEMB  0xC33C0101u
+#define AHCI_SIG_PM    0x96690101u
+#define AHCI_SIGK_ATA   0
+#define AHCI_SIGK_ATAPI 1
+#define AHCI_SIGK_SEMB  2
+#define AHCI_SIGK_PM    3
+#define AHCI_SIGK_ODD   4
 
 typedef struct {
   UINT32 dba;
@@ -85,12 +102,18 @@ typedef struct {
   UINT64 block_count;
   int lba48;
   volatile int locked;
+  /* Where the current holder took the lock, so a leak names its caller
+   * instead of only the victim. */
+  UINT64 lock_ra;
   blkdev_t dev;
   char name[8];
 } ahci_port_t;
 
 static ahci_port_t ahci_ports[AHCI_MAX_PORTS];
 static UINTN ahci_port_count;
+/* One diagnostic line per port per boot, so a failing command does not flood
+ * the serial log on every retry of the transfer loop. */
+static UINT32 ahci_reported;
 
 static volatile UINT32 *ahci_reg(volatile UINT32 *base, UINT32 offset) {
   return (volatile UINT32 *)((volatile UINT8 *)base + offset);
@@ -181,8 +204,47 @@ static void ahci_start_engine(volatile UINT32 *regs) {
              ahci_read(regs, AHCI_PXCMD) | AHCI_CMD_ST);
 }
 
+/* Fill the 16-byte command FIS of a command.
+ *
+ * The LBA moves through two different layouts depending on whether the
+ * command is one of the 48-bit forms:
+ *
+ * - 28-bit commands (READ/WRITE DMA, IDENTIFY, the flush and standby
+ *   forms) carry LBA[23:0] in bytes 4-6 and the top four bits, LBA[27:24],
+ *   in the low nibble of the device register (byte 7). That nibble is not
+ *   decoration: a drive only ever sees 28 bits of address, so a command
+ *   without it addresses LBA & 0xFFFFFF, which on a disk larger than 8 GiB
+ *   is a different sector than the caller asked for - silently, with no
+ *   error bit anywhere. Bytes 8-10 are the high-order feature/count
+ *   registers and must stay zero for these commands.
+ * - 48-bit commands (the *EXT forms) carry LBA[23:0] in bytes 4-6 and
+ *   LBA[47:24] in bytes 8-10; the device nibble is the fixed LBA bit only.
+ *
+ * `lba48` says which of the two the caller issued. Kept out of ahci_issue
+ * so a host test can check the bytes without an emulated HBA. */
+static void ahci_build_cfis(UINT8 *fis, UINT8 command, UINT64 lba,
+                            UINT16 count, int lba48) {
+  memset(fis, 0, 16);
+  fis[0] = 0x27; /* host-to-device register FIS */
+  fis[1] = 1u << 7;
+  fis[2] = command;
+  fis[4] = (UINT8)lba;
+  fis[5] = (UINT8)(lba >> 8);
+  fis[6] = (UINT8)(lba >> 16);
+  fis[7] = 1u << 6; /* LBA addressing */
+  if (lba48) {
+    fis[8] = (UINT8)(lba >> 24);
+    fis[9] = (UINT8)(lba >> 32);
+    fis[10] = (UINT8)(lba >> 40);
+  } else {
+    fis[7] |= (UINT8)((lba >> 24) & 0x0Fu);
+  }
+  fis[12] = (UINT8)count;
+  fis[13] = (UINT8)(count >> 8);
+}
+
 static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
-                      UINT16 count, UINT32 bytes, int write) {
+                      UINT16 count, UINT32 bytes, int write, int lba48) {
   ahci_cmd_header_t *header = &p->headers[0];
   UINT8 *fis = p->table->cfis;
   UINT32 tfd;
@@ -217,18 +279,7 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
   /* The single command slot and shared data page are reused for every
    * request, so callers serialize access to this port. Publish the filled
    * command before setting PxCI, which hands it to the controller. */
-  fis[0] = 0x27;
-  fis[1] = 1u << 7;
-  fis[2] = command;
-  fis[4] = (UINT8)lba;
-  fis[5] = (UINT8)(lba >> 8);
-  fis[6] = (UINT8)(lba >> 16);
-  fis[7] = 1u << 6;
-  fis[8] = (UINT8)(lba >> 24);
-  fis[9] = (UINT8)(lba >> 32);
-  fis[10] = (UINT8)(lba >> 40);
-  fis[12] = (UINT8)count;
-  fis[13] = (UINT8)(count >> 8);
+  ahci_build_cfis(fis, command, lba, count, lba48);
 
   __sync_synchronize();
   ahci_write(p->regs, AHCI_PXIS, 0xFFFFFFFFu);
@@ -236,12 +287,32 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
   for (i = 0; i < AHCI_TIMEOUT; i++) {
     UINT32 is = ahci_read(p->regs, AHCI_PXIS);
     if ((is & AHCI_IS_TFES) != 0) {
-      return -1;
+      goto fail;
     }
     if ((ahci_read(p->regs, AHCI_PXCI) & 1u) == 0) {
       __sync_synchronize();
-      return (ahci_read(p->regs, AHCI_PXTFD) & AHCI_TFD_ERR) ? -1 : 0;
+      if ((ahci_read(p->regs, AHCI_PXTFD) & AHCI_TFD_ERR) != 0) {
+        goto fail;
+      }
+      return 0;
     }
+  }
+fail:
+  /* First few failures only: probing empty ports aborts IDENTIFY on each of
+   * them, and that must not hide the interesting command. */
+  if (ahci_reported < 8u) {
+    ahci_reported++;
+    kputs("[AHCI] port ");
+    kputs_hex((UINT64)(p - &ahci_ports[0]));
+    kputs(" cmd ");
+    kputs_hex((UINT64)command);
+    kputs(" failed is ");
+    kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXIS));
+    kputs(" tfd ");
+    kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXTFD));
+    kputs(" serr ");
+    kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXSERR));
+    kputs("\n");
   }
   return -1;
 }
@@ -251,7 +322,7 @@ static int ahci_identify(ahci_port_t *p) {
   UINT32 logical_bytes = BLKDEV_SECTOR_SIZE;
   UINT64 blocks;
 
-  if (ahci_issue(p, AHCI_CMD_IDENTIFY, 0, 1, 512, 0) != 0) {
+  if (ahci_issue(p, AHCI_CMD_IDENTIFY, 0, 1, 512, 0, 0) != 0) {
     return -1;
   }
   if ((id[83] & (1u << 10)) != 0) {
@@ -283,20 +354,51 @@ static int ahci_identify(ahci_port_t *p) {
 
 static int ahci_read_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
   UINT32 bytes = (UINT32)count * p->block_size;
-  return ahci_issue(p, AHCI_CMD_READ_DMA_EXT, lba, count, bytes, 0);
+
+  /* A 28-bit drive rejects the EXT command even though IDENTIFY succeeded.
+   * Keep the LBA inside the 28-bit range the command can name; the top four
+   * of those 28 bits ride in the device register, which ahci_build_cfis()
+   * fills in for this form. */
+  if (p->lba48 == 0u) {
+    if (lba > 0x0FFFFFFFu || count > 0x100u) {
+      return -1;
+    }
+    return ahci_issue(p, AHCI_CMD_READ_DMA, lba, count, bytes, 0, 0);
+  }
+  return ahci_issue(p, AHCI_CMD_READ_DMA_EXT, lba, count, bytes, 0, 1);
 }
 
 static int ahci_write_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
   UINT32 bytes = (UINT32)count * p->block_size;
-  return ahci_issue(p, AHCI_CMD_WRITE_DMA_EXT, lba, count, bytes, 1);
+
+  if (p->lba48 == 0u) {
+    if (lba > 0x0FFFFFFFu || count > 0x100u) {
+      return -1;
+    }
+    return ahci_issue(p, AHCI_CMD_WRITE_DMA, lba, count, bytes, 1, 0);
+  }
+  return ahci_issue(p, AHCI_CMD_WRITE_DMA_EXT, lba, count, bytes, 1, 1);
 }
 
 static int ahci_lock(ahci_port_t *p) {
   UINT32 i;
+  UINT64 caller = (UINT64)(UINTN)__builtin_return_address(0);
+
   for (i = 0; i < AHCI_TIMEOUT; i++) {
     if (__sync_lock_test_and_set(&p->locked, 1) == 0) {
+      p->lock_ra = caller;
       return 0;
     }
+  }
+  if (ahci_reported < 8u) {
+    ahci_reported++;
+    kputs("[AHCI] port ");
+    kputs_hex((UINT64)(p - &ahci_ports[0]));
+    kputs(" lock busy, a transfer never released it (held by 0x");
+    kputs_hex(p->lock_ra);
+    kputs(", wanted by 0x");
+    kputs_hex(caller);
+    kputs(")\n");
   }
   return -1;
 }
@@ -305,8 +407,8 @@ static void ahci_unlock(ahci_port_t *p) {
   __sync_lock_release(&p->locked);
 }
 
-static int ahci_xfer(ahci_port_t *p, UINT64 sector, UINTN count,
-                     void *buffer, int write) {
+static int ahci_xfer_inner(ahci_port_t *p, UINT64 sector, UINTN count,
+                           void *buffer, int write) {
   UINT8 *user;
   UINT32 spb;
   UINT32 block_bytes;
@@ -381,6 +483,26 @@ static int ahci_xfer(ahci_port_t *p, UINT64 sector, UINTN count,
   return 0;
 }
 
+/* A command sequence must run to its end once the port lock is taken.
+ * The kernel-idle context is disposable: sched_enter_kidle() clears
+ * g_current and builds a fresh frame, and sched_switch_frame() only saves a
+ * frame when g_current is set, so a timer that takes the CPU away from a
+ * half-finished transfer running in that context never comes back to it.
+ * The port lock then stays set forever - which is what a first boot showed:
+ * "[AHCI] lock busy, a transfer never released it" right after the power
+ * sweep ran in the idle context, and every later read of the inode table
+ * failing, so the wizard could not create its account directory. Interrupts
+ * stay off for the whole sequence; each command is bounded by AHCI_TIMEOUT
+ * and by the 128-block cap in the caller, so this is a few milliseconds. */
+static int ahci_xfer(ahci_port_t *p, UINT64 sector, UINTN count,
+                     void *buffer, int write) {
+  UINT64 saved = irq_save();
+  int rc = ahci_xfer_inner(p, sector, count, buffer, write);
+
+  irq_restore(saved);
+  return rc;
+}
+
 static int ahci_blk_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
   return ahci_xfer((ahci_port_t *)ctx, sector, count, buf, 0);
 }
@@ -392,17 +514,24 @@ static int ahci_blk_write(void *ctx, UINT64 sector, UINTN count,
 
 static int ahci_blk_flush(void *ctx) {
   ahci_port_t *p = (ahci_port_t *)ctx;
+  UINT64 saved;
   int rc;
 
-  if (p == NULL || ahci_lock(p) != 0) {
+  if (p == NULL) {
+    return -1;
+  }
+  saved = irq_save();
+  if (ahci_lock(p) != 0) {
+    irq_restore(saved);
     return -1;
   }
   /* FLUSH CACHE EXT drains the drive's write cache for the whole device, so
    * LBA and count stay zero and the command has no data phase. Devices that
    * do not advertise LBA48 fall back to the 28-bit form. */
   rc = ahci_issue(p, p->lba48 ? AHCI_CMD_FLUSH_EXT : AHCI_CMD_FLUSH,
-                  0, 0, 0, 0);
+                  0, 0, 0, 0, p->lba48);
   ahci_unlock(p);
+  irq_restore(saved);
   return rc;
 }
 
@@ -414,13 +543,20 @@ static int ahci_blk_flush(void *ctx) {
  * no explicit wake-up is needed anywhere above this. */
 static int ahci_blk_powerdown(void *ctx) {
   ahci_port_t *p = (ahci_port_t *)ctx;
+  UINT64 saved;
   int rc;
 
-  if (p == NULL || ahci_lock(p) != 0) {
+  if (p == NULL) {
     return -1;
   }
-  rc = ahci_issue(p, AHCI_CMD_STANDBY_IMM, 0, 0, 0, 0);
+  saved = irq_save();
+  if (ahci_lock(p) != 0) {
+    irq_restore(saved);
+    return -1;
+  }
+  rc = ahci_issue(p, AHCI_CMD_STANDBY_IMM, 0, 0, 0, 0, 0);
   ahci_unlock(p);
+  irq_restore(saved);
   return rc;
 }
 
@@ -429,6 +565,24 @@ static int ahci_blk_powerdown(void *ctx) {
  * leave the previous DRQ buffer as if it were the answer. The block layer
  * therefore reports UNKNOWN for an AHCI drive rather than a state nobody
  * can vouch for. */
+
+/* Classify a port signature. Kept apart from the probe so the host test can
+ * pin the table: everything except 0x101 must stay away from IDENTIFY. */
+static int ahci_sig_kind(UINT32 sig) {
+  if (sig == AHCI_SIG_ATA) {
+    return AHCI_SIGK_ATA;
+  }
+  if (sig == AHCI_SIG_ATAPI) {
+    return AHCI_SIGK_ATAPI;
+  }
+  if (sig == AHCI_SIG_SEMB) {
+    return AHCI_SIGK_SEMB;
+  }
+  if (sig == AHCI_SIG_PM) {
+    return AHCI_SIGK_PM;
+  }
+  return AHCI_SIGK_ODD;
+}
 
 static int ahci_port_init(volatile UINT32 *hba, UINT32 index,
                           UINT64 controller_id) {
@@ -483,6 +637,48 @@ static int ahci_port_init(volatile UINT32 *hba, UINT32 index,
   ahci_write(p->regs, AHCI_PXIS, 0xFFFFFFFFu);
   ahci_write(p->regs, AHCI_PXSERR, 0xFFFFFFFFu);
   ahci_start_engine(p->regs);
+  /* A trained link is not a disk. PxSIG names the device class, and a q35
+   * machine with -drive if=ide puts the optical drive on port 1 as an ATAPI
+   * device - which does not implement IDENTIFY DEVICE at all, so it aborts the
+   * command (tfd error 0x04 ABRT) and every boot logged
+   * "[AHCI] port 1 cmd 0xEC failed is 0x40000001 tfd 0x441" for a port that was
+   * never a disk.
+   *
+   * The read has to come *after* the engine starts: the signature is loaded
+   * from the D2H Register FIS the device sends to the FIS receive area, so
+   * PxSIG reads 0xFFFFFFFF before PxCMD.ST (AHCI 1.3 3.3.9, "valid only when
+   * PxCMD.ST is set"). Reading it earlier cost the disk: the very first build
+   * of this check ran before ahci_start_engine() and skipped port 0 - the boot
+   * came up with no block device at all. So the ordering is part of the fix.
+   *
+   * A signature nobody loaded (0 or a floating bus) is not evidence of a
+   * non-disk: that case falls through to IDENTIFY, exactly as before, and a
+   * failure there stays visible in the log. */
+  {
+    static UINT32 said;
+    UINT32 sig = ahci_read(p->regs, AHCI_PXSIG);
+    int    kind = ahci_sig_kind(sig);
+
+    if (kind != AHCI_SIGK_ATA && kind != AHCI_SIGK_ODD) {
+      UINT32 bit = 1u << (UINT32)kind;
+
+      if ((said & bit) == 0u) {
+        said |= bit;
+        kputs("[AHCI] port ");
+        kputs_hex((UINT64)index);
+        if (kind == AHCI_SIGK_ATAPI) {
+          kputs(": ATAPI device (no ATA block interface), skipped\n");
+        } else if (kind == AHCI_SIGK_SEMB) {
+          kputs(": enclosure management bridge, skipped\n");
+        } else {
+          kputs(": port multiplier, skipped\n");
+        }
+      }
+      ahci_stop_engine(p->regs);
+      ahci_release_port(p);
+      return 0;
+    }
+  }
   if (ahci_identify(p) != 0) {
     ahci_stop_engine(p->regs);
     ahci_release_port(p);

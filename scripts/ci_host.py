@@ -1,0 +1,142 @@
+"""Run the host-only regression suite without a cross compiler or QEMU."""
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from ci_common import ROOT, dump_json, report
+
+REQUIRED_SHELL = (
+    "display-selftest.sh", "irq-selftest.sh", "dwm-selftest.sh", "blkdev-selftest.sh",
+)
+OPTIONAL_SHELL = (
+    "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
+    "novusfs-trim-selftest.sh",
+    "novusfs-crash-selftest.sh",
+    "novusfs-commit-fail-selftest.sh",
+    "novusfs-redo-retry-selftest.sh",
+    "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
+    "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",
+    "ext4-blockmap-selftest.sh",
+    "ext4-rmdir-selftest.sh",
+    "ext4-rename-selftest.sh",
+    "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
+    "ext4-clamp-selftest.sh",
+    "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
+    "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
+    "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
+    "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
+    "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
+    "novusfs-rename-dup-selftest.sh",
+    "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
+    "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
+    "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
+    "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
+    "ntfs-sparse-append-selftest.sh",
+    "ntfs-sparse-hole-selftest.sh",
+    "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
+    "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
+    "fat-capacity-selftest.sh",
+    "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
+    "vfs-trunc-selftest.sh",
+    "vfs-longpath-selftest.sh",
+    "vfs-dotleaf-selftest.sh",
+    "ntfs-trunc-selftest.sh",
+    "ahci-cfis-selftest.sh",
+    "browser-chunk-selftest.sh",
+    "browser-url-selftest.sh",
+    "tz-selftest.sh",
+    "net-tcp-selftest.sh",
+    "nd-liquid-selftest.sh",
+)
+REQUIRED_PYTHON = (
+    "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
+    "check_rootfs_iso_system_test.py", "check_rootfs_iso_boot_type_test.py",
+)
+
+
+def suite(root: Path) -> list[tuple[str, list[str]]]:
+    scripts = root / "scripts"
+    missing = [name for name in REQUIRED_SHELL + REQUIRED_PYTHON
+               if not (scripts / name).is_file()]
+    if missing:
+        raise RuntimeError("missing required host tests: " + ", ".join(missing))
+    names = REQUIRED_SHELL + tuple(name for name in OPTIONAL_SHELL
+                                   if (scripts / name).is_file())
+    return [(name, ["bash", f"scripts/{name}"]) for name in names] + [
+        ("python-unittest", [sys.executable, "-m", "unittest", "discover",
+                             "-s", "scripts", "-p", "*_test.py"]),
+    ]
+
+
+def run_case(name: str, command: list[str], root: Path, output: Path,
+             timeout: int) -> dict:
+    started = time.monotonic()
+    log = output / f"{name}.log"
+    env = dict(os.environ, QEMU="0")
+    status, returncode, reason = "fail", None, ""
+    with log.open("wb") as stream:
+        try:
+            with subprocess.Popen(command, cwd=root, env=env, stdout=stream,
+                                  stderr=subprocess.STDOUT,
+                                  start_new_session=(os.name == "posix")) as proc:
+                try:
+                    returncode = proc.wait(timeout=timeout)
+                    status = "pass" if returncode == 0 else "fail"
+                except subprocess.TimeoutExpired:
+                    if os.name == "posix":
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
+                    returncode = proc.wait()
+                    status, reason = "timeout", f"exceeded {timeout}s"
+        except OSError as exc:
+            reason = str(exc)
+            stream.write((reason + "\n").encode("utf-8", errors="replace"))
+    if status == "fail" and not reason:
+        reason = f"exit {returncode}"
+    return {"name": name, "command": command, "status": status,
+            "returncode": returncode, "duration_s": round(time.monotonic() - started, 3),
+            "reason": reason, "log": log.name}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timeout", type=int, default=120, help="seconds per test group")
+    parser.add_argument("--output", type=Path, default=ROOT / "out" / "ci" / "host")
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    results = []
+    error = ""
+    try:
+        commands = suite(ROOT)
+    except RuntimeError as exc:
+        error = str(exc)
+        report(False, "host-suite", error)
+    else:
+        for name, command in commands:
+            result = run_case(name, command, ROOT, output, args.timeout)
+            results.append(result)
+            report(result["status"] == "pass", name,
+                   f'{result["duration_s"]}s {result["reason"]} [{result["log"]}]')
+    ok = not error and bool(results) and all(r["status"] == "pass" for r in results)
+    dump_json(output / "report.json", {"ok": ok, "error": error, "results": results})
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+

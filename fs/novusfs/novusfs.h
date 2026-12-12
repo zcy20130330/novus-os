@@ -211,6 +211,15 @@ typedef struct novusfs_fs {
   UINTN     mounted;             /* 0 == not mounted */
   novusfs_super_t sb;            /* cached superblock */
   UINT64    wal_bytes;           /* wal_blocks * block_size */
+  UINT64    wal_active_txid;     /* transaction being logged, 0 == none.
+                                  * Its records must never be reclaimed: the
+                                  * redo that makes them durable only runs
+                                  * at commit, so dropping one mid-flight
+                                  * loses the blocks it carried. */
+  UINT64    wal_tx_start;        /* write-pointer offset where the open
+                                  * transaction began; novusfs_wal_abort() rewinds to
+                                  * it so an abandoned group does not sit in
+                                  * the ring shadowing a later group scan. */
   UINT64    data_start;          /* first data block (derived) */
   UINT64    data_blocks;         /* number of data blocks (derived) */
 
@@ -225,9 +234,35 @@ typedef struct novusfs_fs {
   UINT8    *walbuf;              /* WAL_HDR_SIZE + payload assembly */
   UINT8    *crcbuf;              /* WAL_CRC_PREFIX + payload, for CRC-32 */
 
+  /* The bitmap block currently being edited, held back until the active
+   * transaction commits so that "block allocated" and "inode points at it"
+   * become durable together.  Writing the bit eagerly instead leaked the
+   * block on every power cut between the two (see balloc.c). */
+  UINT8    *bmapbuf;             /* one bitmap block image */
+  UINT64    bmap_blk;            /* block held in bmapbuf, 0 == empty */
+  UINTN     bmap_dirty;          /* 1 == image not yet on the medium */
+
   UINT64    next_txid;
   UINT64    mtime_counter;
   UINTN     wal_corrupt;         /* 1 == WAL failed checksum verification */
+
+  /* A commit whose redo could not be written completely: the group is
+   * committed (its marker is on the medium) but the home blocks still hold
+   * part of the old image, so the ring keeps the group for the next mount to
+   * finish. Callers that decide their answer by reading the home image back
+   * (truncate) have to know that this state is "committed, applied later"
+   * rather than "not applied", or they take back blocks the replay will free
+   * again. */
+  UINTN     wal_redo_pending;
+
+  /* novusfs_dir_lookup() answers 0 both for "no such name" and for "the
+   * directory block could not be read". For a query that is only a lie; for
+   * a *create* it is the difference between "make a new file" and "there is
+   * already a file with this name" - the create would add a second entry for
+   * the same name, leaving the first inode unreachable and a later unlink
+   * unable to make the name go away. The walker raises this flag on every
+   * read failure so creat()/mkdir() can refuse instead of guessing. */
+  UINTN     lookup_err;          /* 1 == last directory walk hit a read error */
 } novusfs_fs_t;
 
 /* The single mounted instance. Returns NULL while nothing is mounted,
@@ -302,8 +337,23 @@ UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs);
 /* Release one data block obtained from novusfs_balloc_alloc(). */
 void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
 
+/* Take a released block back. Used when a change that freed it turned out not
+ * to be durable, so the block still belongs to its old owner. */
+int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk);
+
 /* Number of free data blocks (diagnostics). */
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
+
+/* Staged bitmap plumbing, driven by wal.c.  While a transaction is open the
+ * bitmap block it dirtied is held in bmapbuf; novusfs_wal_commit() folds it into the
+ * log so the bit and the inode that names the block land in one commit.
+ * novusfs_bmap_commit() returns 0 on success (nothing to do counts as
+ * success); novusfs_bmap_sync() writes a dirty image straight through and is
+ * what abort and unmount need so an abandoned allocation does not stay
+ * half-persisted. */
+int  novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid);
+int  novusfs_bmap_sync(novusfs_fs_t *fs);
+void novusfs_bmap_invalidate(novusfs_fs_t *fs);
 
 /* ------------------------------------------------------------------ */
 /* inode.c - inode table                                               */
@@ -340,6 +390,31 @@ void novusfs_inode_free(novusfs_fs_t *fs, UINT32 ino);
 UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 lblk, int alloc);
 
+/* Take the pointer for logical block `lblk` back out of `in` and return the
+ * block it named to the bitmap. The inode copy is updated in place
+ * (dblock/iblk/diblk/blocks) and the caller persists it.
+ *
+ * This exists for the one case a trim cannot cover: a request that mapped a
+ * block and then failed before the record committing it, where the block sits
+ * *inside* the file (the first block of a hole being filled) instead of past
+ * its old end. Without it the mapping keeps naming a block the request was
+ * told not to write, so the hole reads as whatever that block still held and
+ * the block is never handed out again.
+ *
+ * Returns 1 when a block was released, 0 when `lblk` was already a hole or the
+ * level block could not be read. */
+UINT32 novusfs_inode_unmap(novusfs_fs_t *fs, novusfs_inode_t *in,
+                           UINT64 lblk);
+
+/* Release every block from logical block `keep_lblks` on: the data blocks,
+ * then any indirect level that has no pointer left. The inode copy is
+ * updated in place (dblock/iblk/diblk/blocks) and the caller persists it;
+ * returns the number of blocks returned to the bitmap. A file that shrinks
+ * without this keeps its tail blocks marked "taken" while no inode names
+ * them - the bitmap can never hand them out again. */
+UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks);
+
 /* ------------------------------------------------------------------ */
 /* dir.c - directories                                                 */
 /* ------------------------------------------------------------------ */
@@ -369,6 +444,15 @@ int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
 int novusfs_dir_init(novusfs_fs_t *fs, novusfs_inode_t *din,
                      UINT32 parent_ino, UINT64 txid);
 
+/* Point an existing directory's ".." at `parent_ino`, leaving "." and every
+ * other entry alone. Used by rename when a directory changes parent: the
+ * entry has to be rewritten in place, because dir_remove()+dir_add() would
+ * stage the same block twice inside one transaction and the WAL keeps only
+ * the first record for a block ("." and ".." are logged as one image for
+ * the same reason - see dir_init). */
+int novusfs_dir_set_parent(novusfs_fs_t *fs, novusfs_inode_t *din,
+                           UINT32 parent_ino, UINT64 txid);
+
 /* Call `cb` for every live entry of `dir_ino`. `ctx` is passed through. */
 typedef void (*novusfs_readdir_cb)(void *ctx, UINT32 ino, const char *name);
 int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
@@ -379,41 +463,61 @@ int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
 /* ------------------------------------------------------------------ */
 
 /* Size in bytes of one log entry: header + payload, rounded up to 8. */
-UINT64 wal_entry_size(UINT32 data_len);
+UINT64 novusfs_wal_entry_size(UINT32 data_len);
 
 /* Open a transaction and return its TXID (0 == failure). */
-UINT64 wal_begin(novusfs_fs_t *fs);
+UINT64 novusfs_wal_begin(novusfs_fs_t *fs);
 
 /* Append a redo record: `len` bytes will be written to absolute block
  * `blk`. Must be called before the block itself is touched. */
-int wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
+int novusfs_wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
                   const void *data, UINT32 len);
 
 /* Append the commit marker and apply (redo) every record of `txid` to
  * the data area, then persist the ring pointers. */
-int wal_commit(novusfs_fs_t *fs, UINT64 txid);
+int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid);
 
 /* Abandon a transaction: no redo records of `txid` are applied. */
-void wal_abort(novusfs_fs_t *fs, UINT64 txid);
+void novusfs_wal_abort(novusfs_fs_t *fs, UINT64 txid);
 
 /* Replay committed transactions found between tail and write pointer.
  * Called on mount; idempotent, so re-running over an already-applied
  * log is harmless. Returns the number of entries replayed. */
-UINT64 wal_recover(novusfs_fs_t *fs);
+UINT64 novusfs_wal_recover(novusfs_fs_t *fs);
 
 /* Retire the whole ring WITHOUT replaying it: zero the region and reset
  * both pointers, with the caller flushing the superblock afterwards. Use
  * only at a Merkle build / image checkpoint, where every committed record
  * has already been applied to the home blocks and replaying a stale record
  * would revert later direct writes. */
-void wal_discard(novusfs_fs_t *fs);
+void novusfs_wal_discard(novusfs_fs_t *fs);
+
+/* Retire the live ring without replaying it and without zeroing it: every
+ * committed transaction was redone at commit time (novusfs_wal_commit()
+ * drains the whole ring's committed groups before it retires the tail), so
+ * whatever is still sitting in the ring is history - unless a commit could
+ * not get its redo onto the home blocks, in which case the tail stays where
+ * it is and this call refuses. novusfs_write_direct() must call this before
+ * its first
+ * home-block write: those bytes carry no log record of their own, so a stale
+ * redo left live by a power loss would be replayed over them on the next
+ * mount and silently revert the write.
+ *
+ * The pointer move is flushed before the caller touches any home block: a
+ * crash before the flush keeps the old ring and the untouched home blocks, a
+ * crash after it finds nothing to replay. Unlike novusfs_wal_discard() the entry
+ * bytes stay where they are - novusfs_wal_used_bytes() reports zero once tail equals
+ * write, and the next append overwrites them. Returns 0 when the ring is
+ * retired or already empty, -1 when it could not be (open transaction, no
+ * ring, flush failure). */
+int novusfs_wal_retire(novusfs_fs_t *fs);
 
 /* Walk the ring and verify every entry's magic + CRC-32. Returns the
  * number of valid entries; sets fs->wal_corrupt on the first failure. */
-UINT64 wal_verify(novusfs_fs_t *fs);
+UINT64 novusfs_wal_verify(novusfs_fs_t *fs);
 
 /* Bytes currently in use in the ring (diagnostics). */
-UINT64 wal_used_bytes(novusfs_fs_t *fs);
+UINT64 novusfs_wal_used_bytes(novusfs_fs_t *fs);
 
 /* ------------------------------------------------------------------ */
 /* merkle.c - integrity tree (README 4.2.2)                            */
@@ -497,6 +601,12 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
 INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
                     const void *data, UINT64 len);
 
+/* Write the last chunk and set the exact end of file in the same WAL
+ * transaction. Earlier chunks, if any, must already have been written.
+ * Existing allocated blocks remain attached for reuse. */
+INT64 novusfs_replace_tail(novusfs_fs_t *fs, UINT32 ino, UINT32 off,
+                           const void *data, UINT32 len);
+
 /* Host-side bulk write used by the image builder (mkfsnovus). Bypasses the
  * WAL entirely (txid == 0, straight-through), so it can move multi-megabyte
  * assets into a freshly formatted image without the 256 KiB WAL ring
@@ -513,6 +623,19 @@ INT64 novusfs_read(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 /* stat: file size and mode into `out_size` / `out_mode`. */
 int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
                  UINT16 *out_mode);
+
+/* Drop every byte of `ino`: size becomes 0 and the whole block tree goes
+ * back to the bitmap. Returns 0 on success, -1 when the inode cannot be read
+ * or the cleared inode cannot be made durable.
+ *
+ * The order is the point: the inode is committed WITHOUT its pointers first,
+ * and only then are those blocks returned. NovusFS hands a freed block out on
+ * the next allocation, so a release that landed ahead of the inode would leave
+ * a name pointing at a block another file may already own - the file would
+ * read someone else's data. Done this way a power cut between the two halves
+ * costs a few leaked blocks, which the trim path can still find, instead of
+ * corrupting a file. */
+int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino);
 
 /* Resolve a '/'-separated path relative to `dir_ino`; 0 == not found. */
 UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino, const char *path);

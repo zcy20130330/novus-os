@@ -30,6 +30,11 @@ static int v_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
   return ext4_unlink((ext4_fs_t *)fs->ctx, dir, name);
 }
 
+static int v_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
+                    UINT32 newdir, const char *newname) {
+  return ext4_rename((ext4_fs_t *)fs->ctx, olddir, oldname, newdir, newname);
+}
+
 static INT64 v_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                     UINT32 len) {
   return ext4_read((ext4_fs_t *)fs->ctx, ino, off, buf, len);
@@ -66,6 +71,13 @@ static int v_sync(vfs_fs_t *fs) {
   return ext4_sync((ext4_fs_t *)fs->ctx);
 }
 
+static int v_trunc(vfs_fs_t *fs, UINT32 ino) {
+  /* ext4_inode_truncate() frees the data, the index levels and the inode's
+   * block counters, then writes the inode back; the same call rmdir and
+   * unlink use, so an emptied file is left in the state a fresh one has. */
+  return ext4_inode_truncate((ext4_fs_t *)fs->ctx, ino);
+}
+
 void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   vfs_fs_t *v = view;
 
@@ -81,11 +93,13 @@ void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   v->creat = v_creat;
   v->mkdir = v_mkdir;
   v->unlink = v_unlink;
+  v->rename = v_rename;
   v->read = v_read;
   v->write = v_write;
   v->stat = v_stat;
   v->readdir = v_readdir;
   v->sync = v_sync;
+  v->trunc = v_trunc;
 }
 
 vfs_fs_t *ext4_vfs(ext4_fs_t *fs) {

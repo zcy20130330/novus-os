@@ -84,6 +84,9 @@ static UINT64 g_esp_tpl_size;
  * system, so the installer can refuse to write over it. */
 static UINT32 g_boot_usb_port;
 static UINT32 g_boot_is_usb;
+/* Controller function (dev << 8 | fn) the boot volume hangs off, from the
+ * PCI node of its device path; 0xFFFFFFFF when the path named no controller. */
+static UINT32 g_boot_ctrl_df = 0xFFFFFFFFu;
 
 /* ------------------------------------------------------------------ */
 /* Allocator for filesystem buffers                                    */
@@ -181,6 +184,95 @@ static const char *g_esp_via = "none";
  * is not USB (a CD or a hard disk). */
 static void say(const CHAR16 *s);
 static void say_line(const CHAR16 *s);
+static void say_ms(const char *tag);
+static void say_span(const char *tag, UINT64 from, UINT64 to);
+static UINT64 boot_ms(void);
+static int prefetch_take(const CHAR16 *path, UINT8 **out_buf, UINT64 *out_len);
+
+/* Walk a device path: the PCI node before the USB node names the controller
+ * function, the USB node names the root port the device hangs off. */
+static int dp_usb_hit(EFI_DEVICE_PATH_PROTOCOL *dp, UINT32 *devfn,
+                      UINT32 *port) {
+  UINT8 *p = (UINT8 *)dp;
+  int    seen_pci = 0;
+  UINT32 df = 0u;
+
+  while (p != NULL && p[0] != 0x7Fu) { /* END_ENTIRE_DEVICE_PATH */
+    UINT16 len = (UINT16)p[2] | (UINT16)((UINT16)p[3] << 8);
+
+    if (len < 4u) {
+      break;
+    }
+    if (p[0] == 0x01u && p[1] == 0x01u && len >= 6u) { /* HARDWARE / PCI */
+      df = ((UINT32)p[5] << 8) | (UINT32)p[4];
+      seen_pci = 1;
+    } else if (p[0] == 0x03u && p[1] == 0x05u) { /* MESSAGING / USB */
+      if (devfn != NULL) {
+        *devfn = seen_pci ? df : 0xFFFFFFFFu;
+      }
+      if (port != NULL) {
+        *port = (UINT32)p[4];
+      }
+      return 1;
+    }
+    p += len;
+  }
+  return 0;
+}
+
+static UINT32 g_fw_usb_n;
+static UINT32 g_fw_usb[8];
+
+/* What the firmware itself sees on the USB roots, read off the device paths
+ * it published before ExitBootServices. The kernel has no way to ask the
+ * firmware anything afterwards, and the machine has no serial port, so this
+ * is the only cross-check that survives: if the firmware booted off a port
+ * the kernel's own controller dump calls idle, the photograph says so. */
+static void fw_usb_probe(void) {
+  EFI_GUID    dp_guid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+  EFI_HANDLE *handles = NULL;
+  UINTN       count = 0u;
+  UINTN       i;
+
+  g_fw_usb_n = 0u;
+  if (g_bs == NULL) {
+    return;
+  }
+  if (g_bs->LocateHandleBuffer(ByProtocol, &dp_guid, NULL,
+                               &count, &handles) != EFI_SUCCESS ||
+      handles == NULL) {
+    return;
+  }
+  for (i = 0u; i < count; i++) {
+    EFI_DEVICE_PATH_PROTOCOL *dp = NULL;
+    UINT32                    df = 0u;
+    UINT32                    port = 0u;
+    UINT32                    rec;
+    UINT32                    k;
+
+    if (open_by_guid(handles[i], &dp_guid, (VOID **)&dp) != EFI_SUCCESS ||
+        dp == NULL) {
+      continue;
+    }
+    if (dp_usb_hit(dp, &df, &port) == 0) {
+      continue;
+    }
+    rec = (df << 8) | (port & 0xFFu);
+    for (k = 0u; k < g_fw_usb_n; k++) {
+      if (g_fw_usb[k] == rec) {
+        break;
+      }
+    }
+    if (k != g_fw_usb_n) {
+      continue; /* the same device behind several volume handles */
+    }
+    if (g_fw_usb_n >= 8u) {
+      break;
+    }
+    g_fw_usb[g_fw_usb_n++] = rec;
+  }
+  g_bs->FreePool(handles);
+}
 
 /* Is the volume we booted from sitting on a USB controller?
  *
@@ -197,6 +289,16 @@ static UINT32 volume_usb_port(EFI_HANDLE volume) {
       dp == NULL) {
     return 0;
   }
+  {
+    UINT32 df = 0u;
+    UINT32 port = 0u;
+
+    if (dp_usb_hit(dp, &df, &port) != 0) {
+      g_boot_is_usb = 1;
+      g_boot_ctrl_df = df;
+      return port;
+    }
+  }
   p = (UINT8 *)dp;
   while (p[0] != 0x7Fu) { /* END_ENTIRE_DEVICE_PATH */
     UINT16 len = (UINT16)p[2] | (UINT16)((UINT16)p[3] << 8);
@@ -206,6 +308,7 @@ static UINT32 volume_usb_port(EFI_HANDLE volume) {
     }
     if (p[0] == 0x03u && p[1] == 0x05u) { /* MESSAGING / USB */
       g_boot_is_usb = 1;
+      g_boot_ctrl_df = 0xFFFFFFFFu;
       return (UINT32)p[4];
     }
     p += len;
@@ -267,6 +370,23 @@ static int esp_read(const CHAR16 *path, UINT8 **out_buf, UINT64 *out_len) {
   UINT64             size;
   UINT8             *buf;
   UINTN              got;
+  UINT64             t0 = boot_ms();
+
+  /* A payload already staged during the menu countdown: hand the buffer
+   * over instead of reading the medium twice. The cache drops it, so the
+   * caller owns the memory and frees it as usual. */
+  {
+    UINT8 *pbuf = NULL;
+    UINT64 plen = 0;
+
+    if (prefetch_take(path, &pbuf, &plen) == 0) {
+      *out_buf = pbuf;
+      *out_len = plen;
+      g_dbg_route = 2u;
+      say_span("prefetched payload taken", t0, boot_ms());
+      return 0;
+    }
+  }
 
   /* Prefer the built-in FAT reader. It reads the volume through Block I/O
    * directly and is immune to firmware file-protocol bugs - OVMF's FAT
@@ -276,8 +396,11 @@ static int esp_read(const CHAR16 *path, UINT8 **out_buf, UINT64 *out_len) {
    * volume on any block device. */
   if (fat32_read_file(path, out_buf, out_len) == 0) {
     g_dbg_route = 2u;
+    say_span("fat read done", t0, boot_ms());
     return 0;
   }
+  say_span("fat miss", t0, boot_ms());
+  t0 = boot_ms();
 
   if (g_esp_root == NULL) {
     return -1;
@@ -312,12 +435,24 @@ static int esp_read(const CHAR16 *path, UINT8 **out_buf, UINT64 *out_len) {
   *out_len = size;
   g_dbg_route = 1u;
   esp_report_route(g_esp_via, NULL);
+  say_span("firmware file read done", t0, boot_ms());
   return 0;
 }
 
 /* Read a file into reserved pages. The bytes come through pool memory
  * first because a file handle reads into an ordinary buffer; the copy is
  * what makes the final home survive ExitBootServices. */
+static UINT64 fnv1a64(const UINT8 *p, UINT64 n) {
+  UINT64 h = 0xcbf29ce484222325ULL;
+  UINT64 i;
+
+  for (i = 0; i < n; i++) {
+    h ^= (UINT64)p[i];
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
 static int esp_read_reserved(const CHAR16 *path, UINT64 *out_base,
                              UINT64 *out_size) {
   UINT8               *tmp = NULL;
@@ -335,6 +470,15 @@ static int esp_read_reserved(const CHAR16 *path, UINT64 *out_base,
     return -1;
   }
   memcpy((VOID *)(UINTN)addr, tmp, len);
+  /* One hash line per payload: the bytes that reached reserved memory are
+   * the bytes on disk after every transfer size change, and a firmware that
+   * truncates a large Block I/O request is caught here rather than as a
+   * corrupt kernel later. */
+  say(L"[FAT] fnv ");
+  boot_put_hex(fnv1a64(tmp, len));
+  say(L" len=");
+  boot_put_dec(len);
+  say_line(L"");
   {
     shared_mem_t *shm = shared_mem_get();
     UINT64 offs[3];
@@ -387,6 +531,11 @@ typedef struct {
   UINT8    *fat;
   UINT32    fat_sectors;
 } fat32_ctx_t;
+
+/* Marker helpers live above the menu, while the FAT reader lives here. */
+static int esp_volume(fat32_ctx_t *out);
+static int fat32_find_root(fat32_ctx_t *ctx, const CHAR16 *path,
+                           UINT32 *cluster_out, UINT64 *size_out);
 
 /* `lba` and `count` are in the volume's own sectors, which is what every
  * BPB field is counted in; the block layer counts 512-byte sectors. They
@@ -964,7 +1113,7 @@ static void fat32_close(fat32_ctx_t *ctx) {
  * FAT32_MAX_RUN_SECTORS (512-unit sectors) - large enough to collapse a
  * whole sequential file into a handful of calls, small enough that any
  * firmware's Block I/O transfer limit accepts it. */
-#define FAT32_MAX_RUN_SECTORS 512u /* 256 KiB per Block I/O call */
+#define FAT32_MAX_RUN_SECTORS 2048u /* 1 MiB per Block I/O call */
 
 /* The live ESP cannot change while the boot stage runs, so the volume is
  * located once and kept open for every later read.
@@ -1071,6 +1220,155 @@ static int fat32_read_file(const CHAR16 *path, UINT8 **out_buf,
 }
 
 /* ------------------------------------------------------------------ */
+/* Sliced payload reader                                               */
+/* ------------------------------------------------------------------ */
+/* SYSTEM.IMG is 8 MiB and reading it in one call blocks the boot for a
+ * third of a second. The splash animation that follows is 720 ms of pure
+ * drawing, so the read can happen *inside* that window instead of after it:
+ * same bytes, same reserved pages, but the two stop adding up. A slice is
+ * one Block I/O run - the boundary fat32_read_file already uses - and the
+ * bytes land straight in the reserved pages the kernel will read, which
+ * also removes the pool buffer and the copy esp_read_reserved used to take.
+ * The range is allocated up front because the directory entry knows the
+ * size; nothing publishes it until the last slice lands. */
+typedef struct {
+  int         state;   /* 0 idle, 1 reading, 2 done, -1 failed */
+  fat32_ctx_t ctx;
+  UINT64      size;
+  UINT64      wrote;
+  UINT64      t0;      /* boot_ms() when the read opened */
+  UINT32      runs;    /* Block I/O calls spent on this file */
+  UINT32      clus;
+  UINT32      eoc;
+  UINT32      mask;
+  UINT32      max_run;
+} slice_t;
+
+static slice_t g_slice;
+static UINT64  g_slice_base; /* reserved pages, valid once state == 2 */
+
+static int slice_open(const CHAR16 *path) {
+  UINT32              clus = 0;
+  UINT64              size = 0;
+  UINT64              pages;
+  EFI_PHYSICAL_ADDRESS addr = 0;
+  UINT32              spc;
+
+  g_slice.state = -1;
+  g_slice.wrote = 0;
+  g_slice_base = 0;
+  if (esp_volume(&g_slice.ctx) != 0) {
+    say_line(L"[SLICE] locate failed");
+    return -1;
+  }
+  esp_report_route("built-in FAT reader", g_slice.ctx.dev);
+  if (fat32_find_root(&g_slice.ctx, path, &clus, &size) != 0 || size == 0 ||
+      size > (64u * 1024u * 1024u)) {
+    return -1;
+  }
+  pages = (size + 4095u) / 4096u;
+  if (g_bs->AllocatePages(NOVUS_EFI_ALLOCATE_ANY_PAGES, EfiReservedMemoryType,
+                          (UINTN)pages, &addr) != EFI_SUCCESS) {
+    say_line(L"[SLICE] no reserved pages");
+    return -1;
+  }
+  spc = g_slice.ctx.sectors_per_cluster;
+  g_slice.max_run = FAT32_MAX_RUN_SECTORS / (spc == 0u ? 1u : spc);
+  if (g_slice.max_run < 1u) {
+    g_slice.max_run = 1u;
+  }
+  /* The end-of-chain marker is what fat32_get() already normalises to for
+   * both FAT widths (a FAT16 0xFFF8.. entry comes back as 0x0FFFFFFF), so
+   * the mask has to keep the full width of the entry or a 16-bit chain
+   * pointer loses its high bits and lands on the wrong cluster. */
+  g_slice.mask = (g_slice.ctx.fat_type == 16) ? 0xffffu : 0x0fffffffu;
+  g_slice.eoc = 0x0ffffff8u;
+  g_slice.clus = clus;
+  g_slice.size = size;
+  g_slice.runs = 0;
+  g_slice.t0 = boot_ms();
+  g_slice_base = (UINT64)addr;
+  g_slice.state = 1;
+  return 0;
+}
+
+/* One run. Returns 0 while more remains, 1 when the file is whole, -1 on
+ * failure (and then g_slice_base must not be used). */
+static int slice_step(void) {
+  UINT32 run_start;
+  UINT32 run_len;
+  UINT32 next;
+  UINTN  run_sect;
+  UINTN  want_sect;
+
+  if (g_slice.state == 2) {
+    return 1;
+  }
+  if (g_slice.state != 1) {
+    return -1;
+  }
+  if (g_slice.wrote < g_slice.size && g_slice.clus < g_slice.eoc) {
+    run_start = g_slice.clus;
+    run_len = 1u;
+    while (run_len < g_slice.max_run) {
+      next = fat32_get(&g_slice.ctx, run_start + run_len - 1u) & g_slice.mask;
+      if (next >= g_slice.eoc || next != run_start + run_len) {
+        break;
+      }
+      run_len++;
+    }
+    run_sect = (UINTN)run_len * (UINTN)g_slice.ctx.sectors_per_cluster;
+    want_sect = (UINTN)((g_slice.size - g_slice.wrote + 511u) / 512u);
+    if (run_sect > want_sect) {
+      run_sect = want_sect;
+    }
+    if (fat32_read_sectors(&g_slice.ctx,
+                           fat32_cluster_lba(&g_slice.ctx, run_start), run_sect,
+                           (UINT8 *)(UINTN)(g_slice_base + g_slice.wrote)) != 0) {
+      say_line(L"[SLICE] read failed");
+      g_slice.state = -1;
+      return -1;
+    }
+    g_slice.wrote += (UINT64)run_sect * 512u;
+    g_slice.clus =
+        fat32_get(&g_slice.ctx, run_start + run_len - 1u) & g_slice.mask;
+    g_slice.runs++;
+  }
+  if (g_slice.wrote < g_slice.size && g_slice.clus < g_slice.eoc) {
+    return 0;
+  }
+  /* One line per payload: how much came off the medium, how many Block I/O
+   * calls it took, how long, and the hash of the bytes that reached reserved
+   * memory. The run count is the number that used to be 8192 (one sector per
+   * call) and is now a handful - it is the reason the read fits in the
+   * animation window. */
+  say(L"[SLICE] read ");
+  boot_put_dec(g_slice.size);
+  say(L" bytes in ");
+  boot_put_dec((UINT64)g_slice.runs);
+  say(L" runs, ");
+  boot_put_dec(boot_ms() - g_slice.t0);
+  say(L"ms, fnv ");
+  boot_put_hex(fnv1a64((const UINT8 *)(UINTN)g_slice_base, g_slice.size));
+  say_line(L"");
+  g_slice.state = 2;
+  return 1;
+}
+
+/* A half-read image must never be published as a root: the kernel would
+ * mount a truncated filesystem and read past the last good slice. */
+static int slice_result(UINT64 *out_base, UINT64 *out_size) {
+  *out_base = 0;
+  *out_size = 0;
+  if (g_slice.state != 2) {
+    return -1;
+  }
+  *out_base = g_slice_base;
+  *out_size = g_slice.size;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Partition wrapper                                                   */
 /* ------------------------------------------------------------------ */
 /* NovusFS addresses its device from sector 0, but a partition starts
@@ -1131,6 +1429,30 @@ static void say_ascii(const char *s) {
 static void say_line(const CHAR16 *s) {
   boot_puts((CHAR16 *)s);
   boot_puts(L"\r\n");
+}
+
+/* Step timing on COM1, in the boot stage's own clock - the same one the
+ * splash label counts in. The screen belongs to the splash once the
+ * animation starts, so a step that costs seconds has to be attributable
+ * from the serial log alone. */
+static void say_ms(const char *tag) {
+  say(L"[T] +");
+  boot_put_dec(boot_ms());
+  say(L"ms ");
+  say_ascii(tag);
+  say_line(L"");
+}
+
+/* The same line with the span this step took appended, so a slow phase and
+ * the step inside it that caused it can be read against each other. */
+static void say_span(const char *tag, UINT64 from, UINT64 to) {
+  say(L"[T] +");
+  boot_put_dec(to);
+  say(L"ms ");
+  say_ascii(tag);
+  say(L" (");
+  boot_put_dec(to >= from ? to - from : 0u);
+  say_line(L"ms)");
 }
 
 /* Report the ESP path once, the first time either route is used, so the
@@ -1382,9 +1704,15 @@ static void wpkg_load(void) {
  * An unreadable disk is refused too: guessing here is not worth a
  * destroyed volume. */
 static int install_disk_is_foreign(blkdev_t *d) {
+  /* The partition type macros expand to brace initialisers, so they cannot be
+   * handed to memcmp directly; name them once here. */
+  static const UINT8 esp_guid[16]   = GPT_TYPE_ESP_BYTES;
+  static const UINT8 novus_guid[16] = GPT_TYPE_NOVUSFS_BYTES;
   static UINT8 first[BLKDEV_SECTOR_SIZE];
   gpt_table_t  gpt;
   gpt_part_t   part;
+  int          rc;
+  UINTN        k;
 
   if (blkdev_read(d, 0, 1, first) != 0) {
     return 1;
@@ -1395,7 +1723,32 @@ static int install_disk_is_foreign(blkdev_t *d) {
        memcmp(first + 82, "FAT32   ", 8) == 0)) {
     return 1;
   }
-  if (gpt_read(d, &gpt) == 0 && gpt_find_esp(&gpt, &part) == 0) {
+  rc = gpt_read(d, &gpt);
+  /* A table that is present but fails its checksum is not a blank disk: the
+   * partitions are still there and their data is still wanted by somebody.
+   * Treating the CRC failure as "no table" let the installer write a fresh
+   * GPT over a disk whose first 34 sectors merely went bad. */
+  if (rc == GPT_E_DAMAGED) {
+    return 1;
+  }
+  if (rc != 0) {
+    return 0; /* no table at all: a legitimately blank target */
+  }
+  if (gpt.count == 0) {
+    return 0; /* a table with no entries is as empty as a blank disk */
+  }
+  /* A table whose entries are all ours is a previous Novus install and can
+   * be reinstalled over. Anything else - a Windows ESP plus a data volume,
+   * a Linux layout - belongs to somebody else, and only one ESP was checked
+   * before. */
+  for (k = 0; k < gpt.count; k++) {
+    if (memcmp(gpt.part[k].type_guid, esp_guid, 16) == 0 ||
+        memcmp(gpt.part[k].type_guid, novus_guid, 16) == 0) {
+      continue;
+    }
+    return 1;
+  }
+  if (gpt_find_esp(&gpt, &part) == 0) {
     return 1;
   }
   return 0;
@@ -1648,6 +2001,85 @@ done:
 #endif /* CONFIG_NOVUS_INSTALLER && CONFIG_NOVUS_INSTALLER_TEXT */
 
 /* ------------------------------------------------------------------ */
+/* Payload prefetch                                                    */
+/* ------------------------------------------------------------------ */
+/* The menu waits three seconds for a key that almost never comes, and by
+ * the time the prompt is on screen the set of files a live boot needs is
+ * already known. Reading them inside that wait is the one piece of real
+ * parallelism the boot stage has: the keyboard is polled between files (and
+ * still wins), while stage3_load then finds the bytes already in memory
+ * instead of paying for a second pass over the medium. */
+#define PREFETCH_SLOTS 4u
+
+typedef struct {
+  CHAR16 *name; /* borrowed: the literals the callers pass live forever */
+  UINT8  *buf;
+  UINT64  len;
+} prefetch_slot_t;
+
+static prefetch_slot_t g_pre[PREFETCH_SLOTS];
+static UINT32          g_pre_n;
+
+static int wide_eq(const CHAR16 *a, const CHAR16 *b) {
+  while (*a != 0 && *a == *b) {
+    a++;
+    b++;
+  }
+  return (*a == 0 && *b == 0) ? 1 : 0;
+}
+
+/* Hand the staged copy over, if there is one. The slot is cleared, so the
+ * caller owns the buffer from here on. */
+static int prefetch_take(const CHAR16 *path, UINT8 **out_buf,
+                         UINT64 *out_len) {
+  UINT32 i;
+
+  for (i = 0; i < g_pre_n; i++) {
+    if (g_pre[i].buf != NULL && wide_eq(g_pre[i].name, path)) {
+      *out_buf = g_pre[i].buf;
+      *out_len = g_pre[i].len;
+      g_pre[i].buf = NULL;
+      g_pre[i].len = 0;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+/* Drop what is still staged: the pool allocator goes away at
+ * ExitBootServices, and a payload nobody took is dead weight. */
+static void prefetch_drop(void) {
+  UINT32 i;
+
+  for (i = 0; i < g_pre_n; i++) {
+    if (g_pre[i].buf != NULL) {
+      efi_free(g_pre[i].buf);
+      g_pre[i].buf = NULL;
+    }
+  }
+  g_pre_n = 0;
+}
+
+static void prefetch_file(const CHAR16 *path) {
+  UINT8 *buf = NULL;
+  UINT64 len = 0;
+
+  if (g_pre_n >= PREFETCH_SLOTS) {
+    return;
+  }
+  if (fat32_read_file(path, &buf, &len) != 0) {
+    return; /* a miss costs a directory lookup, nothing more */
+  }
+  g_pre[g_pre_n].name = (CHAR16 *)path;
+  g_pre[g_pre_n].buf = buf;
+  g_pre[g_pre_n].len = len;
+  g_pre_n++;
+  say(L"[PRE] staged ");
+  boot_put_dec(len);
+  say_line(L" bytes");
+}
+
+/* ------------------------------------------------------------------ */
 /* Live menu                                                           */
 /* ------------------------------------------------------------------ */
 /* A text menu on the firmware console. It is not a shell: it offers
@@ -1662,7 +2094,24 @@ done:
 
 #define MENU_INPUT_TIMEOUT_MS 3000u
 
-static EFI_INPUT_KEY menu_wait_key(void) {
+static EFI_INPUT_KEY menu_peek_key(int *got) {
+  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *conin =
+      (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *)g_st->ConIn;
+  EFI_INPUT_KEY key;
+
+  key.ScanCode = 0;
+  key.UnicodeChar = 0;
+  *got = 0;
+  if (conin == NULL || conin->ReadKeyStroke == NULL) {
+    return key;
+  }
+  if (conin->ReadKeyStroke(conin, &key) == EFI_SUCCESS) {
+    *got = 1;
+  }
+  return key;
+}
+
+static EFI_INPUT_KEY menu_wait_key(UINTN budget_ms) {
   EFI_SIMPLE_TEXT_INPUT_PROTOCOL *conin =
       (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *)g_st->ConIn;
   EFI_INPUT_KEY key;
@@ -1675,11 +2124,11 @@ static EFI_INPUT_KEY menu_wait_key(void) {
   }
   /* Bounded poll. WaitForEvent would be tidier, but a bounded poll
    * keeps the menu from hanging on a firmware that never signals. */
-  for (spins = 0; spins < MENU_INPUT_TIMEOUT_MS; spins++) {
+  for (spins = 0; spins < budget_ms; spins++) {
     if (conin->ReadKeyStroke(conin, &key) == EFI_SUCCESS) {
       return key;
     }
-    g_bs->Stall(1000u); /* 1 ms; MENU_INPUT_TIMEOUT_MS at most */
+    g_bs->Stall(1000u); /* 1 ms */
   }
   return key;
 }
@@ -1709,15 +2158,94 @@ static void menu_show(void) {
  * subdirectories. */
 #define MENU_MARKER_INSTALL L"INSTALL.YES"
 
-static int menu_marker_present(void) {
-  UINT8 *buf = NULL;
-  UINT64 len = 0;
+/* The desktop and shell sessions ship as two separate images instead of one
+ * image with a prompt. Which session an image boots is decided when the ESP
+ * is assembled: the desktop build carries DESKTOP.YES, the shell build
+ * carries SHELL.YES. Neither file has content the boot stage reads - their
+ * presence is the whole message - and both are 8.3 for the built-in FAT
+ * reader, which never walks a subdirectory. */
+#define MENU_MARKER_DESKTOP L"DESKTOP.YES"
+#define MENU_MARKER_SHELL   L"SHELL.YES"
 
-  if (esp_read(MENU_MARKER_INSTALL, &buf, &len) != 0) {
+/* A marker's presence is the whole message; its content is never read. The
+ * file may legitimately be zero bytes (a `touch INSTALL.YES` on a live stick),
+ * which esp_read() rejects as an invalid payload. Look the name up in the
+ * built-in FAT root first, then ask the firmware file protocol - both accept
+ * an empty file. */
+static int esp_marker_named(const CHAR16 *name) {
+  fat32_ctx_t ctx;
+  UINT32      cluster;
+  UINT64      size;
+
+  if (esp_volume(&ctx) == 0 &&
+      fat32_find_root(&ctx, name, &cluster, &size) == 0) {
+    return 1;
+  }
+  if (g_esp_root == NULL) {
     return 0;
   }
-  efi_free(buf);
-  return 1;
+  {
+    EFI_FILE_PROTOCOL *f = NULL;
+
+    if (g_esp_root->Open(g_esp_root, &f, (CHAR16 *)name, EFI_FILE_MODE_READ,
+                         0) != EFI_SUCCESS ||
+        f == NULL) {
+      return 0;
+    }
+    f->Close(f);
+    return 1;
+  }
+}
+
+static int menu_marker_named(const CHAR16 *name) {
+  return esp_marker_named(name);
+}
+
+static int menu_marker_present(void) {
+  return menu_marker_named(MENU_MARKER_INSTALL);
+}
+
+/* The ESP marker files are the unattended boot contract: they have to be
+ * honoured with or without Shift. The visible menu used to be the only
+ * reader, so a medium carrying INSTALL.YES still booted straight to the
+ * desktop when nobody held Shift - the quiet path overwrote boot_mode with
+ * QUIET after stage3_prepare() had already opened the ESP. Returns 1 when a
+ * marker decided the mode. */
+int stage3_apply_boot_markers(void) {
+#if CONFIG_NOVUS_INSTALLER
+  if (menu_marker_present()) {
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_INSTALL;
+    return 1;
+  }
+#endif
+  if (menu_marker_named(MENU_MARKER_DESKTOP)) {
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_DESKTOP;
+    return 1;
+  }
+  if (menu_marker_named(MENU_MARKER_SHELL)) {
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_NO_DESKTOP;
+    return 1;
+  }
+  return 0;
+}
+
+/* Stage the live-boot payloads inside the countdown. Returns 1 when the
+ * user pressed something while staging: the choice wins over finishing the
+ * read, and the remaining files are read by stage3_load as usual. */
+static int menu_prefetch(EFI_INPUT_KEY *key_out) {
+  static const CHAR16 *const files[3] = {L"DEMO.NUC", L"WPAPERS.PKG",
+                                         L"SYSTEM.IMG"};
+  UINTN i;
+  int   got = 0;
+
+  for (i = 0; i < 3u; i++) {
+    prefetch_file(files[i]);
+    *key_out = menu_peek_key(&got);
+    if (got != 0) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static void menu_run(void) {
@@ -1736,8 +2264,38 @@ static void menu_run(void) {
   }
 #endif
 
+  /* A split image answers before the menu is ever drawn: the marker decides
+   * the session, so there is no countdown to wait through and no key to
+   * press on a machine whose keyboard answers after the prompt has gone. */
+  if (menu_marker_named(MENU_MARKER_DESKTOP)) {
+    say_line(L"[MENU] DESKTOP.YES on the ESP: booting the desktop build");
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_DESKTOP;
+    return;
+  }
+  if (menu_marker_named(MENU_MARKER_SHELL)) {
+    say_line(L"[MENU] SHELL.YES on the ESP: booting the shell build");
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_NO_DESKTOP;
+    return;
+  }
+
   menu_show();
-  key = menu_wait_key();
+  {
+    UINT64 t0 = boot_ms();
+    int    pressed = menu_prefetch(&key);
+
+    if (pressed == 0) {
+      /* Whatever the prefetch cost comes off the countdown, not on top of
+       * it: the wait exists to give the user a chance to interrupt, and it
+       * is honoured in wall-clock terms. */
+      UINT64 spent = boot_ms() - t0;
+
+      key = menu_wait_key((spent < (UINT64)MENU_INPUT_TIMEOUT_MS)
+                              ? (UINTN)((UINT64)MENU_INPUT_TIMEOUT_MS - spent)
+                              : 0u);
+    } else {
+      say_line(L"");
+    }
+  }
   if (key.UnicodeChar == 0) {
     say_line(L"4 (no input)");
     return;
@@ -1903,6 +2461,13 @@ static void boot_clock_init(void) {
     cpuid(0x16u, 0u, &mhz, &b, &c, &d); /* base frequency, MHz */
     g_tsc_khz = (UINT64)mhz * 1000u;
   }
+  if (g_tsc_khz == 0u) {
+    /* QEMU's i440fx CPU names neither leaf, and a clock that reads 0 is
+     * worse than no clock at all: every step below then reports "0.0s".
+     * Take the frequency the boot stage itself measured with the PM
+     * timer. */
+    g_tsc_khz = boot_timeline_tsc_hz() / 1000u;
+  }
 }
 
 /* Milliseconds since boot_clock_init(), 0 when the clock is unknown. */
@@ -1956,75 +2521,234 @@ static void stage_at(UINT32 percent, const char *text) {
  * install ESP template. Each step advances the boot progress bar, because
  * this is where a live boot spends its time.
  *
+ * The work is a state machine rather than one blocking function, because the
+ * splash animation is already on screen and its 720 ms window is idle time
+ * that the reads can use: efi_main drives both from one loop, pumping a
+ * budgeted slice of this machine between animation frames. An image without
+ * animation support calls stage3_load(), which is the same machine with an
+ * unbounded budget - one sequence of steps, two schedules.
+ *
  * The log still goes out on COM1; the screen belongs to the splash by now,
  * so nothing here may write the firmware console. */
-void stage3_load(void) {
-  UINT32 boot_mode = shared_mem_get() != NULL ? shared_mem_get()->boot_mode
-                                              : SHM_BOOT_MODE_LIVE;
+typedef enum {
+  LOAD_PHASE_START = 0,
+  LOAD_PHASE_MERKLE,
+  LOAD_PHASE_MODULES,
+  LOAD_PHASE_APP,
+  LOAD_PHASE_WALLPAPER,
+  LOAD_PHASE_LIVE_OPEN,
+  LOAD_PHASE_LIVE_SLICES,
+  LOAD_PHASE_TPL_OPEN,
+  LOAD_PHASE_TPL_SLICES,
+  LOAD_PHASE_DONE
+} load_phase_t;
 
-  stage_at(12, "校验系统");
-#if CONFIG_NOVUS_MERKLE
-  /* Verify the NovusFS partition only for the installer, which is about to
-   * write over a disk and wants to know what is on it. A live boot mounts
-   * SYSTEM.IMG from the ESP and never touches that partition, and the
-   * kernel verifies that image from RAM after mount - so re-reading the
-   * whole partition through firmware Block I/O here is pure boot latency.
-   * On a USB stick with a firmware that moves one sector per call it was
-   * minutes. Menu option 1 still runs the full check on demand. */
-  if (boot_mode == SHM_BOOT_MODE_INSTALL) {
-    (VOID)syspart_verify();
-  } else {
-    say_line(L"[MRKL] live boot: partition check skipped (option 1 runs it)");
-    if (shared_mem_get() != NULL) {
-      shared_mem_get()->merkle_status = SHM_MERKLE_UNKNOWN;
-    }
-  }
-#endif
+static UINT32 g_load_phase = (UINT32)LOAD_PHASE_START;
 
-#if CONFIG_NOVUS_NKM
-  stage_at(26, "加载内核模块");
-  modules_load();
-#endif
-
-  /* M4: stage the NUC application next to the module. */
-  stage_at(38, "加载应用程序");
-  app_load();
-
-  /* The photo package: one file, same staging path as everything else. */
-  stage_at(50, "加载壁纸");
-  wpkg_load();
-
-  /* Live root: adopt the NovusFS image off the ESP into reserved pages.
-   * Without it the kernel has no filesystem at all, so a failure here is
-   * worth saying loudly - but it is still not fatal. */
-  stage_at(64, "挂载系统镜像");
-  if (esp_read_reserved(L"SYSTEM.IMG", &g_live_base, &g_live_size) ==
-      0) {
+static void load_live_report(int ok) {
+  if (ok != 0) {
     say(L"[BOOT] live root: ");
     boot_put_dec(g_live_size / 1024u);
     say(L" KiB at ");
     boot_put_hex(g_live_base);
     say_line(L"");
   } else {
-    say_line(L"[BOOT] WARN live root not loaded");
-    g_live_base = 0;
-    g_live_size = 0;
+    say_line(L"[BOOT] WARN SYSTEM.IMG unavailable on the boot ESP: "
+             L"live root not loaded");
   }
+  say_ms("live root done");
+  g_load_phase = (UINT32)LOAD_PHASE_TPL_OPEN;
+}
 
-  /* The installer writes a complete ESP, including the boot loader, so
-   * its template has to come off the live medium while the firmware file
-   * protocol still exists. Without it the graphical installer still runs
-   * and says so, instead of failing halfway through a disk. */
-  stage_at(78, "准备安装介质");
-  if (esp_read_reserved(L"ESP.IMG", &g_esp_tpl_base, &g_esp_tpl_size) == 0) {
+static void load_tpl_report(int ok) {
+  if (ok != 0) {
     say(L"[BOOT] install ESP template: ");
     boot_put_dec(g_esp_tpl_size / 1024u);
     say_line(L" KiB staged");
   } else {
-    say_line(L"[BOOT] WARN install ESP template not staged");
-    g_esp_tpl_base = 0;
-    g_esp_tpl_size = 0;
+    say_line(L"[BOOT] WARN ESP.IMG unavailable on the boot ESP: "
+             L"install ESP template not staged");
   }
+  say_ms("install template done");
+  g_load_phase = (UINT32)LOAD_PHASE_DONE;
+}
+
+/* Run the machine until it is finished or `budget_ms` of wall-clock has been
+ * spent (guard_ms == 0 means "no budget"). At least one unit always runs, so
+ * a zero budget still makes progress. Returns 1 when there is nothing left
+ * to read. */
+int stage3_load_pump(UINT32 budget_ms) {
+  UINT64 t0 = boot_ms();
+  int    units = 0;
+
+  if (g_load_phase == (UINT32)LOAD_PHASE_DONE) {
+    return 1;
+  }
+  if (budget_ms == 0u) {
+    budget_ms = 0xFFFFFFFFu;
+  }
+  for (;;) {
+    if (g_load_phase == (UINT32)LOAD_PHASE_DONE) {
+      say(L"[SLICE] pump units=");
+      boot_put_dec((UINT64)units);
+      say(L" spent=");
+      boot_put_dec(boot_ms() - t0);
+      say_line(L"ms done");
+      return 1;
+    }
+    if (units > 0 && boot_ms() - t0 >= (UINT64)budget_ms) {
+      say(L"[SLICE] pump units=");
+      boot_put_dec((UINT64)units);
+      say(L" spent=");
+      boot_put_dec(boot_ms() - t0);
+      say(L"ms budget hit, next phase=");
+      boot_put_dec((UINT64)g_load_phase);
+      say_line(L"");
+      return 0;
+    }
+    units++;
+    switch ((load_phase_t)g_load_phase) {
+      case LOAD_PHASE_START:
+        stage_at(12, "校验系统");
+        say_ms("load start");
+        g_load_phase = (UINT32)LOAD_PHASE_MERKLE;
+        break;
+
+      case LOAD_PHASE_MERKLE:
+#if CONFIG_NOVUS_MERKLE
+        /* Verify the NovusFS partition only for the installer, which is
+         * about to write over a disk and wants to know what is on it. A live
+         * boot mounts SYSTEM.IMG from the ESP and never touches that
+         * partition, and the kernel verifies that image from RAM after
+         * mount - so re-reading the whole partition through firmware Block
+         * I/O here is pure boot latency. On a USB stick with a firmware that
+         * moves one sector per call it was minutes. Menu option 1 still runs
+         * the full check on demand. */
+        if (shared_mem_get() != NULL &&
+            shared_mem_get()->boot_mode == SHM_BOOT_MODE_INSTALL) {
+          (VOID)syspart_verify();
+        } else {
+          say_line(L"[MRKL] live boot: partition check skipped (option 1 runs it)");
+          if (shared_mem_get() != NULL) {
+            shared_mem_get()->merkle_status = SHM_MERKLE_UNKNOWN;
+          }
+        }
+#endif
+        g_load_phase = (UINT32)LOAD_PHASE_MODULES;
+        break;
+
+      case LOAD_PHASE_MODULES:
+#if CONFIG_NOVUS_NKM
+        stage_at(26, "加载内核模块");
+        modules_load();
+        say_ms("modules load done");
+#endif
+        g_load_phase = (UINT32)LOAD_PHASE_APP;
+        break;
+
+      case LOAD_PHASE_APP:
+        /* M4: stage the NUC application next to the module. */
+        stage_at(38, "加载应用程序");
+        app_load();
+        say_ms("app load done");
+        g_load_phase = (UINT32)LOAD_PHASE_WALLPAPER;
+        break;
+
+      case LOAD_PHASE_WALLPAPER:
+        /* The photo package: one file, same staging path as everything else. */
+        stage_at(50, "加载壁纸");
+        wpkg_load();
+        say_ms("wallpaper load done");
+        g_load_phase = (UINT32)LOAD_PHASE_LIVE_OPEN;
+        break;
+
+      case LOAD_PHASE_LIVE_OPEN:
+        /* Live root: adopt the NovusFS image off the ESP into reserved pages.
+         * Without it the kernel has no filesystem at all, so a failure here
+         * is worth saying loudly - but it is still not fatal. */
+        stage_at(64, "挂载系统镜像");
+        g_live_base = 0;
+        g_live_size = 0;
+        if (slice_open(L"SYSTEM.IMG") != 0) {
+          /* The built-in FAT reader resolves files on the volume it located
+           * from Block I/O. On GPT/USB media the firmware can still expose
+           * the boot ESP as a file system when that scan misses it, so try
+           * the file protocol before giving up the whole live root. */
+          if (esp_read_reserved(L"SYSTEM.IMG", &g_live_base, &g_live_size) ==
+              0) {
+            say_line(L"[BOOT] live root recovered via firmware file protocol");
+          } else {
+            g_live_base = 0;
+            g_live_size = 0;
+          }
+          load_live_report(g_live_size != 0u ? 1 : 0);
+        } else {
+          g_load_phase = (UINT32)LOAD_PHASE_LIVE_SLICES;
+        }
+        break;
+
+      case LOAD_PHASE_LIVE_SLICES:
+        if (slice_step() != 0) {
+          int ok = slice_result(&g_live_base, &g_live_size) == 0;
+
+          if (ok == 0) {
+            g_live_base = 0;
+            g_live_size = 0;
+          }
+          load_live_report(ok);
+        } else if (g_slice.size != 0u) {
+          /* The rail moves with the bytes, not with the step boundaries. */
+          stage_at(64u + (UINT32)((g_slice.wrote * 14u) / g_slice.size),
+                   "挂载系统镜像");
+        }
+        break;
+
+      case LOAD_PHASE_TPL_OPEN:
+        /* The installer writes a complete ESP, including the boot loader, so
+         * its template has to come off the live medium while the firmware
+         * file protocol still exists. Without it the graphical installer
+         * still runs and says so, instead of failing halfway through a disk. */
+        stage_at(78, "准备安装介质");
+        g_esp_tpl_base = 0;
+        g_esp_tpl_size = 0;
+        if (slice_open(L"ESP.IMG") != 0) {
+          /* Same fallback as SYSTEM.IMG: the installer template is optional
+           * for a live desktop but required for the wizard to write a whole
+           * system, so a block-scan miss must not silently drop it. */
+          if (esp_read_reserved(L"ESP.IMG", &g_esp_tpl_base, &g_esp_tpl_size) ==
+              0) {
+            say_line(L"[BOOT] install template recovered via firmware file protocol");
+          } else {
+            g_esp_tpl_base = 0;
+            g_esp_tpl_size = 0;
+          }
+          load_tpl_report(g_esp_tpl_size != 0u ? 1 : 0);
+        } else {
+          g_load_phase = (UINT32)LOAD_PHASE_TPL_SLICES;
+        }
+        break;
+
+      case LOAD_PHASE_TPL_SLICES:
+        if (slice_step() != 0) {
+          int ok = slice_result(&g_esp_tpl_base, &g_esp_tpl_size) == 0;
+
+          if (ok == 0) {
+            g_esp_tpl_base = 0;
+            g_esp_tpl_size = 0;
+          }
+          load_tpl_report(ok);
+        }
+        break;
+
+      default:
+        g_load_phase = (UINT32)LOAD_PHASE_DONE;
+        break;
+    }
+  }
+}
+
+void stage3_load(void) {
+  (void)stage3_load_pump(0u);
 }
 
 void stage3_menu(void) {
@@ -2035,7 +2759,13 @@ void stage3_menu(void) {
  * run immediately before ExitBootServices. */
 void stage3_finish(void) {
   shared_mem_t *shm = shared_mem_get();
+  UINT32        k;
 
+  fw_usb_probe();
+  shm->fw_usb_n = g_fw_usb_n;
+  for (k = 0u; k < 8u; k++) {
+    shm->fw_usb[k] = (k < g_fw_usb_n) ? g_fw_usb[k] : 0u;
+  }
   shm->live_root_base = g_live_base;
   shm->live_root_size = g_live_size;
   shm->esp_img_base = g_esp_tpl_base;
@@ -2054,6 +2784,10 @@ void stage3_finish(void) {
   /* Restore the kernel heap allocator: from here on AllocatePool is
    * gone, and NovusFS must never call into it. */
   novusfs_set_allocator(NULL, NULL);
+
+  /* Any payload the menu staged and stage3_load did not take is pool
+   * memory, and pool memory is about to stop existing. */
+  prefetch_drop();
 
   /* Detach every boot-only device so no firmware protocol pointer
    * survives into the kernel, where calling it would fault. */

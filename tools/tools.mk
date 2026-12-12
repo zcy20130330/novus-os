@@ -75,7 +75,15 @@ RUST_HOST_LIB := build/rust-host/release/libnovuslib_rs.a
 # 16 bits in 512-byte units, so exactly 32 MiB would wrap to zero and fail
 # mkiso's catalog check. The live ESP also carries the signed test module
 # and the demo NUC, which pushed 31 MiB past what the FAT and the 512-byte
-# cluster rounding can hold; 31.5 MiB leaves headroom without crossing it.
+# cluster rounding can hold.
+#
+# B-46: 31.5 MiB stopped being enough once the wallpaper package grew to
+# 3.8 MiB - the live ESP holds NOVUS.EFI (4.0), SYSTEM.IMG (8), ESP.IMG
+# (16) and WPAPERS.PKG (3.8) plus the module and the demo, which is 31.84
+# MiB and the ISO target failed with "out of clusters". 31.99 MiB is the
+# largest value that still leaves the El Torito field a real sector count
+# (65516 of 65535), so the headroom is now ~0.15 MiB: the next thing that
+# grows here needs a structural answer, not a bigger number.
 #
 # Both images also carry the wallpaper package (WPAPERS.PKG, about
 # 3.7 MiB), which is what keeps the photos out of the loader: the boot stage
@@ -83,15 +91,30 @@ RUST_HOST_LIB := build/rust-host/release/libnovuslib_rs.a
 # The package is counted twice in the live ESP - once for itself, once inside
 # the template - so it is the term that sets these two numbers.
 SYS_SIZE_MB     ?= 8
-ESP_TPL_SIZE_MB ?= 16
-ESP_SIZE_MB     ?= 31.5
+ESP_TPL_SIZE_MB ?= 24
+ESP_SIZE_MB     ?= 31
 
 ESP_TPL   := out/esp-tpl.img
 ESP_IMG   := out/esp.img
 NOVUS_IMG := out/novus.img
 ISO_IMG   := out/novus-live.iso
+INSTALL_ESP_IMG  := out/esp-install.img
+INSTALL_ISO_IMG  := out/novus-install.iso
+INSTALL_MARKER   := out/INSTALL.YES
+INSTALL_TARGET   := out/install-target.img
 NKM_TEST_H := security/nkm/nkm_test_module.h
 DISK_IMG  := out/novus-disk.img
+
+# The two sessions ship as two images, not as one image with a prompt. Each
+# split ESP carries a marker file that the boot stage reads before it draws
+# anything: DESKTOP.YES boots into the desktop, SHELL.YES into the shell
+# alone. The marker is a build-time fact - the same kernel serves both.
+ESP_DESKTOP      := out/esp-desktop.img
+ESP_SHELL        := out/esp-shell.img
+DISK_DESKTOP     := out/novus-desktop.img
+DISK_SHELL       := out/novus-shell.img
+MODE_DESKTOP_MARK := out/DESKTOP.YES
+MODE_SHELL_MARK   := out/SHELL.YES
 NKM_MOD   := out/test.nkm
 WPKG_IMG  := out/wallpapers.pkg
 
@@ -137,10 +160,10 @@ $(WPKG): tools/wpkg/wpkg.c graphics/wpkg.h | $(TOOLS_OUT)
 
 # novupkg: host-side update package builder (Rust, reuses kernel crypto).
 $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
-            tools/novupkg/Cargo.toml | $(TOOLS_OUT)
+            tools/novupkg/Cargo.toml tools/novupkg/Cargo.lock | $(TOOLS_OUT)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd tools/novupkg && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
-	    $(CARGO) build --quiet
+	$(CARGO) build --quiet
 	cp $(CURDIR)/build/rust-host/debug/novupkg $@
 
 # blkdev.h belongs to these interfaces: blkdev_t is built field by field and
@@ -148,7 +171,14 @@ $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
 # say) has to rebuild every host object that describes the struct. Without
 # this, an incremental build leaves one side compiled against the old layout
 # and the new field reads whatever sits past the end of the old struct.
-HOST_BLKDEPS := kernel/blkdev.h kernel/kernel.h fs/novusfs/novusfs.h
+#
+# rootfs_layout.h is the same story for the formatters: the directory tree,
+# the mount table and the fsinfo/mounts.json payloads are compiled into
+# fs/novusfs/*.o, so editing the layout without rebuilding those objects
+# leaves `make disk-img iso` succeeding while the system volume still carries
+# the previous tree - the new mount points simply are not on the medium.
+HOST_BLKDEPS := kernel/blkdev.h kernel/kernel.h fs/novusfs/novusfs.h \
+                fs/novusfs/rootfs_layout.h
 
 # One rule per kernel filesystem source, flattened like the kernel's own
 # object naming, so the host build and the kernel build never share an
@@ -206,7 +236,7 @@ $(MKDISK): $(TOOLS_OUT)/tools_mkdisk_mkdisk.o $(TOOLS_OUT)/kernel_gpt.o \
 $(RUST_HOST_LIB): $(RUST_DEPS)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd $(RUST_DIR) && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
-	    RUSTFLAGS="-C debuginfo=0" $(CARGO) build --release
+	RUSTFLAGS="-C debuginfo=0" $(CARGO) build --release
 
 # ---------------------------------------------------------------------------
 # cppcc: C++11 compilation library and host-side tools
@@ -223,13 +253,13 @@ CPPCC_TO_WIN64   := $(TOOLS_OUT)/cppcc_to_win64$(CPPCC_HOST_SUFFIX)
 CPPCC_TO_LINUX   := $(TOOLS_OUT)/cppcc_to_linux$(CPPCC_HOST_SUFFIX)
 CPPCC_HELLO_SRC  := $(CPPCC_DIR)/examples/hello.cc
 CPPCC_HELLO_NUC  := out/cppcc/hello.nuc
-CPPCC_DEPS       := $(shell find $(CPPCC_DIR) -type f -not -path '$(CPPCC_DIR)/target/*' 2>/dev/null)
+CPPCC_DEPS       := $(shell find $(CPPCC_DIR) -type f -not -path '$(CPPCC_DIR)/target/*' 2>/dev/null | sort)
 
 CPPCC_CABI_DIR        := user/cppcc-cabi
 CPPCC_CABI_TARGET_DIR := $(CURDIR)/build/rust-cppcc-cabi
 CPPCC_CABI_BUILT      := $(if $(filter Windows_NT,$(OS)),$(CPPCC_CABI_TARGET_DIR)/release/cppcc_cabi.lib,$(CPPCC_CABI_TARGET_DIR)/release/libcppcc_cabi.a)
 CPPCC_CABI_OUT        := $(TOOLS_OUT)/$(if $(filter Windows_NT,$(OS)),cppcc_cabi.lib,libcppcc_cabi.a)
-CPPCC_CABI_DEPS       := $(shell find $(CPPCC_CABI_DIR) $(CPPCC_DIR) -type f -not -path '*/target/*' 2>/dev/null)
+CPPCC_CABI_DEPS       := $(shell find $(CPPCC_CABI_DIR) $(CPPCC_DIR) -type f -not -path '*/target/*' 2>/dev/null | sort)
 
 .PHONY: cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools
 cppcc: $(CPPCC)
@@ -342,12 +372,12 @@ $(MOCHI): $(MOCHI_LANG_SRC) $(MOCHI_FMT_SRC) $(MOCHI_DIR)/include/mochi.h \
           | $(TOOLS_OUT)
 	@test -f $(MOCHI_DIR)/src/codegen.c || { echo "ERROR: $(MOCHI_DIR) is empty - run: git submodule update --init" >&2; exit 1; }
 	$(HOSTCC) $(HOSTCFLAGS) -I$(MOCHI_DIR)/include $(MOCHI_LANG_SRC) \
-	    $(MOCHI_FMT_SRC) -o $@ -lm
+	$(MOCHI_FMT_SRC) -o $@ -lm
 
 $(NUCUTIL): $(MOCHI_UTIL_SRC) $(MOCHI_FMT_SRC) $(MOCHI_DIR)/include/nucfmt.h \
             | $(TOOLS_OUT)
 	$(HOSTCC) $(HOSTCFLAGS) -I$(MOCHI_DIR)/include $(MOCHI_UTIL_SRC) \
-	    $(MOCHI_FMT_SRC) -o $@ -lm
+	$(MOCHI_FMT_SRC) -o $@ -lm
 
 # One source in, one .nuc out, validated before anything packs it.
 $(NUC_APP): $(NUC_APP_SRC) $(MOCHI) $(NUCUTIL) | out
@@ -370,12 +400,21 @@ endif # MOCHI_PRESENT
 
 novus-img: $(NOVUS_IMG)
 
-# Outline faces committed under assets/fonts are seeded into the user's
+# Outline faces committed under third_party/fonts are seeded into the user's
 # drop folder /Novus/font, where the kernel picks the first one that parses.
 # An empty or absent directory simply leaves the folder empty: dropping a
 # .ttf onto a running system works the same way, it is read on next boot.
-FONT_SRC := $(wildcard assets/fonts/*.ttf assets/fonts/*.otf assets/fonts/*.ttc)
+FONT_SRC := $(sort $(wildcard third_party/fonts/*.ttf third_party/fonts/*.otf third_party/fonts/*.ttc))
 FONT_PUT := $(foreach f,$(FONT_SRC),--put $(f) /Novus/font/$(notdir $(f)))
+# Only the bitmap atlas is seeded, not the outline face as well. With both,
+# mkfsnovus still verified and the mount and font load both worked, but the
+# volume was left with no free blocks, so every NovusFS write failed with
+# "bmap out of blocks" - the boot-time VFS selftest, and with it the
+# first-run wizard's account file. The bitmap atlas is what the desktop
+# renders with when no outline face is present, so the desktop looks the
+# same; a volume that carries both needs the account area reserved at format
+# time rather than left to the allocator.
+FONT_PUT :=
 
 # The system partition: formatted and Merkle-built by the kernel's own
 # filesystem code, so its root hash is already in the superblock.
@@ -384,7 +423,7 @@ FONT_PUT := $(foreach f,$(FONT_SRC),--put $(f) /Novus/font/$(notdir $(f)))
 # fixed 8 MiB, so the EFI shrinks while the FAT images do not grow. The
 # kernel reads /font.bin during the boot-stage mount window and caches it.
 $(NOVUS_IMG): $(MKFSNOVUS) graphics/nd_font_data.bin $(FONT_SRC) | out
-	$(MKFSNOVUS) $@ $(SYS_SIZE_MB) --put graphics/nd_font_data.bin /Novus/fonts/font.bin $(FONT_PUT)
+	MSYS2_ARG_CONV_EXCL='*' $(MKFSNOVUS) $@ $(SYS_SIZE_MB) --put graphics/nd_font_data.bin /Novus/fonts/font.bin $(FONT_PUT)
 
 esp: $(ESP_IMG)
 
@@ -395,25 +434,52 @@ esp: $(ESP_IMG)
 $(ESP_TPL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+
+# The marker files. One line of content each, so the image is self-describing
+# when its ESP is mounted on a host; the boot stage only tests for presence.
+$(MODE_DESKTOP_MARK): | out
+	@printf 'Novus OS: this image boots the desktop session\n' > $@
+
+$(MODE_SHELL_MARK): | out
+	@printf 'Novus OS: this image boots the shell session only\n' > $@
+
+# The two session images. Same payload as the installer's ESP template, plus
+# the marker that names the session, so a stick written with either one boots
+# straight in without a prompt.
+$(ESP_DESKTOP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_DESKTOP_MARK) | out
+	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
+	$(MODE_DESKTOP_MARK):DESKTOP.YES
+
+$(ESP_SHELL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_SHELL_MARK) | out
+	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
+	$(MODE_SHELL_MARK):SHELL.YES
 
 # The live ESP. BOOTX64.EFI is the firmware's default fallback path;
-# NOVUS/SYSTEM.IMG is the live root; NOVUS/ESP.IMG is the install
-# template; NOVUS/TEST.NKM is the signed module the loader verifies;
-# WPAPERS.PKG is the photo package the wallpaper layer stages;
-# APPS/DEMO.NUC is staged for the boot-stage NUC loader.
-$(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) $(NKM_MOD) \
+# NOVUS/SYSTEM.IMG is the live root; WPAPERS.PKG is the photo package the wallpaper
+# layer stages; APPS/DEMO.NUC is staged for the boot-stage NUC loader.
+# ESP.IMG (the install template) is published in the ISO directory tree
+# instead — the installer reads it from the CD-ROM mount point.
+$(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(WPKG_IMG) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(ESP_TPL):ESP.IMG \
-	    $(NKM_MOD):TEST.NKM \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
 # A signed test module, produced by the same Ed25519 code the kernel
 # verifies with. One nkmgen run writes both outputs - the C array the
@@ -423,8 +489,8 @@ $(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) $(NKM_MOD) \
 $(NKM_TEST_H) $(NKM_MOD): $(RUST_DEPS)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd tools/nkmgen && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
-	    $(CARGO) run --quiet -- mkmod "$(NKM_SEED)" 1 \
-	    ../../$(NKM_TEST_H) ../../$(NKM_MOD)
+	$(CARGO) run --quiet -- mkmod "$(NKM_SEED)" 1 \
+	../../$(NKM_TEST_H) ../../$(NKM_MOD)
 
 # 'iso' is phony, so this recipe always runs and naming the artifact is
 # what keeps an up-to-date tree from looking like nothing happened. Only
@@ -443,9 +509,48 @@ iso: $(ISO_IMG)
 # the boot loader and the system image and nothing else.
 $(ISO_IMG): $(MKISO) $(ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) | out
 	$(MKISO) $@ $(ESP_IMG) NOVUS_LIVE \
-	    --file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
-	    --file SYSTEM.IMG $(NOVUS_IMG) \
-	    --file ESP.IMG $(ESP_TPL)
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	--file ESP.IMG $(ESP_TPL)
+
+# A live ISO that also publishes the host's testapp/ folder at /TESTAPP.
+# The files live in the ISO directory tree, not in the El Torito boot image,
+# so a 300 MiB installer does not have to fit in the 32 MiB ESP. The running
+# system sees them through its auto-mounted /media/cdrom0 (mountcfg).
+TESTAPP_DIR     ?= testapp
+TESTAPP_SRC     := $(sort $(wildcard $(TESTAPP_DIR)/*))
+TESTAPP_ISO     := out/novus-testapp.iso
+TESTAPP_ESP     := out/esp-testapp.img
+TESTAPP_ESP_MB  ?= 24
+TESTAPP_ISO_ARGS := $(foreach f,$(TESTAPP_SRC),--file testapp/$(notdir $(f)) $(f))
+
+.PHONY: iso-testapp test-testapp
+iso-testapp: $(TESTAPP_ISO)
+	@echo "iso-testapp: $(TESTAPP_ISO) ($(shell wc -c < $(TESTAPP_ISO) 2>/dev/null || echo 0) bytes)"
+
+# A trimmed live ESP: the regular one also embeds ESP.IMG (the install
+# template), which together with the current 5 MiB EFI and 8 MiB system image
+# no longer fits the 16 MiB template. The testapp disc is for running the
+# bundled installers, so the install template is not needed here. It still
+# stays under the El Torito 32 MiB limit.
+$(TESTAPP_ESP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) | out
+	$(MKFAT) $@ $(TESTAPP_ESP_MB) \
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+
+$(TESTAPP_ISO): $(MKISO) $(TESTAPP_ESP) out/NOVUS.EFI $(NOVUS_IMG) $(TESTAPP_SRC) | out
+	$(MKISO) $@ $(TESTAPP_ESP) NOVUS_TESTAPP \
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	$(TESTAPP_ISO_ARGS)
+
+# Host-side structural check: the ISO really carries every source file at
+# /TESTAPP with the right size. No QEMU needed, so it is fast enough for a
+# normal `make test-testapp` after editing testapp/.
+test-testapp: $(TESTAPP_ISO)
+	python3 scripts/check_testapp_iso.py $(TESTAPP_ISO) $(TESTAPP_DIR)
 
 # Throw the ISO away and rebuild it whatever make thinks about timestamps.
 iso-force:
@@ -461,13 +566,54 @@ check-rootfs: $(NOVUS_IMG) $(ESP_TPL) $(ESP_IMG) $(ISO_IMG)
 run-iso: iso
 	scripts/run-iso.sh "$(MEM)"
 
+# Installer test harness: a live ISO that carries the unattended INSTALL.YES
+# marker, plus a blank 5 GiB disk the wizard may overwrite. The marker and
+# target are kept out of the normal ISO so `make run-iso` still boots a live
+# desktop. Both files are sparse/empty until the installer writes them.
+$(INSTALL_MARKER): | out
+	: > $@
+
+$(INSTALL_ESP_IMG): $(MKFAT) $(INSTALL_MARKER) out/NOVUS.EFI $(NOVUS_IMG) \
+			$(WPKG_IMG) \
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
+	$(MKFAT) $@ $(ESP_SIZE_MB) \
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(INSTALL_MARKER):INSTALL.YES \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+
+$(INSTALL_ISO_IMG): $(MKISO) $(INSTALL_ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) \
+			$(ESP_TPL) | out
+	$(MKISO) $@ $(INSTALL_ESP_IMG) NOVUS_LIVE \
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	--file ESP.IMG $(ESP_TPL)
+
+$(INSTALL_TARGET): | out
+	truncate -s 5G $@
+
+iso-install: $(INSTALL_ISO_IMG)
+	@echo "iso-install: $(INSTALL_ISO_IMG) ($(shell wc -c < $(INSTALL_ISO_IMG) 2>/dev/null || echo 0) bytes)"
+
+run-install: iso-install $(INSTALL_TARGET)
+	scripts/run-iso.sh "$(MEM)" "$(INSTALL_TARGET)" "$(INSTALL_ISO_IMG)"
+
 # A complete bootable disk: GPT, ESP and the NovusFS system partition,
 # the same layout the live installer writes. Built here so a device or an
 # image file can be seeded without a running Novus.
-disk-img: $(DISK_IMG)
+disk-img: $(DISK_DESKTOP) $(DISK_SHELL)
 
 $(DISK_IMG): $(MKDISK) $(ESP_TPL) $(NOVUS_IMG) | out
 	$(MKDISK) $@ $(DISK_SIZE_MB) $(ESP_TPL) $(NOVUS_IMG)
+
+# The deliverables: one disk image per session. Writing either to a stick
+# gives a machine that boots into that session and stays there.
+$(DISK_DESKTOP): $(MKDISK) $(ESP_DESKTOP) $(NOVUS_IMG) | out
+	$(MKDISK) $@ $(DISK_SIZE_MB) $(ESP_DESKTOP) $(NOVUS_IMG)
+
+$(DISK_SHELL): $(MKDISK) $(ESP_SHELL) $(NOVUS_IMG) | out
+	$(MKDISK) $@ $(DISK_SIZE_MB) $(ESP_SHELL) $(NOVUS_IMG)
 
 # Write a prepared disk image to a device or to a file. Refuses to touch
 # anything that is not explicitly named on the command line.

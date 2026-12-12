@@ -1,11 +1,22 @@
-//! Syscall wrappers (README 10.1, kernel/trap.c's `g_syscalls[]`).
+//! Kernel service calls (kernel/svc.h).
+//!
+//! Two kinds of operation reach the kernel:
+//!
+//! * The transport: hand over the CPU, sleep, leave, and the IPC calls
+//!   that carry everything else. These use the trap directly.
+//! * The services: files, memory, mounts, the session, the installer, the
+//!   graphics objects. These travel to the "svc" port, where the kernel
+//!   knows who is asking and checks what that program may do.
+//!
+//! `call()` picks the right one, so the code above this line does not care
+//! which kind of operation it is making.
 
 use core::arch::asm;
 
-/// Issue one syscall. Argument order matches the kernel's trap frame:
+/// Issue one operation. Argument order matches the kernel's convention:
 /// rax = number, rdi/rsi/rdx/r10 = arguments, rax = result.
 #[inline]
-pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: i64;
 
     unsafe {
@@ -17,8 +28,105 @@ pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     ret
 }
 
+/// The operations that travel over the trap. The list mirrors the kernel's
+/// svc_is_transport(); a number that is not here is a service.
+#[inline]
+pub fn is_transport(nr: u64) -> bool {
+    matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 | 60 | 66 | 67)
+}
+
+/// One operation, by whichever path it travels on.
+#[inline]
+pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    if is_transport(nr) {
+        transport_call(nr, a, b, c, d)
+    } else {
+        crate::svc::call(nr, a, b, c, d)
+    }
+}
+
 pub fn write(bytes: &[u8]) -> i64 {
     call(2, 1, bytes.as_ptr() as u64, bytes.len() as u64, 0)
+}
+
+pub fn dmesg(buf: &mut [u8]) -> i64 {
+    call(61, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0)
+}
+
+pub const PROCESS_MAX: usize = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessInfo {
+    pub pid: u64,
+    pub ppid: u64,
+    pub state: u64,
+    pub name: [u8; 16],
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<ProcessInfo>()];
+
+pub fn process_list(records: &mut [ProcessInfo]) -> i64 {
+    call(63, records.as_mut_ptr() as u64, records.len() as u64, 0, 0)
+}
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+
+pub fn mmap(len: usize, prot: u64) -> i64 {
+    call(64, len as u64, prot, 0, 0)
+}
+
+pub fn munmap(addr: u64, len: usize) -> i64 {
+    call(65, addr, len as u64, 0, 0)
+}
+
+pub fn fork() -> i64 {
+    call(66, 0, 0, 0, 0)
+}
+
+pub fn wait(pid: u64) -> Result<i32, i64> {
+    let status = call(67, pid, 0, 0, 0);
+    if status < 0 { Err(status) } else { Ok(status as i32) }
+}
+
+/// Read the advances of codepoints 0..255 from the renderer's active face.
+/// Returns 0 on success; a kernel without this operation leaves the table
+/// untouched and the caller keeps its built-in metrics.
+pub fn font_table(out: &mut [u16; 256]) -> i64 {
+    call(70, out.as_ptr() as u64, 0, 0, 0)
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct LocalTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub weekday: u8,
+}
+
+const _: [(); 8] = [(); core::mem::size_of::<LocalTime>()];
+
+pub fn localtime() -> Option<LocalTime> {
+    let mut now = LocalTime::default();
+    let result = call(69, &mut now as *mut LocalTime as u64, 8, 0, 0);
+    if result == 0 { Some(now) } else { None }
+}
+
+pub fn tz_hours() -> i64 {
+    call(68, 0, 0, 0, 0)
+}
+
+/// `hours` is signed: the kernel shifts the clock display by `hours * 3600` and
+/// accepts -14..+14. The argument used to be `u64`, so every west-of-UTC zone
+/// arrived as a two's-complement number near 2^64, the kernel's range check
+/// rejected it, and userland had no way to ask for one at all.
+pub fn tz_set(hours: i64) -> bool {
+    call(68, 1, hours as u64, 0, 0) == 0
 }
 
 pub fn getpid() -> u64 {
@@ -27,6 +135,14 @@ pub fn getpid() -> u64 {
 
 pub fn yield_now() {
     call(1, 0, 0, 0, 0);
+}
+
+/// Park the task for `ticks` timer ticks (10 ms each). Window applications
+/// pace their periodic refresh with this; `yield_now()` only gives up the
+/// slice, so a loop that counted yields was counting microseconds and
+/// repainted far faster than any clock the app meant to follow (B-36).
+pub fn sleep_ticks(ticks: u64) -> i64 {
+    call(38, ticks, 0, 0, 0)
 }
 
 pub fn exit(code: u64) -> ! {
@@ -92,6 +208,7 @@ pub const UPDATE_OP_INSTALL: u32 = 3;
 pub const UPDATE_OP_DEFER: u32 = 4;
 pub const UPDATE_OP_IGNORE: u32 = 5;
 pub const UPDATE_OP_ROLLBACK: u32 = 6;
+pub const UPDATE_OP_APPLY_LOCAL: u32 = 9;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -156,6 +273,15 @@ pub fn update_list(info: &mut [UpdateInfo]) -> i64 {
          info.len() as u64, 0)
 }
 
+pub fn update_apply_local(path: &[u8]) -> i64 {
+    let mut req = update_req(UPDATE_OP_APPLY_LOCAL, [0; 8]);
+    if path.is_empty() || path.len() >= req.path.len() || path.contains(&0) {
+        return -1;
+    }
+    req.path[..path.len()].copy_from_slice(path);
+    call(25, &req as *const UpdateReq as u64, 0, 0, 0)
+}
+
 pub fn update_rollback(uuid: [u8; 8]) -> i64 {
     let req = update_req(UPDATE_OP_ROLLBACK, uuid);
     call(25, &req as *const UpdateReq as u64, 0, 0, 0)
@@ -178,4 +304,199 @@ pub fn console_write(bytes: &[u8]) -> i64 {
 /// of bytes read (0 when the RX queue is empty).
 pub fn console_read(buf: &mut [u8]) -> i64 {
     call(27, 1, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+/* ---- Mini-DWM display ABI (kernel/dwmsys.h, syscalls 28-36) ------------ */
+
+pub const SYS_VMEM_ALLOC: u64 = 28;
+pub const SYS_VMEM_FREE: u64 = 29;
+pub const SYS_VMEM_MAP: u64 = 30;
+pub const SYS_VMEM_GRANT: u64 = 31;
+pub const SYS_SURFACE_PRESENT: u64 = 32;
+pub const SYS_WAIT_VSYNC: u64 = 33;
+pub const SYS_SET_EXCLUSIVE: u64 = 34;
+pub const SYS_SET_CURSOR: u64 = 35;
+pub const SYS_DWM_QUERY: u64 = 36;
+pub const SYS_SET_MODE: u64 = 37;
+
+pub const VMEM_FLAG_WC: u32 = 0x1;
+pub const VMEM_FLAG_SCANOUT: u32 = 0x2;
+pub const VM_PROT_WRITE: u32 = 0x2;
+pub const VM_PROT_USER: u32 = 0x4;
+pub const VM_PROT_EXEC: u32 = 0x8;
+
+pub const DWM_LAYER_FLIP: u32 = 0;
+pub const DWM_LAYER_BLT: u32 = 1;
+pub const DWM_MODE_CLONE: u32 = 0;
+pub const DWM_MODE_EXTEND: u32 = 1;
+
+/// One composited layer (mirrors kernel `dwm_layer_t`, 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DwmLayer {
+    pub handle: u32,
+    pub flags: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    /// Source row pitch in pixels. Must be >= `w`; the kernel clamps to `w`
+    /// but otherwise reads each source row at `pitch` pixels apart.
+    pub stride: u32,
+    pub pad: u32,
+}
+const _: [(); 32] = [(); core::mem::size_of::<DwmLayer>()];
+
+impl DwmLayer {
+    pub const fn empty() -> Self {
+        DwmLayer { handle: 0, flags: 0, x: 0, y: 0, w: 0, h: 0, stride: 0, pad: 0 }
+    }
+}
+
+/// Output/geometry snapshot (mirrors kernel `dwm_query_t`).
+#[repr(C)]
+pub struct DwmQuery {
+    pub mode: u32,
+    pub count: u32,
+    pub out: [DwmOutput; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DwmOutput {
+    pub width: u32,
+    pub height: u32,
+    pub primary: u8,
+    pub available: u8,
+    pub pad: [u8; 2],
+}
+
+/// Allocate a shared video-memory object; returns a non-zero handle or 0.
+pub fn vmem_alloc(size: u32, flags: u32) -> u32 {
+    call(SYS_VMEM_ALLOC, size as u64, flags as u64, 0, 0) as u32
+}
+
+pub fn vmem_free(handle: u32) -> i64 {
+    call(SYS_VMEM_FREE, handle as u64, 0, 0, 0)
+}
+
+pub fn vmem_map(handle: u32, va: u64, prot: u32) -> i64 {
+    call(SYS_VMEM_MAP, handle as u64, va, prot as u64, 0)
+}
+
+pub fn vmem_grant(handle: u32, pid: u64) -> i64 {
+    call(SYS_VMEM_GRANT, handle as u64, pid, 0, 0)
+}
+
+pub fn surface_present(crtc: u32, layers: &[DwmLayer]) -> i64 {
+    call(SYS_SURFACE_PRESENT, crtc as u64, layers.as_ptr() as u64,
+         layers.len() as u64, 0)
+}
+
+pub fn wait_vsync(crtc: u32) -> i64 {
+    call(SYS_WAIT_VSYNC, crtc as u64, 0, 0, 0)
+}
+
+pub fn set_exclusive(crtc: u32, handle: u32) -> i64 {
+    call(SYS_SET_EXCLUSIVE, crtc as u64, handle as u64, 0, 0)
+}
+
+pub fn set_cursor(crtc: u32, x: i32, y: i32, visible: bool) -> i64 {
+    call(SYS_SET_CURSOR, crtc as u64, x as u64, y as u64, visible as u64)
+}
+
+pub fn dwm_query(q: &mut DwmQuery) -> i64 {
+    call(SYS_DWM_QUERY, q as *mut DwmQuery as u64,
+         core::mem::size_of::<DwmQuery>() as u64, 0, 0)
+}
+
+/// Set the display topology: DWM_MODE_CLONE or DWM_MODE_EXTEND.
+pub fn set_mode(mode: u32) -> i64 {
+    call(SYS_SET_MODE, mode as u64, 0, 0, 0)
+}
+
+/* ---- Simple 3D engine (kernel/gfx3d.h, service operations 42-43) ------- */
+
+pub const SYS_GFX3D_DRAW: u64 = 42;
+pub const SYS_GFX3D_QUERY: u64 = 43;
+
+pub const GFX3D_F_CLEAR: u32 = 0x01;
+pub const GFX3D_F_DEPTH: u32 = 0x02;
+pub const GFX3D_F_CULL: u32 = 0x04;
+pub const GFX3D_F_SHADE: u32 = 0x08;
+
+/// One 16.16 fixed-point vertex. Colours are 0xAARRGGBB.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Gfx3dVertex {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub color: u32,
+}
+
+/// Triangle batch descriptor mirroring the kernel ABI.
+#[repr(C)]
+pub struct Gfx3dCmd {
+    pub target: u32,
+    pub flags: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub vertices_va: u32,
+    pub count: u32,
+    pub matrix: [i32; 16],
+    pub light: [i32; 3],
+    pub clear: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+pub struct Gfx3dQuery {
+    pub available: u32,
+    pub intel_ready: u32,
+    pub intel_gen: u32,
+    pub max_vertices: u32,
+    pub max_pixels: u32,
+    pub backend: u32,
+    pub triangles: u32,
+    pub reserved: u32,
+}
+
+/// Rasterise `cmd.count / 3` triangles into the vidmem object `cmd.target`.
+/// Returns the number of triangles submitted, or a negative error code.
+pub fn gfx3d_draw(cmd: &Gfx3dCmd) -> i64 {
+    call(SYS_GFX3D_DRAW, cmd as *const Gfx3dCmd as u64, 0, 0, 0)
+}
+
+pub fn gfx3d_query(q: &mut Gfx3dQuery) -> i64 {
+    call(SYS_GFX3D_QUERY, q as *mut Gfx3dQuery as u64,
+         core::mem::size_of::<Gfx3dQuery>() as u64, 0, 0)
+}
+
+/* ---- File-system syscalls (kernel/svc.h, service operations 8-21) ---- */
+
+pub mod fs {
+    use crate::sys::call;
+
+    pub const O_RDONLY: u32 = 0;
+    pub const O_WRONLY: u32 = 1;
+    pub const O_RDWR:   u32 = 2;
+    pub const O_CREAT:  u32 = 0x40;
+    pub const O_TRUNC:  u32 = 0x200;
+    pub const O_APPEND: u32 = 0x400;
+
+    pub const EOF: i32 = -1;
+
+    #[no_mangle] pub fn open(path: *const u8, path_len: u32, flags: u32, mode: u32) -> i32 { call(8, path as u64, path_len as u64, flags as u64, mode as u64) as i32 }
+    #[no_mangle] pub fn read(fd: i32, buf: *mut u8, buf_len: u32) -> i32 { call(9, fd as u64, buf as u64, buf_len as u64, 0) as i32 }
+    #[no_mangle] pub fn write(fd: i32, buf: *const u8, buf_len: u32) -> i32 { call(10, fd as u64, buf as u64, buf_len as u64, 0) as i32 }
+    #[no_mangle] pub fn close(fd: i32) -> i32 { call(11, fd as u64, 0, 0, 0) as i32 }
+    #[no_mangle] pub fn stat(path: *const u8, path_len: u32, out: *mut u8, out_len: u32) -> i32 { call(12, path as u64, path_len as u64, out as u64, out_len as u64) as i32 }
+    #[no_mangle] pub fn opendir(path: *const u8, path_len: u32) -> i32 { call(13, path as u64, path_len as u64, 0, 0) as i32 }
+    #[no_mangle] pub fn readdir(dir_fd: i32, buf: *mut u8, buf_len: u32) -> i32 { call(14, dir_fd as u64, buf as u64, buf_len as u64, 0) as i32 }
+    #[no_mangle] pub fn mkdir(path: *const u8, path_len: u32, mode: u32) -> i32 { call(15, path as u64, path_len as u64, mode as u64, 0) as i32 }
+    #[no_mangle] pub fn unlink(path: *const u8, path_len: u32) -> i32 { call(20, path as u64, path_len as u64, 0, 0) as i32 }
+    #[no_mangle] pub fn rename(old_path: *const u8, old_len: u32, new_path: *const u8, new_len: u32) -> i32 { call(21, old_path as u64, old_len as u64, new_path as u64, new_len as u64) as i32 }
 }

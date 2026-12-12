@@ -19,12 +19,10 @@
 
 use novus_apps::{install, ipc, lang, sinfo, sys, ui, wm};
 
-const CW: i16 = 900;
-const CH: i16 = 600;
-const SIDE: i16 = 240;
-const CONTENT_X: i16 = 264;
-const CONTENT_W: i16 = 612;
 const FOOT_Y: i16 = 548;
+
+/// The footer is already authored in design space: scale it once.
+fn foot_y() -> i16 { ui::px(FOOT_Y) }
 
 const MAX_DISKS: usize = 8;
 
@@ -64,6 +62,9 @@ struct App {
     confirmed: bool,
     accepted: bool,
     fs: u8,
+    plan: [install::Part; 4],
+    n_plan: usize,
+    plan_sel: usize,
     started: bool,
     prog: install::Progress,
     sys_port: u64,
@@ -88,7 +89,7 @@ fn fmt_mib(v: u64, buf: &mut [u8]) -> &str {
         buf[s.len() + 2] = b' ';
         buf[s.len() + 3] = b'G';
         buf[s.len() + 4] = b'B';
-        return unsafe { core::str::from_utf8_unchecked(&buf[..s.len() + 5]) };
+        return core::str::from_utf8(&buf[..s.len() + 5]).unwrap_or("");
     }
     let s = ui::fmt_u32(mib, &mut tmp);
 
@@ -98,7 +99,7 @@ fn fmt_mib(v: u64, buf: &mut [u8]) -> &str {
     buf[s.len()] = b' ';
     buf[s.len() + 1] = b'M';
     buf[s.len() + 2] = b'B';
-    unsafe { core::str::from_utf8_unchecked(&buf[..s.len() + 3]) }
+    core::str::from_utf8(&buf[..s.len() + 3]).unwrap_or("")
 }
 
 fn fmt_mb(kb: u32, buf: &mut [u8]) -> &str {
@@ -111,7 +112,7 @@ fn fmt_mb(kb: u32, buf: &mut [u8]) -> &str {
     buf[s.len()] = b' ';
     buf[s.len() + 1] = b'M';
     buf[s.len() + 2] = b'B';
-    unsafe { core::str::from_utf8_unchecked(&buf[..s.len() + 3]) }
+    core::str::from_utf8(&buf[..s.len() + 3]).unwrap_or("")
 }
 
 fn scan(app: &mut App) {
@@ -135,16 +136,141 @@ fn scan(app: &mut App) {
     }
 }
 
+const PLAN_MAX: usize = 4;
+const MIB_SECTORS: u64 = 2048; /* 1 MiB in 512-byte sectors */
+
+fn plan_default(sectors: u64) -> ([install::Part; 4], usize) {
+    let esp = if sectors < 96 * MIB_SECTORS {
+        8 * MIB_SECTORS
+    } else if sectors < 320 * MIB_SECTORS {
+        32 * MIB_SECTORS
+    } else {
+        64 * MIB_SECTORS
+    };
+    let avail = sectors.saturating_sub(2048 + esp + 34);
+    let mut sys = core::cmp::min(512 * MIB_SECTORS, avail);
+    if sys < 64 * MIB_SECTORS {
+        sys = avail;
+    }
+    let mut p = [install::Part::new(0, 0, 0, 0, ""); PLAN_MAX];
+    p[0] = install::Part::new(2048, esp, install::PART_ESP, 0, "EFI");
+    p[1] = install::Part::new(2048 + esp, sys, install::PART_SYSTEM, 0, "NOVUS");
+    let mut n = 2;
+    let data = sectors.saturating_sub(2048 + esp + sys + 34);
+    if data >= 64 * MIB_SECTORS && n < PLAN_MAX {
+        p[n] = install::Part::new(2048 + esp + sys, data, install::PART_DATA, 1, "DATA");
+        n += 1;
+    }
+    (p, n)
+}
+
+fn plan_normalize(app: &mut App) {
+    let mut next = 2048u64;
+    let mut i = 0;
+    while i < app.n_plan {
+        app.plan[i].first_sector = next;
+        next += app.plan[i].sectors;
+        i += 1;
+    }
+    /* The trailing data partition owns everything up to the backup GPT, so
+     * shrinking the system partition does not leave an unusable hole. */
+    if app.n_plan >= 3 && app.plan[app.n_plan - 1].role == install::PART_DATA {
+        if let Some(d) = app.disks.get(app.sel) {
+            let first = app.plan[app.n_plan - 1].first_sector;
+            let rest = d.sectors.saturating_sub(first + 34);
+            if rest >= 64 * MIB_SECTORS {
+                app.plan[app.n_plan - 1].sectors = rest;
+            }
+        }
+    }
+}
+
+fn plan_resize(app: &mut App, delta_mib: i32) {
+    if app.n_plan == 0 || app.plan_sel >= app.n_plan {
+        return;
+    }
+    let role = app.plan[app.plan_sel].role;
+    if role == install::PART_ESP {
+        return;
+    }
+    let cur = app.plan[app.plan_sel].sectors;
+    let delta = (delta_mib.unsigned_abs() as u64) * MIB_SECTORS;
+    let min = if role == install::PART_SYSTEM {
+        128 * MIB_SECTORS
+    } else {
+        64 * MIB_SECTORS
+    };
+    let want = if delta_mib > 0 {
+        cur.saturating_add(delta)
+    } else {
+        cur.saturating_sub(delta)
+    };
+    if want >= min {
+        app.plan[app.plan_sel].sectors = want;
+    }
+    plan_normalize(app);
+}
+
+fn plan_toggle_fs(app: &mut App) {
+    if app.plan_sel >= app.n_plan {
+        return;
+    }
+    let role = app.plan[app.plan_sel].role;
+    if role == install::PART_ESP {
+        return;
+    }
+    app.plan[app.plan_sel].fs = if app.plan[app.plan_sel].fs == 0 { 1 } else { 0 };
+    if role == install::PART_SYSTEM {
+        app.fs = app.plan[app.plan_sel].fs;
+    }
+}
+
+fn plan_add_data(app: &mut App) {
+    if app.n_plan >= PLAN_MAX {
+        return;
+    }
+    let mut data_first = 2048u64;
+    let mut i = 0;
+    while i < app.n_plan {
+        data_first = app.plan[i].first_sector + app.plan[i].sectors;
+        i += 1;
+    }
+    if let Some(d) = app.disks.get(app.sel) {
+        let rest = d.sectors.saturating_sub(data_first + 34);
+        if rest >= 64 * MIB_SECTORS {
+            app.plan[app.n_plan] =
+                install::Part::new(data_first, rest, install::PART_DATA, 1, "DATA");
+            app.n_plan += 1;
+            app.plan_sel = app.n_plan - 1;
+        }
+    }
+}
+
+fn plan_remove_data(app: &mut App) {
+    if app.n_plan <= 2 {
+        return;
+    }
+    let last = app.n_plan - 1;
+    if app.plan[last].role != install::PART_DATA {
+        return;
+    }
+    app.n_plan = last;
+    if app.plan_sel >= app.n_plan {
+        app.plan_sel = app.n_plan - 1;
+    }
+    plan_normalize(app);
+}
+
 fn sidebar(w: &mut wm::Win, page: Page) {
-    w.fill(0, 0, SIDE, CH, ui::card_bg());
-    w.fill(SIDE - 1, 0, 1, CH, ui::line());
+    w.fill(0, ui::px(0), ui::nav_w(), ui::ch(), ui::card_bg());
+    w.fill(ui::nav_w() - 1, ui::px(0), 1, ui::ch(), ui::line());
     w.text_big(24, 22, ui::text(), "Novus OS");
-    w.text(24, 50, ui::dim(), ui::l("系统安装程序", "System installer"));
+    w.text(24, ui::px(50), ui::dim(), ui::l("系统安装程序", "System installer"));
 
     let cur = step_of(page);
     let mut i = 0;
     while i < 7 {
-        let y = 86 + i as i16 * 40;
+        let y = 86 + i as i16 * ui::px(40);
         let done = i < cur;
         let active = i == cur;
 
@@ -157,41 +283,48 @@ fn sidebar(w: &mut wm::Win, page: Page) {
             let mut d = [0u8; 2];
             d[0] = b'1' + i as u8;
             w.text(34, y + 3, ui::on_accent(),
-                   unsafe { core::str::from_utf8_unchecked(&d[..1]) });
+                   core::str::from_utf8(&d[..1]).unwrap_or(""));
         } else {
             w.round_frame(28, y, 20, 20, 10, ui::line());
             let mut d = [0u8; 2];
             d[0] = b'1' + i as u8;
             w.text(34, y + 3, ui::dim(),
-                   unsafe { core::str::from_utf8_unchecked(&d[..1]) });
+                   core::str::from_utf8(&d[..1]).unwrap_or(""));
         }
         w.text(58, y + 3, if active { ui::text() } else { ui::dim() }, STEPS[i]);
         i += 1;
     }
 
-    w.text(24, CH - 42, ui::dim(), ui::l("内核安装服务", "Kernel install service"));
-    w.text(24, CH - 24, ui::dim(), ui::l("写入前会再次确认", "You will confirm again before writing"));
+    w.text(24, ui::ch() - 42, ui::dim(), ui::l("内核安装服务", "Kernel install service"));
+    w.text(24, ui::ch() - 24, ui::dim(), ui::l("写入前会再次确认", "You will confirm again before writing"));
 }
 
 fn header(w: &mut wm::Win, title: &str, subtitle: &str) {
-    w.text_big(CONTENT_X, 12, ui::text(), title);
-    w.text(CONTENT_X, 52, ui::dim(), subtitle);
-    w.fill(CONTENT_X, 78, CONTENT_W, 1, ui::line());
-    w.round_fill(CONTENT_X, 78, 44, 3, 2, ui::accent());
+    w.text_big(ui::content_x(), 12, ui::text(), title);
+    w.text(ui::content_x(), ui::px(52), ui::dim(), subtitle);
+    w.fill(ui::content_x(), ui::px(78), ui::content_w(), 1, ui::line());
+    w.round_fill(ui::content_x(), ui::px(78), 44, 3, 2, ui::accent());
 }
 
 fn footer_hint(w: &mut wm::Win, hint: &str) {
-    w.text(CONTENT_X, FOOT_Y - 22, ui::dim(), hint);
+    w.text(ui::content_x(), foot_y() - 22, ui::dim(), hint);
 }
 
 fn primary(w: &mut wm::Win, x: i16, label: &str, enabled: bool) -> (i16, i16, i16, i16) {
     let color = if enabled { ui::accent() } else { ui::line() };
 
-    ui::button(w, x, FOOT_Y, 176, 36, label, color)
+    ui::button(w, x, foot_y(), 176, 36, label, color)
 }
 
 fn primary_hit(x: i16, y: i16) -> bool {
-    x >= CONTENT_X + CONTENT_W - 176 && y >= FOOT_Y
+    /* The button primary() draws is 176x36 at foot_y(): the hit rect has to
+     * be that rect and nothing more. It used to be open on the right and the
+     * bottom, so the blank strip under the footer - and, on the pages that
+     * test it without a y guard first, any click on the right edge of the
+     * page - counted as "next". */
+    let bx = ui::content_x() + ui::content_w() - 176;
+
+    x >= bx && x < bx + 176 && y >= foot_y() && y < foot_y() + 36
 }
 
 fn step_mark(w: &mut wm::Win, x: i16, y: i16, done: bool, active: bool) {
@@ -211,15 +344,15 @@ fn draw_language(w: &mut wm::Win) {
     header(w, ui::l("选择安装语言", "Choose the installer language"),
            "Novus OS Setup");
 
-    ui::card(w, CONTENT_X, 112, CONTENT_W, 150);
-    w.text(CONTENT_X + 20, 132, ui::dim(),
+    ui::card(w, ui::content_x(), 112, ui::content_w(), 150);
+    w.text(ui::content_x() + 20, ui::px(132), ui::dim(),
            ui::l("选择语言后，安装界面会立即切换。",
                  "The installer switches language immediately."));
 
     let labels = [ui::l("中文", "Chinese"), "English"];
     let mut i = 0usize;
     while i < 2 {
-        let x = CONTENT_X + 30 + i as i16 * 250;
+        let x = ui::content_x() + 30 + i as i16 * 250;
         let y = 168;
         let selected = (lang::get() == 1) == (i == 1);
 
@@ -236,14 +369,14 @@ fn draw_language(w: &mut wm::Win) {
         i += 1;
     }
 
-    w.text(CONTENT_X, 290, ui::dim(),
+    w.text(ui::content_x(), ui::px(290), ui::dim(),
            ui::l("安装程序会把一份完整的系统写入所选磁盘。",
                  "The installer writes a complete system to the selected disk."));
-    w.text(CONTENT_X, 314, ui::dim(),
+    w.text(ui::content_x(), ui::px(314), ui::dim(),
            ui::l("过程不联网，也不改动 UEFI 固件设置。",
                  "It does not use the network or change UEFI firmware settings."));
 
-    primary(w, CONTENT_X + CONTENT_W - 176, ui::l("下一步", "Next"), true);
+    primary(w, ui::content_x() + ui::content_w() - 176, ui::l("下一步", "Next"), true);
     footer_hint(w, ui::l("按 Enter 继续", "Press Enter to continue"));
 }
 
@@ -251,7 +384,7 @@ fn draw_license(w: &mut wm::Win, accepted: bool) {
     header(w, ui::l("用户协议", "Licence agreement"),
            ui::l("继续前请阅读以下条款。", "Read the following before continuing."));
 
-    ui::card(w, CONTENT_X, 96, CONTENT_W, 300);
+    ui::card(w, ui::content_x(), 96, ui::content_w(), 300);
     let lines = [
         "本协议依据 GPLv2 分发 Novus OS，不提供任何担保。",
         "安装会重建分区表，目标磁盘上的全部数据将被永久清除。",
@@ -262,11 +395,11 @@ fn draw_license(w: &mut wm::Win, accepted: bool) {
     ];
     let mut i = 0usize;
     while i < lines.len() {
-        w.text(CONTENT_X + 20, 120 + i as i16 * 42, ui::dim(), lines[i]);
+        w.text(ui::content_x() + 20, 120 + i as i16 * ui::px(42), ui::dim(), lines[i]);
         i += 1;
     }
 
-    let box_x = CONTENT_X + 20;
+    let box_x = ui::content_x() + 20;
     let box_y = 416;
     w.round_fill(box_x, box_y, 22, 22, 5, if accepted { ui::accent() } else { ui::card_bg() });
     w.round_frame(box_x, box_y, 22, 22, 5, if accepted { ui::accent() } else { ui::line() });
@@ -275,8 +408,8 @@ fn draw_license(w: &mut wm::Win, accepted: bool) {
     }
     w.text(box_x + 34, box_y + 4, ui::text(), "我已阅读并同意");
 
-    ui::ghost(w, CONTENT_X, FOOT_Y, 140, 36, ui::l("返回", "Back"));
-    primary(w, CONTENT_X + CONTENT_W - 176,
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("返回", "Back"));
+    primary(w, ui::content_x() + ui::content_w() - 176,
             ui::l("同意并继续", "Accept and continue"), accepted);
     footer_hint(w, ui::l("勾选后才能继续", "Tick the box to continue"));
 }
@@ -287,11 +420,11 @@ fn draw_disks(w: &mut wm::Win, disks: &[install::Disk; MAX_DISKS], n_disks: usiz
                  "Every whole disk is listed; greyed rows say why they cannot be used."));
 
     if n_disks == 0 {
-        ui::empty(w, CONTENT_X, 110, ui::l("没有可用的整块磁盘", "No usable whole disk"));
-        w.text(CONTENT_X, 138, ui::dim(),
+        ui::empty(w, ui::content_x(), 110, ui::l("没有可用的整块磁盘", "No usable whole disk"));
+        w.text(ui::content_x(), ui::px(138), ui::dim(),
                ui::l("安装需要一块未分区的本机磁盘。",
                      "Installation needs an unpartitioned local disk."));
-        primary(w, CONTENT_X + CONTENT_W - 176, ui::l("刷新", "Refresh"), true);
+        primary(w, ui::content_x() + ui::content_w() - 176, ui::l("刷新", "Refresh"), true);
         return;
     }
 
@@ -302,23 +435,23 @@ fn draw_disks(w: &mut wm::Win, disks: &[install::Disk; MAX_DISKS], n_disks: usiz
         let selected = i == sel && d.eligible != 0;
 
         if selected {
-            w.round_fill(CONTENT_X, y, CONTENT_W, 50, 8, ui::row_sel());
-            w.round_fill(CONTENT_X, y + 8, 3, 34, 1, ui::accent());
+            w.round_fill(ui::content_x(), y, ui::content_w(), 50, 8, ui::row_sel());
+            w.round_fill(ui::content_x(), y + 8, 3, 34, 1, ui::accent());
         } else {
-            w.round_fill(CONTENT_X, y, CONTENT_W, 50, 8, ui::card_bg());
+            w.round_fill(ui::content_x(), y, ui::content_w(), 50, 8, ui::card_bg());
         }
-        w.round_frame(CONTENT_X, y, CONTENT_W, 50, 8, ui::line());
+        w.round_frame(ui::content_x(), y, ui::content_w(), 50, 8, ui::line());
         let removable = d.flags & install::FLAG_REMOVABLE != 0;
-        w.round_fill(CONTENT_X + 18, y + 14, 22, 22, 6,
+        w.round_fill(ui::content_x() + 18, y + 14, 22, 22, 6,
                      if d.eligible != 0 { ui::accent() } else { ui::line() });
-        w.text(CONTENT_X + 29, y + 18, ui::on_accent(),
+        w.text(ui::content_x() + 29, y + 18, ui::on_accent(),
                if removable { "U" } else { "D" });
 
-        w.text(CONTENT_X + 54, y + 10,
+        w.text(ui::content_x() + 54, y + 10,
                if d.eligible != 0 { ui::text() } else { ui::dim() }, d.label());
         let mut sz = [0u8; 24];
-        w.text(CONTENT_X + 54, y + 28, ui::dim(), fmt_mib(d.sectors, &mut sz));
-        w.text(CONTENT_X + 190, y + 28, ui::dim(),
+        w.text(ui::content_x() + 54, y + 28, ui::dim(), fmt_mib(d.sectors, &mut sz));
+        w.text(ui::content_x() + 190, y + 28, ui::dim(),
                if removable { ui::l("USB 可移除", "USB removable") }
                else { ui::l("内置磁盘", "Internal disk") });
 
@@ -328,33 +461,40 @@ fn draw_disks(w: &mut wm::Win, disks: &[install::Disk; MAX_DISKS], n_disks: usiz
             install::reason_text(d.reason)
         };
         let rw = ui::width(reason);
-        w.text(CONTENT_X + CONTENT_W - 18 - rw, y + 18,
+        w.text(ui::content_x() + ui::content_w() - 18 - rw, y + 18,
                if d.eligible != 0 { ui::good() } else { ui::dim() }, reason);
         i += 1;
     }
 
     let detail_y = 96 + n_disks as i16 * 58 + 12;
     if sel < n_disks && disks[sel].eligible != 0 {
-        ui::card(w, CONTENT_X, detail_y, CONTENT_W, 80);
-        w.text(CONTENT_X + 20, detail_y + 14, ui::danger(),
+        ui::card(w, ui::content_x(), detail_y, ui::content_w(), 80);
+        w.text(ui::content_x() + 20, detail_y + 14, ui::danger(),
                ui::l("将清除整盘数据", "This erases the whole disk"));
-        w.text(CONTENT_X + 20, detail_y + 40, ui::dim(),
+        w.text(ui::content_x() + 20, detail_y + 40, ui::dim(),
                ui::l("安装会重建分区表，原磁盘上的系统与文件将无法恢复。",
                      "The partition table is rebuilt; systems and files on the disk cannot be recovered."));
     }
 
-    primary(w, CONTENT_X + CONTENT_W - 176, ui::l("下一步", "Next"),
+    primary(w, ui::content_x() + ui::content_w() - 176, ui::l("下一步", "Next"),
             sel < n_disks && disks[sel].eligible != 0);
     footer_hint(w, ui::l("选择一块标记为“可用”的磁盘", "Choose a disk marked Available"));
 }
 
-fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
+fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8,
+             plan: &[install::Part], n: usize, sel: usize) {
     header(w, ui::l("安装方案", "Installation plan"),
            ui::l("Novus 使用 GPT：一个 EFI 系统分区和一个系统分区。",
                  "Novus uses GPT: one EFI system partition and one system partition."));
 
-    ui::card(w, CONTENT_X, 96, CONTENT_W, 150);
-    w.text(CONTENT_X + 20, 116, ui::text(), ui::l("文件系统", "File system"));
+    /* Every measurement on this page is scaled together with the text it has
+     * to line up with. The two cards used to keep their authored heights
+     * while the captions and rows went through px(): at this client's scale
+     * (1120) "分区布局" landed exactly on the first partition row, so both
+     * strings printed on top of each other, and "文件系统" was clipped by the
+     * file-system buttons sitting 14 px under it. */
+    ui::card(w, ui::content_x(), ui::px(96), ui::content_w(), ui::px(150));
+    w.text(ui::content_x() + ui::px(20), ui::px(116), ui::text(), ui::l("文件系统", "File system"));
 
     let options = [
         ("NovusFS", "NovusFS"),
@@ -363,54 +503,77 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
     ];
     let mut i = 0usize;
     while i < 3 {
-        let x = CONTENT_X + 20 + i as i16 * 190;
-        let y = 144;
-        let enabled = i == 0;
+        let x = ui::content_x() + ui::px(20) + i as i16 * ui::px(190);
+        let y = ui::px(144);
+        let bw = ui::px(178);
+        let bh = ui::px(42);
+        let enabled = i == 0 || i == 1;
         let selected = fs as usize == i;
 
         if selected && enabled {
-            w.round_fill(x, y, 178, 42, 8, ui::accent());
-            w.text(x + 14, y + 14, ui::on_accent(), options[i].0);
+            w.round_fill(x, y, bw, bh, 8, ui::accent());
+            w.text(x + ui::px(14), y + ui::px(14), ui::on_accent(), options[i].0);
         } else {
-            w.round_fill(x, y, 178, 42, 8, ui::card_bg());
-            w.round_frame(x, y, 178, 42, 8, ui::line());
-            w.text(x + 14, y + 14, if enabled { ui::text() } else { ui::dim() }, options[i].0);
+            w.round_fill(x, y, bw, bh, 8, ui::card_bg());
+            w.round_frame(x, y, bw, bh, 8, ui::line());
+            w.text(x + ui::px(14), y + ui::px(14), if enabled { ui::text() } else { ui::dim() }, options[i].0);
         }
         if !enabled {
-            w.text(x + 14, y + 28, ui::dim(), ui::l("规划中", "Planned"));
+            w.text(x + ui::px(14), y + ui::px(28), ui::dim(), ui::l("规划中", "Planned"));
         }
         i += 1;
     }
 
-    w.text(CONTENT_X + 20, 202, ui::dim(),
-           ui::l("NTFS/ext4 需要后续驱动里程碑；本次安装使用 NovusFS。",
-                 "NTFS/ext4 need a later driver milestone; this install uses NovusFS."));
+    w.text(ui::content_x() + ui::px(20), ui::px(202), ui::dim(),
+           ui::l("NTFS 可写并可从其启动；ext4 待后续驱动里程碑。",
+                 "NTFS is writable and bootable; ext4 waits for a later milestone."));
 
-    ui::card(w, CONTENT_X, 262, CONTENT_W, 150);
-    w.text(CONTENT_X + 20, 282, ui::text(), ui::l("分区布局", "Partition layout"));
-    ui::divider(w, CONTENT_X + 20, 308, CONTENT_W - 40);
-    w.round_fill(CONTENT_X + 20, 324, 10, 10, 3, ui::accent());
-    w.text(CONTENT_X + 40, 320, ui::text(), ui::l("EFI 系统分区", "EFI system partition"));
-    w.text(CONTENT_X + 40, 340, ui::dim(),
-           ui::l("引导加载器与系统映像模板（FAT）",
-                 "Boot loader and system image template (FAT)"));
-    w.round_fill(CONTENT_X + 20, 372, 10, 10, 3, ui::good());
-    w.text(CONTENT_X + 40, 368, ui::text(), ui::l("NovusFS 系统分区", "NovusFS system partition"));
-    w.text(CONTENT_X + 40, 388, ui::dim(),
-           ui::l("带 WAL 与 Merkle 完整性树的系统镜像",
-                 "System image with WAL and a Merkle integrity tree"));
+    ui::card(w, ui::content_x(), ui::px(262), ui::content_w(), ui::px(156));
+    w.text(ui::content_x() + ui::px(20), ui::px(282), ui::text(), ui::l("分区布局", "Partition layout"));
+    ui::divider(w, ui::content_x() + ui::px(20), ui::px(308), ui::content_w() - ui::px(40));
+    let mut i = 0usize;
+    while i < n {
+        let y = ui::px(316) + i as i16 * ui::px(24);
+        let role = match plan[i].role {
+            install::PART_ESP => ui::l("EFI 系统分区", "EFI system partition"),
+            install::PART_SYSTEM => ui::l("系统分区", "System partition"),
+            _ => ui::l("数据分区", "Data partition"),
+        };
+        let fsn = if plan[i].role == install::PART_ESP {
+            "FAT"
+        } else if plan[i].fs == 1 {
+            "NTFS"
+        } else {
+            "NovusFS"
+        };
+        if i == sel {
+            w.round_frame(ui::content_x() + ui::px(16), y - ui::px(4),
+                          ui::content_w() - ui::px(32), ui::px(22), 6, ui::accent());
+        }
+        w.text(ui::content_x() + ui::px(24), y, ui::text(), role);
+        w.text(ui::content_x() + ui::px(240), y, ui::dim(), fsn);
+        let mut sz = [0u8; 24];
+        w.text(ui::content_x() + ui::content_w() - ui::px(110), y, ui::dim(),
+               fmt_mib(plan[i].sectors, &mut sz));
+        i += 1;
+    }
+    /* The key legend follows the card instead of sitting at design y=396,
+     * which is inside the scaled card and landed on a fourth partition row. */
+    w.text(ui::content_x() + ui::px(20), ui::px(430), ui::dim(),
+           ui::l("↑↓ 选择  ←→ 调整  N 文件系统  A 添加数据区  X 删除",
+                 "Up/Down select  Left/Right resize  N file system  A add  X remove"));
 
     if let Some(d) = disk {
         let mut sz = [0u8; 24];
 
-        w.text(CONTENT_X, 436, ui::dim(), ui::l("目标磁盘", "Target disk"));
-        w.text(CONTENT_X + 100, 436, ui::text(), d.label());
+        w.text(ui::content_x(), ui::px(460), ui::dim(), ui::l("目标磁盘", "Target disk"));
+        w.text(ui::content_x() + ui::px(100), ui::px(460), ui::text(), d.label());
         let s = fmt_mib(d.sectors, &mut sz);
         let sw = ui::width(s);
-        w.text(CONTENT_X + CONTENT_W - sw, 436, ui::dim(), s);
+        w.text(ui::content_x() + ui::content_w() - sw, ui::px(460), ui::dim(), s);
     }
 
-    primary(w, CONTENT_X + CONTENT_W - 176, ui::l("继续", "Continue"), true);
+    primary(w, ui::content_x() + ui::content_w() - 176, ui::l("继续", "Continue"), true);
     footer_hint(w, ui::l("下一步需要确认整盘擦除", "The next page asks you to confirm the erase"));
 }
 
@@ -422,29 +585,40 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
     if let Some(d) = disk {
         let mut sz = [0u8; 24];
 
-        ui::card(w, CONTENT_X, 96, CONTENT_W, 150);
-        w.text(CONTENT_X + 20, 116, ui::text(), ui::l("即将安装到", "Installing to"));
-        w.text_big(CONTENT_X + 20, 144, ui::text(), d.label());
+        /* Same rule as the plan page: the card has to grow with the lines it
+         * contains, otherwise the last line ("分区表、引导分区与系统分区都将
+         * 被重建") is cut by the card's own bottom border. */
+        ui::card(w, ui::content_x(), ui::px(96), ui::content_w(), ui::px(150));
+        w.text(ui::content_x() + 20, ui::px(116), ui::text(), ui::l("即将安装到", "Installing to"));
+        w.text_big(ui::content_x() + 20, ui::px(144), ui::text(), d.label());
         let s = fmt_mib(d.sectors, &mut sz);
-        w.text(CONTENT_X + 20, 184, ui::dim(), s);
-        w.text(CONTENT_X + 20, 206, ui::dim(),
+        w.text(ui::content_x() + 20, ui::px(184), ui::dim(), s);
+        w.text(ui::content_x() + 20, ui::px(206), ui::dim(),
                ui::l("分区表、引导分区与系统分区都将被重建",
                      "The partition table, boot partition and system partition will be rebuilt"));
     }
 
-    w.round_fill(CONTENT_X, 266, CONTENT_W, 96, 10,
+    /* One rect, two passes: the fill and the danger frame must stay on the
+     * same row. The frame used to sit at the raw design y while the fill was
+     * scaled, so on any client whose scale is not 1000 the red border floated
+     * a few dozen pixels above its own panel and cut through the lines. */
+    let warn_y = ui::px(266);
+    w.round_fill(ui::content_x(), warn_y, ui::content_w(), 96, 10,
                  if ui::is_dark() { 0x003A1E1E } else { 0x00FDF0EF });
-    w.round_frame(CONTENT_X, 266, CONTENT_W, 96, 10, ui::danger());
-    w.text(CONTENT_X + 20, 286, ui::danger(),
+    w.round_frame(ui::content_x(), warn_y, ui::content_w(), 96, 10, ui::danger());
+    w.text(ui::content_x() + 20, ui::px(286), ui::danger(),
            ui::l("整盘数据将被永久清除", "All data on the disk will be erased permanently"));
-    w.text(CONTENT_X + 20, 312, ui::dim(),
+    w.text(ui::content_x() + 20, ui::px(312), ui::dim(),
            ui::l("无法撤销，也无法从本安装程序恢复。",
                  "This cannot be undone or recovered from the installer."));
-    w.text(CONTENT_X + 20, 334, ui::dim(),
+    w.text(ui::content_x() + 20, ui::px(334), ui::dim(),
            ui::l("请确保已备份需要的文件。", "Make sure you have backed up anything you need."));
 
-    let box_x = CONTENT_X + 20;
-    let box_y = 388;
+    /* The tick box has to move with the panel above it: at 388 design it sat
+     * clear of the panel, but the panel is scaled, so the raw row put the box
+     * on top of the panel's bottom border and the border ran through it. */
+    let box_x = ui::content_x() + 20;
+    let box_y = ui::px(388);
     w.round_fill(box_x, box_y, 22, 22, 5, if confirmed { ui::accent() } else { ui::card_bg() });
     w.round_frame(box_x, box_y, 22, 22, 5, if confirmed { ui::accent() } else { ui::line() });
     if confirmed {
@@ -452,8 +626,8 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
     }
     w.text(box_x + 34, box_y + 4, ui::text(), "我已知晓：目标磁盘上的全部数据会被清除");
 
-    ui::ghost(w, CONTENT_X, FOOT_Y, 140, 36, ui::l("上一步", "Back"));
-    primary(w, CONTENT_X + CONTENT_W - 176, ui::l("开始安装", "Start installation"), confirmed);
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("上一步", "Back"));
+    primary(w, ui::content_x() + ui::content_w() - 176, ui::l("开始安装", "Start installation"), confirmed);
     footer_hint(w, ui::l("勾选确认后才能开始", "Tick the box before starting"));
 }
 
@@ -483,34 +657,42 @@ fn draw_progress(w: &mut wm::Win, prog: &install::Progress) {
     let cur = prog.phase;
     let mut i = 0usize;
     while i < 4 {
-        let y = 100 + i as i16 * 40;
+        let y = 100 + i as i16 * ui::px(40);
         let done = cur > phases[i] || cur == install::PHASE_DONE;
         let active = cur == phases[i];
 
-        step_mark(w, CONTENT_X, y, done, active);
-        w.text(CONTENT_X + 34, y + 2,
+        step_mark(w, ui::content_x(), y, done, active);
+        w.text(ui::content_x() + 34, y + 2,
                if done || active { ui::text() } else { ui::dim() }, labels[i]);
         if active {
-            w.text(CONTENT_X + 160, y + 2, ui::dim(), phase_name(cur));
+            w.text(ui::content_x() + 160, y + 2, ui::dim(), phase_name(cur));
         }
         i += 1;
     }
 
-    ui::card(w, CONTENT_X, 286, CONTENT_W, 130);
-    w.text(CONTENT_X + 20, 306, ui::dim(), ui::l("总进度", "Overall progress"));
-    let pw = CONTENT_W - 120;
-    ui::progress(w, CONTENT_X + 20, 336, pw, prog.permille);
+    /* The panel and the bar inside it are design lengths like everything
+     * else on this page. The caption was already scaled while the panel and
+     * the bar were not: at 1.12x the caption landed on the bar and the
+     * "written" row fell past the panel's bottom edge. */
+    let panel_x = ui::content_x();
+    let panel_y = ui::px(286);
+    let panel_h = ui::px(130);
+
+    ui::card(w, panel_x, panel_y, ui::content_w(), panel_h);
+    w.text(panel_x + ui::px(20), ui::px(306), ui::dim(), ui::l("总进度", "Overall progress"));
+    let pw = ui::content_w() - ui::px(120);
+    ui::progress(w, panel_x + ui::px(20), ui::px(336), pw, prog.permille);
 
     let mut done = [0u8; 24];
     let mut total = [0u8; 24];
     let d = fmt_mb(prog.done_kb, &mut done);
     let t = fmt_mb(prog.total_kb, &mut total);
-    w.text(CONTENT_X + 20, 366, ui::dim(), ui::l("已写入", "Written"));
-    w.text(CONTENT_X + 80, 366, ui::text(), d);
-    w.text(CONTENT_X + 190, 366, ui::dim(), ui::l("共", "of"));
-    w.text(CONTENT_X + 220, 366, ui::text(), t);
+    w.text(panel_x + ui::px(20), ui::px(366), ui::dim(), ui::l("已写入", "Written"));
+    w.text(panel_x + ui::px(80), ui::px(366), ui::text(), d);
+    w.text(panel_x + ui::px(190), ui::px(366), ui::dim(), ui::l("共", "of"));
+    w.text(panel_x + ui::px(220), ui::px(366), ui::text(), t);
 
-    w.text(CONTENT_X, 448, ui::dim(),
+    w.text(ui::content_x(), ui::px(448), ui::dim(),
            if cur <= install::PHASE_TABLE {
                ui::l("写入分区表前可以取消", "You can cancel before the partition table is written")
            } else {
@@ -519,7 +701,7 @@ fn draw_progress(w: &mut wm::Win, prog: &install::Progress) {
            });
 
     if cur <= install::PHASE_TABLE {
-        ui::ghost(w, CONTENT_X, FOOT_Y, 140, 36, ui::l("取消", "Cancel"));
+        ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("取消", "Cancel"));
     }
 }
 
@@ -527,33 +709,53 @@ fn draw_done(w: &mut wm::Win) {
     header(w, ui::l("安装完成", "Installation complete"),
            ui::l("系统已写入目标磁盘。", "The system is on the target disk."));
 
-    w.round_fill(CONTENT_X, 108, 64, 64, 32, ui::accent());
-    w.shape(wm::OP_HLINE, CONTENT_X + 16, 132, 8, 3, ui::on_accent());
-    w.shape(wm::OP_HLINE, CONTENT_X + 22, 140, 8, 3, ui::on_accent());
-    w.shape(wm::OP_HLINE, CONTENT_X + 30, 128, 18, 3, ui::on_accent());
-    w.text_big(CONTENT_X + 88, 106, ui::text(), ui::l("系统已就绪", "System ready"));
-    w.text(CONTENT_X + 88, 146, ui::dim(),
+    /* The disc already moved with the layout; the tick inside it and the
+     * panel below were still drawn at design coordinates, so the tick sat in
+     * the top third of the disc and the panel's last line hung off its
+     * border. */
+    let mark_y = ui::px(108);
+    let mark_x = ui::content_x();
+
+    w.round_fill(mark_x, mark_y, ui::px(64), ui::px(64), ui::px(32) as u8, ui::accent());
+    /* A tick built as two staircases that overlap: the shape vocabulary has
+     * no diagonal, and bars that step further than they are wide come out as
+     * a row of dots - reading as a "V", never as a check. */
+    let mut k = 0i16;
+    while k < 6 {
+        w.shape(wm::OP_HLINE, mark_x + ui::px(16 + 2 * k), mark_y + ui::px(26 + 2 * k),
+                ui::px(5), ui::px(4), ui::on_accent());
+        k += 1;
+    }
+    while k < 17 {
+        w.shape(wm::OP_HLINE, mark_x + ui::px(16 + 2 * k), mark_y + ui::px(50 - 2 * k),
+                ui::px(5), ui::px(4), ui::on_accent());
+        k += 1;
+    }
+    w.text_big(mark_x + ui::px(88), ui::px(106), ui::text(), ui::l("系统已就绪", "System ready"));
+    w.text(mark_x + ui::px(88), ui::px(146), ui::dim(),
            ui::l("重启后从新磁盘启动，进入首次设置。",
                  "Reboot from the new disk to finish first-time setup."));
 
-    ui::card(w, CONTENT_X, 206, CONTENT_W, 168);
-    w.text(CONTENT_X + 20, 226, ui::text(), ui::l("完成前请确认", "Before you finish"));
-    w.text(CONTENT_X + 20, 256, ui::dim(),
+    let panel_y = ui::px(206);
+
+    ui::card(w, ui::content_x(), panel_y, ui::content_w(), ui::px(168));
+    w.text(ui::content_x() + ui::px(20), ui::px(226), ui::text(), ui::l("完成前请确认", "Before you finish"));
+    w.text(ui::content_x() + ui::px(20), ui::px(256), ui::dim(),
            ui::l("UEFI 启动顺序中包含新磁盘的 EFI 分区",
                  "The UEFI boot order includes the new disk's EFI partition"));
-    w.text(CONTENT_X + 20, 282, ui::dim(),
+    w.text(ui::content_x() + ui::px(20), ui::px(282), ui::dim(),
            ui::l("安装介质可以拔出，系统不再依赖它",
                  "You can remove the installation medium; the system no longer needs it"));
-    w.text(CONTENT_X + 20, 308, ui::dim(),
+    w.text(ui::content_x() + ui::px(20), ui::px(308), ui::dim(),
            ui::l("首次启动会要求创建本地账户",
                  "The first boot asks you to create a local account"));
-    ui::divider(w, CONTENT_X + 20, 336, CONTENT_W - 40);
-    w.text(CONTENT_X + 20, 348, ui::good(),
+    ui::divider(w, ui::content_x() + ui::px(20), ui::px(336), ui::content_w() - ui::px(40));
+    w.text(ui::content_x() + ui::px(20), ui::px(348), ui::good(),
            ui::l("完整性树校验通过", "Integrity tree verified"));
 
-    ui::button(w, CONTENT_X + CONTENT_W - 176, FOOT_Y, 176, 36,
+    ui::button(w, ui::content_x() + ui::content_w() - 176, foot_y(), 176, 36,
                ui::l("立即重启", "Restart now"), ui::accent());
-    ui::ghost(w, CONTENT_X, FOOT_Y, 140, 36, ui::l("关机", "Shut down"));
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("关机", "Shut down"));
 }
 
 fn draw_fail(w: &mut wm::Win, err: u8) {
@@ -561,24 +763,24 @@ fn draw_fail(w: &mut wm::Win, err: u8) {
            ui::l("目标磁盘可能已经不再是可以启动的系统盘。",
                  "The target disk may no longer be a bootable system disk."));
 
-    w.round_fill(CONTENT_X, 108, 64, 64, 32, ui::danger());
-    w.text_big(CONTENT_X + 88, 112, ui::text(), ui::l("写入中断", "Writing stopped"));
-    w.text(CONTENT_X + 88, 144, ui::dim(), install::error_text(err));
+    w.round_fill(ui::content_x(), ui::px(108), 64, 64, 32, ui::danger());
+    w.text_big(ui::content_x() + 88, 112, ui::text(), ui::l("写入中断", "Writing stopped"));
+    w.text(ui::content_x() + 88, ui::px(144), ui::dim(), install::error_text(err));
 
-    ui::card(w, CONTENT_X, 206, CONTENT_W, 150);
-    w.text(CONTENT_X + 20, 226, ui::text(), ui::l("建议", "What to try"));
-    w.text(CONTENT_X + 20, 256, ui::dim(),
+    ui::card(w, ui::content_x(), 206, ui::content_w(), 150);
+    w.text(ui::content_x() + 20, ui::px(226), ui::text(), ui::l("建议", "What to try"));
+    w.text(ui::content_x() + 20, ui::px(256), ui::dim(),
            ui::l("检查磁盘连接与容量后重试",
                  "Check the disk connection and capacity, then retry"));
-    w.text(CONTENT_X + 20, 282, ui::dim(),
+    w.text(ui::content_x() + 20, ui::px(282), ui::dim(),
            ui::l("若磁盘已写入部分数据，可重新安装覆盖",
                  "If part of the disk was written, installing again overwrites it"));
-    w.text(CONTENT_X + 20, 308, ui::dim(),
+    w.text(ui::content_x() + 20, ui::px(308), ui::dim(),
            ui::l("安装失败不会影响正在运行的实时系统",
                  "A failed install does not affect the running live system"));
 
-    ui::ghost(w, CONTENT_X, FOOT_Y, 140, 36, ui::l("返回", "Back"));
-    ui::button(w, CONTENT_X + CONTENT_W - 176, FOOT_Y, 176, 36,
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("返回", "Back"));
+    ui::button(w, ui::content_x() + ui::content_w() - 176, foot_y(), 176, 36,
                ui::l("重试", "Retry"), ui::accent());
 }
 
@@ -589,7 +791,7 @@ fn draw(app: &mut App) {
         let w = &mut app.win;
 
         w.clear();
-        w.fill(0, 0, CW, CH, ui::bg());
+        w.fill(0, ui::px(0), ui::cw(), ui::ch(), ui::bg());
         sidebar(w, page);
     }
 
@@ -600,7 +802,8 @@ fn draw(app: &mut App) {
         Page::Language => draw_language(&mut app.win),
         Page::License => draw_license(&mut app.win, app.accepted),
         Page::Disk => draw_disks(&mut app.win, &app.disks, app.n_disks, sel),
-        Page::Plan => draw_plan(&mut app.win, disk, app.fs),
+        Page::Plan => draw_plan(&mut app.win, disk, app.fs, &app.plan,
+                                app.n_plan, app.plan_sel),
         Page::Confirm => draw_confirm(&mut app.win, disk, app.confirmed),
         Page::Progress => draw_progress(&mut app.win, &app.prog),
         Page::Done => draw_done(&mut app.win),
@@ -618,6 +821,11 @@ fn begin_install(app: &mut App) {
         return;
     }
     install::set_language(lang::get());
+    if !install::set_plan(&app.plan[..app.n_plan]) {
+        app.page = Page::Fail;
+        app.prog.err = install::E_ARG;
+        return;
+    }
     if install::begin(app.slot[app.sel], app.fs) {
         app.started = true;
         app.page = Page::Progress;
@@ -641,10 +849,19 @@ fn advance(app: &mut App) {
         }
         Page::Disk => {
             if app.n_disks > app.sel && app.disks[app.sel].eligible != 0 {
+                let (mut plan, n) = plan_default(app.disks[app.sel].sectors);
+                plan[1].fs = app.fs;
+                app.plan = plan;
+                app.n_plan = n;
+                app.plan_sel = 0;
                 app.page = Page::Plan;
             }
         }
         Page::Plan => {
+            plan_normalize(app);
+            if app.n_plan > 1 {
+                app.fs = app.plan[1].fs;
+            }
             app.page = Page::Confirm;
             app.confirmed = false;
         }
@@ -686,7 +903,7 @@ fn setup_menu(app: &mut App, x: i32, y: i32) {
         ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
         ui::MenuItem::new(ui::l("中止安装", "Abort"), 4, ui::MENU_DANGER),
     ]);
-    app.menu.open(x, y, CW, CH);
+    app.menu.open(x, y, ui::cw(), ui::ch());
 }
 
 fn setup_action(app: &mut App, action: u16) {
@@ -711,11 +928,13 @@ fn setup_action(app: &mut App, action: u16) {
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] setup wizard up\n");
     let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
-    let Some(win) = wm::Win::create(wm_port, 61, 68, (CW + 2) as i32,
-                                    CH as i32 + wm::FRAME_H, "安装 Novus OS")
-    else { sys::exit(2) };
-
     let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 900, 600);
+    let Some(win) = wm::Win::create(wm_port, wx as i32, wy as i32, (cw + 2) as i32,
+                                    ch as i32 + wm::FRAME_H, "安装 Novus OS")
+    else { sys::exit(2) };
+    ui::set_layout(cw, ch, 900, 600);
+
     if sys_port != 0 {
         ui::init(sys_port);
     }
@@ -738,6 +957,9 @@ pub extern "C" fn _start() -> ! {
         confirmed: false,
         accepted: false,
         fs: 0,
+        plan: [install::Part::new(0, 0, 0, 0, ""); 4],
+        n_plan: 0,
+        plan_sel: 0,
         started: false,
         prog: install::Progress::new(),
         sys_port,
@@ -801,7 +1023,7 @@ pub extern "C" fn _start() -> ! {
                         Page::Language => {
                             let mut i = 0usize;
                             while i < 2 {
-                                let bx = CONTENT_X + 30 + i as i16 * 250;
+                                let bx = ui::content_x() + 30 + i as i16 * 250;
                                 if x >= bx && x < bx + 220 && y >= 168 && y < 216 {
                                     let want = i as u32;
                                     if app.sys_port != 0 {
@@ -819,19 +1041,19 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::License => {
-                            if y >= FOOT_Y {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     advance(&mut app);
-                                } else if x < CONTENT_X + 160 {
+                                } else if x < ui::content_x() + 160 {
                                     go_back(&mut app);
                                 }
-                            } else if x >= CONTENT_X + 20 && x < CONTENT_X + 42 &&
+                            } else if x >= ui::content_x() + 20 && x < ui::content_x() + 42 &&
                                       y >= 416 && y < 438 {
                                 app.accepted = !app.accepted;
                             }
                         }
                         Page::Disk => {
-                            if y >= FOOT_Y {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     if app.n_disks > 0 {
                                         advance(&mut app);
@@ -843,7 +1065,7 @@ pub extern "C" fn _start() -> ! {
                                 let mut i = 0usize;
                                 while i < app.n_disks {
                                     let ry = 96 + i as i16 * 58;
-                                    if x >= CONTENT_X && x < CONTENT_X + CONTENT_W &&
+                                    if x >= ui::content_x() && x < ui::content_x() + ui::content_w() &&
                                        y >= ry && y < ry + 50 &&
                                        app.disks[i].eligible != 0 {
                                         app.sel = i;
@@ -853,14 +1075,30 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Plan => {
+                            let mut r = 0usize;
+                            while r < app.n_plan {
+                                let ry = ui::px(316) + r as i16 * ui::px(24);
+                                if x >= ui::content_x()
+                                    && x < ui::content_x() + ui::content_w()
+                                    && y >= ry - ui::px(4)
+                                    && y < ry + ui::px(18)
+                                {
+                                    app.plan_sel = r;
+                                }
+                                r += 1;
+                            }
                             let mut i = 0usize;
                             while i < 3 {
-                                let bx = CONTENT_X + 20 + i as i16 * 190;
-                                if x >= bx && x < bx + 178 && y >= 144 && y < 186 {
-                                    if i == 0 {
-                                        app.fs = 0;
+                                let bx = ui::content_x() + ui::px(20) + i as i16 * ui::px(190);
+                                if x >= bx && x < bx + ui::px(178) &&
+                                   y >= ui::px(144) && y < ui::px(186) {
+                                    if i <= 1 {
+                                        app.fs = i as u8;
+                                        if app.n_plan > 1 {
+                                            app.plan[1].fs = i as u8;
+                                        }
                                     }
-                                    /* NTFS/ext4 are planned, not selectable. */
+                                    /* ext4 remains a later milestone. */
                                 }
                                 i += 1;
                             }
@@ -869,20 +1107,20 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Confirm => {
-                            if y >= FOOT_Y {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     advance(&mut app);
-                                } else if x < CONTENT_X + 160 {
+                                } else if x < ui::content_x() + 160 {
                                     go_back(&mut app);
                                 }
-                            } else if x >= CONTENT_X + 20 && x < CONTENT_X + 42 &&
-                                      y >= 388 && y < 414 {
+                            } else if x >= ui::content_x() + 20 && x < ui::content_x() + 42 &&
+                                      y >= ui::px(388) && y < ui::px(388) + 26 {
                                 app.confirmed = !app.confirmed;
                             }
                         }
                         Page::Progress => {
                             if app.prog.phase <= install::PHASE_TABLE &&
-                               y >= FOOT_Y && x < CONTENT_X + 160 {
+                               y >= foot_y() && x < ui::content_x() + 160 {
                                 if install::abort() {
                                     app.started = false;
                                     install::reset();
@@ -892,19 +1130,19 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Done => {
-                            if y >= FOOT_Y {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     let _ = sys::reboot();
-                                } else if x < CONTENT_X + 160 {
+                                } else if x < ui::content_x() + 160 {
                                     let _ = sys::power_off();
                                 }
                             }
                         }
                         Page::Fail => {
-                            if y >= FOOT_Y {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     advance(&mut app);
-                                } else if x < CONTENT_X + 160 {
+                                } else if x < ui::content_x() + 160 {
                                     app.page = Page::Disk;
                                     scan(&mut app);
                                 }
@@ -914,6 +1152,47 @@ pub extern "C" fn _start() -> ! {
                     draw(&mut app);
                 }
                 wm::Ev::Key(key, _mods) => {
+                    if app.page == Page::Plan {
+                        let handled = match key {
+                            wm::KEY_UP => {
+                                if app.plan_sel > 0 {
+                                    app.plan_sel -= 1;
+                                }
+                                true
+                            }
+                            wm::KEY_DOWN => {
+                                if app.plan_sel + 1 < app.n_plan {
+                                    app.plan_sel += 1;
+                                }
+                                true
+                            }
+                            wm::KEY_LEFT => {
+                                plan_resize(&mut app, -128);
+                                true
+                            }
+                            wm::KEY_RIGHT => {
+                                plan_resize(&mut app, 128);
+                                true
+                            }
+                            0x6E | 0x4E => {
+                                plan_toggle_fs(&mut app);
+                                true
+                            }
+                            0x61 | 0x41 => {
+                                plan_add_data(&mut app);
+                                true
+                            }
+                            0x78 | 0x58 => {
+                                plan_remove_data(&mut app);
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            draw(&mut app);
+                            continue;
+                        }
+                    }
                     match key {
                         wm::KEY_ESC => go_back(&mut app),
                         wm::KEY_ENTER => advance(&mut app),
@@ -981,6 +1260,12 @@ pub extern "C" fn _start() -> ! {
         if app.sys_port != 0 && ui::poll(app.sys_port) {
             draw(&mut app);
         }
-        sys::yield_now();
+        /* B-39: this loop used to yield_now() every pass, i.e. spin at ring3
+         * speed with nothing to do. While the installer is actually running
+         * `install::step()` is the work and must not be throttled, so only
+         * rest when no step is in flight. */
+        if !app.started {
+            sys::sleep_ticks(1);
+        }
     }
 }

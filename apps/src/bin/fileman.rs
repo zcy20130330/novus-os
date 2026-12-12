@@ -1,17 +1,39 @@
-//! Novus OS - file manager (M8).
+//! Novus OS - file manager (M8, Explorer layout).
 //!
-//! Windows Explorer's layout: a toolbar with history buttons and an address
-//! bar, a navigation pane on the left, a details list with name/type/size
-//! columns, and a status bar. The built-in tree (/apps, /dev, /proc, /exe)
-//! comes from the sysinfo service, three entries per round trip; 磁盘
-//! browses NovusFS through fs.rs.
+//! The window follows Windows Explorer: history buttons and address bar on
+//! the first row, a command bar with clipboard operations on the second, a
+//! navigation pane, a details list, a search field, a status bar and a full
+//! context menu. Every operation is real: new folder/file, rename, copy,
+//! cut, paste, recursive delete, properties, sorting and filtering.
+//!
+//! The built-in tree (/apps, /dev, /proc, /exe) comes from the sysinfo
+//! service; the disk views browse NovusFS through fs.rs.
 
 #![no_std]
 #![no_main]
 
 use novus_apps::{fs, ipc, sinfo, sys, ui, wm};
 
-/// Longest prefix that fits without splitting a codepoint.
+/* ---- geometry over the live layout --------------------------------------
+ * The rail is a fraction of the window, the list column is what is left,
+ * and the columns inside it are placed from that. Nothing here is a fixed
+ * pixel: the same code lays the file manager out on a 1024x768 panel and on
+ * a 4K one.
+ */
+fn nav_w() -> i16 { ui::nav_w() }
+fn list_x() -> i16 { nav_w() + 8 }
+fn list_y() -> i16 { ui::px(TOOL_H) + ui::px(CMD_H) + ui::px(COL_H) }
+fn list_w() -> i16 { ui::cw() - list_x() - 8 }
+fn name_x() -> i16 { list_x() + ui::px(30) }
+fn type_x() -> i16 { list_x() + ui::px(300) }
+fn size_r() -> i16 { ui::cw() - 14 }
+fn addr_x() -> i16 { ui::px(200) }
+fn addr_w() -> i16 { ui::cw() - addr_x() - ui::px(108) }
+fn open_x() -> i16 { ui::cw() - ui::px(98) }
+fn open_w() -> i16 { ui::px(90) }
+fn search_x() -> i16 { ui::cw() - ui::px(204) }
+fn search_w() -> i16 { ui::px(196) }
+
 fn fit_utf8(b: &[u8], max: usize) -> usize {
     let mut n = b.len().min(max);
     while n > 0 && n < b.len() && (b[n] & 0xC0) == 0x80 {
@@ -20,40 +42,50 @@ fn fit_utf8(b: &[u8], max: usize) -> usize {
     n
 }
 
-const CW: i16 = 560;
-const CH: i16 = 322;
-const ROW_CAP: usize = 24; /* entries kept per view */
-const MAX_ROWS: usize = 9; /* rows that fit on screen */
+const ROW_CAP: usize = 128;
 const ROW_H: i16 = 26;
 const ROW_BODY: i16 = 24;
 const TOOL_H: i16 = 40;
+const CMD_H: i16 = 34;
 const COL_H: i16 = 22;
-const NAV_W: i16 = 132;
 const STATUS_H: i16 = 26;
 const PATH_CAP: usize = 128;
-const LIST_X: i16 = NAV_W + 8;
-const LIST_Y: i16 = TOOL_H + COL_H;
-const LIST_W: i16 = CW - LIST_X - 8;
-const NAV_Y: i16 = 74;
+const NAV_Y: i16 = 94;
 const NAV_ITEM_H: i16 = 24;
 const NAV_ITEM_PITCH: i16 = 27;
-const NAV_COUNT: usize = 8; /* 5 built-in views + 3 quick paths */
-const NAME_X: i16 = LIST_X + 30;
-const TYPE_X: i16 = LIST_X + 244;
-const SIZE_R: i16 = CW - 14;
+const NAV_COUNT: usize = 8;
 const BTN_W: i16 = 44;
 const BTN_H: i16 = 24;
-const ADDR_X: i16 = 204;
-const ADDR_W: i16 = 274;
-const OPEN_X: i16 = 486;
-const OPEN_W: i16 = 66;
 const HIST: usize = 8;
+const DIALOG_CAP: usize = 64;
+const CMD_W: [i16; 8] = [58, 50, 50, 50, 62, 50, 50, 58];
+const CMD_LABELS: [&str; 8] = ["新建", "剪切", "复制", "粘贴", "重命名",
+                               "删除", "属性", "排序"];
+const COPY_BUF: usize = 2048;
+const COPY_MAX: u64 = 8 * 1024 * 1024;
+const COPY_DEPTH: u8 = 8;
+
+const MODAL_NONE: u8 = 0;
+const MODAL_RENAME: u8 = 1;
+const MODAL_NEWFILE: u8 = 2;
+const MODAL_NEWFOLDER: u8 = 3;
+const MODAL_DELETE: u8 = 4;
+const MODAL_PROPS: u8 = 5;
+
+const SORT_NAME: u8 = 0;
+const SORT_SIZE: u8 = 1;
+const SORT_TYPE: u8 = 2;
 
 const KEY_UP: u32 = wm::KEY_UP;
 const KEY_DOWN: u32 = wm::KEY_DOWN;
+const KEY_HOME: u32 = wm::KEY_HOME;
+const KEY_END: u32 = wm::KEY_END;
+const KEY_PGUP: u32 = wm::KEY_PGUP;
+const KEY_PGDN: u32 = wm::KEY_PGDN;
 const KEY_ENTER: u32 = wm::KEY_ENTER;
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ESC: u32 = wm::KEY_ESC;
+const KEY_DELETE: u32 = wm::KEY_DELETE;
 
 #[derive(Clone, Copy)]
 struct Row {
@@ -69,7 +101,7 @@ impl Row {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 }
 
@@ -98,22 +130,49 @@ struct State {
     path_len: usize,
     rows: [Row; ROW_CAP],
     n: usize,
+    disp: [u16; ROW_CAP],
+    dn: usize,
     total: u16,
     sel: usize,
     offset: usize,
+    sort: u8,
+    filter: [u8; DIALOG_CAP],
+    filter_len: usize,
+    filter_focus: bool,
     status: &'static str,
     hover_btn: i8,
     hover_nav: i8,
     hover_row: i8,
+    hover_cmd: i8,
     views: [View; HIST],
     pos: usize,
     count: usize,
     menu: ui::Menu,
+    clip: [u8; PATH_CAP],
+    clip_len: usize,
+    clip_valid: bool,
+    clip_cut: bool,
+    modal: u8,
+    modal_buf: [u8; DIALOG_CAP],
+    modal_len: usize,
+    modal_fresh: bool,
+    modal_path: [u8; PATH_CAP],
+    modal_path_len: usize,
+    modal_name: [u8; 57],
+    modal_name_len: usize,
+    /* Ticks until another attempt at a disk that was not ready yet. The
+     * live root and the session come up around the desktop start; a file
+     * manager opened in that window must not stay stuck on an error. */
+    retry_ticks: u16,
 }
 
 impl State {
     fn path(&self) -> &str {
-        unsafe { core::str::from_utf8_unchecked(&self.path[..self.path_len]) }
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("")
+    }
+
+    fn filter_str(&self) -> &str {
+        core::str::from_utf8(&self.filter[..self.filter_len]).unwrap_or("")
     }
 
     /// Navigation-pane index for the current place (4 = 磁盘).
@@ -121,9 +180,75 @@ impl State {
         if self.disk { 4 } else { self.dir as usize }
     }
 
-    /* The sysinfo tree is paged in fixed-size IPC replies; the index advances
-     * by the returned count so the final short page is not skipped or read
-     * again as if it were a full page. */
+    fn display_before(&self, a: u16, b: u16) -> bool {
+        let ra = &self.rows[a as usize];
+        let rb = &self.rows[b as usize];
+        let da = ra.kind == fs::MODE_DIR as u8;
+        let db = rb.kind == fs::MODE_DIR as u8;
+
+        if da != db {
+            return da;
+        }
+        match self.sort {
+            SORT_SIZE => ra.size < rb.size,
+            SORT_TYPE => kind_label(self, ra) < kind_label(self, rb),
+            _ => cmp_name(ra.name(), rb.name()) == core::cmp::Ordering::Less,
+        }
+    }
+
+    fn rebuild_display(&mut self) {
+        self.dn = 0;
+        let mut needle_buf = [0u8; DIALOG_CAP];
+        let nl = self.filter_len;
+        needle_buf[..nl].copy_from_slice(&self.filter[..nl]);
+        let needle = &needle_buf[..nl];
+        for i in 0..self.n {
+            if needle.is_empty() || contains_ci(self.rows[i].name(), needle) {
+                self.disp[self.dn] = i as u16;
+                self.dn += 1;
+            }
+        }
+        /* Insertion sort on the display indices: a directory listing is
+         * small, and this keeps the comparison in one place. */
+        let mut i = 1;
+        while i < self.dn {
+            let v = self.disp[i];
+            let mut j = i;
+            while j > 0 && self.display_before(v, self.disp[j - 1]) {
+                self.disp[j] = self.disp[j - 1];
+                j -= 1;
+            }
+            self.disp[j] = v;
+            i += 1;
+        }
+        self.clamp_selection();
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.dn == 0 {
+            self.sel = 0;
+            self.offset = 0;
+            return;
+        }
+        if self.sel >= self.dn {
+            self.sel = self.dn - 1;
+        }
+        if self.offset >= self.dn {
+            self.offset = 0;
+        }
+    }
+
+    fn row_at(&self, pos: usize) -> Option<Row> {
+        if pos >= self.dn {
+            return None;
+        }
+        Some(self.rows[self.disp[pos] as usize])
+    }
+
+    fn current(&self) -> Option<Row> {
+        self.row_at(self.sel)
+    }
+
     fn reload(&mut self, port: u64) -> bool {
         self.n = 0;
         self.total = 0;
@@ -154,13 +279,10 @@ impl State {
                 break;
             }
         }
-        self.clamp_selection();
+        self.rebuild_display();
         true
     }
 
-    /* Directory iteration is stateful in the task-local descriptor. Close
-     * it after the bounded listing even when a read reports an error, so a
-     * refresh does not consume another slot in the process descriptor table. */
     fn reload_disk(&mut self) -> bool {
         self.n = 0;
         self.total = 0;
@@ -198,33 +320,16 @@ impl State {
             }
         }
         fs::close(fd);
-        self.clamp_selection();
+        self.rebuild_display();
         true
     }
 
-    fn clamp_selection(&mut self) {
-        if self.sel >= self.n {
-            self.sel = 0;
-        }
-        if self.offset >= self.n {
-            self.offset = 0;
-        }
-    }
-
-    /// Size of `name` inside the current directory, 0 when it cannot be read.
     fn stat_child(&self, name: &str) -> u32 {
-        let mut p = [0u8; 192];
-        let mut len = self.path_len;
-
-        p[..len].copy_from_slice(&self.path[..len]);
-        if len > 1 {
-            p[len] = b'/';
-            len += 1;
-        }
-        let n = fit_utf8(name.as_bytes(), p.len() - 1 - len);
-
-        p[len..len + n].copy_from_slice(&name.as_bytes()[..n]);
-        let Some(full) = core::str::from_utf8(&p[..len + n]).ok() else {
+        let mut p = [0u8; PATH_CAP];
+        let Some(len) = join(self.path(), name, &mut p) else {
+            return 0;
+        };
+        let Ok(full) = core::str::from_utf8(&p[..len]) else {
             return 0;
         };
         match fs::stat(full) {
@@ -233,8 +338,9 @@ impl State {
         }
     }
 
-    /// Show `v`, replacing the current location but leaving the history alone.
     fn apply(&mut self, v: View, port: u64) {
+        self.filter_len = 0;
+        self.filter_focus = false;
         self.disk = v.disk;
         self.dir = v.dir;
         if v.disk {
@@ -249,20 +355,19 @@ impl State {
         self.offset = 0;
         if self.disk {
             if self.reload_disk() {
+                self.retry_ticks = 0;
                 self.status = "单击选择，再次单击或按 Enter 打开";
             } else {
-                self.status = "未检测到可用的文件系统";
+                self.status = "文件系统尚未就绪，正在重试";
+                self.retry_ticks = 30;
             }
+        } else if self.reload(port) {
+            self.status = "选中程序后按 Enter 运行";
         } else {
-            if self.reload(port) {
-                self.status = "选中程序后按 Enter 运行";
-            } else {
-                self.status = "无法连接系统服务";
-            }
+            self.status = "无法连接系统服务";
         }
     }
 
-    /// Navigate somewhere new: drop the forward entries, push, show it.
     fn go(&mut self, v: View, port: u64) {
         if self.count == HIST {
             let mut i = 1;
@@ -323,8 +428,11 @@ impl State {
 
     fn refresh(&mut self, port: u64) {
         if self.disk {
-            if !self.reload_disk() {
-                self.status = "未检测到可用的文件系统";
+            if self.reload_disk() {
+                self.retry_ticks = 0;
+            } else {
+                self.status = "文件系统尚未就绪，正在重试";
+                self.retry_ticks = 30;
             }
         } else if !self.reload(port) {
             self.status = "无法连接系统服务";
@@ -360,35 +468,28 @@ impl State {
     }
 
     fn open_selected(&mut self, port: u64) {
-        if self.n == 0 {
-            return;
-        }
-        let row = self.rows[self.sel];
+        let Some(row) = self.current() else { return };
 
         if self.disk {
-            if row.kind != fs::MODE_DIR as u8 {
-                self.status = "选中项是文件";
-                return;
-            }
-            let name = row.name();
             let mut path = [0u8; PATH_CAP];
-            let mut len = self.path_len;
-
-            if len > 1 {
-                if len + 1 >= PATH_CAP {
-                    self.status = "路径过长";
-                    return;
-                }
-                path[len] = b'/';
-                len += 1;
-            }
-            if len + name.len() >= PATH_CAP {
+            let Some(len) = join(self.path(), row.name(), &mut path) else {
                 self.status = "路径过长";
                 return;
+            };
+            let text = core::str::from_utf8(&path[..len]).unwrap_or("");
+            if row.kind == fs::MODE_DIR as u8 {
+                self.go(View::disk_path(path, len), port);
+                return;
             }
-            path[len..len + name.len()].copy_from_slice(name.as_bytes());
-            len += name.len();
-            self.go(View::disk_path(path, len), port);
+            if text.ends_with(".exe") {
+                self.status = if fs::pe32_exec(text) {
+                    "已交给 WOW32 执行"
+                } else {
+                    "无法运行该程序"
+                };
+                return;
+            }
+            self.status = "文件：无法确定用什么程序打开";
         } else {
             match row.kind {
                 sinfo::KIND_APP | sinfo::KIND_EXE => {
@@ -404,96 +505,40 @@ impl State {
         }
     }
 
-    fn item_path(&self, idx: usize, out: &mut [u8; PATH_CAP]) -> Option<usize> {
-        if !self.disk || idx >= self.n {
+    fn item_path(&self, pos: usize, out: &mut [u8; PATH_CAP]) -> Option<usize> {
+        let row = self.row_at(pos)?;
+        if !self.disk {
             return None;
         }
-        let name = self.rows[idx].name();
-        let mut len = self.path_len;
-
-        if len > 1 {
-            if len + 1 >= PATH_CAP {
-                return None;
-            }
-            out[len] = b'/';
-            len += 1;
-        }
-        if len + name.len() >= PATH_CAP {
-            return None;
-        }
-        out[len..len + name.len()].copy_from_slice(name.as_bytes());
-        Some(len + name.len())
+        join(self.path(), row.name(), out)
     }
 
-    fn new_folder(&mut self, port: u64) {
+    fn new_folder_begin(&mut self) {
         if !self.disk {
             self.status = "仅在磁盘视图可新建文件夹";
             return;
         }
-        let mut path = [0u8; PATH_CAP];
-        let base = self.path_len;
-
-        path[..base].copy_from_slice(&self.path[..base]);
-        for n in 0..10u32 {
-            let mut suffix = ui::Buf::new();
-
-            suffix.s("/新建文件夹");
-            if n > 0 {
-                suffix.s("(").num(n).s(")");
-            }
-            let bytes = suffix.str().as_bytes();
-            if base + bytes.len() >= PATH_CAP {
-                break;
-            }
-            path[base..base + bytes.len()].copy_from_slice(bytes);
-            let text = core::str::from_utf8(&path[..base + bytes.len()]).unwrap_or("");
-            if fs::mkdir(text) {
-                self.status = "已新建文件夹";
-                self.refresh(port);
-                return;
-            }
-        }
-        self.status = "无法新建文件夹";
+        self.modal = MODAL_NEWFOLDER;
+        self.modal_len = 0;
+        self.modal_fresh = true;
+        self.menu.close();
     }
 
-    fn rename_selected(&mut self, port: u64) {
+    fn new_file_begin(&mut self) {
+        if !self.disk {
+            self.status = "仅在磁盘视图可新建文件";
+            return;
+        }
+        self.modal = MODAL_NEWFILE;
+        self.modal_len = 0;
+        self.modal_fresh = true;
+        self.menu.close();
+    }
+
+    fn rename_begin(&mut self) {
+        let Some(row) = self.current() else { return };
         if !self.disk {
             self.status = "仅在磁盘视图可重命名";
-            return;
-        }
-        if self.n == 0 {
-            return;
-        }
-        let mut from = [0u8; PATH_CAP];
-        let Some(len) = self.item_path(self.sel, &mut from) else {
-            self.status = "路径过长";
-            return;
-        };
-        let mut to = [0u8; PATH_CAP];
-
-        to[..len].copy_from_slice(&from[..len]);
-        let suffix = b".bak";
-        if len + suffix.len() >= PATH_CAP {
-            self.status = "路径过长";
-            return;
-        }
-        to[len..len + suffix.len()].copy_from_slice(suffix);
-        let a = core::str::from_utf8(&from[..len]).unwrap_or("");
-        let b = core::str::from_utf8(&to[..len + suffix.len()]).unwrap_or("");
-        self.status = if fs::rename(a, b) {
-            "已重命名（追加 .bak）"
-        } else {
-            "重命名失败：文件系统不支持或目标已存在"
-        };
-        self.refresh(port);
-    }
-
-    fn delete_selected(&mut self, port: u64) {
-        if !self.disk {
-            self.status = "仅在磁盘视图可删除";
-            return;
-        }
-        if self.n == 0 {
             return;
         }
         let mut path = [0u8; PATH_CAP];
@@ -501,44 +546,535 @@ impl State {
             self.status = "路径过长";
             return;
         };
-        let text = core::str::from_utf8(&path[..len]).unwrap_or("");
-        self.status = if fs::unlink(text) {
-            "已删除选中项"
-        } else {
-            "删除失败：目录非空或文件系统不支持"
-        };
-        self.refresh(port);
+        self.modal = MODAL_RENAME;
+        self.modal_path = [0u8; PATH_CAP];
+        self.modal_path[..len].copy_from_slice(&path[..len]);
+        self.modal_path_len = len;
+        let name = row.name();
+        self.modal_len = name.len().min(DIALOG_CAP);
+        self.modal_buf = [0u8; DIALOG_CAP];
+        self.modal_buf[..self.modal_len].copy_from_slice(&name.as_bytes()[..self.modal_len]);
+        self.modal_fresh = true;
+        self.menu.close();
     }
 
-    fn properties(&mut self) {
-        if self.n > 0 && self.sel < self.n {
-            self.status = kind_label(self, &self.rows[self.sel]);
+    fn delete_begin(&mut self) {
+        let Some(row) = self.current() else { return };
+        if !self.disk {
+            self.status = "仅在磁盘视图可删除";
+            return;
+        }
+        let mut path = [0u8; PATH_CAP];
+        let Some(len) = self.item_path(self.sel, &mut path) else {
+            self.status = "路径过长";
+            return;
+        };
+        self.modal = MODAL_DELETE;
+        self.modal_path = [0u8; PATH_CAP];
+        self.modal_path[..len].copy_from_slice(&path[..len]);
+        self.modal_path_len = len;
+        self.modal_name = [0u8; 57];
+        self.modal_name_len = row.name().len().min(56);
+        self.modal_name[..self.modal_name_len]
+            .copy_from_slice(&row.name().as_bytes()[..self.modal_name_len]);
+        self.menu.close();
+    }
+
+    fn properties_begin(&mut self) {
+        if self.disk && self.dn > 0 {
+            let mut path = [0u8; PATH_CAP];
+            let Some(len) = self.item_path(self.sel, &mut path) else { return };
+            self.modal = MODAL_PROPS;
+            self.modal_path = [0u8; PATH_CAP];
+            self.modal_path[..len].copy_from_slice(&path[..len]);
+            self.modal_path_len = len;
+        } else {
+            /* Background properties: describe the current directory. */
+            self.modal = MODAL_PROPS;
+            self.modal_path = self.path;
+            self.modal_path_len = self.path_len;
+        }
+        self.menu.close();
+    }
+
+    fn copy_selected(&mut self, cut: bool) {
+        let mut path = [0u8; PATH_CAP];
+        let Some(len) = self.item_path(self.sel, &mut path) else {
+            self.status = "当前项不能复制";
+            return;
+        };
+        self.clip = [0u8; PATH_CAP];
+        self.clip[..len].copy_from_slice(&path[..len]);
+        self.clip_len = len;
+        self.clip_valid = true;
+        self.clip_cut = cut;
+        self.status = if cut { "已剪切到剪贴板" } else { "已复制到剪贴板" };
+        self.menu.close();
+    }
+
+    fn clip_name(&self) -> &str {
+        let bytes = &self.clip[..self.clip_len];
+        let mut start = 0;
+
+        for i in 0..bytes.len() {
+            if bytes[i] == b'/' {
+                start = i + 1;
+            }
+        }
+        core::str::from_utf8(&bytes[start..]).unwrap_or("")
+    }
+
+    fn paste(&mut self, port: u64) {
+        if !self.clip_valid || !self.disk {
+            self.status = "剪贴板为空";
+            return;
+        }
+        let name = self.clip_name();
+        let mut dst = [0u8; PATH_CAP];
+        let Some(dst_len) = unique_dest(self.path(), name, &mut dst) else {
+            self.status = "目标名称过长";
+            return;
+        };
+        let src = core::str::from_utf8(&self.clip[..self.clip_len]).unwrap_or("");
+        let out = core::str::from_utf8(&dst[..dst_len]).unwrap_or("");
+        let ok = if self.clip_cut {
+            fs::rename(src, out)
+        } else {
+            copy_tree(src, out, 0)
+        };
+        if ok {
+            self.status = if self.clip_cut { "已移动" } else { "已复制" };
+            if self.clip_cut {
+                self.clip_valid = false;
+            }
+            self.refresh(port);
+        } else {
+            self.status = if self.clip_cut {
+                "移动失败：目标已存在或文件系统不支持"
+            } else {
+                "复制失败：目标已存在或空间不足"
+            };
+        }
+        self.menu.close();
+    }
+
+    fn sort_next(&mut self) {
+        self.sort = (self.sort + 1) % 3;
+        self.rebuild_display();
+        self.status = match self.sort {
+            SORT_SIZE => "按大小排序",
+            SORT_TYPE => "按类型排序",
+            _ => "按名称排序",
+        };
+    }
+
+    fn search_key(&mut self, key: u32) {
+        match key {
+            KEY_ESC => {
+                self.filter_len = 0;
+                self.filter_focus = false;
+                self.rebuild_display();
+            }
+            KEY_ENTER => self.filter_focus = false,
+            KEY_BACK => {
+                if self.filter_len > 0 {
+                    self.filter_len -= 1;
+                    self.rebuild_display();
+                }
+            }
+            _ => {
+                let Some(c) = char::from_u32(key) else { return };
+                if c.is_control() {
+                    return;
+                }
+                let mut enc = [0u8; 4];
+                let bytes = c.encode_utf8(&mut enc).as_bytes();
+                if self.filter_len + bytes.len() <= DIALOG_CAP {
+                    self.filter[self.filter_len..self.filter_len + bytes.len()]
+                        .copy_from_slice(bytes);
+                    self.filter_len += bytes.len();
+                    self.rebuild_display();
+                }
+            }
+        }
+    }
+
+    fn modal_key(&mut self, key: u32, port: u64) {
+        match self.modal {
+            MODAL_RENAME | MODAL_NEWFILE | MODAL_NEWFOLDER => match key {
+                KEY_ESC => self.modal = MODAL_NONE,
+                KEY_ENTER => self.modal_confirm(port),
+                KEY_BACK => {
+                    if self.modal_len > 0 {
+                        self.modal_len -= 1;
+                        self.modal_fresh = false;
+                    }
+                }
+                _ => {
+                    let Some(c) = char::from_u32(key) else { return };
+                    if c.is_control() || c == '/' {
+                        return;
+                    }
+                    if self.modal_fresh {
+                        self.modal_len = 0;
+                        self.modal_fresh = false;
+                    }
+                    let mut enc = [0u8; 4];
+                    let bytes = c.encode_utf8(&mut enc).as_bytes();
+                    if self.modal_len + bytes.len() <= DIALOG_CAP {
+                        self.modal_buf[self.modal_len..self.modal_len + bytes.len()]
+                            .copy_from_slice(bytes);
+                        self.modal_len += bytes.len();
+                    }
+                }
+            },
+            MODAL_DELETE => {
+                if key == KEY_ENTER {
+                    let path = core::str::from_utf8(&self.modal_path[..self.modal_path_len])
+                        .unwrap_or("");
+                    self.status = if delete_tree(path, 0) {
+                        "已删除"
+                    } else {
+                        "删除失败：目录非空或文件系统不支持"
+                    };
+                    self.modal = MODAL_NONE;
+                    self.refresh(port);
+                } else if key == KEY_ESC {
+                    self.modal = MODAL_NONE;
+                }
+            }
+            MODAL_PROPS => {
+                if key == KEY_ENTER || key == KEY_ESC {
+                    self.modal = MODAL_NONE;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn modal_confirm(&mut self, port: u64) {
+        if self.modal_len == 0 {
+            self.status = "名称不能为空";
+            return;
+        }
+        let name = core::str::from_utf8(&self.modal_buf[..self.modal_len]).unwrap_or("");
+        let mut target = [0u8; PATH_CAP];
+        let Some(len) = join(self.path(), name, &mut target) else {
+            self.status = "路径过长";
+            return;
+        };
+        let target_s = core::str::from_utf8(&target[..len]).unwrap_or("");
+        let ok = match self.modal {
+            MODAL_RENAME => {
+                let from = core::str::from_utf8(&self.modal_path[..self.modal_path_len])
+                    .unwrap_or("");
+                fs::rename(from, target_s)
+            }
+            MODAL_NEWFILE => {
+                if fs::stat(target_s).is_some() {
+                    false
+                } else {
+                    match fs::open(target_s, true) {
+                        Some(fd) => {
+                            fs::close(fd);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+            }
+            MODAL_NEWFOLDER => fs::mkdir(target_s),
+            _ => false,
+        };
+        if ok {
+            self.status = match self.modal {
+                MODAL_RENAME => "已重命名",
+                MODAL_NEWFILE => "已新建文件",
+                _ => "已新建文件夹",
+            };
+            self.modal = MODAL_NONE;
+            self.refresh(port);
+        } else {
+            self.status = "操作失败：名称已存在或文件系统不支持";
         }
     }
 
     fn menu_action(&mut self, action: u16, port: u64) {
         match action {
             1 => self.open_selected(port),
-            2 => self.properties(),
-            3 => self.up(port),
-            4 => self.refresh(port),
-            5 => self.new_folder(port),
-            6 => self.rename_selected(port),
-            7 => self.delete_selected(port),
-            8 => self.back(port),
+            2 => self.copy_selected(false),
+            3 => self.copy_selected(true),
+            4 => self.paste(port),
+            5 => self.rename_begin(),
+            6 => self.delete_begin(),
+            7 => self.new_folder_begin(),
+            8 => self.properties_begin(),
+            9 => self.new_file_begin(),
+            10 => self.refresh(port),
+            11 => {
+                self.sort = SORT_NAME;
+                self.rebuild_display();
+                self.status = "按名称排序";
+            }
+            12 => {
+                self.sort = SORT_SIZE;
+                self.rebuild_display();
+                self.status = "按大小排序";
+            }
             _ => {}
         }
     }
 }
 
+/* ---- small helpers ----------------------------------------------------- */
+
+fn contains_ci(hay: &str, needle: &[u8]) -> bool {
+    let h = hay.as_bytes();
+
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= h.len() {
+        let mut k = 0;
+        let mut ok = true;
+        while k < needle.len() {
+            if lower(h[i + k]) != lower(needle[k]) {
+                ok = false;
+                break;
+            }
+            k += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn cmp_name(a: &str, b: &str) -> core::cmp::Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+
+    for i in 0..n {
+        let x = lower(a[i]);
+        let y = lower(b[i]);
+
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn join(base: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize> {
+    let mut len = base.len();
+
+    if len >= PATH_CAP || base.as_bytes().contains(&0) || name.as_bytes().contains(&0) {
+        return None;
+    }
+    out[..len].copy_from_slice(base.as_bytes());
+    if len > 1 {
+        if len + 1 >= PATH_CAP {
+            return None;
+        }
+        out[len] = b'/';
+        len += 1;
+    }
+    let n = name.len();
+    if len + n >= PATH_CAP {
+        return None;
+    }
+    out[len..len + n].copy_from_slice(name.as_bytes());
+    Some(len + n)
+}
+
+/// Pick a free name in `dir`: "name", then "name (2)", "name (3)"...
+fn unique_dest(dir: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize> {
+    let mut len = join(dir, name, out)?;
+    if fs::stat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
+        return Some(len);
+    }
+    for n in 2u32..100u32 {
+        let mut b = ui::Buf::new();
+        b.s(name).s(" (").num(n).s(")");
+        let suffix = b.str();
+        let mut name2 = [0u8; DIALOG_CAP];
+        let m = suffix.len().min(DIALOG_CAP);
+        name2[..m].copy_from_slice(&suffix.as_bytes()[..m]);
+        let nm = core::str::from_utf8(&name2[..m]).unwrap_or("");
+        len = join(dir, nm, out)?;
+        if fs::stat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
+            return Some(len);
+        }
+    }
+    None
+}
+
+fn copy_file(src: &str, dst: &str) -> bool {
+    if src == dst {
+        return false;
+    }
+    let Some(sf) = fs::open(src, false) else { return false };
+    /* The destination is emptied by O_TRUNC inside open(), so pasting a short
+     * file over a longer one no longer keeps the old tail, and the entry is
+     * still there if the open fails (an unlink-first version lost it). */
+    let Some(df) = fs::open_flags(dst, fs::CREATE | fs::TRUNC) else {
+        fs::close(sf);
+        return false;
+    };
+    let mut buf = [0u8; COPY_BUF];
+    let mut total = 0u64;
+    let mut ok = true;
+
+    loop {
+        let n = fs::read(sf, &mut buf);
+        if n < 0 {
+            ok = false;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > COPY_MAX {
+            ok = false;
+            break;
+        }
+        let mut off = 0usize;
+        while off < n as usize {
+            let w = fs::write(df, &buf[off..n as usize]);
+            if w <= 0 {
+                ok = false;
+                break;
+            }
+            off += w as usize;
+        }
+        if !ok {
+            break;
+        }
+    }
+    fs::close(sf);
+    fs::close(df);
+    if !ok {
+        let _ = fs::unlink(dst);
+    }
+    ok
+}
+
+fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
+    if depth > COPY_DEPTH {
+        return false;
+    }
+    let Some(st) = fs::stat(src) else { return false };
+    if st.mode != fs::MODE_DIR {
+        return copy_file(src, dst);
+    }
+    if !fs::mkdir(dst) {
+        return false;
+    }
+    let Some(fd) = fs::opendir(src) else { return false };
+    let mut ok = true;
+
+    loop {
+        let Some(item) = fs::readdir(fd) else {
+            ok = false;
+            break;
+        };
+        let Some(entry) = item else { break };
+        let name = entry.name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let mut cs = [0u8; PATH_CAP];
+        let mut cd = [0u8; PATH_CAP];
+        let Some(csl) = join(src, name, &mut cs) else {
+            ok = false;
+            break;
+        };
+        let Some(cdl) = join(dst, name, &mut cd) else {
+            ok = false;
+            break;
+        };
+        let s = core::str::from_utf8(&cs[..csl]).unwrap_or("");
+        let d = core::str::from_utf8(&cd[..cdl]).unwrap_or("");
+        if !copy_tree(s, d, depth + 1) {
+            ok = false;
+            break;
+        }
+    }
+    fs::close(fd);
+    ok
+}
+
+fn delete_tree(path: &str, depth: u8) -> bool {
+    if depth > COPY_DEPTH {
+        return false;
+    }
+    let Some(st) = fs::stat(path) else { return false };
+    if st.mode == fs::MODE_DIR {
+        let Some(fd) = fs::opendir(path) else { return false };
+        let mut ok = true;
+
+        loop {
+            let Some(item) = fs::readdir(fd) else {
+                ok = false;
+                break;
+            };
+            let Some(entry) = item else { break };
+            let name = entry.name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let mut child = [0u8; PATH_CAP];
+            let Some(len) = join(path, name, &mut child) else {
+                ok = false;
+                break;
+            };
+            let s = core::str::from_utf8(&child[..len]).unwrap_or("");
+            if !delete_tree(s, depth + 1) {
+                ok = false;
+                break;
+            }
+        }
+        fs::close(fd);
+        if !ok {
+            return false;
+        }
+    }
+    fs::unlink(path)
+}
+
 /* ---- geometry --------------------------------------------------------- */
 
 fn btn_rect(i: u8) -> (i16, i16, i16, i16) {
-    (8 + i as i16 * (BTN_W + 4), 8, BTN_W, BTN_H)
+    (8 + i as i16 * (ui::px(BTN_W) + 4), 8, ui::px(BTN_W), ui::px(BTN_H))
+}
+
+fn cmd_rect(i: usize) -> (i16, i16, i16, i16) {
+    let mut x = 8;
+
+    for j in 0..i {
+        x += ui::px(CMD_W[j]) + 4;
+    }
+    (x, ui::px(TOOL_H) + 5, ui::px(CMD_W[i]), ui::px(BTN_H))
+}
+
+fn search_rect() -> (i16, i16, i16, i16) {
+    (search_x(), ui::px(TOOL_H) + 5, search_w(), ui::px(BTN_H))
 }
 
 fn nav_rect(i: usize) -> (i16, i16, i16, i16) {
-    (8, NAV_Y + i as i16 * NAV_ITEM_PITCH, NAV_W - 16, NAV_ITEM_H)
+    (8, ui::px(NAV_Y) + i as i16 * ui::px(NAV_ITEM_PITCH), nav_w() - 16,
+     ui::px(NAV_ITEM_H))
 }
 
 fn inside(r: (i16, i16, i16, i16), x: i32, y: i32) -> bool {
@@ -579,6 +1115,105 @@ fn nav_color(i: usize) -> u32 {
     }
 }
 
+/* A destination glyph for the navigation pane. Each row used to start with the
+ * same 8x8 rounded square, so the only thing telling the eight destinations
+ * apart was the colour - and the colour also carried the kind of thing the row
+ * pointed at, which made two different questions look like one. Drawn from the
+ * same axis-aligned primitives the rest of the window uses, in a px(14) box
+ * (10 px at the desktop's 700 UI scale), with every offset a tenth of the box
+ * so the shapes do not collapse into each other when `px()` rounds down. */
+fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, i: usize, c: u32) {
+    let g = ui::px(14);
+    let at = |t: i16| -> i16 { y + g * t / 10 };
+    let cx = x + g / 2;
+
+    match i {
+        0 => {
+            /* Apps: four tiles, the launcher grid. */
+            let t = g * 4 / 10;
+            let s = g * 5 / 10;
+
+            w.fill(x, y, t, t, c);
+            w.fill(x + s, y, t, t, c);
+            w.fill(x, y + s, t, t, c);
+            w.fill(x + s, y + s, t, t, c);
+        }
+        1 => {
+            /* Devices: a monitor on its stand. */
+            w.round_frame(x, y, g, at(7) - y, 1, c);
+            w.fill(cx - 1, at(7), 2, at(9) - at(7), c);
+            w.shape(wm::OP_HLINE, cx - g * 3 / 10, at(9), g * 7 / 10, 1, c);
+        }
+        2 => {
+            /* Processes: three bars on a baseline, the shape of a running
+             * load rather than a list. */
+            w.shape(wm::OP_VLINE, x, at(5), 0, at(9) - at(5), c);
+            w.shape(wm::OP_VLINE, cx, at(2), 0, at(9) - at(2), c);
+            w.shape(wm::OP_VLINE, x + g - 1, at(4), 0, at(9) - at(4), c);
+            w.shape(wm::OP_HLINE, x, at(9), g, 1, c);
+        }
+        3 => {
+            /* Programs: a window with a title band and two text lines. */
+            w.round_frame(x, y, g, at(9) - y, 1, c);
+            w.shape(wm::OP_HLINE, x + 1, at(3), g - 2, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(5), g * 5 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(7), g * 3 / 10, 1, c);
+        }
+        4 => {
+            /* Disk: a drive body with the slot across its lower half and a
+             * separate activity window under the slot. The old layout put a
+             * 2x2 dot just above the slot line, which at 10 px merged with
+             * the line and read as "a box with a dot" - the same picture the
+             * metadata entry drew, so the two rows were indistinguishable. */
+            w.round_frame(x, at(1), g, at(9) - at(1), 1, c);
+            w.fill(x + g * 2 / 10, at(5), g * 6 / 10, at(7) - at(5), c);
+            w.fill(x + g * 2 / 10, at(8), g * 3 / 10, 1, c);
+        }
+        5 => {
+            /* Home: head over a U-shaped torso. At 10 px a filled head or an
+             * oval shoulder outline turns the whole row into a blob, so both
+             * parts are one-pixel strokes. */
+            w.shape(wm::OP_CIRCLE, cx, at(3), g * 2 / 10, 1, c);
+            w.shape(wm::OP_HLINE, cx - g * 3 / 10, at(9), g * 6 / 10, 1, c);
+            w.shape(wm::OP_VLINE, cx - g * 3 / 10, at(7), 0, at(9) - at(7), c);
+            w.shape(wm::OP_VLINE, cx + g * 3 / 10, at(7), 0, at(9) - at(7), c);
+        }
+        6 => {
+            /* Media: a play triangle. A note was tried twice and failed twice
+             * at this size: a single flagged note read as "L", and a beamed
+             * pair merged into a gate (a beam, two stems and two heads are
+             * five shapes in a 16 px box). One solid triangle survives the
+             * budget and says "play this".
+             *
+             * The runs are centred on the middle of the box, not stepped from
+             * both ends: `at()` rounds to whole tenths, so on a 16 px glyph
+             * at(1)..at(9) spans 13 rows, and two loops walked from the ends
+             * left a four-row hole in the middle (the first cut drew two
+             * small triangles). */
+            let top = at(1);
+            let bot = at(9);
+            let mid = (top + bot) / 2;
+            let half = (bot - top) / 2;
+            let left = x + g * 2 / 10;
+            for k in 0..=half {
+                let run = g * 2 / 10 + (g * 6 / 10) * k / if half > 0 { half } else { 1 };
+
+                w.fill(left, mid - k, run, 1, c);
+                w.fill(left, mid + k, run, 1, c);
+            }
+        }
+        _ => {
+            /* Metadata: a record card - a spine down the left and two field
+             * lines to its right. The old box-with-one-dot was the same shape
+             * as the disk entry and the same size as the program window. */
+            w.round_frame(x, at(1), g, at(9) - at(1), 1, c);
+            w.shape(wm::OP_VLINE, x + g * 3 / 10, at(2), 0, at(8) - at(2), c);
+            w.shape(wm::OP_HLINE, x + g * 5 / 10, at(4), g * 3 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 5 / 10, at(6), g * 3 / 10, 1, c);
+        }
+    }
+}
+
 fn kind_label(st: &State, r: &Row) -> &'static str {
     if st.disk {
         if r.kind == fs::MODE_DIR as u8 {
@@ -598,7 +1233,13 @@ fn kind_label(st: &State, r: &Row) -> &'static str {
 
 fn icon_color(st: &State, r: &Row) -> u32 {
     if st.disk {
-        if r.kind == fs::MODE_DIR as u8 { ui::warn() } else { ui::dim() }
+        if r.kind == fs::MODE_DIR as u8 {
+            ui::warn()
+        } else if r.name().ends_with(".exe") {
+            ui::accent()
+        } else {
+            ui::dim()
+        }
     } else {
         match r.kind {
             sinfo::KIND_APP | sinfo::KIND_EXE => ui::accent(),
@@ -611,29 +1252,33 @@ fn icon_color(st: &State, r: &Row) -> u32 {
 fn size_label<'a>(st: &State, r: &Row, buf: &'a mut [u8; 16]) -> &'a str {
     if st.disk {
         if r.kind == fs::MODE_DIR as u8 {
-            "-"
+            "—"
         } else {
             ui::fmt_size(r.size, buf)
         }
     } else {
         match r.kind {
             sinfo::KIND_APP | sinfo::KIND_EXE => ui::fmt_size(r.size, buf),
-            _ => "-",
+            _ => "—",
         }
     }
 }
 
 fn visible_rows(st: &State) -> usize {
-    if st.n > MAX_ROWS { MAX_ROWS } else { st.n }
+    let room = ui::ch() - list_y() - ui::px(STATUS_H);
+    let n = if room <= 0 { 1 } else { (room / ui::px(ROW_H)) as usize };
+
+    if n > st.dn { st.dn } else { n }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
     None,
     Btn(u8),
-    Open,
-    Nav(usize),
+    Cmd(usize),
+    Search,
     Row(usize),
+    Nav(usize),
 }
 
 fn hit_test(st: &State, x: i32, y: i32) -> Hit {
@@ -642,8 +1287,13 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
             return Hit::Btn(i);
         }
     }
-    if inside((OPEN_X, 8, OPEN_W, BTN_H), x, y) {
-        return Hit::Open;
+    for i in 0..CMD_W.len() {
+        if inside(cmd_rect(i), x, y) {
+            return Hit::Cmd(i);
+        }
+    }
+    if inside(search_rect(), x, y) {
+        return Hit::Search;
     }
     for i in 0..NAV_COUNT {
         if inside(nav_rect(i), x, y) {
@@ -651,12 +1301,12 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
         }
     }
     for i in 0..visible_rows(st) {
-        let y0 = LIST_Y + i as i16 * ROW_H;
+        let y0 = list_y() + i as i16 * ui::px(ROW_H);
 
-        if x >= LIST_X as i32
-            && x < (LIST_X + LIST_W) as i32
+        if x >= list_x() as i32
+            && x < (list_x() + list_w()) as i32
             && y >= y0 as i32
-            && y < (y0 + ROW_BODY) as i32
+            && y < (y0 + ui::px(ROW_BODY)) as i32
         {
             return Hit::Row(st.offset + i);
         }
@@ -668,11 +1318,13 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
 
 fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     w.clear();
-    w.fill(0, 0, CW, CH, ui::bg());
+    w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
 
-    /* Toolbar. */
-    w.fill(0, 0, CW, TOOL_H, ui::card_bg());
-    w.fill(0, TOOL_H - 1, CW, 1, ui::line());
+    /* Toolbar and command bar. */
+    w.fill(0, 0, ui::cw(), ui::px(TOOL_H), ui::card_bg());
+    w.fill(0, ui::px(TOOL_H) - 1, ui::cw(), 1, ui::line());
+    w.fill(0, ui::px(TOOL_H), ui::cw(), ui::px(CMD_H), ui::card_bg());
+    w.fill(0, ui::px(TOOL_H + CMD_H) - 1, ui::cw(), 1, ui::line());
 
     let labels = [
         ui::l("返回", "Back"),
@@ -696,38 +1348,77 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
                labels[i as usize]);
     }
 
-    /* Address bar: a breadcrumb for the built-in tree, the path on disk. */
-    w.round_fill(ADDR_X, 8, ADDR_W, BTN_H, 6, ui::bg());
-    w.round_frame(ADDR_X, 8, ADDR_W, BTN_H, 6, ui::line());
+    /* Address bar: the full path, with the current segment in accent. */
+    w.round_fill(addr_x(), ui::px(8), addr_w(), ui::px(BTN_H),
+                 ui::px(6) as u8, ui::bg());
+    w.round_frame(addr_x(), ui::px(8), addr_w(), ui::px(BTN_H),
+                  ui::px(6) as u8, ui::line());
     {
         let mut ab = ui::Buf::new();
 
         if st.disk {
             ab.s(st.path());
         } else {
-            ab.s(ui::l("此电脑", "This PC")).s("  >  ").s(nav_label(st.dir as usize));
+            ab.s(ui::l("此电脑", "This PC")).s("  ›  ").s(nav_label(st.dir as usize));
         }
-        w.text(ADDR_X + 8, 13, ui::text(), ui::fit(ab.str(), ADDR_W - 16));
+        w.text(addr_x() + ui::px(8), ui::px(13), ui::text(),
+               ui::fit(ab.str(), addr_w() - ui::px(16)));
     }
 
-    /* Open / run. */
-    let can_run = st.n > 0
+    let can_run = st.dn > 0
         && !st.disk
-        && (st.rows[st.sel].kind == sinfo::KIND_APP
-            || st.rows[st.sel].kind == sinfo::KIND_EXE);
+        && st.current().map(|r| r.kind == sinfo::KIND_APP || r.kind == sinfo::KIND_EXE)
+            == Some(true);
     let verb = if can_run { ui::l("运行", "Run") } else { ui::l("打开", "Open") };
-    let fill = if st.n > 0 { accent } else { ui::line() };
+    let fill = if st.dn > 0 { accent } else { ui::line() };
 
-    w.round_fill(OPEN_X, 8, OPEN_W, BTN_H, 6, fill);
+    w.round_fill(open_x(), ui::px(8), open_w(), ui::px(BTN_H),
+                 ui::px(6) as u8, fill);
     {
         let tw = ui::width(verb);
 
-        w.text(OPEN_X + (OPEN_W - tw) / 2, 13, ui::on_color(fill), verb);
+        w.text(open_x() + (open_w() - tw) / 2, ui::px(13),
+               ui::on_color(fill), verb);
+    }
+
+    /* Command bar. */
+    for i in 0..CMD_W.len() {
+        let (cx, cy, cw, ch) = cmd_rect(i);
+        let enabled = match i {
+            1 | 2 | 4 | 5 | 6 => st.dn > 0 && st.disk,
+            3 => st.clip_valid && st.disk,
+            _ => st.disk,
+        };
+        if enabled && st.hover_cmd == i as i8 {
+            w.round_fill(cx, cy, cw, ch, 5, ui::subtle());
+        }
+        let tw = ui::width(CMD_LABELS[i]);
+        w.text(cx + (cw - tw) / 2, cy + 5,
+               if enabled { ui::text() } else { ui::line() }, CMD_LABELS[i]);
+    }
+
+    /* Search box. */
+    let (sx, sy, sw, sh) = search_rect();
+
+    w.round_fill(sx, sy, sw, sh, ui::px(6) as u8, ui::bg());
+    w.round_frame(sx, sy, sw, sh, ui::px(6) as u8,
+                  if st.filter_focus { accent } else { ui::line() });
+    if st.filter_len == 0 && !st.filter_focus {
+        w.text(sx + ui::px(8), sy + 5, ui::line(), ui::l("搜索当前文件夹", "Search"));
+    } else {
+        let f = st.filter_str();
+        w.text(sx + ui::px(8), sy + 5, ui::text(),
+               ui::fit(f, sw - ui::px(16)));
+        if st.filter_focus {
+            let cw = ui::char_adv('M');
+            let cx = sx + ui::px(8) + ui::width(f);
+            w.fill(cx, sy + 5, cw, 13, accent);
+        }
     }
 
     /* Navigation pane. */
-    w.fill(NAV_W, TOOL_H, 1, CH - TOOL_H - STATUS_H, ui::line());
-    w.text(12, 52, ui::dim(), ui::l("此电脑", "This PC"));
+    w.fill(nav_w(), ui::px(TOOL_H + CMD_H), 1, ui::ch() - ui::px(TOOL_H + CMD_H) - ui::px(STATUS_H), ui::line());
+    w.text(12, ui::px(TOOL_H + CMD_H + 10), ui::dim(), ui::l("此电脑", "This PC"));
     let cur = st.nav();
 
     for i in 0..NAV_COUNT {
@@ -740,83 +1431,178 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
         } else if st.hover_nav == i as i8 {
             w.round_fill(nx, ny, nw, nh, 5, ui::subtle());
         }
-        w.round_fill(nx + 14, ny + 9, 8, 8, 2, nav_color(i));
-        w.text(nx + 28, ny + 6,
-               if sel { ui::text() } else { ui::dim() },
-               nav_label(i));
+        nav_glyph(w, nx + ui::px(13), ny + ui::px(4), i, nav_color(i));
+        w.text(nx + ui::px(28), ny + ui::px(6),
+               if sel { ui::text() } else { ui::dim() }, nav_label(i));
     }
 
     /* Column header. */
-    w.text(NAME_X, 44, ui::dim(), ui::l("名称", "Name"));
-    w.text(TYPE_X, 44, ui::dim(), ui::l("类型", "Type"));
+    let col_y = ui::px(TOOL_H + CMD_H) + ui::px(4);
+
+    w.text(name_x(), col_y, ui::dim(), ui::l("名称", "Name"));
+    w.text(type_x(), col_y, ui::dim(), ui::l("类型", "Type"));
     {
         let sl = ui::l("大小", "Size");
 
-        w.text(SIZE_R - ui::width(sl), 44, ui::dim(), sl);
+        w.text(size_r() - ui::width(sl), col_y, ui::dim(), sl);
     }
-    w.fill(LIST_X, LIST_Y - 1, LIST_W, 1, ui::line());
+    w.fill(list_x(), list_y() - 1, list_w(), 1, ui::line());
 
     /* Rows. Keep the selection on screen before painting, so the hit test
      * and the picture agree on which entries are visible. */
     let mut shown = visible_rows(st);
 
-    if st.sel < st.offset {
-        st.offset = st.sel;
+    if shown == 0 {
+        w.text(list_x() + 8, list_y() + 10, ui::dim(),
+               if st.filter_len > 0 {
+                   ui::l("没有匹配项", "No matches")
+               } else if st.disk {
+                   ui::l("此文件夹为空", "This folder is empty")
+               } else {
+                   ui::l("（空）", "(empty)")
+               });
+    } else {
+        if st.sel < st.offset {
+            st.offset = st.sel;
+        }
+        if st.sel >= st.offset + shown {
+            st.offset = st.sel + 1 - shown;
+        }
+        if st.offset + shown > st.dn {
+            st.offset = st.dn.saturating_sub(shown);
+        }
+        shown = visible_rows(st);
     }
-    if st.sel >= st.offset + shown {
-        st.offset = st.sel + 1 - shown;
-    }
-    if st.offset + shown > st.n {
-        st.offset = st.n.saturating_sub(shown);
-    }
-    shown = visible_rows(st);
 
-    if st.n == 0 {
-        let hint = if st.disk {
-            ui::l("未检测到磁盘", "No drives found")
-        } else {
-            ui::l("（空）", "(empty)")
-        };
-
-        w.text(LIST_X + 8, LIST_Y + 10, ui::dim(), hint);
-    }
     for i in 0..shown {
-        let idx = st.offset + i;
-        let r = st.rows[idx];
-        let y = LIST_Y + i as i16 * ROW_H;
-        let sel = idx == st.sel;
+        let pos = st.offset + i;
+        let Some(r) = st.row_at(pos) else { break };
+        let y = list_y() + i as i16 * ui::px(ROW_H);
+        let sel = pos == st.sel;
 
         if sel {
-            w.round_fill(LIST_X, y, LIST_W, ROW_BODY, 5, ui::row_sel());
-            w.round_fill(LIST_X, y + 4, 3, ROW_BODY - 8, 1, accent);
-        } else if st.hover_row == idx as i8 {
-            w.round_fill(LIST_X, y, LIST_W, ROW_BODY, 5, ui::subtle());
+            w.round_fill(list_x(), y, list_w(), ui::px(ROW_BODY), 5, ui::row_sel());
+            w.round_fill(list_x(), y + 4, 3, ui::px(ROW_BODY) - 8, 1, accent);
+        } else if st.hover_row == pos as i8 {
+            w.round_fill(list_x(), y, list_w(), ui::px(ROW_BODY), 5, ui::subtle());
         }
-        w.round_fill(LIST_X + 6, y + 5, 14, 14, 3, icon_color(st, &r));
-        w.text(NAME_X, y + 5, ui::text(),
-               ui::fit(r.name(), TYPE_X - NAME_X - 10));
-        w.text(TYPE_X, y + 5, ui::dim(), kind_label(st, &r));
+        w.round_fill(list_x() + ui::px(6), y + ui::px(5), ui::px(14), ui::px(14),
+                     ui::px(3) as u8, icon_color(st, &r));
+        w.text(name_x(), y + ui::px(5), ui::text(),
+               ui::fit(r.name(), type_x() - name_x() - 10));
+        w.text(type_x(), y + ui::px(5), ui::dim(), kind_label(st, &r));
         {
             let mut sb = [0u8; 16];
             let sz = size_label(st, &r, &mut sb);
 
-            w.text(SIZE_R - ui::width(sz), y + 5, ui::dim(), sz);
+            w.text(size_r() - ui::width(sz), y + ui::px(5), ui::dim(), sz);
         }
     }
 
     /* Status bar. */
-    w.fill(0, CH - STATUS_H, CW, 1, ui::line());
-    w.text(12, CH - STATUS_H + 6, ui::dim(), st.status);
+    w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
+    w.text(12, ui::ch() - ui::px(STATUS_H) + 6, ui::dim(), st.status);
     {
         let mut cb = ui::Buf::new();
 
+        if st.dn != st.n as usize && st.filter_len > 0 {
+            cb.num(st.dn as u32).s(" / ");
+        }
         cb.num(st.total as u32).s(" ").s(ui::l("项", "items"));
-        w.text(CW - 12 - ui::width(cb.str()), CH - STATUS_H + 6, ui::dim(),
-               cb.str());
+        if st.clip_valid {
+            cb.s("   ·   ").s(ui::l("剪贴板已就绪", "Clipboard ready"));
+        }
+        w.text(ui::cw() - 12 - ui::width(cb.str()),
+               ui::ch() - ui::px(STATUS_H) + 6, ui::dim(), cb.str());
     }
 
+    draw_modal(w, st, accent);
     st.menu.draw(w);
     w.invalidate();
+}
+
+fn draw_modal(w: &mut wm::Win, st: &mut State, accent: u32) {
+    if st.modal == MODAL_NONE {
+        return;
+    }
+    let mw = ui::px(390);
+    let mh = if st.modal == MODAL_PROPS { ui::px(190) } else { ui::px(160) };
+    let mx = (ui::cw() - mw) / 2;
+    let my = (ui::ch() - mh) / 2;
+
+    /* A shadow ring rather than a dark fill: the compositor's fill is
+     * opaque, so a full-screen scrim would erase the window behind it. */
+    w.round_fill(mx - ui::px(3), my - ui::px(3), mw + ui::px(6), mh + ui::px(6),
+                 ui::px(10) as u8, ui::line());
+    w.round_fill(mx, my, mw, mh, ui::px(8) as u8, ui::card_bg());
+    w.round_frame(mx, my, mw, mh, ui::px(8) as u8, ui::line());
+    w.fill(mx + ui::px(18), my + ui::px(42), mw - ui::px(36), 1, ui::line());
+
+    let title = match st.modal {
+        MODAL_RENAME => ui::l("重命名", "Rename"),
+        MODAL_NEWFILE => ui::l("新建文件", "New file"),
+        MODAL_NEWFOLDER => ui::l("新建文件夹", "New folder"),
+        MODAL_DELETE => ui::l("删除", "Delete"),
+        _ => ui::l("属性", "Properties"),
+    };
+    w.text(mx + ui::px(18), my + ui::px(14), ui::text(), title);
+
+    match st.modal {
+        MODAL_RENAME | MODAL_NEWFILE | MODAL_NEWFOLDER => {
+            w.round_fill(mx + ui::px(18), my + ui::px(58), mw - ui::px(36),
+                         ui::px(30), ui::px(6) as u8, ui::bg());
+            w.round_frame(mx + ui::px(18), my + ui::px(58), mw - ui::px(36),
+                          ui::px(30), ui::px(6) as u8, accent);
+            let text = core::str::from_utf8(&st.modal_buf[..st.modal_len]).unwrap_or("");
+            w.text(mx + ui::px(26), my + ui::px(64), ui::text(),
+                   ui::fit(text, mw - ui::px(50)));
+            let cw = ui::char_adv('M');
+            let cx = mx + ui::px(26) + ui::width(text);
+            w.fill(cx, my + ui::px(64), cw, 13, accent);
+            w.text(mx + ui::px(18), my + ui::px(100), ui::line(),
+                   ui::l("Enter 确定   ·   Esc 取消", "Enter OK   ·   Esc cancel"));
+        }
+        MODAL_DELETE => {
+            let mut b = ui::Buf::new();
+            b.s(ui::l("确定删除", "Delete")).s(" \"")
+                .s(core::str::from_utf8(&st.modal_name[..st.modal_name_len]).unwrap_or(""))
+                .s("\" ?");
+            w.text(mx + ui::px(18), my + ui::px(64), ui::text(),
+                   ui::fit(b.str(), mw - ui::px(36)));
+            w.text(mx + ui::px(18), my + ui::px(86), ui::dim(),
+                   ui::l("文件夹会连同内容一起删除", "A folder is deleted with its contents"));
+            w.text(mx + ui::px(18), my + ui::px(108), ui::line(),
+                   ui::l("Enter 删除   ·   Esc 取消", "Enter delete   ·   Esc cancel"));
+        }
+        _ => {
+            let path = core::str::from_utf8(&st.modal_path[..st.modal_path_len]).unwrap_or("");
+            let stt = fs::stat(path);
+            let mut b = ui::Buf::new();
+
+            w.text(mx + ui::px(18), my + ui::px(58), ui::dim(), ui::l("路径", "Path"));
+            w.text(mx + ui::px(76), my + ui::px(58), ui::text(),
+                   ui::fit(path, mw - ui::px(96)));
+            w.text(mx + ui::px(18), my + ui::px(78), ui::dim(), ui::l("类型", "Type"));
+            w.text(mx + ui::px(76), my + ui::px(78), ui::text(), match stt {
+                Some(s) if s.mode == fs::MODE_DIR => ui::l("文件夹", "Folder"),
+                Some(_) => ui::l("文件", "File"),
+                None => ui::l("不存在", "Missing"),
+            });
+            w.text(mx + ui::px(18), my + ui::px(98), ui::dim(), ui::l("大小", "Size"));
+            if let Some(s) = stt {
+                if s.mode == fs::MODE_DIR {
+                    b.s("—");
+                } else {
+                    let mut sb = [0u8; 16];
+                    b.s(ui::fmt_size(s.size.min(u32::MAX as u64) as u32, &mut sb));
+                }
+            }
+            w.text(mx + ui::px(76), my + ui::px(98), ui::text(), b.str());
+            w.text(mx + ui::px(18), my + ui::px(132), ui::line(),
+                   ui::l("Enter / Esc 关闭", "Enter / Esc close"));
+        }
+    }
+    let _ = accent;
 }
 
 fn fileman_menu(st: &mut State, x: i32, y: i32) {
@@ -824,21 +1610,22 @@ fn fileman_menu(st: &mut State, x: i32, y: i32) {
 
     match hit {
         Hit::Row(i) => {
-            if i >= st.n {
-                return;
-            }
             st.sel = i;
             if st.disk {
                 st.menu.set(&[
                     ui::MenuItem::new(ui::l("打开", "Open"), 1, 0),
-                    ui::MenuItem::new(ui::l("属性", "Properties"), 2, 0),
-                    ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
-                    ui::MenuItem::new(ui::l("重命名 (.bak)", "Rename (.bak)"), 6, 0),
-                    ui::MenuItem::new(ui::l("删除", "Delete"), 7, ui::MENU_DANGER),
+                    ui::MenuItem::new(ui::l("复制", "Copy"), 2, 0),
+                    ui::MenuItem::new(ui::l("剪切", "Cut"), 3, 0),
+                    ui::MenuItem::new(ui::l("粘贴", "Paste"), 4, 0),
+                    ui::MenuItem::new(ui::l("重命名", "Rename"), 5, 0),
+                    ui::MenuItem::new(ui::l("删除", "Delete"), 6, ui::MENU_DANGER),
+                    ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
+                    ui::MenuItem::new(ui::l("属性", "Properties"), 8, 0),
                 ]);
             } else {
-                let verb = if st.rows[i].kind == sinfo::KIND_APP
-                    || st.rows[i].kind == sinfo::KIND_EXE
+                let Some(row) = st.row_at(i) else { return };
+                let verb = if row.kind == sinfo::KIND_APP
+                    || row.kind == sinfo::KIND_EXE
                 {
                     ui::l("运行", "Run")
                 } else {
@@ -851,20 +1638,18 @@ fn fileman_menu(st: &mut State, x: i32, y: i32) {
             }
         }
         _ => {
-            let mut items = [
-                ui::MenuItem::new(ui::l("返回", "Back"), 8, 0),
-                ui::MenuItem::new(ui::l("上级", "Up"), 3, 0),
-                ui::MenuItem::new(ui::l("刷新", "Refresh"), 4, 0),
-                ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
-                ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 5, 0),
-            ];
-            if !st.disk {
-                items[4] = ui::MenuItem::new(ui::l("属性", "Properties"), 2, 0);
-            }
-            st.menu.set(&items);
+            st.menu.set(&[
+                ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
+                ui::MenuItem::new(ui::l("新建文件", "New file"), 9, 0),
+                ui::MenuItem::new(ui::l("粘贴", "Paste"), 4, 0),
+                ui::MenuItem::new(ui::l("刷新", "Refresh"), 10, 0),
+                ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 11, 0),
+                ui::MenuItem::new(ui::l("按大小排序", "Sort by size"), 12, 0),
+                ui::MenuItem::new(ui::l("属性", "Properties"), 8, 0),
+            ]);
         }
     }
-    st.menu.open(x, y, CW, CH);
+    st.menu.open(x, y, ui::cw(), ui::ch());
 }
 
 #[no_mangle]
@@ -876,11 +1661,14 @@ pub extern "C" fn _start() -> ! {
     let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
         sys::exit(2);
     };
-    let Some(mut win) = wm::Win::create(wm_port, 40, 396, CW as i32 + 2,
-                                        CH as i32 + wm::FRAME_H, "文件管理器")
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 900, 560);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "文件管理器")
     else {
         sys::exit(3);
     };
+    ui::set_layout(cw, ch, 900, 560);
     ui::init(sys_port);
     let mut accent = ui::accent();
 
@@ -895,17 +1683,37 @@ pub extern "C" fn _start() -> ! {
         path_len: 1,
         rows: [Row { name: [0; 57], size: 0, kind: 0 }; ROW_CAP],
         n: 0,
+        disp: [0; ROW_CAP],
+        dn: 0,
         total: 0,
         sel: 0,
         offset: 0,
+        sort: SORT_NAME,
+        filter: [0; DIALOG_CAP],
+        filter_len: 0,
+        filter_focus: false,
         status: "选中程序后按 Enter 运行",
         hover_btn: -1,
         hover_nav: -1,
         hover_row: -1,
+        hover_cmd: -1,
         views: [start; HIST],
         pos: 0,
         count: 1,
         menu: ui::Menu::new(),
+        clip: [0; PATH_CAP],
+        clip_len: 0,
+        clip_valid: false,
+        clip_cut: false,
+        modal: MODAL_NONE,
+        modal_buf: [0; DIALOG_CAP],
+        modal_len: 0,
+        modal_fresh: false,
+        modal_path: [0; PATH_CAP],
+        modal_path_len: 0,
+        modal_name: [0; 57],
+        modal_name_len: 0,
+        retry_ticks: 0,
     };
 
     if !st.reload(sys_port) {
@@ -919,6 +1727,56 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Close => {
                     win.destroy();
                     sys::exit(0);
+                }
+                wm::Ev::Key(k, _mods) => {
+                    if st.modal != MODAL_NONE {
+                        st.modal_key(k, sys_port);
+                    } else if st.filter_focus {
+                        st.search_key(k);
+                    } else {
+                        match k {
+                            KEY_UP => {
+                                if st.sel > 0 {
+                                    st.sel -= 1;
+                                }
+                            }
+                            KEY_DOWN => {
+                                if st.sel + 1 < st.dn {
+                                    st.sel += 1;
+                                }
+                            }
+                            KEY_HOME => st.sel = 0,
+                            KEY_END => st.sel = st.dn.saturating_sub(1),
+                            /* A page is one screen of rows minus the selected
+                             * row itself, so the previous screen's last line
+                             * stays in view and the eye can follow the jump. */
+                            KEY_PGUP => {
+                                let step = visible_rows(&st).saturating_sub(1).max(1);
+                                st.sel = st.sel.saturating_sub(step);
+                            }
+                            KEY_PGDN => {
+                                let step = visible_rows(&st).saturating_sub(1).max(1);
+                                st.sel = (st.sel + step).min(st.dn.saturating_sub(1));
+                            }
+                            KEY_ENTER => st.open_selected(sys_port),
+                            KEY_BACK => st.up(sys_port),
+                            KEY_DELETE => st.delete_begin(),
+                            KEY_ESC => {
+                                if st.menu.is_open() {
+                                    st.menu.close();
+                                } else if st.filter_len > 0 {
+                                    st.filter_len = 0;
+                                    st.rebuild_display();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    draw(&mut win, &mut st, accent);
+                }
+                wm::Ev::Mouse(m) if st.modal != MODAL_NONE => {
+                    /* The dialog owns the window until it is answered. */
+                    let _ = m;
                 }
                 wm::Ev::Mouse(m)
                     if st.menu.is_open() && m.kind == wm::MOUSE_MOVE =>
@@ -953,18 +1811,24 @@ pub extern "C" fn _start() -> ! {
                     draw(&mut win, &mut st, accent);
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_MOVE => {
-                    let (hb, hn, hr) = match hit_test(&st, m.x, m.y) {
-                        Hit::Btn(i) => (i as i8, -1, -1),
-                        Hit::Open => (4, -1, -1),
-                        Hit::Nav(i) => (-1, i as i8, -1),
-                        Hit::Row(i) => (-1, -1, i as i8),
-                        Hit::None => (-1, -1, -1),
+                    let (hb, hn, hr, hc) = match hit_test(&st, m.x, m.y) {
+                        Hit::Btn(i) => (i as i8, -1, -1, -1),
+                        Hit::Cmd(i) => (-1, -1, -1, i as i8),
+                        Hit::Search => (-1, -1, -1, 8),
+                        Hit::Nav(i) => (-1, i as i8, -1, -1),
+                        Hit::Row(i) => (-1, -1, i as i8, -1),
+                        Hit::None => (-1, -1, -1, -1),
                     };
 
-                    if hb != st.hover_btn || hn != st.hover_nav || hr != st.hover_row {
+                    if hb != st.hover_btn
+                        || hn != st.hover_nav
+                        || hr != st.hover_row
+                        || hc != st.hover_cmd
+                    {
                         st.hover_btn = hb;
                         st.hover_nav = hn;
                         st.hover_row = hr;
+                        st.hover_cmd = hc;
                         draw(&mut win, &mut st, accent);
                     }
                 }
@@ -973,16 +1837,31 @@ pub extern "C" fn _start() -> ! {
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
-                    let mut redraw = true;
+                    let hit = hit_test(&st, m.x, m.y);
 
-                    match hit_test(&st, m.x, m.y) {
+                    if !matches!(hit, Hit::Search) {
+                        st.filter_focus = false;
+                    }
+                    match hit {
                         Hit::Btn(i) => match i {
                             0 => st.back(sys_port),
                             1 => st.forward(sys_port),
                             2 => st.up(sys_port),
                             _ => st.refresh(sys_port),
                         },
-                        Hit::Open => st.open_selected(sys_port),
+                        Hit::Cmd(i) => match i {
+                            0 => st.new_folder_begin(),
+                            1 => st.copy_selected(true),
+                            2 => st.copy_selected(false),
+                            3 => st.paste(sys_port),
+                            4 => st.rename_begin(),
+                            5 => st.delete_begin(),
+                            6 => st.properties_begin(),
+                            _ => st.sort_next(),
+                        },
+                        Hit::Search => {
+                            st.filter_focus = true;
+                        }
                         Hit::Nav(i) => st.nav_go(i, sys_port),
                         Hit::Row(i) => {
                             if i == st.sel {
@@ -991,48 +1870,28 @@ pub extern "C" fn _start() -> ! {
                                 st.sel = i;
                             }
                         }
-                        Hit::None => redraw = false,
+                        Hit::None => {}
                     }
-                    if redraw {
-                        draw(&mut win, &mut st, accent);
-                    }
-                }
-                wm::Ev::Key(k, _mods) => {
-                    let mut redraw = true;
-
-                    match k {
-                        KEY_UP => {
-                            if st.sel > 0 {
-                                st.sel -= 1;
-                            }
-                        }
-                        KEY_DOWN => {
-                            if st.sel + 1 < st.n {
-                                st.sel += 1;
-                            }
-                        }
-                        KEY_ENTER => st.open_selected(sys_port),
-                        KEY_BACK => st.up(sys_port),
-                        KEY_ESC => {
-                            if st.menu.is_open() {
-                                st.menu.close();
-                            } else {
-                                redraw = false;
-                            }
-                        }
-                        _ => redraw = false,
-                    }
-                    if redraw {
-                        draw(&mut win, &mut st, accent);
-                    }
+                    draw(&mut win, &mut st, accent);
                 }
                 _ => {}
+            }
+        }
+        if st.retry_ticks > 0 {
+            st.retry_ticks -= 1;
+            if st.retry_ticks == 0 {
+                if st.reload_disk() {
+                    st.status = "文件系统已就绪";
+                    draw(&mut win, &mut st, accent);
+                } else {
+                    st.retry_ticks = 30;
+                }
             }
         }
         if ui::poll(sys_port) {
             accent = ui::accent();
             draw(&mut win, &mut st, accent);
         }
-        sys::yield_now();
+        sys::sleep_ticks(1);
     }
 }

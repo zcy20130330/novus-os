@@ -24,6 +24,10 @@ static ng_ctx_t    g_ctx;
 static ng_widget_t g_pool[NG_POOL_SIZE];
 static UINT32      g_used;
 static int         g_ready;
+/* 0 means "not resolved yet": callers that run before ng_init() (the WM
+ * clamps windows before the shell builds its desktop) still get a scale
+ * derived from the live framebuffer. */
+static INT32       g_ui_scale;
 
 /* ---- small helpers ---------------------------------------------------- */
 
@@ -105,7 +109,7 @@ void ng_damage(nd_rect_t r) {
   if (!g_ready || nd_rect_empty(r)) {
     return;
   }
-  g_ctx.damage = nd_rect_union(g_ctx.damage, r);
+  nd_damage_add(&g_ctx.damage, r);
 }
 
 /* A window's drop shadow is painted *outside* its rectangle (nd_shadow
@@ -124,22 +128,35 @@ void ng_damage_widget(ng_widget_t *w) {
   }
 }
 
-int ng_take_damage(nd_rect_t *out) {
-  nd_rect_t d;
-
-  if (!g_ready) {
-    return 0;
-  }
-  d = g_ctx.damage;
-  g_ctx.damage = nd_rect(0, 0, 0, 0);
-  if (nd_rect_empty(d)) {
+int ng_take_damage_region(nd_damage_t *out) {
+  if (!g_ready || g_ctx.damage.n == 0u) {
     return 0;
   }
   if (out != 0) {
-    *out = d;
+    UINT32 i;
+
+    for (i = 0u; i < g_ctx.damage.n; i++) {
+      nd_damage_add(out, g_ctx.damage.r[i]);
+    }
+  }
+  nd_damage_reset(&g_ctx.damage);
+  return 1;
+}
+
+int ng_take_damage(nd_rect_t *out) {
+  nd_damage_t d;
+
+  nd_damage_reset(&d);
+  if (!ng_take_damage_region(&d)) {
+    return 0;
+  }
+  if (out != 0) {
+    *out = nd_damage_bounds(&d);
   }
   return 1;
 }
+
+
 
 void ng_theme_apply(void) {
   if (!g_ready) {
@@ -182,6 +199,42 @@ void ng_layout(void) {
   layout_children(g_ctx.root, 0, 0, 0);
 }
 
+/* ---- resolution-independent metrics ----------------------------------- */
+
+void ng_ui_scale_from_screen(INT32 w, INT32 h) {
+  INT64 sx;
+  INT64 sy;
+  INT64 s;
+
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  sx = (INT64)w * 1000 / NG_UI_REF_W;
+  sy = (INT64)h * 1000 / NG_UI_REF_H;
+  s = (sx < sy) ? sx : sy;
+  if (s < NG_UI_SCALE_MIN) {
+    s = NG_UI_SCALE_MIN;
+  }
+  if (s > NG_UI_SCALE_MAX) {
+    s = NG_UI_SCALE_MAX;
+  }
+  g_ui_scale = (INT32)s;
+}
+
+INT32 ng_ui_scale(void) {
+  if (g_ui_scale == 0) {
+    nd_surface_t *s = nd_screen();
+
+    ng_ui_scale_from_screen(s != 0 ? s->w : NG_UI_REF_W,
+                            s != 0 ? s->h : NG_UI_REF_H);
+  }
+  return g_ui_scale;
+}
+
+INT32 ng_ui_px(INT32 px) {
+  return (INT32)(((INT64)px * (INT64)ng_ui_scale() + 500) / 1000);
+}
+
 /* ---- creation --------------------------------------------------------- */
 
 ng_ctx_t *ng_init(nd_surface_t *surf) {
@@ -193,7 +246,8 @@ ng_ctx_t *ng_init(nd_surface_t *surf) {
     return 0;
   }
   g_ctx.surf = surf;
-  g_ctx.damage = nd_rect(0, 0, 0, 0);
+  ng_ui_scale_from_screen(surf->w, surf->h);
+  nd_damage_reset(&g_ctx.damage);
   theme_init(&g_ctx.theme);
   g_ready = 1;
 
@@ -270,6 +324,7 @@ ng_widget_t *ng_label(ng_widget_t *w, const char *text, nd_color_t color,
 ng_widget_t *ng_button(ng_widget_t *w, const char *text, ng_action_fn fn) {
   w->u.button.text = text;
   w->u.button.icon = 0;
+  w->u.button.img = 0;
   w->on_action = fn;
   return w;
 }
@@ -278,7 +333,17 @@ ng_widget_t *ng_button_icon(ng_widget_t *w, const char *text,
                             ng_icon_kind_t kind, ng_action_fn fn) {
   w->u.button.text = text;
   w->u.button.icon = (UINT8)kind;
+  w->u.button.img = 0;
   w->on_action = fn;
+  return w;
+}
+
+ng_widget_t *ng_button_icon_image(ng_widget_t *w,
+                                  const struct nd_icon_s *img) {
+  if (w != 0) {
+    w->u.button.img = img;
+    ng_damage_widget(w);
+  }
   return w;
 }
 
@@ -507,28 +572,63 @@ void ng_panel_frame(ng_widget_t *w, int on) {
     return;
   }
   w->u.panel.frame = (on != 0) ? 1u : 0u;
-  w->u.panel.radius = 12u;
+  /* Floating surfaces are glass, and glass reads as a lens only when the
+   * corner is generous: the old 8 px card radius kept them looking like
+   * Windows 11 flyouts. 18 px is the pill radius from the token table. */
+  w->u.panel.radius = (UINT8)NG_PILL_CORNER;
   ng_damage_widget(w);
 }
 
 /* ---- visibility, focus, z-order --------------------------------------- */
 
+/* 1 when `target` is `w` or one of its descendants. Hiding a container has
+ * to release focus/hover/capture that live in its subtree, or keys keep
+ * going to a textbox the user can no longer see. */
+static int widget_contains(const ng_widget_t *w, const ng_widget_t *target) {
+  const ng_widget_t *c;
+
+  if (w == 0 || target == 0) {
+    return 0;
+  }
+  if (w == target) {
+    return 1;
+  }
+  for (c = w->first; c != 0; c = c->next) {
+    if (widget_contains(c, target)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void ng_show(ng_widget_t *w, int visible) {
+  int was_visible;
+
   if (w == 0) {
     return;
   }
+  was_visible = (w->flags & NG_WF_VISIBLE) != 0u;
   if (visible) {
     w->flags |= NG_WF_VISIBLE;
   } else {
     w->flags &= ~NG_WF_VISIBLE;
-    if (g_ctx.focus == w) {
+    if (widget_contains(w, g_ctx.focus)) {
       g_ctx.focus = 0;
     }
-    if (g_ctx.hover == w) {
+    if (widget_contains(w, g_ctx.hover)) {
       g_ctx.hover = 0;
     }
+    if (widget_contains(w, g_ctx.capture)) {
+      g_ctx.capture = 0;
+    }
   }
-  ng_damage_widget(w);
+  /* Damage the widget only when its visibility actually changed. The shell
+   * polls the six taskbar run dots every timer tick (idle), and an
+   * unconditional damage here turned that into a full compose+present on
+   * every tick even when nothing on screen moved. */
+  if (was_visible != (visible != 0)) {
+    ng_damage_widget(w);
+  }
 }
 
 void ng_pointer_reset(void) {
@@ -699,26 +799,49 @@ static void draw_button(ng_widget_t *w) {
   /* Tile style: icon above a caption, chrome only under the pointer. */
   if (w->u.button.icon != 0u) {
     UINT8 hot = (UINT8)((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u);
+    UINT8 pressed = (UINT8)((w->state & NG_ST_PRESSED) != 0u);
     /* One caption size for every tile: a CJK glyph is 32 px at 2x, so a
      * five-character name would need 160 px and still be clipped at 1280.
      * Small captions under a 24 px icon also keep the column uniform. */
     UINT32 scale = 1u;
-    INT32 icon_y = (w->abs.h >= 64) ? w->abs.y + 22 : w->abs.y + w->abs.h / 2;
+    INT32  glyph = ng_ui_px(24);
+    INT32  icon_y = (w->abs.h >= ng_ui_px(64))
+                        ? w->abs.y + ng_ui_px(22)
+                        : w->abs.y + (w->abs.h - glyph) / 2;
+    /* theme.text is right for a tile on a panel, and wrong for one drawn on
+     * the photo: under the light theme it is a dark ink that sinks into a
+     * dark wallpaper. Those tiles sample what is actually behind them and
+     * take both the ink and the pointer wash from that sample. */
+    nd_color_t ink = t->text;
+    nd_color_t plate = pressed ? t->ctrl_border : t->ctrl_hover;
+
+    if ((w->flags & NG_WF_INK_PAPER) != 0u) {
+      int light = nd_wallpaper_luma(w->abs, t->desktop_bottom) >= 150u;
+
+      ink = light ? ND_RGB(24, 32, 44) : ND_RGB(255, 255, 255);
+      plate = light ? ND_ARGB(pressed ? 235u : 200u, 255, 255, 255)
+                    : ND_ARGB(pressed ? 185u : 150u, 12, 20, 32);
+    }
 
     if (hot) {
       nd_round_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
-                               w->abs.h - 4), 8,
-                    (w->state & NG_ST_PRESSED) != 0u ? t->ctrl_border
-                                                     : t->ctrl_hover);
+                               w->abs.h - 4), 8, plate);
     }
-    icon_glyph(s, w->abs.x + w->abs.w / 2, icon_y, 24, w->u.button.icon,
-               hot ? t->accent : t->text);
+    if (w->u.button.img != 0) {
+      const nd_icon_t *ic = w->u.button.img;
+
+      nd_icon_blit(s, ic, w->abs.x + w->abs.w / 2 - (INT32)(ic->w / 2u),
+                   icon_y + (glyph - (INT32)ic->h) / 2, ink, 255);
+    } else {
+      icon_glyph(s, w->abs.x + w->abs.w / 2, icon_y, glyph, w->u.button.icon,
+                 hot ? t->accent : ink);
+    }
     if (w->u.button.text != 0 && w->u.button.text[0] != '\0') {
       tw = nd_text_width(w->u.button.text, scale);
-      ty = (w->abs.h >= 64) ? w->abs.y + w->abs.h - 24
-                            : w->abs.y + w->abs.h - 16;
+      ty = (w->abs.h >= ng_ui_px(64)) ? w->abs.y + w->abs.h - ng_ui_px(24)
+                                      : w->abs.y + w->abs.h - ng_ui_px(16);
       nd_text(s, w->abs.x + (w->abs.w - (INT32)tw) / 2, ty,
-              w->u.button.text, t->text, scale);
+              w->u.button.text, ink, scale);
     }
     return;
   }
@@ -736,16 +859,28 @@ static void draw_button(ng_widget_t *w) {
     bg = t->ctrl_bg;
     fg = t->text;
   }
-  nd_round_rect(s, w->abs, 6, bg);
-  nd_round_frame(s, w->abs, 6, 1,
-                 (w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u
-                     ? (w->state & NG_ST_PRESSED) != 0u ? t->accent
-                                                        : t->ctrl_border
-                     : t->ctrl_border);
-  if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
-    nd_round_frame(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
-                              w->abs.h - 4),
-                   4, 1, t->accent);
+  /* Liquid Glass pill: a capsule rather than the old 6 px rectangle, a
+   * translucent body so the surface behind it still shows, and the specular
+   * rim that makes it read as a lens instead of a sticker. */
+  {
+    INT32 br = w->abs.h / 2;
+    UINT8 body = 150u;
+
+    if ((w->state & NG_ST_PRESSED) != 0u) {
+      body = 212u;
+    } else if ((w->state & NG_ST_HOVER) != 0u) {
+      body = 186u;
+    }
+    if ((w->flags & NG_WF_ENABLED) == 0u) {
+      body = 116u;
+    }
+    nd_round_blend_rect(s, w->abs, br, bg, body);
+    nd_round_rim(s, w->abs, br, 96u, 28u);
+    if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
+      nd_round_frame(s, nd_rect(w->abs.x + 3, w->abs.y + 3, w->abs.w - 6,
+                                w->abs.h - 6),
+                     br - 3, 1, t->accent);
+    }
   }
   tw = nd_text_width(w->u.button.text, NG_TEXT_SCALE);
   ty = w->abs.y +
@@ -757,21 +892,43 @@ static void draw_button(ng_widget_t *w) {
 static void draw_checkbox(ng_widget_t *w) {
   nd_surface_t  *s = g_ctx.surf;
   const ng_theme_t *t = &g_ctx.theme;
-  nd_rect_t      box = nd_rect(w->abs.x, w->abs.y + (w->abs.h - 18) / 2, 18, 18);
-  nd_color_t     fg =
-      ((w->flags & NG_WF_ENABLED) != 0u) ? t->text : t->text_dim;
+  INT32          th = (w->abs.h < 30) ? w->abs.h - 4 : 26;
+  INT32          tw;
+  INT32          ty;
+  INT32          knob_r;
+  INT32          kx;
+  nd_rect_t     track;
+  int            on = w->u.check.checked != 0u;
+  int            enabled = (w->flags & NG_WF_ENABLED) != 0u;
+  nd_color_t     fg = enabled ? t->text : t->text_dim;
 
-  nd_round_rect(s, box, 4, (w->state & NG_ST_HOVER) != 0u ? t->ctrl_hover
-                                                          : t->ctrl_bg);
-  nd_round_frame(s, box, 4, 1,
-                 (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
-  if (w->u.check.checked != 0u) {
-    nd_line(s, box.x + 4, box.y + 9, box.x + 8, box.y + 13, t->accent);
-    nd_line(s, box.x + 8, box.y + 13, box.x + 14, box.y + 5, t->accent);
-    nd_line(s, box.x + 5, box.y + 9, box.x + 9, box.y + 13, t->accent);
-    nd_line(s, box.x + 9, box.y + 13, box.x + 15, box.y + 5, t->accent);
+  /* iOS-style switch. The old 18 px checkbox square is the one control in
+   * the shell that never matched a phone at all; a capsule track with a
+   * white knob is the shape the design language is built around. */
+  if (th < 14) {
+    th = 14;
   }
-  nd_text(s, box.x + 28,
+  tw = (th * 44) / 26;
+  if (tw > w->abs.w) {
+    tw = w->abs.w;
+  }
+  ty = w->abs.y + (w->abs.h - th) / 2;
+  knob_r = th / 2 - 2;
+  track = nd_rect(w->abs.x, ty, tw, th);
+
+  nd_round_blend_rect(s, track, th / 2,
+                      on ? (enabled ? t->accent : t->ctrl_border)
+                         : t->ctrl_border,
+                      (UINT8)(on ? (enabled ? 236u : 150u) : 168u));
+  nd_round_rim(s, track, th / 2, 96u, 30u);
+  if ((w->state & NG_ST_FOCUS) != 0u) {
+    nd_round_frame(s, nd_rect(track.x - 2, track.y - 2, track.w + 4,
+                              track.h + 4),
+                   th / 2 + 2, 1, t->accent);
+  }
+  kx = on ? (w->abs.x + tw - th / 2) : (w->abs.x + th / 2);
+  nd_fill_circle(s, kx, ty + th / 2, knob_r, ND_RGB(0xFF, 0xFF, 0xFF));
+  nd_text(s, w->abs.x + tw + 12,
           w->abs.y +
               (w->abs.h - (INT32)nd_text_height(w->u.check.text, 2)) / 2,
           w->u.check.text, fg, NG_TEXT_SCALE);
@@ -874,8 +1031,8 @@ static void draw_textbox(ng_widget_t *w) {
   UINT32         cell;
   const char    *shown;
 
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 5, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, t->ctrl_bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
 
   if (w->abs.w <= NG_PAD * 2) {
@@ -948,12 +1105,18 @@ static void draw_slider(ng_widget_t *w) {
   if (x1 <= x0) {
     return;
   }
-  nd_fill_rect(s, nd_rect(x0, cy - 2, x1 - x0, 4), t->ctrl_border);
-  nd_fill_rect(s, nd_rect(x0, cy - 2, knob - x0, 4), t->accent);
-  nd_fill_circle(s, knob, cy, r, t->ctrl_hover);
-  nd_circle(s, knob, cy, r, (w->state & NG_ST_FOCUS) != 0u ? t->accent
-                                                           : t->win_border);
-  nd_fill_circle(s, knob, cy, 3, t->accent);
+  /* iOS slider: a thin capsule track, the filled part in the accent, and a
+   * plain white knob. The old version painted a 4 px bar and put an accent
+   * dot in the middle of the knob, which reads as a radio button. */
+  nd_round_blend_rect(s, nd_rect(x0, cy - 3, x1 - x0, 6), 3,
+                      ND_RGB(0x8A, 0x90, 0x9A), 120u);
+  if (knob - x0 > 4) {
+    nd_round_rect(s, nd_rect(x0, cy - 3, knob - x0, 6), 3, t->accent);
+  }
+  nd_fill_circle(s, knob, cy, r, ND_RGB(0xFF, 0xFF, 0xFF));
+  if ((w->state & NG_ST_FOCUS) != 0u) {
+    nd_circle(s, knob, cy, r + 2, t->accent);
+  }
 }
 
 static void draw_progress(ng_widget_t *w) {
@@ -969,13 +1132,12 @@ static void draw_progress(ng_widget_t *w) {
   if (pw > 1000) {
     pw = 1000;
   }
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
+  nd_round_blend_rect(s, w->abs, w->abs.h / 2, ND_RGB(0x8A, 0x90, 0x9A), 118u);
   if (pw > 0) {
     nd_round_rect(s, nd_rect(w->abs.x, w->abs.y,
                              w->abs.w * pw / 1000, w->abs.h),
-                  5, t->accent);
+                  w->abs.h / 2, t->accent);
   }
-  nd_round_frame(s, w->abs, 5, 1, t->ctrl_border);
   if (w->u.progress.text != 0) {
     text[0] = '\0';
     nd_text(s, w->abs.x + NG_PAD,
@@ -1012,8 +1174,8 @@ static void draw_list(ng_widget_t *w) {
   INT32             rows = list_visible_rows(w);
   INT32             i;
 
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 5, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, t->ctrl_bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
   for (i = 0; i < rows; i++) {
     INT32 idx = w->u.list.top + i;
@@ -1100,8 +1262,8 @@ static void draw_tree(ng_widget_t *w) {
   INT32             skip = w->u.tree.top;
   INT32             i;
 
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 5, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, t->ctrl_bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
   while (skip-- > 0) {
     idx = tree_next_visible(w, idx);
@@ -1155,7 +1317,7 @@ void ng_draw_caption(nd_surface_t *s, nd_rect_t frame, const ng_theme_t *t,
     int       hot = (hovered == (INT32)i + 1);
 
     if (hot) {
-      nd_fill_rect(s, b, is_close ? ND_RGB(0xC4, 0x2B, 0x1C) : t->ctrl_hover);
+      nd_fill_rect(s, b, is_close ? nd_tokens()->danger : t->ctrl_hover);
     }
     if (is_close) {
       INT32 c = b.x + bw / 2;
@@ -1179,26 +1341,34 @@ static void draw_window(ng_widget_t *w) {
   const ng_theme_t *t = &g_ctx.theme;
   nd_color_t        title_bg;
 
-  nd_shadow(s, w->abs, NG_SHADOW_SPREAD, 42);
-  nd_round_rect(s, w->abs, 10, t->win_bg);
+  nd_shadow_fluent(s, w->abs, 4);
+  /* Shell windows are Liquid Glass all the way through: their client area
+   * has no opaque fill of its own, so the body is the material. */
+  nd_liquid_fill(s, w->abs, NG_WINDOW_CORNER, 130u);
 
-  title_bg = (w->state & NG_ST_DRAG) != 0u ? t->win_title : t->win_title;
+  title_bg = (w->state & (NG_ST_DRAG | NG_ST_FOCUS)) != 0u ? t->win_title
+                                                           : t->win_title_dim;
   {
-    INT32 i;
-    /* Rounded top: a radius-10 corner curve, row by row. */
-    static const INT32 corner[10] = {10, 7, 5, 4, 3, 2, 2, 1, 1, 1};
+    nd_rect_t title_r = nd_rect(w->abs.x, w->abs.y, w->abs.w, NG_TITLE_H);
+    nd_rect_t dmg = s->clip;
 
-    for (i = 0; i < NG_TITLE_H && i < w->abs.h; i++) {
-      INT32 inset = (i < 10) ? corner[i] : 0;
-
-      nd_fill_rect(s, nd_rect(w->abs.x + inset, w->abs.y + i,
-                              w->abs.w - inset * 2, 1),
-                   title_bg);
-    }
+    /* The title bar narrows the clip to its own rectangle, but it must not
+     * widen it: a title repaint is still only allowed inside the damage the
+     * WM asked for. Widening it here repainted the whole title band on every
+     * scanline, and the glass, which tints what is already there, got
+     * re-tinted once per line. */
+    nd_surface_set_clip(s, nd_rect_intersect(title_r, dmg));
+    nd_liquid_fill(s, title_r, NG_WINDOW_CORNER, 116u);
+    nd_liquid_sheen(s, title_r, NG_WINDOW_CORNER, 42u);
+    nd_round_blend_rect(s, title_r, NG_WINDOW_CORNER, title_bg,
+                        (UINT8)((w->state & (NG_ST_DRAG | NG_ST_FOCUS)) != 0u
+                                    ? 56u
+                                    : 28u));
+    nd_surface_set_clip(s, dmg);
   }
   nd_hline(s, w->abs.x + 1, w->abs.x + w->abs.w - 2,
            w->abs.y + NG_TITLE_H - 1, t->win_border);
-  nd_round_frame(s, w->abs, 10, 1, t->win_border);
+  nd_round_rim(s, w->abs, NG_WINDOW_CORNER, 128u, 40u);
 
   nd_text(s, w->abs.x + 12,
           w->abs.y + (NG_TITLE_H - (INT32)nd_text_height(w->u.window.title, 2)) / 2,
@@ -1433,8 +1603,7 @@ static void draw_menu(ng_widget_t *w) {
   INT32 yy = w->abs.y + 4;
   UINT32 i;
 
-  nd_round_rect(s, w->abs, 8, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 8, 1, t->win_border);
+  nd_liquid_panel(s, w->abs, NG_CONTROL_CORNER + 4);
   if (w->abs.h > 10) {
     nd_fill_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 4, 2,
                             w->abs.h - 8), t->accent);
@@ -1457,7 +1626,7 @@ static void draw_menu(ng_widget_t *w) {
     }
     if (label != 0 && label[0] != '\0') {
       nd_color_t fg = (flags & NG_MENU_DISABLED) != 0u ? t->text_dim
-                    : (flags & NG_MENU_DANGER) != 0u ? ND_RGB(0xC4, 0x2B, 0x1C)
+                    : (flags & NG_MENU_DANGER) != 0u ? nd_tokens()->danger
                                                      : t->text;
       nd_text(s, w->abs.x + 16, yy + 5, label, fg, 1);
     }
@@ -1468,8 +1637,10 @@ static void draw_menu(ng_widget_t *w) {
 static void draw_self(ng_widget_t *w) {
   switch (w->type) {
   case NG_DESKTOP:
-    /* Photo wallpaper when one is decoded, a flat design-token colour
-     * otherwise (no package on the medium, or a decode failure). */
+    /* Photo wallpaper when one is decoded, Fluent Mica gradient otherwise.
+     * Mica is painted first so a decoded image overrides it, giving both
+     * a consistent three-layer look when there is no wallpaper package. */
+    nd_mica_rect(g_ctx.surf, w->abs);
     nd_wallpaper_paint(g_ctx.surf, &w->abs, g_ctx.theme.desktop_top,
                       g_ctx.theme.desktop_bottom);
     break;
@@ -1478,11 +1649,14 @@ static void draw_self(ng_widget_t *w) {
     break;
   case NG_PANEL:
     if (w->u.panel.radius != 0u) {
-      nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
-                    w->u.panel.color);
       if (w->u.panel.frame != 0u) {
-        nd_round_frame(g_ctx.surf, w->abs, (INT32)w->u.panel.radius, 1,
-                       g_ctx.theme.win_border);
+        /* Floating shell surfaces (dock, start, quick settings) are Liquid
+         * Glass: the wallpaper behind them is defocused and tinted, and the
+         * rim carries the light from above. */
+        nd_liquid_panel(g_ctx.surf, w->abs, (INT32)w->u.panel.radius);
+      } else {
+        nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
+                      w->u.panel.color);
       }
     } else {
       nd_fill_rect(g_ctx.surf, w->abs, w->u.panel.color);
@@ -1538,6 +1712,18 @@ void ng_set_overlay(ng_widget_t *w, int on) {
   ng_damage_widget(w);
 }
 
+void ng_set_paper_ink(ng_widget_t *w, int on) {
+  if (w == 0) {
+    return;
+  }
+  if (on != 0) {
+    w->flags |= NG_WF_INK_PAPER;
+  } else {
+    w->flags &= ~NG_WF_INK_PAPER;
+  }
+  ng_damage_widget(w);
+}
+
 static void draw_widget(ng_widget_t *w) {
   ng_widget_t *c;
 
@@ -1569,6 +1755,10 @@ void ng_render(nd_rect_t clip) {
     return;
   }
   nd_surface_set_clip(g_ctx.surf, area);
+  /* What the glass reads: the wallpaper, not the surface being painted. A
+   * scanline repaint then reproduces exactly the full frame, which is the
+   * property scripts/display-selftest.c pins down. */
+  nd_liquid_set_backdrop(nd_wallpaper_backdrop());
   draw_widget(g_ctx.root);
   /* The IME popup is a layer of its own: drawn last, inside the damage
    * rectangle like everything else. */
@@ -2032,6 +2222,10 @@ static void menu_fire(ng_widget_t *m, INT32 idx) {
   }
 }
 
+/* Set while a left press started inside the open menu; a release only
+ * selects an item when the matching press was there. */
+static int g_menu_down;
+
 /* Right-click routing for the shared menu. Returns 1 when the event was
  * consumed, so ordinary widgets never see a right press as a left one. */
 static int menu_dispatch(const nd_event_t *ev) {
@@ -2050,6 +2244,11 @@ static int menu_dispatch(const nd_event_t *ev) {
     }
     return 0;
   }
+  if (ev->type == ND_EV_KEY) {
+    /* Keys belong to the focused control, not to the menu. Swallowing them
+     * made the whole shell untypable whenever a context menu was open. */
+    return 0;
+  }
   if (ev->type == ND_EV_MOUSE_MOVE) {
     INT32 idx = menu_index_at(m, ev->x, ev->y);
 
@@ -2058,9 +2257,13 @@ static int menu_dispatch(const nd_event_t *ev) {
       m->u.menu.hover = idx;
       ng_damage_widget(m);
     }
+    if (idx < 0) {
+      set_hover(0);
+    }
     return 1;
   }
   if (ev->type == ND_EV_MOUSE_DOWN) {
+    g_menu_down = 0;
     if ((ev->button & ND_BUTTON_RIGHT) != 0u) {
       INT32 idx = menu_index_at(m, ev->x, ev->y);
 
@@ -2076,6 +2279,7 @@ static int menu_dispatch(const nd_event_t *ev) {
       if (nd_rect_contains(m->abs, ev->x, ev->y)) {
         INT32 idx = menu_index_at(m, ev->x, ev->y);
 
+        g_menu_down = 1;
         if (idx != m->u.menu.hover) {
           ng_damage_widget(m);
           m->u.menu.hover = idx;
@@ -2093,11 +2297,17 @@ static int menu_dispatch(const nd_event_t *ev) {
         nd_rect_contains(m->abs, ev->x, ev->y)) {
       INT32 idx = menu_index_at(m, ev->x, ev->y);
 
-      ng_menu_close(m);
-      if (idx >= 0) {
-        menu_fire(m, idx);
+      /* A release only selects an item when the matching press started
+       * inside the menu. Otherwise a press that closed one menu could
+       * fire an item in the menu that reopened under the pointer. */
+      if (g_menu_down != 0) {
+        ng_menu_close(m);
+        if (idx >= 0) {
+          menu_fire(m, idx);
+        }
       }
     }
+    g_menu_down = 0;
     return 1;
   }
   return 1;
@@ -2137,6 +2347,18 @@ void ng_dispatch(const nd_event_t *ev) {
       return;
     }
     w = hit_test(ev->x, ev->y);
+    /* A press that follows a lost release must not be judged against the
+     * previous widget. The old capture was cleared on the release, so a
+     * dropped release left the next click looking at a widget that was
+     * never pressed - the "first click does nothing" symptom. */
+    if (g_ctx.capture != 0) {
+      ng_widget_t *stale = g_ctx.capture;
+
+      stale->state &= ~NG_ST_PRESSED;
+      g_ctx.capture = 0;
+      ng_damage_widget(stale);
+    }
+    set_hover(w);
 
     g_ctx.buttons |= ev->button;
     if (w == 0) {
@@ -2144,8 +2366,10 @@ void ng_dispatch(const nd_event_t *ev) {
       break;
     }
     if (w->type == NG_WINDOW) {
+      /* Same 46x32 cell ng_draw_caption paints: a 16x14 box inside it
+       * made most of the close button start a drag instead. */
       nd_rect_t close_box =
-          nd_rect(w->abs.x + w->abs.w - 24, w->abs.y + 8, 16, 14);
+          nd_rect(w->abs.x + w->abs.w - 46, w->abs.y, 46, 32);
       ng_raise(w);
       if (ev->y < w->abs.y + NG_TITLE_H) {
         if (w->u.window.closable != 0u &&
