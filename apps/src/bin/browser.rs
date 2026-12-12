@@ -15,8 +15,9 @@
 
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
-    ensure_scheme, find_href, norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci,
-    strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
+    ensure_scheme, find_href, looks_like_address, norm_url, resolve_url, scheme_of, search_url,
+    split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM,
+    SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -1046,11 +1047,31 @@ fn insert_root_path(buf: &mut [u8; URL_MAX], n: usize) -> usize {
     n + 1
 }
 
+/* The bar and the current history entry name the address that is actually being
+ * requested. Used once, right before a search URL replaces what was typed: on a
+ * page that never loads the bar still shows the search that was asked for,
+ * which is also what F5 re-runs. (The load path rewrites the same two fields for
+ * redirects; see the block before `final_url`.) */
+fn bar_set(p: &mut Page, url: &[u8]) {
+    let n = url.len();
+
+    p.url_len = n;
+    p.url[..n].copy_from_slice(url);
+    p.url[n] = 0;
+    if p.hcount > 0 {
+        let dst = hist_url(p.hpos);
+        dst[..n].copy_from_slice(url);
+        dst[n] = 0;
+        hist_set_len(p.hpos, n as u16);
+    }
+}
+
 fn load(w: &mut wm::Win, p: &mut Page) {
     /* The address is copied out of the page record first: the load then
      * mutates that record (status, detail, scroll) while the parsed host and
      * path borrow this stack copy. */
     let mut ubuf = [0u8; URL_MAX];
+    let mut sbuf = [0u8; URL_MAX];
     let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
@@ -1070,6 +1091,32 @@ fn load(w: &mut wm::Win, p: &mut Page) {
             dst[..un].copy_from_slice(&ubuf[..un]);
             dst[un] = 0;
             hist_set_len(p.hpos, un as u16);
+        }
+    }
+    /* Address bar, then search box: a word or a phrase that is not an address
+     * goes to the default engine (url::SEARCH_BASE, Bing). This is decided
+     * before ensure_scheme() because that one answers "http://bing", which then
+     * dies in DNS - the browser used to accept text in its bar and report
+     * "cannot parse that address", blaming the user for the only thing the bar
+     * could not do. A scheme the user did type (ftp:, mailto:, about:) is left
+     * to the branches below, which say precisely what is unsupported. */
+    if un > 0 {
+        let typed = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+        let address = strip_prefix_ci(typed, b"about:").is_some()
+            || scheme_of(typed).is_some()
+            || looks_like_address(&ubuf[..un]);
+
+        if !address {
+            let Some(n) = search_url(&ubuf[..un], &mut sbuf) else {
+                p.ok = false;
+                p.status = ui::l("搜索词过长", "Search phrase too long");
+                set_detail(p, "");
+                p.nlines = 0;
+                return;
+            };
+            ubuf[..n].copy_from_slice(&sbuf[..n]);
+            un = n;
+            bar_set(p, &ubuf[..un]);
         }
     }
     let (un2, sfix) = ensure_scheme(&mut ubuf, un);

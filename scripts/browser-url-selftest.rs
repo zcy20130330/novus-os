@@ -110,6 +110,28 @@ impl Runner {
         }
     }
 
+    /// 地址栏里敲的是地址还是搜索词：比对判定结果本身。
+    fn addr(&mut self, name: &str, typed: &str, want: bool) {
+        let got = url::looks_like_address(typed.as_bytes());
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: looks_like_address({:?}) = {}, want {}", name, typed, got, want);
+        }
+    }
+
+    /// 搜索词 → 默认引擎地址（Bing），比对百分号编码后的完整 URL。
+    fn query(&mut self, name: &str, typed: &str, want: &str) {
+        let mut buf = [0u8; URL_MAX];
+        let got = url::search_url(typed.as_bytes(), &mut buf)
+            .map(|n| String::from_utf8(buf[..n].to_vec()).unwrap_or_else(|_| "<non-utf8>".into()));
+        self.checks += 1;
+        if got.as_deref() != Some(want) {
+            self.fails += 1;
+            println!("FAIL {}: search_url({:?}) = {:?}, want {:?}", name, typed, got, want);
+        }
+    }
+
     fn split(&mut self, url: &str, want: Option<(&str, &str, u16, bool)>) {
         self.checks += 1;
         let got = split_url(url);
@@ -322,6 +344,78 @@ fn main() {
     }
     r.scheme("empty stays empty", "", ("", SCHEME_AS_IS));
 
+    /* ---- 地址栏：这一串是地址还是搜索词 ------------------------------------
+     * 旧实现给任何输入都补 "http://"，于是 "bing" 变成去解析主机 "bing"，
+     * 浏览器回一句"地址无法解析" —— 地址栏收了文字，却只为它做不了的那件事
+     * 怪用户。这一批把界线钉住：能放进 authority 的正常写法仍是地址，
+     * 单词/短语/小数/带空格的都走搜索引擎。 */
+    r.addr("domain", "baidu.com", true);
+    r.addr("domain with path", "www.bing.com/search?q=x", true);
+    r.addr("dotted quad", "10.0.2.2", true);
+    r.addr("dotted quad with port", "10.0.2.2:8000/", true);
+    r.addr("localhost", "localhost", true);
+    r.addr("localhost port upper", "LOCALHOST:1234", true);
+    r.addr("two letter tld", "example.co.uk/x", true);
+    r.addr("trailing root dot", "example.com.", true);
+    r.addr("scheme relative", "//host/x", true);
+    r.addr("absolute path", "/a/b", true);
+    r.addr("userinfo", "user@host", true);
+    r.addr("ipv6 literal", "[::1]:80", true);
+    r.addr("bare word", "bing", false);
+    r.addr("phrase", "novus os", false);
+    r.addr("chinese phrase", "怎样修电脑", false);
+    r.addr("decimal", "3.14", false);
+    r.addr("numeric tail", "1.2.3.4.5", false);
+    r.addr("hyphen word", "rust-lang", false);
+    r.addr("empty label", "a..b", false);
+    r.addr("single label with port-less colon tail", "a:b", true);
+    r.addr("empty", "", true);
+
+    /* ---- 搜索词 → 默认引擎：Bing ------------------------------------------
+     * 编码用 RFC 3986 的 unreserved 集合，其余全部百分号转义：请求行里的空格
+     * 会提前结束请求行，`&`/`=` 会凭空多出参数，非 ASCII（中文）必须走 UTF-8
+     * 转义，`%` 自身也要转义（否则 "100%" 会变成半个转义序列）。 */
+    const B: &str = "https://www.bing.com/search?q=";
+    r.query("word", "bing", &format!("{}bing", B));
+    r.query("space", "novus os", &format!("{}novus%20os", B));
+    r.query("chinese", "怎样修电脑",
+            &format!("{}{}", B,
+                     "%E6%80%8E%E6%A0%B7%E4%BF%AE%E7%94%B5%E8%84%91"));
+    r.query("ampersand", "a&b=c", &format!("{}a%26b%3Dc", B));
+    r.query("plus", "C++", &format!("{}C%2B%2B", B));
+    r.query("percent", "100%", &format!("{}100%25", B));
+    r.query("slash stays encoded", "a/b", &format!("{}a%2Fb", B));
+    r.query("unreserved kept", "a-b_c.d~e", &format!("{}a-b_c.d~e", B));
+    /* 放不下就整体拒绝，绝不截断成另一个搜索词。 */
+    {
+        let long = "a".repeat(URL_MAX);
+        let mut buf = [0u8; URL_MAX];
+        r.checks += 1;
+        if url::search_url(long.as_bytes(), &mut buf).is_some() {
+            r.fails += 1;
+            println!("FAIL too long query was accepted");
+        }
+    }
+    /* 搜索串里带点段/查询符号，规范化不能碰它：整条地址原样进入请求。 */
+    {
+        let mut buf = [0u8; URL_MAX];
+        let n = url::search_url("a/../b?c#d".as_bytes(), &mut buf).unwrap();
+        let before = String::from_utf8(buf[..n].to_vec()).unwrap();
+        let n2 = url::norm_url(&mut buf, n);
+        let after = String::from_utf8(buf[..n2].to_vec()).unwrap();
+        r.checks += 1;
+        if before != after || !after.starts_with(B) {
+            r.fails += 1;
+            println!("FAIL norm mangled a search url: {:?} -> {:?}", before, after);
+        }
+        r.checks += 1;
+        let (h, p, port, tls) = split_url(&after).unwrap();
+        if h != "www.bing.com" || p != "/search?q=a%2F..%2Fb%3Fc%23d" || port != 443 || !tls {
+            r.fails += 1;
+            println!("FAIL search url splits to ({:?},{:?},{},{})", h, p, port, tls);
+        }
+    }
+
     /* ---- href 属性值：字符引用与换行 ------------------------------------
      * 属性不是 URL。页面里 `?p=2&amp;q=x` 过去被原样塞进链接表，服务器收到
      * 的第二个参数叫 "amp;q"；`href="/a\n/b"` 把裸换行写进请求行，请求行
@@ -409,6 +503,13 @@ fn main() {
     if old_ensure_scheme("http:host/x").is_some() {
         r.fails += 1;
         println!("FAIL counter-evidence: old http:host/x was accepted");
+    }
+    /* 旧地址栏把单词当主机：补成 "http://bing"，DNS 里查 "bing"，用户看到的是
+     * "连接失败" 或 "地址无法解析" —— 也就是搜索这件事以前根本不存在。 */
+    r.checks += 1;
+    if old_ensure_scheme("bing").as_deref() != Some("http://bing") {
+        r.fails += 1;
+        println!("FAIL counter-evidence: old bar no longer turned a word into a host");
     }
 
 

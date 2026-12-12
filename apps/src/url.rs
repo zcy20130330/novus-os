@@ -150,6 +150,146 @@ pub fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     shift_in(buf, n, 0, b"http://")
 }
 
+/// The default search engine: everything typed into the bar that is not an
+/// address ends up here, percent-encoded as its `q` parameter.
+///
+/// This is the one place the engine is named. A search URL, not a bare word, is
+/// what the bar and the history keep, so Back/Forward and F5 land on the same
+/// result page - and a page that fails to load still shows *what* was asked for
+/// instead of the two-word phrase the user typed.
+pub const SEARCH_BASE: &[u8] = b"https://www.bing.com/search?q=";
+
+const PCT_HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// RFC 3986 2.3: the characters a query may carry unescaped. Everything else in
+/// a typed phrase (space, `&`, `=`, `#`, `%`, and every non-ASCII byte of a
+/// Chinese query) is percent-encoded, so the phrase cannot end the request line
+/// early or introduce a second parameter.
+fn is_query_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Build the search URL for `q` into `out`. `None` when the encoded phrase does
+/// not fit `URL_MAX`: the caller reports "address too long" instead of sending
+/// a truncated query, which would search for something the user did not type.
+pub fn search_url(q: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
+    let mut o = SEARCH_BASE.len();
+
+    if o + 1 > URL_MAX {
+        return None;
+    }
+    out[..o].copy_from_slice(SEARCH_BASE);
+    for &b in q {
+        if is_query_unreserved(b) {
+            if o + 1 >= URL_MAX {
+                return None;
+            }
+            out[o] = b;
+            o += 1;
+        } else {
+            if o + 3 >= URL_MAX {
+                return None;
+            }
+            out[o] = b'%';
+            out[o + 1] = PCT_HEX[(b >> 4) as usize];
+            out[o + 2] = PCT_HEX[(b & 0x0f) as usize];
+            o += 3;
+        }
+    }
+    Some(o)
+}
+
+/// Does address-bar input name a resource to fetch, or a phrase to search for?
+///
+/// Before this existed every string got "http://" in front, so typing `bing` or
+/// `怎样修电脑` asked DNS for a host called `bing` and the browser answered
+/// "cannot parse that address" - the bar accepted text and then blamed the user
+/// for the one thing it could not do with it.
+///
+/// The split follows what the address grammar can actually hold:
+///
+///   - empty: not decided here; load() says "type an address";
+///   - any ASCII space or control byte: a phrase (an address never has one);
+///   - a leading `/`, `#`, `?`, or a `//` authority: an address (ensure_scheme()
+///     fills in the transport);
+///   - `h:8080` / `[::1]`, and `user@host`: an address;
+///   - `localhost`, a dotted quad, or a host whose last label is a plausible
+///     TLD (2..=24 ASCII letters, or a punycode `xn--` label): an address;
+///   - anything else - a bare word, a phrase, `3.14`: a query.
+///
+/// A single-label intranet name (`nas`) is therefore a query, which is also
+/// what Chrome does before it falls back to the intranet search.
+pub fn looks_like_address(s: &[u8]) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if s.iter().any(|&c| c <= 0x20 || c == 0x7f) {
+        return false;
+    }
+    if matches!(s[0], b'/' | b'#' | b'?') {
+        return true;
+    }
+    let end = s
+        .iter()
+        .position(|&c| matches!(c, b'/' | b'?' | b'#'))
+        .unwrap_or(s.len());
+    let auth = &s[..end];
+
+    if auth.contains(&b':') || auth.contains(&b'@') {
+        return true;
+    }
+    let mut host = auth;
+
+    while host.len() > 1 && host[host.len() - 1] == b'.' {
+        host = &host[..host.len() - 1];
+    }
+    if host.eq_ignore_ascii_case(b"localhost") {
+        return true;
+    }
+    /* Dotted quad: four 1..=3 digit labels, each <= 255. Checked before the
+     * TLD rule because its last label is a number, which that rule rejects -
+     * and "10.0.2.2" is the one address every QEMU test types. */
+    let mut quad = true;
+    let mut labels = 0;
+
+    for lab in host.split(|&c| c == b'.') {
+        labels += 1;
+        if lab.is_empty() || lab.len() > 3 || !lab.iter().all(|c| c.is_ascii_digit()) {
+            quad = false;
+            break;
+        }
+        let v: u32 = lab.iter().fold(0, |a, &c| a * 10 + (c - b'0') as u32);
+        if v > 255 {
+            quad = false;
+            break;
+        }
+    }
+    if quad && labels == 4 {
+        return true;
+    }
+    let mut last: &[u8] = b"";
+    let mut nlab = 0usize;
+    let mut empty = false;
+
+    for lab in host.split(|&c| c == b'.') {
+        nlab += 1;
+        if lab.is_empty() {
+            empty = true;
+        }
+        last = lab;
+    }
+    if empty || nlab < 2 {
+        return false;
+    }
+    if last.len() >= 4 && last[..4].eq_ignore_ascii_case(b"xn--") {
+        return last.len() > 4
+            && last[4..]
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || *c == b'-');
+    }
+    last.len() >= 2 && last.len() <= 24 && last.iter().all(|c| c.is_ascii_alphabetic())
+}
+
 /// The scheme a string names, if any, per RFC 3986 3.1: ALPHA followed by
 /// ALPHA / DIGIT / "+" / "-" / "." and then ":". Used to tell "a scheme this
 /// browser cannot fetch" (mailto:, javascript:, ftp:, tel:, data:) apart from
