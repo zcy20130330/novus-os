@@ -270,6 +270,86 @@ fn main() {
     r.res("empty href", "http://h/a", "", Some("http://h/a"));
     r.res("no scheme in base", "host/a", "b", None);
 
+    /* ---- RFC 3986 5.4：参考实现给的标准向量 ----------------------------
+     * 这些不是随手编的地址，而是 RFC 5.4.1/5.4.2 里逐条列出的 base + 引用 →
+     * 目标。片段不上线（本浏览器没有锚点表，纯 "#frag" 重新请求同一文档），
+     * 所以期望值是去片段后的那一列。42 条里只有 "http:g" 一条会失败：它把
+     * 页面自己的 scheme 也当成"别的协议"拒了。 */
+    let base = "http://a/b/c/d;p?q";
+    let rfc: &[(&str, &str)] = &[
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//g", "http://g"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q"),
+        ("g#s", "http://a/b/c/g"),
+        ("g?y#s", "http://a/b/c/g?y"),
+        (";x", "http://a/b/c/;x"),
+        ("g;x", "http://a/b/c/g;x"),
+        ("g;x?y#s", "http://a/b/c/g;x?y"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../..", "http://a/"),
+        ("../../", "http://a/"),
+        ("../../g", "http://a/g"),
+        /* 5.4.2 越界点段：折到根为止，不能上到 authority 之外。 */
+        ("../../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."),
+        (".g", "http://a/b/c/.g"),
+        ("g..", "http://a/b/c/g.."),
+        ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"),
+        ("./g/.", "http://a/b/c/g/"),
+        ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        /* 查询串里的点段不是路径：原样保留。 */
+        ("g?y/./x", "http://a/b/c/g?y/./x"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("g#s/./x", "http://a/b/c/g"),
+        ("g#s/../x", "http://a/b/c/g"),
+        /* 5.4.2 的 "http:g"（浏览器读法，不是 RFC 的严格读法）。 */
+        ("http:g", "http://a/b/c/g"),
+    ];
+    for (loc, want) in rfc {
+        r.res(loc, base, loc, Some(want));
+    }
+
+    /* ---- 页面自己的 scheme 写在 href 里：是本页协议，不是"别的协议" -----
+     * <a href="http:page.html"> 是朴素生成器常见的写法。旧实现把它当不支持
+     * 的协议丢掉，点上去只显示"此链接的协议不受支持"——而那是 http。 */
+    r.res("same scheme relative", base, "http:g", Some("http://a/b/c/g"));
+    r.res("same scheme root path", base, "http:/g", Some("http://a/g"));
+    r.res("same scheme bare name", base, "http:other/x",
+          Some("http://a/b/c/other/x"));
+    r.res("same scheme nothing after colon", base, "http:",
+          Some("http://a/b/c/d;p?q"));
+    r.res("same scheme case-insensitive", "https://h/a/b", "HTTPS:c",
+          Some("https://h/a/c"));
+    /* 反方向：页面是 https，href 写 http: 是一次降级，仍然拒绝而不是悄悄换
+     * 传输层。这是原有判定，本用例把它固定住。 */
+    r.res("downgrade still refused", "https://h/a/b", "http:g", None);
+
+    /* ---- 空 href：RFC 3986 5.4 的引用就是"本文档" ----------------------
+     * 上面 href 一节已把空值与纯空白固定为长度 0 的地址；这里补标签层：
+     * 无引号的空值同样是空引用，而 hreflang / data-href 不能被误认成 href
+     * 而把一条空引用塞进链接表。 */
+    r.tag("anchor with bare empty href", " href=", Some(""));
+    /* 同一批用例的反证：hreflang / data-href 不是 href，不能被当成空值命中。 */
+    r.tag("hreflang is not href", " hreflang=\"en\"", None);
+    r.tag("data-href is not href", " data-href=\"/x\"", None);
+
     /* ---- 拆分：authority 在 '/', '?', '#' 处结束 ------------------------ */
     r.split("http://h/x", Some(("h", "/x", 80, false)));
     r.split("https://h/x", Some(("h", "/x", 443, true)));
@@ -439,8 +519,11 @@ fn main() {
     r.href("padded", "  /a/b  ", Some("/a/b"));
     r.href("inner space kept", "/a b", Some("/a b"));
     r.href("utf8 numeric", "&#20013;.html", Some("中.html"));
-    r.href("empty", "", None);
-    r.href("only space", "   ", None);
+    /* RFC 3986 5.4 的空引用是"本文档"，不是"没有地址"：长度 0 写进链接表，
+     * resolve_raw() 再解析回当前页。旧实现在这里返回 None，锚点连链接表都
+     * 进不去，点上去毫无反应。 */
+    r.href("empty", "", Some(""));
+    r.href("only space", "   ", Some(""));
     r.href("nul ref replaced", "/a&#0;b", Some("/a\u{FFFD}b"));
 
     /* 端到端：属性 → 解析出的完整地址。 */
@@ -484,7 +567,7 @@ fn main() {
     r.tag("space around =", " href = \"/x\" ", Some("/x"));
     r.tag("missing equals", " hreffoo=\"/x\"", None);
     r.tag("no href", " id=\"main\"", None);
-    r.tag("empty value", " href=\"\"", None);
+    r.tag("empty value", " href=\"\"", Some(""));
     r.tag("wrapped value", " href=\"/a\n/b\"", Some("/a/b"));
     r.tag("followed by attr", " href=/a/b class=x", Some("/a/b"));
 

@@ -610,6 +610,13 @@ fn attr_ref(raw: &[u8], at: usize) -> Option<(u32, usize)> {
 ///
 /// A value that does not fit is refused rather than cut: a truncated address is
 /// a request for a page nobody named (see `concat_url`).
+///
+/// An empty value (`<a href="">`, `<a href=>`, or a value that is only
+/// whitespace) is a valid address: RFC 3986 5.4's empty reference means "this
+/// document". It used to be refused here, so the anchor was dropped from the
+/// link table and a click on it did nothing at all - the page looked like it
+/// had a dead button. The length 0 written below is resolved against the page
+/// by `resolve_raw()`, which already sends the empty reference to `cur`.
 pub fn href_attr(raw: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
     let mut n = 0usize;
     let mut i = 0usize;
@@ -648,9 +655,6 @@ pub fn href_attr(raw: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
     }
     while n > 0 && is_url_space(out[n - 1]) {
         n -= 1;
-    }
-    if n == 0 {
-        return None;
     }
     out[n] = 0;
     Some(n)
@@ -704,18 +708,38 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
     if strip_scheme(loc).is_some() {
         return concat_url(loc, "", "", out);
     }
+    let sep = cur.find("://")?;
+    let scheme = &cur[..sep];
     /* Any other scheme is something this browser cannot fetch. Before this
      * check such an href fell through to the relative branch: clicking
      * <a href="mailto:a@b"> asked DNS for the page's host and requested
      * "/dir/mailto:a@b" - a request no server answers - and the address bar
      * was rewritten to that imaginary address. `javascript:` links did the
      * same. Refusing here lets the caller say "unsupported scheme" instead of
-     * pretending the user typed a bad address. */
-    if scheme_of(loc).is_some() {
-        return None;
-    }
-    let sep = cur.find("://")?;
-    let scheme = &cur[..sep];
+     * pretending the user typed a bad address.
+     *
+     * The page's own scheme is not "another" scheme, though. RFC 3986 5.2.2
+     * reads "http:g" as a reference to http, and every browser resolves it
+     * against the base ("http://a/b/c/g" for a page at "http://a/b/c/d;p?q");
+     * "http:/g" is the absolute-path form of the same request. Treating both
+     * as unsupported refused an entirely ordinary link - href="http:page.html"
+     * is what naive link generators emit - and said "this link's scheme is not
+     * supported" about http. The part after the colon becomes a relative
+     * reference below, so the slashes are not required to be there.
+     * "http:" with nothing after it names the current document. */
+    let loc = match scheme_of(loc) {
+        Some(other) => {
+            if !other.eq_ignore_ascii_case(scheme) {
+                return None;
+            }
+            let rest = &loc[other.len() + 1..];
+            if rest.is_empty() {
+                return concat_url(strip_frag(cur), "", "", out);
+            }
+            rest
+        }
+        None => loc,
+    };
     let after = &cur[sep + 3..];
     /* RFC 3986 3.2: the authority ends at '/', '?' or '#'. Looking for '/'
      * alone kept the query (or the fragment) inside the base: on a page at
