@@ -171,6 +171,38 @@ static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len) {
 }
 
 /*
+ * Connection identity: source port and initial sequence number.
+ *
+ * Both used to be derived from sched_ticks() alone, and a service call runs
+ * with the timer tick stopped - so the second of two back-to-back connections
+ * reopened the *same* 4-tuple with the *same* ISN, a few milliseconds after the
+ * first one closed. The TLS 1.3 -> 1.2 fallback in kernel/net_http.c does
+ * exactly that by design, and so does a redirect chain and an F5 retry. A peer
+ * that still holds the previous connection in TIME_WAIT reads the new SYN as a
+ * retransmission of the old one and ignores it (or answers RST): the fallback
+ * never saw a SYN-ACK, printed "tls12 connect timeout txrc=0" after five
+ * seconds of identical SYN retransmits, and the whole fetch looked like a TLS
+ * handshake failure that never even started.
+ *
+ * A per-connection counter mixed with the real clock (which keeps running in a
+ * service call) gives every connection its own port and ISN. The counter alone
+ * would be enough for correctness; the clock keeps two boots from marching in
+ * lockstep.
+ */
+static UINT32 g_conn_no;
+
+static void tcp_ident(void) {
+  UINT32 mix;
+
+  g_conn_no++;
+  mix = (g_conn_no * 2654435761u) ^ (UINT32)cpu_uptime_us()
+      ^ (UINT32)(sched_ticks() << 9);
+  /* IANA dynamic range for a client socket. */
+  g_sport = (UINT16)(41000u + (mix % 20000u));
+  g_iss = mix | 1u;
+}
+
+/*
  * The sequence space is tracked explicitly: SYN and FIN consume one number,
  * payload consumes its length, and only the ACK from the peer advances the
  * unacknowledged edge. The request is a single segment; there is no
@@ -189,8 +221,7 @@ int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
   g_txlen = txlen;
   g_dst = ip;
   g_dport = port;
-  g_sport = (UINT16)(40000u + (sched_ticks() & 0x3FFu));
-  g_iss = 0x10000u + (sched_ticks() << 8);
+  tcp_ident();
   g_snd = g_iss + 1u;
   g_snd_una = g_iss + 1u;
   g_tx_seq = g_snd; /* first byte of g_tx sits here, after the SYN */

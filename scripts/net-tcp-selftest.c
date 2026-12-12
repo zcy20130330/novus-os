@@ -49,6 +49,11 @@ int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len) {
 static UINT64 g_ticks;
 UINT64 sched_ticks(void) { return g_ticks; }
 
+/* The connection identity now mixes the real clock, which keeps running while a
+ * service call has the scheduler tick stopped. */
+static UINT64 g_us;
+UINT64 cpu_uptime_us(void) { return g_us; }
+
 void kputs(const char *s) { (void)s; }
 void kputs_hex(UINT64 v) { (void)v; }
 
@@ -352,6 +357,46 @@ int main(void) {
     ok(net_tcp_rx_len() == NET_TCP_RX_CAP, "buffer fills to capacity");
     ok(acked == seq_before + free_before,
        "only the bytes that fit are acknowledged");
+  }
+
+  /* 7. Two connections opened back to back - the TLS 1.3 -> 1.2 fallback, a
+   *    redirect chain, an F5 retry - must not reuse the same 4-tuple and ISN.
+   *    The old code took both from sched_ticks(), and a service call runs with
+   *    the timer tick stopped, so the second connection was byte-for-byte the
+   *    first one's SYN: a peer holding the closed connection in TIME_WAIT read
+   *    it as a retransmission and never answered, which is what the browser
+   *    showed as "tls12 connect timeout" with an empty txrc. */
+  {
+    UINT16 sport_a;
+    UINT16 sport_b;
+    UINT32 iss_a;
+    UINT32 iss_b;
+    UINT16 old_a;
+    UINT16 old_b;
+
+    g_ticks = 1000u;
+    g_us = 5000000u;
+    net_tcp_close();
+    net_tcp_open(NET_IP(10, 0, 2, 2), 443, (const UINT8 *)0, 0u);
+    sport_a = (UINT16)(((UINT16)g_out[0] << 8) | g_out[1]);
+    iss_a = be32(g_out + 4);
+    net_tcp_close();
+    net_tcp_open(NET_IP(10, 0, 2, 2), 443, (const UINT8 *)0, 0u);
+    sport_b = (UINT16)(((UINT16)g_out[0] << 8) | g_out[1]);
+    iss_b = be32(g_out + 4);
+
+    ok(sport_a != sport_b, "reconnect picks a new source port");
+    ok(iss_a != iss_b, "reconnect picks a new ISN");
+    ok(sport_a >= 41000u && sport_a < 61000u, "source port is in the dynamic range");
+    ok(sport_b >= 41000u && sport_b < 61000u, "second source port is in the dynamic range");
+
+    /* Counter-evidence: the retired formula derives both from the frozen tick,
+     * so it hands out the identical tuple twice no matter how much time passed
+     * on the wall clock. */
+    old_a = (UINT16)(40000u + (sched_ticks() & 0x3FFu));
+    g_us += 60000000u;
+    old_b = (UINT16)(40000u + (sched_ticks() & 0x3FFu));
+    ok(old_a == old_b, "frozen tick reused the same port before the fix");
   }
 
   printf("[NET-TCP-TEST] %u checks, %u failures\n", g_checks, g_fails);

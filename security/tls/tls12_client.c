@@ -275,14 +275,19 @@ static UINT32 build_clienthello(UINT8 *out, UINT32 cap, const char *host,
         __builtin_memcpy(p, host, hostlen);
         p += hostlen;
     }
-    /* supported_groups: x25519 */
+    /* supported_groups: x25519, then secp256r1. The second entry is what a peer
+     * without X25519 needs - without it the server has no group in common and
+     * answers the ClientHello with a handshake_failure alert, so no page on
+     * such a host could ever load. */
     put16(p, 0x000A);
+    p += 2;
+    put16(p, 6);
     p += 2;
     put16(p, 4);
     p += 2;
-    put16(p, 2);
-    p += 2;
     put16(p, 0x001D);
+    p += 2;
+    put16(p, 0x0017);
     p += 2;
     /* ec_point_formats: uncompressed */
     put16(p, 0x000B);
@@ -383,7 +388,8 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     UINT8 seed[64];
     UINT8 pre_master[32];
     UINT8 base[32];
-    UINT8 peer_pub[32];
+    UINT8 peer_pub[65];
+    UINT16 curven = 0;
     x509_der_t certs[4];
     UINT32 chlen, mlen, i, ncerts = 0, siglen, sigalg, leaf_len;
     UINT8 tag;
@@ -412,6 +418,19 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     __builtin_memset(base, 0, 32);
     base[0] = 9;
     tls_x25519(c->pub, c->priv, base);
+
+    /* P-256 key pair for peers that cannot do X25519. Clearing the top bit
+     * keeps the scalar below n with no reduction needed. */
+    rng(c->priv256, 32);
+    c->priv256[0] &= 0x7Fu;
+    if (c->priv256[0] == 0u && c->priv256[1] == 0u) {
+        c->priv256[31] |= 1u;
+    }
+    c->pub256[0] = 4u;
+    if (tls_p256_pubkey(c->priv256, c->pub256 + 1, c->pub256 + 33) != 0) {
+        DBG("p256 keygen FAIL");
+        return -1;
+    }
 
     tr_reset();
     g_hslen = 0;
@@ -487,14 +506,24 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     if (msg[0] != 12u) return -1;
     body = msg + 4;
     blen = mlen - 4u;
-    if (blen < 4u) return -1;
+    if (blen < 5u) return -1;
     if (body[0] != 3u) return -1; /* named_curve */
-    if (rd16(body + 1) != 0x001Du) return -1; /* x25519 */
+    curven = (UINT16)rd16(body + 1);
+    if (curven != 0x001Du && curven != 0x0017u) {
+        DBG("SKE curve unsupported %04x", (unsigned)curven);
+        return -1;
+    }
     {
         UINT32 pklen = body[3];
         if (blen < 4u + pklen + 4u) return -1;
-        if (pklen != 32u) return -1;
-        __builtin_memcpy(peer_pub, body + 4, 32);
+        if (curven == 0x001Du) {
+            if (pklen != 32u) return -1;
+            __builtin_memcpy(peer_pub, body + 4, 32);
+        } else {
+            /* secp256r1: only the uncompressed encoding (RFC 8422 5.4). */
+            if (pklen != 65u || body[4] != 4u) return -1;
+            __builtin_memcpy(peer_pub, body + 4, 65);
+        }
         i = 4u + pklen;
         sigalg = rd16(body + i);
         i += 2;
@@ -578,7 +607,13 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     }
     DBG("ske signature ok");
 
-    tls_x25519(pre_master, c->priv, peer_pub);
+    if (curven == 0x001Du) {
+        tls_x25519(pre_master, c->priv, peer_pub);
+    } else if (tls_p256_ecdh(c->priv256, peer_pub + 1, peer_pub + 33,
+                             pre_master) != 0) {
+        DBG("p256 ecdh FAIL");
+        return -1;
+    }
     derive_keys(c, pre_master);
 
     /* ServerHelloDone */
@@ -592,15 +627,21 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
 
     /* ClientKeyExchange */
     {
-        UINT8 cke[1 + 32];
-        UINT8 hsmsg[4 + 1 + 32];
-        cke[0] = 32;
-        __builtin_memcpy(cke + 1, c->pub, 32);
+        UINT8 cke[1 + 65];
+        UINT8 hsmsg[4 + 1 + 65];
+        UINT32 pklen = (curven == 0x001Du) ? 32u : 65u;
+
+        cke[0] = (UINT8)pklen;
+        if (curven == 0x001Du) {
+            __builtin_memcpy(cke + 1, c->pub, 32);
+        } else {
+            __builtin_memcpy(cke + 1, c->pub256, 65);
+        }
         hsmsg[0] = HS_CLIENT_KEY_EXCHANGE;
-        put24(hsmsg + 1, 33);
-        __builtin_memcpy(hsmsg + 4, cke, 33);
-        tr_add(hsmsg, sizeof(hsmsg));
-        if (rec_write(c, HS_HANDSHAKE, hsmsg, sizeof(hsmsg)) != 0) return -1;
+        put24(hsmsg + 1, 1u + pklen);
+        __builtin_memcpy(hsmsg + 4, cke, 1u + pklen);
+        tr_add(hsmsg, 4u + 1u + pklen);
+        if (rec_write(c, HS_HANDSHAKE, hsmsg, 4u + 1u + pklen) != 0) return -1;
         DBG("CKE sent");
     }
 

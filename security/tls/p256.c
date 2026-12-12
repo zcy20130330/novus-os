@@ -341,3 +341,67 @@ INT32 tls_p256_ecdsa_verify(const UINT8 qx_be[32], const UINT8 qy_be[32],
     }
     return cmp4(rx.v, r) == 0 ? 0 : -1;
 }
+
+/* ---- ECDHE (RFC 8422) ----------------------------------------------------
+ *
+ * The ClientHello offered x25519 and nothing else. A peer whose TLS stack
+ * predates X25519 - an OpenSSL 1.0.x edge, which is exactly the kind that also
+ * refuses TLS 1.3 with a protocol_version alert - then had no group in common
+ * and answered with a handshake_failure alert before sending any ServerHello.
+ * These two entry points reuse the ladder below: P-256 key generation and the
+ * ECDH shared secret (the x coordinate of d*Q, which is what RFC 8422 puts in
+ * the pre-master secret).
+ */
+
+static void be4_out(const UINT64 *v, UINT8 *be) {
+    int i;
+    for (i = 0; i < 32; i++) {
+        int pos = 31 - i;
+        be[pos] = (UINT8)((v[i >> 3] >> (8 * (i & 7))) & 0xFFu);
+    }
+}
+
+INT32 tls_p256_pubkey(const UINT8 priv_be[32], UINT8 qx_be[32], UINT8 qy_be[32]) {
+    UINT64 k[4];
+    fe_t gx, gy, ax, ay;
+    jac_t r;
+    int inf;
+
+    load_consts();
+    be4(priv_be, k);
+    if ((k[0] | k[1] | k[2] | k[3]) == 0u) return -1;
+    if (cmp4(k, NG) >= 0) return -1;
+    be4(GX_BE, gx.v);
+    be4(GY_BE, gy.v);
+    scalar_mult(&r, k, &gx, &gy);
+    jac_to_affine(&ax, &ay, &r, &inf);
+    if (inf) return -1;
+    be4_out(ax.v, qx_be);
+    be4_out(ay.v, qy_be);
+    return 0;
+}
+
+INT32 tls_p256_ecdh(const UINT8 priv_be[32], const UINT8 peer_x_be[32],
+                    const UINT8 peer_y_be[32], UINT8 out_x_be[32]) {
+    UINT64 k[4];
+    fe_t px, py, ax, ay;
+    jac_t r;
+    int inf;
+
+    load_consts();
+    be4(priv_be, k);
+    if ((k[0] | k[1] | k[2] | k[3]) == 0u || cmp4(k, NG) >= 0) return -1;
+    /* The peer point is signed by the ServerKeyExchange signature covering
+     * these exact bytes, so it is authentic. What still has to be refused is an
+     * encoding that would run the ladder on garbage: non-canonical coordinates
+     * or the identity. */
+    be4(peer_x_be, px.v);
+    be4(peer_y_be, py.v);
+    if (cmp4(px.v, PG) >= 0 || cmp4(py.v, PG) >= 0) return -1;
+    if (fe_is_zero(&px) && fe_is_zero(&py)) return -1;
+    scalar_mult(&r, k, &px, &py);
+    jac_to_affine(&ax, &ay, &r, &inf);
+    if (inf) return -1;
+    be4_out(ax.v, out_x_be);
+    return 0;
+}
