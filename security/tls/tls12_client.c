@@ -59,7 +59,8 @@ static UINT8 g_hs[TR_MAX];
 static UINT32 g_hslen;
 static UINT8 g_pl[REC_MAX];
 static UINT8 g_out[REC_MAX];
-static UINT8 g_body[REC_MAX + 32];
+/* One outgoing record, header first, so it can leave in a single send. */
+static UINT8 g_rec[5u + REC_MAX + 24u];
 static UINT8 g_leafder[4096];
 
 static UINT32 rd16(const UINT8 *p) { return ((UINT32)p[0] << 8) | p[1]; }
@@ -145,8 +146,8 @@ static int rec_read(tls12_client_t *c, UINT8 *type, UINT8 *payload, UINT32 *plen
     return 0;
 }
 
-static int rec_write(tls12_client_t *c, UINT8 type, const UINT8 *payload,
-                     UINT32 len) {
+static int rec_one(tls12_client_t *c, UINT8 type, const UINT8 *payload,
+                   UINT32 len) {
     UINT8 hdr[5];
 
     hdr[0] = type;
@@ -154,8 +155,16 @@ static int rec_write(tls12_client_t *c, UINT8 type, const UINT8 *payload,
     hdr[2] = 0x03;
     if (!c->enc) {
         put16(hdr + 3, len);
-        if (send_all(c, hdr, 5) != 0) return -1;
-        return send_all(c, payload, len);
+        /* Header and body leave as one contiguous run. They used to go out as
+         * two io.send() calls, and since the stack sends every call as its own
+         * segment the peer read a 5-byte record followed by an orphan body:
+         * harmless for a patient server, but it doubles the packet count of
+         * every handshake and hands anything on the path a malformed-looking
+         * record to judge. */
+        if (5u + len > sizeof(g_rec)) return -1;
+        __builtin_memcpy(g_rec, hdr, 5);
+        __builtin_memcpy(g_rec + 5, payload, len);
+        return send_all(c, g_rec, 5u + len);
     }
     {
         UINT8 explicit[8], nonce[12], aad[13];
@@ -168,23 +177,38 @@ static int rec_write(tls12_client_t *c, UINT8 type, const UINT8 *payload,
         aad[9] = 0x03;
         aad[10] = 0x03;
         put16(aad + 11, len);
-        __builtin_memcpy(g_body, explicit, 8);
+        put16(hdr + 3, 8u + len + 16u);
+        __builtin_memcpy(g_rec, hdr, 5);
+        __builtin_memcpy(g_rec + 5, explicit, 8);
         if (c->iv_len == 12u) {
             if (chacha20poly1305_encrypt(c->c_key, nonce, aad, 13u, payload, len,
-                                         g_body + 8, g_body + 8 + len) != 0) {
+                                         g_rec + 13, g_rec + 13 + len) != 0) {
                 return -1;
             }
         } else {
             if (gcm_encrypt(c->c_key, c->key_len, nonce, aad, 13u, payload, len,
-                            g_body + 8, g_body + 8 + len) != 0) {
+                            g_rec + 13, g_rec + 13 + len) != 0) {
                 return -1;
             }
         }
         c->c_seq++;
-        put16(hdr + 3, 8u + len + 16u);
-        if (send_all(c, hdr, 5) != 0) return -1;
-        return send_all(c, g_body, 8u + len + 16u);
+        return send_all(c, g_rec, 5u + 8u + len + 16u);
     }
+}
+
+/* One record is capped at 2^14 bytes of payload (RFC 5246 6.2.1); anything
+ * longer goes out as several records, which is also how a handshake message
+ * larger than one record is framed. */
+static int rec_write(tls12_client_t *c, UINT8 type, const UINT8 *payload,
+                     UINT32 len) {
+    UINT32 off = 0;
+    do {
+        UINT32 chunk = len - off;
+        if (chunk > 16384u) chunk = 16384u;
+        if (rec_one(c, type, payload + off, chunk) != 0) return -1;
+        off += chunk;
+    } while (off < len);
+    return 0;
 }
 
 /* ---- handshake framing ------------------------------------------------- */

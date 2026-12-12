@@ -56,6 +56,7 @@ OPTIONAL_SHELL = (
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
     "p256-ecdh-selftest.sh",
+    "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",
 )
 REQUIRED_PYTHON = (
