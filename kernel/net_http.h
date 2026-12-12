@@ -1,7 +1,7 @@
 /**
  * Novus OS - HTTPS client over the minimal TCP stack (TLS 1.3 / 1.2).
  *
- * The TLS clients (security/tls/*) drive net_tcp through a tls_io adapter.
+ * The TLS clients (security/tls/) drive net_tcp through a tls_io_t adapter.
  * Trust anchors are installed at boot from the generated cabundle (a set of
  * real vendor roots). Until at least one anchor is installed https_get fails
  * closed rather than trusting everything.
@@ -36,6 +36,18 @@ UINT32 net_http_root_count(void);
  * length, or -1. `now_unix` feeds certificate validity checking. */
 int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
               UINT64 now_unix, UINT8 *out, UINT32 cap);
+
+/* Perform a plain HTTP/1.0 GET over bare TCP and write the raw response (status
+ * line, headers, body) into out[cap]. Same request bytes as https_get; there is
+ * no handshake and no trust anchor to check, which is what an http:// URL
+ * means. Returns the byte count, or -1. */
+int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
+             UINT8 *out, UINT32 cap);
+
+/* Default ports: https_get is normally called with 443, http_get with 80. The
+ * Host header gains a ":port" suffix whenever the port is not the default. */
+#define NET_HTTP_PORT_TLS   443u
+#define NET_HTTP_PORT_PLAIN 80u
 
 int net_http_ready(void);
 

@@ -1,6 +1,6 @@
 import os, struct, subprocess, sys
 
-MAGICK = r"C:\Program Files\ImageMagick-7.1.2-Q16-HDRI\magick.exe"
+MAGICK = os.environ.get("MAGICK", "magick")
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, "assets", "icons", "src")
 OUT = os.path.join(ROOT, "assets", "icons")

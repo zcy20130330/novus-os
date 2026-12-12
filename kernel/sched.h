@@ -46,13 +46,17 @@ struct vfs_fs;
 
 /* Which user ABI the task was started under. NUC images get the full
  * syscall table; Win32 images are held to SYS_WIN32 and SYS_EXIT by the
- * dispatcher, which is the prototype's stand-in for a separate CAP group. */
+ * dispatcher, which is the prototype's stand-in for a separate CAP group.
+ * WOW32 is a PE32 image running in the long mode compatibility submode:
+ * 32-bit CS, 32-bit stack, and int 0x80 instead of the 64-bit syscall gate. */
 #define TASK_ABI_NUC   0
 #define TASK_ABI_WIN32 1
+#define TASK_ABI_WOW32 2
 
 typedef struct task {
   int      id;
   UINT64   pid;   /* equals id, but 64-bit like ipc_hdr_t::sender */
+  UINT64   ppid;  /* creator PID, or zero for boot tasks */
   int      state;
   char     name[16];
   UINT64   kstack_top; /* top of the ring-0 stack: TSS.RSP0 and the
@@ -65,14 +69,33 @@ typedef struct task {
                         * freed only after the task has been switched away */
   UINT32   ticks;
   UINT32   slice;
+  /* Tick at which the task last became READY, and whether it became READY
+   * because something woke it (an IPC message landed, a sleep expired, a
+   * child exited) rather than because its slice ran out. A woken task is
+   * dispatched on the very next switch: it was waiting for exactly the event
+   * that just arrived, and putting it behind every runnable task is what made
+   * a typed character take a second to appear (see task_pick_next). */
+  UINT32   ready_tick;
+  UINT8    woken;
   UINT8    foreground;
   UINT32   started; /* tick when the task was created */
   int      exit_code;
+  /* Per-task I/O accounting for the task manager. Byte totals accumulate in
+   * the scheduler; the sysinfo record exposes them in KB. Network RX/TX is
+   * attributed best-effort to the task driving the protocol stack. */
+  UINT64   disk_bytes;
+  UINT64   net_rx_bytes;
+  UINT64   net_tx_bytes;
+  UINT64   wait_child;    /* child PID for a blocked wait, zero otherwise */
+  UINT8    waitable;      /* forked child whose parent owns its exit status */
+  UINT8    fx_state[512] __attribute__((aligned(16)));
   UINT64   wait_port;     /* IPC port a blocked task is parked on */
   UINT64   wait_deadline; /* tick at which the park expires, 0 = forever */
   int      wait_err;      /* error to hand back when the task resumes */
   UINT8    abi;           /* TASK_ABI_*: what the task is allowed to call */
+  UINT32   uid;           /* identity from the UID table; 0 = the kernel */
   UINT32   win32_last_error; /* Win32 GetLastError state */
+  UINT32   wow_tls[64];      /* WOW32 TlsAlloc slots (index 0 = allocated) */
   UINT64   win32_image_base; /* PE image base, for GetModuleHandleA */
   UINT64   teb_va;   /* Win32 TEB in the task's own space, installed as
                       * MSR_FS_BASE on every switch. Zero for a NUC task:
@@ -103,7 +126,8 @@ task_t *sched_create_user(const char *name, const vm_space_t *space,
  * Win32 loader uses this so the syscall dispatcher can hold the process to
  * its own call set; sched_create_user() is the NUC wrapper. */
 task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
-                             UINT64 entry, UINT64 user_rsp, UINT8 abi);
+                             UINT64 entry, UINT64 user_rsp, UINT8 abi,
+                             UINT32 uid);
 
 /* Load the first task and drop into ring 3. Never returns. */
 void sched_start(void) __attribute__((noreturn));
@@ -115,6 +139,12 @@ UINT64 sched_switch_frame(UINT64 current_frame);
 /* Timer tick: charge the slice, ask for a switch when it runs out. */
 void sched_tick(void);
 
+/* Worst wake-to-run delay in ticks since the last call, and reset. A task
+ * that is woken (by an IPC message or by an expired sleep) should be running
+ * on the next switch; anything larger than a couple of ticks is a stuck
+ * input path, not a busy machine. The WM prints it with its own counters. */
+UINT32 sched_wake_latency_take(void);
+
 /* Kernel WM only, with interrupts disabled; NONE selects the kernel shell. */
 int sched_set_foreground(UINT64 pid);
 int sched_selftest(void);
@@ -122,6 +152,8 @@ int sched_selftest(void);
 /* Mark the running task as finished. The switch happens on the way out of
  * the trap. */
 void sched_exit_current(int code);
+INT64 sched_fork(const trap_frame_t *frame);
+INT64 sched_wait(UINT64 pid);
 
 /* End a task by pid, from outside (the settings panel's "end task").
  * 0 = terminated, -1 = no such task, -2 = refused (idle/spin),
@@ -131,6 +163,11 @@ int sched_kill(UINT64 pid);
 /* Give up the rest of the slice (SYS_YIELD). */
 void sched_yield(void);
 
+/* 1 when the calling task is "idle" and no other task is READY: a yield then
+ * has nowhere to go, so the caller parks until the next tick instead of
+ * bouncing back into ring 3 at full speed (B-34). */
+int sched_yield_is_idle_only(void);
+
 /* Park the running task on `port` until a message arrives (or the timeout
  * expires). The switch happens on the way out of the trap, so the caller
  * must also rewind the frame it wants re-executed. */
@@ -138,6 +175,11 @@ void sched_park(UINT64 port, UINT32 timeout_ticks);
 
 /* Make every task parked on `port` runnable again. */
 void sched_wake_port(UINT64 port);
+
+/* Bounded timeline of one task across park/wake/dispatch/preempt, used by the
+ * WM's keystroke ladder: it says whether the missing second is spent waiting
+ * for the scheduler or spent inside the client. */
+void sched_watch(UINT64 pid);
 
 /* Timer tick count, used for park deadlines. */
 UINT64 sched_ticks(void);
@@ -150,15 +192,18 @@ task_t *sched_find_pid(UINT64 pid);
 /* Task by name among live tasks, or NULL. */
 task_t *sched_find_name(const char *name);
 
-/* Snapshot of one task slot, for the M8 task manager. Returns 0 on
- * success, -1 for a free or out-of-range slot. */
-/* Rich task record for the task manager (M10): 32 bytes so three of them
- * plus the list header still fit in one 128-byte IPC payload. */
+/* Snapshot of one task slot, for the task manager. Returns 0 on
+ * success, -1 for a free or out-of-range slot. The record is 40 bytes so
+ * three records plus the list header still fit one 128-byte IPC payload.
+ * PID/PPID are 32-bit: scheduler slots are in the SCHED_MAX_TASKS range. */
 typedef struct {
-  UINT64 pid;
+  UINT32 pid;
+  UINT32 ppid;
   UINT32 cpu_ticks;
   UINT32 mem_pages;
-  UINT32 started;
+  UINT32 disk_kb;
+  UINT32 net_rx_kb;
+  UINT32 net_tx_kb;
   UINT8  state;
   UINT8  prio;
   char   name[10];
@@ -174,6 +219,14 @@ typedef struct {
   UINT8  pad[2];
 } sched_info_t;
 
+typedef struct {
+  UINT64 pid;
+  UINT64 ppid;
+  UINT64 state;
+  char name[16];
+} sched_process_info_t;
+
+UINT32 sched_process_list(sched_process_info_t *out, UINT32 cap);
 UINT32 sched_task_count(void);
 int    sched_task_info(UINT32 idx, sched_info_t *out);
 int    sched_task_info2(UINT32 idx, sched_info2_t *out);

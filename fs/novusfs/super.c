@@ -40,7 +40,8 @@ int novusfs_read_block(novusfs_fs_t *fs, UINT64 blk, void *buf) {
   if (fs == NULL || fs->dev == NULL || buf == NULL) {
     return -1;
   }
-  if (fs->sb.total_blocks != 0 && blk >= fs->sb.total_blocks) {
+  if (blk >= fs->dev->sector_count / NOVUSFS_SECTORS_PER_BLOCK ||
+      (fs->sb.total_blocks != 0 && blk >= fs->sb.total_blocks)) {
     return -1; /* defensive: never issue an out-of-range transfer */
   }
   return blkdev_read(fs->dev, blk * (UINT64)NOVUSFS_SECTORS_PER_BLOCK,
@@ -51,7 +52,8 @@ int novusfs_write_block(novusfs_fs_t *fs, UINT64 blk, const void *buf) {
   if (fs == NULL || fs->dev == NULL || buf == NULL) {
     return -1;
   }
-  if (fs->sb.total_blocks != 0 && blk >= fs->sb.total_blocks) {
+  if (blk >= fs->dev->sector_count / NOVUSFS_SECTORS_PER_BLOCK ||
+      (fs->sb.total_blocks != 0 && blk >= fs->sb.total_blocks)) {
     return -1;
   }
   return blkdev_write(fs->dev, blk * (UINT64)NOVUSFS_SECTORS_PER_BLOCK,
@@ -96,15 +98,19 @@ static int alloc_buffers(novusfs_fs_t *fs) {
   fs->blkbuf = (UINT8 *)fs_alloc(NOVUSFS_BLOCK_SIZE);
   fs->walbuf = (UINT8 *)fs_alloc(WAL_HDR_SIZE + WAL_MAX_PAYLOAD);
   fs->crcbuf = (UINT8 *)fs_alloc(WAL_CRC_PREFIX + WAL_MAX_PAYLOAD);
+  fs->bmapbuf = (UINT8 *)fs_alloc(NOVUSFS_BLOCK_SIZE);
 
   if (fs->scratch == NULL || fs->blkbuf == NULL || fs->walbuf == NULL ||
-      fs->crcbuf == NULL) {
+      fs->crcbuf == NULL || fs->bmapbuf == NULL) {
     if (fs->scratch != NULL) { fs_free(fs->scratch); fs->scratch = NULL; }
     if (fs->blkbuf != NULL) { fs_free(fs->blkbuf); fs->blkbuf = NULL; }
     if (fs->walbuf != NULL) { fs_free(fs->walbuf); fs->walbuf = NULL; }
     if (fs->crcbuf != NULL) { fs_free(fs->crcbuf); fs->crcbuf = NULL; }
+    if (fs->bmapbuf != NULL) { fs_free(fs->bmapbuf); fs->bmapbuf = NULL; }
     return -1;
   }
+  fs->bmap_blk = 0;
+  fs->bmap_dirty = 0;
   return 0;
 }
 
@@ -113,6 +119,9 @@ static void free_buffers(novusfs_fs_t *fs) {
   if (fs->blkbuf != NULL) { fs_free(fs->blkbuf); fs->blkbuf = NULL; }
   if (fs->walbuf != NULL) { fs_free(fs->walbuf); fs->walbuf = NULL; }
   if (fs->crcbuf != NULL) { fs_free(fs->crcbuf); fs->crcbuf = NULL; }
+  if (fs->bmapbuf != NULL) { fs_free(fs->bmapbuf); fs->bmapbuf = NULL; }
+  fs->bmap_blk = 0;
+  fs->bmap_dirty = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -126,8 +135,19 @@ static UINT32 super_crc(const novusfs_super_t *sb) {
   return novus_rs_crc32(0, (const UINT8 *)sb, len);
 }
 
+/* Check a contiguous region without overflowing its end. */
+static int region_end(UINT64 start, UINT64 count, UINT64 limit, UINT64 *end) {
+  if (start > limit || count > limit - start) {
+    return 0;
+  }
+  *end = start + count;
+  return 1;
+}
+
 /* Validate one copy: magic, version, geometry and checksum. */
-static int super_valid(const novusfs_super_t *sb) {
+static int super_valid(const novusfs_super_t *sb, UINT64 capacity) {
+  UINT64 end, wal_bytes;
+
   if (sb->magic != NOVUSFS_MAGIC) {
     return 0;
   }
@@ -140,7 +160,46 @@ static int super_valid(const novusfs_super_t *sb) {
   if (sb->checksum != super_crc(sb)) {
     return 0;
   }
+  if (sb->total_blocks < NOVUSFS_MIN_TOTAL_BLOCKS ||
+      sb->total_blocks > capacity || sb->wal_blocks != NOVUSFS_WAL_BLOCKS ||
+      sb->wal_start != (UINT64)NOVUSFS_SB_BACKUP + 1u ||
+      sb->free_bmap_blocks == 0 || sb->inode_count == 0 ||
+      sb->inode_count > NOVUSFS_MAX_INODES ||
+      sb->root_inode >= sb->inode_count ||
+      sb->inode_tbl_blocks < (sb->inode_count + NOVUSFS_INODES_PER_BLOCK - 1u) /
+                             NOVUSFS_INODES_PER_BLOCK) {
+    return 0;
+  }
+  if (!region_end(sb->wal_start, sb->wal_blocks, sb->total_blocks, &end) ||
+      sb->merkle_start != end ||
+      !region_end(sb->merkle_start, sb->merkle_blocks, sb->total_blocks, &end) ||
+      sb->free_bmap_start != end ||
+      !region_end(sb->free_bmap_start, sb->free_bmap_blocks, sb->total_blocks, &end) ||
+      sb->inode_tbl_start != end ||
+      !region_end(sb->inode_tbl_start, sb->inode_tbl_blocks, sb->total_blocks, &end) ||
+      sb->total_blocks - end < 16u) {
+    return 0;
+  }
+  /* The free bitmap covers exactly free_bmap_blocks * 4096 * 8 data
+   * blocks. A larger volume would accept writes and then silently report
+   * ENOSPC once the bitmap ran out. */
+  if ((sb->total_blocks - end) >
+      sb->free_bmap_blocks * (UINT64)NOVUSFS_BLOCK_SIZE * 8u) {
+    return 0;
+  }
+  wal_bytes = sb->wal_blocks * (UINT64)NOVUSFS_BLOCK_SIZE;
+  if (sb->wal_write_ptr >= wal_bytes || sb->wal_tail_ptr >= wal_bytes ||
+      ((sb->wal_write_ptr | sb->wal_tail_ptr) & 7u) != 0) {
+    return 0;
+  }
   return 1;
+}
+
+/* Versions are 32-bit serial numbers. Adjacent updates remain ordered
+ * across wraparound; equal or half-range-separated versions prefer primary. */
+static int super_newer(UINT32 candidate, UINT32 current) {
+  UINT32 delta = candidate - current;
+  return delta != 0 && delta < 0x80000000u;
 }
 
 /* Derive the values that are pure functions of the geometry. */
@@ -165,9 +224,7 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
 
   /* This is an ordered pair of block writes, not an atomic pair: a failure
    * after the primary write can leave the backup carrying older bytes.
-   * Mount currently tries the primary first rather than selecting by version. */
-  /* Both copies carry identical bytes; the version counter is what
-   * later milestones use to tell them apart after a torn write. */
+   * Mount validates both copies and selects the newer valid version. */
   memset(fs->blkbuf, 0, NOVUSFS_BLOCK_SIZE);
   memcpy(fs->blkbuf, &fs->sb, sizeof(fs->sb));
   if (novusfs_write_block(fs, NOVUSFS_SB_PRIMARY, fs->blkbuf) != 0) {
@@ -185,16 +242,26 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
 }
 
 int novusfs_super_read(novusfs_fs_t *fs, blkdev_t *dev) {
-  novusfs_super_t sb;
+  novusfs_super_t primary, backup;
   UINT64 total_blocks;
+  int primary_ok = 0, backup_ok = 0;
 
   if (fs == NULL || dev == NULL) {
     return -1;
   }
+  /* The memset below would drop the scratch buffers of a session that is
+   * still live (novusfs_format() leaves the volume mounted) and the caller
+   * would leak them - 16 KiB every time, on a kernel heap that a repeated
+   * "format, then mount" sequence would eat. Refuse instead: an unmount is
+   * the only way one session ends, and that also keeps two buffer sets from
+   * ever pointing at the same device. */
+  if (fs->mounted) {
+    kputs("[NOVS] WARN mount refused: filesystem is still mounted\n");
+    return -1;
+  }
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
-  total_blocks = (dev->sector_count * (UINT64)BLKDEV_SECTOR_SIZE) /
-                 NOVUSFS_BLOCK_SIZE;
+  total_blocks = dev->sector_count / NOVUSFS_SECTORS_PER_BLOCK;
   if (total_blocks < NOVUSFS_MIN_TOTAL_BLOCKS) {
     kputs("[NOVS] WARN image too small for NovusFS\n");
     return -1;
@@ -205,30 +272,30 @@ int novusfs_super_read(novusfs_fs_t *fs, blkdev_t *dev) {
   }
   fs->sb.total_blocks = total_blocks;
 
-  /* Primary copy. */
+  /* Keep the device capacity in fs->sb until both copies are read. */
   if (novusfs_read_block(fs, NOVUSFS_SB_PRIMARY, fs->blkbuf) == 0) {
-    memcpy(&sb, fs->blkbuf, sizeof(sb));
-    if (super_valid(&sb)) {
-      memcpy(&fs->sb, &sb, sizeof(sb));
-      super_derive(fs);
-      fs->mounted = 1;
-      fs->next_txid = 1;
-      return 0;
-    }
+    memcpy(&primary, fs->blkbuf, sizeof(primary));
+    primary_ok = super_valid(&primary, total_blocks);
+  }
+  if (novusfs_read_block(fs, NOVUSFS_SB_BACKUP, fs->blkbuf) == 0) {
+    memcpy(&backup, fs->blkbuf, sizeof(backup));
+    backup_ok = super_valid(&backup, total_blocks);
+  }
+  if (!primary_ok) {
     kputs("[NOVS] WARN primary superblock bad, trying backup\n");
   }
-
-  /* Backup copy (README 4.2.3 step 1). */
-  if (novusfs_read_block(fs, NOVUSFS_SB_BACKUP, fs->blkbuf) == 0) {
-    memcpy(&sb, fs->blkbuf, sizeof(sb));
-    if (super_valid(&sb)) {
-      memcpy(&fs->sb, &sb, sizeof(sb));
-      super_derive(fs);
-      fs->mounted = 1;
-      fs->next_txid = 1;
+  if (primary_ok || backup_ok) {
+    if (backup_ok && (!primary_ok ||
+                      super_newer(backup.sb_version, primary.sb_version))) {
+      memcpy(&fs->sb, &backup, sizeof(backup));
       kputs("[NOVS] mounted from backup superblock\n");
-      return 0;
+    } else {
+      memcpy(&fs->sb, &primary, sizeof(primary));
     }
+    super_derive(fs);
+    fs->mounted = 1;
+    fs->next_txid = 1;
+    return 0;
   }
 
   kputs("[NOVS] ERROR both superblock copies unusable, mount refused\n");
@@ -249,8 +316,7 @@ int novusfs_format_layout(novusfs_fs_t *fs, blkdev_t *dev) {
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
 
-  total_blocks = (dev->sector_count * (UINT64)BLKDEV_SECTOR_SIZE) /
-                 NOVUSFS_BLOCK_SIZE;
+  total_blocks = dev->sector_count / NOVUSFS_SECTORS_PER_BLOCK;
   if (total_blocks < NOVUSFS_MIN_TOTAL_BLOCKS) {
     kputs("[NOVS] WARN cannot format: image too small\n");
     return -1;
@@ -268,6 +334,16 @@ int novusfs_format_layout(novusfs_fs_t *fs, blkdev_t *dev) {
   merkle = novusfs_merkle_reserve(total_blocks);
   if (meta_fixed + merkle >= total_blocks) {
     merkle = 0; /* no room to reserve anything: M3 will notice */
+  }
+  /* Refuse a volume whose data suffix cannot be covered by the single
+   * free-bitmap block; otherwise every write past that point fails with
+   * ENOSPC even though the disk is mostly empty. */
+  if ((total_blocks - meta_fixed - merkle) >
+      (UINT64)NOVUSFS_BMAP_BLOCKS * (UINT64)NOVUSFS_BLOCK_SIZE * 8u) {
+    kputs("[NOVS] WARN image too large for the free bitmap\n");
+    free_buffers(fs);
+    memset(fs, 0, sizeof(*fs));
+    return -1;
   }
 
   /* Regions are contiguous and each start is the prior region's end:
@@ -321,8 +397,13 @@ int novusfs_format_layout(novusfs_fs_t *fs, blkdev_t *dev) {
     }
   }
 
-  /* Empty inode table: mode == NOVUSFS_IFREE everywhere. */
-  for (b = 0; b < fs->sb.inode_tbl_blocks; b++) {
+  /* A bitmap image cached by an earlier session is now stale: formatting
+   * just replaced the block on the medium.  Writing that image back would
+   * clear the allocation bits of everything the seed pass sets from here
+   * on, so the cache has to be dropped before the first allocation. */
+  novusfs_bmap_invalidate(fs);
+
+  /* Empty inode table: mode == NOVUSFS_IFREE everywhere. */  for (b = 0; b < fs->sb.inode_tbl_blocks; b++) {
     if (novusfs_write_block(fs, fs->sb.inode_tbl_start + b, fs->blkbuf) != 0) {
       kputs("[NOVS] WARN inode table init failed\n");
       free_buffers(fs);
@@ -344,6 +425,13 @@ void novusfs_unmount(novusfs_fs_t *fs) {
   if (fs == NULL) {
     return;
   }
+  /* No transaction may still be open, but a dirty bitmap image must not be
+   * dropped silently: writing it through keeps the medium's copy of the
+   * allocator in step with what this session handed out. */
+  (void)novusfs_bmap_sync(fs);
+  /* A WAL state that still names an active transaction would make the next
+   * mount replay a transaction this session never committed. */
+  fs->wal_active_txid = 0;
   free_buffers(fs);
   memset(fs, 0, sizeof(*fs));
 }

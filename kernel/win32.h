@@ -23,7 +23,9 @@
 
 /* README part 8: the numbered syscall table. 40 is the compatibility gate;
  * no other call is reachable from a TASK_ABI_WIN32 process. */
-#define SYS_WIN32 40u
+/* The compatibility gate; its number is 40, shared with the rest of the
+ * operation table in svc.h. */
+#include "svc.h"
 
 /* Fixed addresses inside the compatibility process. They are clear of the
  * NUC image area (0x400000) and of each other:
@@ -52,10 +54,10 @@
 /* Thunk stride, see win32_thunk_bytes(). */
 #define WIN32_THUNK_LEN 48u
 
-/* ExitProcess .. GetTextMetricsA, indexed by id. One row (GetLocalTime)
- * shares GetSystemTime's id, so the table has one more row than ids; this
- * bounds both. */
-#define WIN32_API_COUNT 143u
+/* ExitProcess .. GetTextMetricsA, indexed by id. Every id now has exactly one
+ * row: GetLocalTime stopped aliasing GetSystemTime when the kernel grew a
+ * time zone, so this counts ids and rows at once. */
+#define WIN32_API_COUNT 144u
 
 /* TEB field offsets, as the x64 ABI defines them: the self pointer at 0x30,
  * ClientId at 0x40 with both ids pointer-wide, StackBase/StackLimit at

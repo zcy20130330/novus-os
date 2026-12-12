@@ -14,7 +14,10 @@
 
 #include "kernel.h"
 #include "idt.h"
+#include <stddef.h>
+#include "bsod.h"
 #include "sched.h"
+#include "rtc.h"
 #include "lapic.h"
 #include "vm.h"
 #include "mm.h"
@@ -31,6 +34,12 @@
 #include "session.h"
 #include "install.h"
 #include "win32.h"
+#include "wow32.h"
+#include "pe32.h"
+#if CONFIG_NOVUS_DWM
+#include "dwmsys.h"
+#include "gfx3d.h"
+#endif
 #include "novu_format.h"
 #include "novu_service.h"
 #include "novu_index.h"
@@ -38,36 +47,17 @@
 #include "novu_apply.h"
 #include "net.h"
 #include "net_http.h"
+#include "svc.h"
+#include "uid.h"
 
-/* Syscall numbers (README part 8: one table, one ABI). */
-#define SYS_YIELD       1u
-#define SYS_WRITE       2u
-#define SYS_GETPID      3u
-#define SYS_IPC_SEND    4u
-#define SYS_IPC_RECV    5u
-#define SYS_IPC_LOOKUP  6u
-#define SYS_IPC_STATS   7u
-#define SYS_OPEN        8u
-#define SYS_READ        9u
-#define SYS_FWRITE      10u
-#define SYS_CLOSE       11u
-#define SYS_STAT        12u
-#define SYS_OPENDIR     13u
-#define SYS_READDIR     14u
-#define SYS_MKDIR       15u
-#define SYS_UNLINK      20u
-#define SYS_RENAME      21u
-#define SYS_MOUNT       22u
-#define SYS_UMOUNT      23u
-#define SYS_MOUNTS      24u
-#define SYS_POWEROFF    16u
-#define SYS_REBOOT      17u
-#define SYS_SESSION     18u
-#define SYS_SETUP       19u
-#define SYS_EXIT        60u
-#define SYS_UPDATE      25u   /* update service control ABI */
-#define SYS_HTTPS       26u   /* https client control ABI  */
-#define SYS_CONSOLE     27u   /* serial console read/write  */
+/* The service operation numbers live in svc.h: the numbers did not change,
+ * only the way an application reaches them. */
+#include "panic.h"
+#include "klog.h"
+#if CONFIG_NOVUS_SMEP_SMAP
+#include "cpu.h"
+#endif
+#include "nksym.h"
 
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX 4096u
@@ -138,6 +128,9 @@ static int user_read_byte(UINT64 cr3, UINT64 va, UINT8 *out) {
   if (phys == 0) {
     return -1;
   }
+#if CONFIG_NOVUS_SMEP_SMAP
+  if (vm_smap_copy_active(cr3, va, out, 1u, 0)) return 0;
+#endif
   *out = *(const UINT8 *)phys_to_virt(phys);
   return 0;
 }
@@ -208,6 +201,12 @@ int user_copy(UINT64 cr3, UINT64 va, void *buf, UINT64 len, int to_user) {
     if (phys == 0) {
       return -1;
     }
+#if CONFIG_NOVUS_SMEP_SMAP
+    if (vm_smap_copy_active(cr3, va + done, p + done, chunk, to_user)) {
+      done += chunk;
+      continue;
+    }
+#endif
     k = (UINT8 *)phys_to_virt(phys + off);
     if (to_user) {
       memcpy(k, p + done, chunk);
@@ -313,6 +312,38 @@ static vfs_fs_t *fd_fs(task_t *t, int index) {
   return (t->fd[index].fs != NULL) ? t->fd[index].fs : vfs_root();
 }
 
+/* A filesystem call from a task that has no session is refused with
+ * FS_EDENIED instead of -1: -1 means "no such file", and a shell that
+ * cannot tell the two apart tells the user the disk is empty when it is
+ * only locked. */
+#define FS_EDENIED (-2)
+/* -3: the two paths are on different file systems. Neither is at fault; the
+ * move is possible, it just needs a copy and a delete, which the caller (the
+ * shell's `mv`) does. Reported as a distinct code because the release
+ * checklist asks cross-partition rename for EXDEV. */
+#define FS_EXDEV (-3)
+/* -4: same file system, but this back end has no rename operation or the mount
+ * is read-only. NovusFS, NTFS and ext4 all implement one; a back end without it
+ * (FAT, ISO9660, exFAT) still gets a working move because the shell emulates it
+ * with a copy and a delete, and a read-only mount fails at create time with its
+ * own message. */
+#define FS_ENOTSUP (-4)
+
+static UINT64 fs_fail(task_t *t) {
+  return (t == NULL || !session_logged_in()) ? (UINT64)FS_EDENIED : (UINT64)-1;
+}
+
+/* The two open() flags the kernel acts on. SYS_OPEN takes the path in rdi
+ * (NUL-terminated), the flags in rsi; bit 0 means "create when missing" - the
+ * value the desktop has always passed - and 0x200 is O_TRUNC, the POSIX bit
+ * applications already define in apps/src/sys.rs. O_TRUNC used to be accepted
+ * and ignored: a program that opened a file for rewrite kept every byte past
+ * what it wrote, so `echo short > f` over a longer f stayed long. The shell
+ * and the file manager worked around it by unlinking the target first, which
+ * loses the file outright if the create that follows fails. */
+#define FS_OPEN_CREATE 1u
+#define FS_OPEN_TRUNC  0x200u
+
 static void sys_fs_open(trap_frame_t *f) {
   task_t *t = sched_current();
   vfs_fs_t *fs = NULL;
@@ -322,15 +353,41 @@ static void sys_fs_open(trap_frame_t *f) {
   UINT32 parent;
   char *leaf;
   UINT32 i;
-  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) { f->rax = (UINT64)-1; return; }
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) { f->rax = fs_fail(t); return; }
   ino = vfs_resolve_path(path, &fs);
-  if (ino == 0 && (f->rsi & 1u) != 0u) {
+  if (ino != 0 && (f->rsi & FS_OPEN_TRUNC) != 0u) {
+    UINT64 size = 0;
+    UINT16 mode = 0;
+    /* Empty the existing file. A directory or a read-only volume is refused
+     * here, with the same answer as a failed create: the caller asked for a
+     * writable empty file and did not get one. */
+    if (fs == NULL || fs->readonly != 0u || fs->stat(fs, ino, &size, &mode) != 0 ||
+        mode != VFS_MODE_FILE) {
+      f->rax = fs_fail(t);
+      return;
+    }
+    if (fs->trunc != NULL) {
+      if (fs->trunc(fs, ino) != 0) { f->rax = fs_fail(t); return; }
+    } else {
+      /* A back end with no way to give storage back: drop the entry and make
+       * a new one, which is what the desktop used to do itself. */
+      path_copy(copy, path, sizeof(copy));
+      if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
+          fs->unlink(fs, parent, leaf) != 0) {
+        f->rax = fs_fail(t);
+        return;
+      }
+      ino = fs->creat(fs, parent, leaf);
+      if (ino == 0) { f->rax = fs_fail(t); return; }
+    }
+  }
+  if (ino == 0 && (f->rsi & FS_OPEN_CREATE) != 0u) {
     path_copy(copy, path, sizeof(copy));
     if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
-        fs->readonly != 0u) { f->rax = (UINT64)-1; return; }
+        fs->readonly != 0u) { f->rax = fs_fail(t); return; }
     ino = fs->creat(fs, parent, leaf);
   }
-  if (ino == 0 || fs == NULL) { f->rax = (UINT64)-1; return; }
+  if (ino == 0 || fs == NULL) { f->rax = fs_fail(t); return; }
   for (i = 0; i < TASK_FD_MAX; i++) {
     if (!t->fd[i].used) {
       t->fd[i].ino = ino;
@@ -343,7 +400,7 @@ static void sys_fs_open(trap_frame_t *f) {
       return;
     }
   }
-  f->rax = (UINT64)-1;
+  f->rax = fs_fail(t);
 }
 
 static void sys_fs_read(trap_frame_t *f) {
@@ -354,12 +411,13 @@ static void sys_fs_read(trap_frame_t *f) {
   int index;
   UINT64 len = f->rdx > FS_IO_MAX ? FS_IO_MAX : f->rdx;
   if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 ||
-      t->fd[index].is_dir) { f->rax = (UINT64)-1; return; }
+      t->fd[index].is_dir) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
-  if (fs == NULL) { f->rax = (UINT64)-1; return; }
+  if (fs == NULL) { f->rax = fs_fail(t); return; }
   n = fs->read(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0 || user_copy(t->cr3, f->rsi, buf, (UINT64)n, 1) != 0) { f->rax = (UINT64)-1; return; }
+  if (n < 0 || user_copy(t->cr3, f->rsi, buf, (UINT64)n, 1) != 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
+  t->disk_bytes += (UINT64)n;
   f->rax = (UINT64)n;
 }
 
@@ -371,19 +429,51 @@ static void sys_fs_write(trap_frame_t *f) {
   UINT64 len = f->rdx > FS_IO_MAX ? FS_IO_MAX : f->rdx;
   INT64 n;
   if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 ||
-      t->fd[index].is_dir || user_copy(t->cr3, f->rsi, buf, len, 0) != 0) { f->rax = (UINT64)-1; return; }
+      t->fd[index].is_dir || user_copy(t->cr3, f->rsi, buf, len, 0) != 0) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
-  if (fs == NULL || fs->readonly != 0u) { f->rax = (UINT64)-1; return; }
+  if (fs == NULL || fs->readonly != 0u) { f->rax = fs_fail(t); return; }
   n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0) { f->rax = (UINT64)-1; return; }
+  if (n < 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
+  t->disk_bytes += (UINT64)n;
   f->rax = (UINT64)n;
+}
+
+static void sys_fs_lseek(trap_frame_t *f) {
+  task_t *t = sched_current();
+  vfs_fs_t *fs;
+  UINT64 base, size, pos, delta = f->rsi;
+  UINT16 mode;
+  int index;
+
+  f->rax = (UINT64)-1;
+  if (t == NULL || !session_logged_in() || f->rdx > 2u ||
+      (index = fs_fd_index(t, f->rdi)) < 0 || t->fd[index].is_dir) {
+    return;
+  }
+  fs = fd_fs(t, index);
+  if (fs == NULL || fs->stat(fs, t->fd[index].ino, &size, &mode) != 0 ||
+      mode != VFS_MODE_FILE) {
+    return;
+  }
+  base = f->rdx == 0u ? 0u : (f->rdx == 1u ? t->fd[index].offset : size);
+  if ((delta >> 63) != 0u) {
+    UINT64 magnitude = 0u - delta;
+    if (magnitude > base) return;
+    pos = base - magnitude;
+  } else {
+    if (delta > (UINT64)-1 - base) return;
+    pos = base + delta;
+  }
+  if (pos > size || (pos >> 63) != 0u) return;
+  t->fd[index].offset = pos;
+  f->rax = pos;
 }
 
 static void sys_fs_close(trap_frame_t *f) {
   task_t *t = sched_current();
   int index = (t == NULL || !session_logged_in()) ? -1 : fs_fd_index(t, f->rdi);
-  if (index < 0) { f->rax = (UINT64)-1; return; }
+  if (index < 0) { f->rax = fs_fail(t); return; }
   memset(&t->fd[index], 0, sizeof(t->fd[index]));
   f->rax = 0;
 }
@@ -398,7 +488,7 @@ static void sys_fs_stat(trap_frame_t *f) {
   UINT16 mode;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
       (ino = vfs_resolve_path(path, &fs)) == 0 || fs == NULL ||
-      fs->stat(fs, ino, &size, &mode) != 0) { f->rax = (UINT64)-1; return; }
+      fs->stat(fs, ino, &size, &mode) != 0) { f->rax = fs_fail(t); return; }
   memset(&out, 0, sizeof(out));
   out.size = size;
   out.mode = mode;
@@ -415,7 +505,7 @@ static void sys_fs_opendir(trap_frame_t *f) {
   UINT32 i;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
       (ino = vfs_resolve_path(path, &fs)) == 0 || fs == NULL ||
-      fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_DIR) { f->rax = (UINT64)-1; return; }
+      fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_DIR) { f->rax = fs_fail(t); return; }
   for (i = 0; i < TASK_FD_MAX; i++) {
     if (!t->fd[i].used) {
       t->fd[i].ino = ino;
@@ -428,7 +518,7 @@ static void sys_fs_opendir(trap_frame_t *f) {
       return;
     }
   }
-  f->rax = (UINT64)-1;
+  f->rax = fs_fail(t);
 }
 
 typedef struct { UINT32 skip; UINT32 seen; user_dirent_t *entry; vfs_fs_t *fs; } readdir_ctx_t;
@@ -447,17 +537,17 @@ static void sys_fs_readdir(trap_frame_t *f) {
   user_dirent_t out;
   readdir_ctx_t ctx;
   int index;
-  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 || !t->fd[index].is_dir) { f->rax = (UINT64)-1; return; }
+  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 || !t->fd[index].is_dir) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
-  if (fs == NULL) { f->rax = (UINT64)-1; return; }
+  if (fs == NULL) { f->rax = fs_fail(t); return; }
   memset(&out, 0, sizeof(out));
   ctx.skip = t->fd[index].dir_index;
   ctx.seen = 0;
   ctx.entry = &out;
   ctx.fs = fs;
-  if (fs->readdir(fs, t->fd[index].ino, fs_readdir_pick, &ctx) != 0) { f->rax = (UINT64)-1; return; }
+  if (fs->readdir(fs, t->fd[index].ino, fs_readdir_pick, &ctx) != 0) { f->rax = fs_fail(t); return; }
   if (ctx.seen <= ctx.skip) { f->rax = 0; return; }
-  if (user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) != 0) { f->rax = (UINT64)-1; return; }
+  if (user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) != 0) { f->rax = fs_fail(t); return; }
   t->fd[index].dir_index++;
   f->rax = 1;
 }
@@ -471,9 +561,9 @@ static void sys_fs_mkdir(trap_frame_t *f) {
   char *leaf;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
       vfs_resolve_parent(path, &fs, &parent, &leaf) != 0 ||
-      fs->readonly != 0u) { f->rax = (UINT64)-1; return; }
+      fs->readonly != 0u) { f->rax = fs_fail(t); return; }
   existing = fs->lookup(fs, parent, leaf);
-  if (existing != 0) { f->rax = (UINT64)-1; return; }
+  if (existing != 0) { f->rax = fs_fail(t); return; }
   f->rax = fs->mkdir(fs, parent, leaf) == 0 ? (UINT64)-1 : 0;
 }
 
@@ -484,25 +574,41 @@ static void sys_fs_unlink(trap_frame_t *f) {
   char path[FS_PATH_MAX];
   if (t == NULL || !session_logged_in() ||
       user_path(t, f->rdi, path) != 0 || vfs_mount_unlink_path(path) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = 0;
 }
 
-/* Rename (move) a path. Cross-mount moves are refused: inode numbers are
- * only meaningful inside one back end. */
+/* Rename (move) a path. Inode numbers are only meaningful inside one back
+ * end, so the two paths must resolve to the same mount; when they do not the
+ * answer is FS_EXDEV rather than a flat failure, because the operation is
+ * still possible through copy + delete and the shell needs to know that. */
 static void sys_fs_rename(trap_frame_t *f) {
   task_t *t = sched_current();
   char from[FS_PATH_MAX];
   char to[FS_PATH_MAX];
+  int rc;
+
   if (t == NULL || !session_logged_in() ||
-      user_path(t, f->rdi, from) != 0 || user_path(t, f->rsi, to) != 0 ||
-      vfs_mount_rename_path(from, to) != 0) {
-    f->rax = (UINT64)-1;
+      user_path(t, f->rdi, from) != 0 || user_path(t, f->rsi, to) != 0) {
+    f->rax = fs_fail(t);
     return;
   }
-  f->rax = 0;
+  rc = vfs_mount_rename_path(from, to);
+  if (rc == 0) {
+    f->rax = 0;
+    return;
+  }
+  if (rc == VFS_RENAME_EXDEV) {
+    f->rax = (UINT64)FS_EXDEV;
+    return;
+  }
+  if (rc == VFS_RENAME_NOSYS) {
+    f->rax = (UINT64)FS_ENOTSUP;
+    return;
+  }
+  f->rax = fs_fail(t);
 }
 
 /* ------------------------------------------------------------------ */
@@ -536,7 +642,7 @@ static void sys_fs_mount(trap_frame_t *f) {
       user_path(t, f->rdi, path) != 0 ||
       user_str(t, f->rsi, dev, sizeof(dev)) != 0 ||
       user_str(t, f->rdx, fstype, sizeof(fstype)) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = (mountcfg_mount(path, dev, fstype) == 0) ? 0 : (UINT64)-1;
@@ -548,7 +654,7 @@ static void sys_fs_umount(trap_frame_t *f) {
 
   if (t == NULL || !session_logged_in() ||
       user_path(t, f->rdi, path) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = (mountcfg_umount(path) == 0) ? 0 : (UINT64)-1;
@@ -647,6 +753,21 @@ static void sys_setup(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)install_reset();
     return;
 
+  case INSTALL_OP_SET_PLAN: {
+    install_part_t parts[INSTALL_MAX_PARTS];
+    UINT64         n = arg;
+
+    if (n > INSTALL_MAX_PARTS || (n != 0u && ptr == 0u) ||
+        (n != 0u && user_copy(t->cr3, ptr, parts,
+                              (UINT32)(n * sizeof(install_part_t)), 0) != 0)) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = (UINT64)(INT64)install_set_plan(n != 0u ? parts : NULL,
+                                             (UINT32)n);
+    return;
+  }
+
   default:
     f->rax = (UINT64)-1;
     return;
@@ -674,6 +795,7 @@ static void sys_session(trap_frame_t *f) {
   session_req_t req;
   INT32 rc;
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    kputs("[TRAP] session: request copy failed\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -727,12 +849,6 @@ static void sys_ipc_recv(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)IPC_EBADF;
     return;
   }
-  /* A previous park that timed out reports its error here, once. */
-  if (t->wait_err != 0) {
-    f->rax = (UINT64)(INT64)t->wait_err;
-    t->wait_err = 0;
-    return;
-  }
   if (port == 0) {
     port = t->pid;
   }
@@ -740,17 +856,39 @@ static void sys_ipc_recv(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)IPC_EMSGSIZE;
     return;
   }
-  rc = ipc_recv(port, &msg, (flags & IPC_F_BLOCK) != 0u);
-  if (rc == IPC_ERETRY) {
-    /* Rewind to the `syscall` instruction and leave RAX alone: it still
-     * holds the syscall number, which is exactly what the replay needs.
-     * The other argument registers were never touched either. */
-    f->rip -= SYSCALL_INSN_LEN;
-    return;
-  }
-  if (rc < 0) {
-    f->rax = (UINT64)(INT64)rc;
-    return;
+  /* A previous park reports its error here, once - but only when the inbox
+   * is genuinely empty. sched_expire_waiters() cannot know whether the
+   * message being waited for arrived in the same instant the deadline
+   * passed, and answering "timed out" while the answer was already queued
+   * turned a delivered reply into a failed Win::create(). Data wins: drain
+   * first, and fall back to the error only on an empty queue. */
+  if (t->wait_err != 0) {
+    int err = t->wait_err;
+
+    t->wait_err = 0;
+    rc = ipc_recv(port, &msg, 0);
+    if (rc == IPC_EAGAIN) {
+      f->rax = (UINT64)(INT64)err;
+      return;
+    }
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)rc;
+      return;
+    }
+    ipc_note_late_delivery();
+  } else {
+    rc = ipc_recv(port, &msg, (flags & IPC_F_BLOCK) != 0u);
+    if (rc == IPC_ERETRY) {
+      /* Rewind to the `syscall` instruction and leave RAX alone: it still
+       * holds the syscall number, which is exactly what the replay needs.
+       * The other argument registers were never touched either. */
+      f->rip -= SYSCALL_INSN_LEN;
+      return;
+    }
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)rc;
+      return;
+    }
   }
   {
     UINT32 total = (UINT32)IPC_HDR_SIZE + (UINT32)rc;
@@ -826,6 +964,14 @@ static void sys_ipc_stats(trap_frame_t *f) {
 
 static void sys_yield_call(trap_frame_t *f) {
   f->rax = 0;
+  /* B-34: an idle task that yields with nothing else runnable would be
+   * picked again immediately. Park it until the next tick so the machine
+   * can hlt; anything that becomes runnable in between wakes the scheduler
+   * through the ordinary path. */
+  if (sched_yield_is_idle_only() != 0) {
+    sched_park(0, 1);
+    return;
+  }
   sched_yield();
 }
 
@@ -837,7 +983,65 @@ static void sys_exit_call(trap_frame_t *f) {
   f->rax = 0;
 }
 
+/* Run a PE32 executable directly from the VFS. The leaf name becomes the
+ * task name, so the task manager and a second-launch check see the file the
+ * caller asked for. Only signed-off FAT/NovusFS paths can reach this call:
+ * the same login and path checks as every other file syscall apply. */
+static void sys_pe32_exec(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char path[FS_PATH_MAX];
+  char name[16];
+  UINT32 i, n = 0u;
+
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  for (i = 0u; path[i] != '\0'; i++) {
+    if (path[i] == '/') n = 0u;
+    else if (n + 1u < sizeof(name)) name[n++] = path[i];
+  }
+  name[n] = '\0';
+  if (n == 0u) { f->rax = (UINT64)-1; return; }
+  f->rax = (pe32_load_path(name, path) == 0) ? 0u : (UINT64)-1;
+}
+
 typedef void (*sys_fn_t)(trap_frame_t *);
+
+/* sleep(ticks) - B-36. A window application has to refresh on a clock ("the
+ * stats page once every 40 ticks"), but the only clock a client could reach
+ * was `yield`, so every app wrote `idle += 1; yield()` and the 40 then
+ * counted *loop iterations*, not ticks: the settings window repainted
+ * itself every few hundred microseconds, which is where the 35 000 refused
+ * IPC sends per second came from. Parking for a tick is the primitive the
+ * app loops actually need.
+ *
+ * The park is the same replay contract ipc_recv uses: the frame is rewound
+ * to the `syscall` instruction, and the deadline expiry leaves
+ * IPC_ETIMEDOUT in wait_err as the "you slept, carry on" marker. */
+static void sys_sleep_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32  ticks = (UINT32)f->rdi;
+
+  if (t == NULL) {
+    f->rax = (UINT64)(INT64)IPC_EBADF;
+    return;
+  }
+  if (t->wait_err != 0) {
+    t->wait_err = 0;
+    f->rax = 0;
+    return;
+  }
+  if (ticks == 0u) {
+    f->rax = 0;
+    return;
+  }
+  if (ticks > 6000u) {
+    ticks = 6000u; /* a minute: no caller may park the desktop forever */
+  }
+  sched_park(0, ticks);
+  f->rip -= SYSCALL_INSN_LEN;
+}
 
 typedef struct {
   UINT32      num;
@@ -871,6 +1075,10 @@ static void sys_update_call(trap_frame_t *f) {
     f->rax = (UINT64)-1;
     return;
   }
+  /* A CHECK only arms the state machine (the tick cannot read files or drive
+   * TCP); the scan runs here, on the first update syscall after the press,
+   * and any pending journal write goes out with it. */
+  novu_service_work();
   switch (req.op) {
     case NOVU_OP_STATUS: {
       const novu_service_t *s = novu_service_get();
@@ -901,7 +1109,16 @@ static void sys_update_call(trap_frame_t *f) {
       f->rax = 0;
       break;
     case NOVU_OP_ROLLBACK:
-      f->rax = (UINT64)(INT64)novu_apply_undo_last();
+      f->rax = session_logged_in() ? (UINT64)(INT64)novu_apply_undo_last(req.uuid)
+                                   : (UINT64)-1;
+      break;
+    case NOVU_OP_APPLY_LOCAL:
+      if (!session_logged_in() || req.path[0] != '/' ||
+          bounded_strlen(req.path, sizeof(req.path)) == sizeof(req.path)) {
+        f->rax = (UINT64)-1;
+      } else {
+        f->rax = (UINT64)(INT64)novu_apply_path(req.path);
+      }
       break;
     case NOVU_OP_DEFER:
       novu_queue_defer(req.uuid);
@@ -922,15 +1139,43 @@ static void sys_update_call(trap_frame_t *f) {
  * Without an installed cabundle https_get fails closed (returns -1). */
 static UINT8 g_https_buf[NET_HTTP_MAX];
 
-static void sys_https_call(trap_frame_t *f) {
+static void sys_https_call_body(trap_frame_t *f) {
   task_t *t = sched_current();
   user_https_req_t req;
   UINT32 ip = 0, part = 0, dots = 0, i;
-  int ok = 1, rc;
+  UINT32 cap;
+  UINT16 dport;
+  int ok = 1, rc, plain;
 
+  kputs("[HTTP] enter\n");
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    kputs("[HTTP] bad request copy\n");
     f->rax = (UINT64)-1;
     return;
+  }  /* Both strings are fixed-size fields, and the parser below walks `host`
+   * until it meets a NUL. A copy that used up the whole field has no
+   * terminator inside it, so accepting it means reading past the struct -
+   * and `https_get` would then send those bytes as the SNI name. */
+  if (bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host) ||
+      bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path)) {
+    kputs("[HTTP] unterminated host/path\n");
+    f->rax = (UINT64)-1;
+    return;
+  }
+  /* rdx is the caller's buffer size; the struct carries its own cap and the
+   * smaller of the two wins. A zero cap has nowhere to put a body, which is
+   * a caller bug, not "use the kernel's buffer instead". */
+  cap = (UINT32)f->rdx;
+  if (req.response_cap != 0u && req.response_cap < cap) {
+    cap = req.response_cap;
+  }
+  if (cap == 0u) {
+    kputs("[HTTP] zero response cap\n");
+    f->rax = (UINT64)-1;
+    return;
+  }
+  if (cap > (UINT32)sizeof(g_https_buf)) {
+    cap = (UINT32)sizeof(g_https_buf);
   }
   for (i = 0; req.host[i] != 0 && i < 16u; i++) {
     char c = req.host[i];
@@ -950,19 +1195,46 @@ static void sys_https_call(trap_frame_t *f) {
     }
   }
   if (!ok || dots != 3u) {
-    UINT32 spins = 0;
+    UINT64 give_up;
     if (net_dns_resolve(req.host) != 0) {
+      kputs("[HTTP] dns submit failed\n");
       f->rax = (UINT64)-1;
       return;
     }
-    while (net_dns_status() == 1) {
-      sched_yield();
-      if (++spins > 2000000u) {
-        f->rax = (UINT64)-1;
-        return;
+    /* Drive the network from here. The resolver is advanced by net_tick(), and
+     * the caller is a task sitting inside its own syscall: nothing else is
+     * guaranteed to run the tick while it waits, so a lookup could sit at
+     * state 1 until the retry deadline expired with the reply never read -
+     * which is what "dns timeout" on a working link looked like. Bounded by the
+     * clock for the same reason the connect loop is: a spin count measures the
+     * host's speed, not the network's patience. */
+    give_up = cpu_uptime_us() + 5000000ull;
+    {
+      UINT64 kick_at = 0;
+
+      while (net_dns_status() == 1) {
+        UINT64 now = cpu_uptime_us();
+
+        net_tick();
+        /* The first send can be lost to an aged-out ARP entry for the server
+         * (net_send_ip returns -2 and the datagram is gone), and the tick's own
+         * retry is a second away at best. Resending every quarter second makes
+         * the lookup survive that window instead of reporting a timeout on a
+         * link that is up. */
+        if (now >= kick_at) {
+          (void)net_dns_kick();
+          kick_at = now + 250000ull;
+        }
+        sched_yield();
+        if (now > give_up) {
+          kputs("[HTTP] dns timeout\n");
+          f->rax = (UINT64)-1;
+          return;
+        }
       }
     }
     if (net_dns_status() != 2) {
+      kputs("[HTTP] dns unresolved\n");
       f->rax = (UINT64)-1;
       return;
     }
@@ -970,12 +1242,39 @@ static void sys_https_call(trap_frame_t *f) {
   } else {
     ip |= part << 24;
   }
-  if (net_http_ready() == 0) {
+  plain = (req.reserved & NOVU_HTTP_FLAG_PLAIN) != 0u;
+  /* A plain request has no certificate to verify, so the cabundle gate that
+   * guards TLS must not apply to it. */
+  if (!plain && net_http_ready() == 0) {
+    kputs("[HTTP] no cabundle\n");
     f->rax = (UINT64)-1; /* no cabundle: fail closed */
     return;
   }
-  rc = https_get(ip, (UINT16)(req.port != 0u ? req.port : 443u), req.host,
-                 req.path, 0u, g_https_buf, sizeof(g_https_buf));
+  dport = (UINT16)(req.port != 0u ? req.port
+                                  : (plain ? NET_HTTP_PORT_PLAIN
+                                           : NET_HTTP_PORT_TLS));
+  /* One line per request on the serial console: the browser's only failure
+   * message is a generic "connection failed", so the transport has to say
+   * which half broke - scheme, host, port, or the exchange itself. */
+  kputs("[HTTP] "); kputs(plain ? "http " : "https "); kputs(req.host);
+  kputs(" path="); kputs(req.path); kputs(" port="); kputs_dec(dport);
+  kputs(" ip="); kputs_hex(ip); kputs("\n");
+  if (plain) {
+    rc = http_get(ip, dport, req.host, req.path, g_https_buf, cap);
+  } else {
+    rc = https_get(ip, dport, req.host, req.path, 0u, g_https_buf, cap);
+  }
+  /* Signed print: kputs_dec takes an unsigned value, so a failed fetch used to
+   * read "rc=18446744073709551615" instead of "-1" - the one log line a reader
+   * checks first was the least readable in the whole path. */
+  kputs("[HTTP] rc=");
+  if (rc < 0) {
+    kputs("-");
+    kputs_dec((UINT64)(-rc));
+  } else {
+    kputs_dec((UINT64)rc);
+  }
+  kputs("\n");
   if (rc <= 0) {
     f->rax = (UINT64)-1;
     return;
@@ -985,6 +1284,19 @@ static void sys_https_call(trap_frame_t *f) {
     return;
   }
   f->rax = (UINT64)rc;
+}
+
+/* B-34: the request path is the one place whose failure the ABI reports as a
+ * bare -1, so its lines must reach the port even after the boot budget has
+ * been spent. Marking the whole call gives every failure point inside
+ * https_get the same treatment without threading a flag through it, and the
+ * brief is bounded, so a path that hangs cannot re-open the flood. */
+static void sys_https_call(trap_frame_t *f) {
+  int marked = serial_urgent_begin();
+  sys_https_call_body(f);
+  if (marked) {
+    serial_urgent_end();
+  }
 }
 
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
@@ -1022,6 +1334,13 @@ static void sys_console(trap_frame_t *f) {
   } else if (op == 1u) { /* read: keyboard when a console is bound, else serial */
     UINT64 got = 0;
 
+    /* The input queue is shared by every console-bound task. Without this
+     * check any program could drain keystrokes typed into another one.
+     * Output (op 0) stays open: console_write() is how apps print to COM1. */
+    if (uid_has(uid_current(), UID_CAP_DIAG) == 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
     while (got < len) {
       UINT64 room = len - got;
       UINT64 n = 0;
@@ -1059,6 +1378,102 @@ static void sys_console(trap_frame_t *f) {
 
 /* README part 8: one numbered table, one ABI. A new call is a new row;
  * nothing else in the kernel needs to know its number. */
+static void sys_dmesg(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char buf[KLOG_CAP + 1u];
+  UINT32 n;
+
+  if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > sizeof(buf)) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  n = klog_snapshot(buf, (UINT32)f->rsi);
+  f->rax = user_copy(t->cr3, f->rdi, buf, n + 1u, 1) == 0
+               ? n : (UINT64)-1;
+}
+
+static void sys_ps(trap_frame_t *f) {
+  task_t *t = sched_current();
+  sched_process_info_t records[SCHED_MAX_TASKS];
+  UINT32 count;
+
+  if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > SCHED_MAX_TASKS) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  count = sched_process_list(records, (UINT32)f->rsi);
+  f->rax = user_copy(t->cr3, f->rdi, records, count * sizeof(records[0]), 1) == 0
+               ? count : (UINT64)-1;
+}
+
+static void sys_mmap(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = t != NULL ? (UINT64)vm_anon_map(&t->space, f->rdi, f->rsi)
+                     : (UINT64)-1;
+}
+
+static void sys_munmap(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = t != NULL ? (UINT64)vm_anon_unmap(&t->space, f->rdi, f->rsi)
+                     : (UINT64)-1;
+}
+
+static void sys_fork(trap_frame_t *f) {
+  f->rax = (UINT64)sched_fork(f);
+}
+
+static void sys_wait(trap_frame_t *f) {
+  f->rax = (UINT64)sched_wait(f->rdi);
+}
+
+static void sys_tz(trap_frame_t *f) {
+  f->rax = (UINT64)-1;
+  if (f->rdi == 0u && f->rsi == 0u) f->rax = (UINT64)rtc_tz_hours();
+  if (f->rdi == 1u) f->rax = (UINT64)rtc_tz_set(f->rsi);
+}
+
+static void sys_localtime(trap_frame_t *f) {
+  rtc_calendar_t now;
+  task_t *t = sched_current();
+
+  f->rax = (UINT64)-1;
+  if (t != NULL && f->rdi != 0u && f->rsi == sizeof(now) &&
+      rtc_calendar_read(1, &now) &&
+      user_copy(t->cr3, f->rdi, &now, sizeof(now), 1) == 0) f->rax = 0;
+}
+
+/* The renderer may be using a TrueType face whose ASCII advance is not the
+ * bitmap font's 6 px (Noto Sans SC gives 8 px for 'A'). Applications that
+ * place a caret or wrap a line need the same advance the renderer uses, so
+ * publish the first 256 codepoints once instead of guessing. */
+static void sys_font_table(trap_frame_t *f) {
+  static int  logged;
+  UINT16      table[256];
+  UINT32      cp;
+  task_t     *t = sched_current();
+
+  f->rax = (UINT64)-1;
+  if (t == NULL || f->rdi == 0u) {
+    return;
+  }
+  for (cp = 0u; cp < 256u; cp++) {
+    table[cp] = (UINT16)nd_char_adv(cp, 1u);
+  }
+  if (user_copy(t->cr3, f->rdi, table, sizeof(table), 1) == 0) {
+    if (logged == 0) {
+      logged = 1;
+      kputs("[SVC] font table: A=");
+      kputs_hex(table['A']);
+      kputs("px, space=");
+      kputs_hex(table[' ']);
+      kputs("px\n");
+    }
+    f->rax = 0;
+  }
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1089,12 +1504,63 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_UPDATE, "update", sys_update_call},
     {SYS_HTTPS, "https", sys_https_call},
     {SYS_CONSOLE, "console", sys_console},
+    {SYS_SLEEP, "sleep", sys_sleep_call},
+    {SYS_PE32_EXEC, "pe32_exec", sys_pe32_exec},
+#if CONFIG_NOVUS_DWM
+    {SYS_VMEM_ALLOC, "vmem_alloc", dwm_sys_vmem_alloc},
+    {SYS_VMEM_FREE, "vmem_free", dwm_sys_vmem_free},
+    {SYS_VMEM_MAP, "vmem_map", dwm_sys_vmem_map},
+    {SYS_VMEM_GRANT, "vmem_grant", dwm_sys_vmem_grant},
+    {SYS_SURFACE_PRESENT, "surface_present", dwm_sys_surface_present},
+    {SYS_WAIT_VSYNC, "wait_vsync", dwm_sys_wait_vsync},
+    {SYS_SET_EXCLUSIVE, "set_exclusive", dwm_sys_set_exclusive},
+    {SYS_SET_CURSOR, "set_cursor", dwm_sys_set_cursor},
+    {SYS_DWM_QUERY, "dwm_query", dwm_sys_query},
+    {SYS_SET_MODE, "set_mode", dwm_sys_set_mode},
+    {SYS_GFX3D_DRAW, "gfx3d_draw", gfx3d_sys_draw},
+    {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
+#endif
+    {SYS_DMESG, "dmesg", sys_dmesg},
+    {SYS_LSEEK, "lseek", sys_fs_lseek},
+    {SYS_PS, "ps", sys_ps},
+    {SYS_MMAP, "mmap", sys_mmap},
+    {SYS_MUNMAP, "munmap", sys_munmap},
+    {SYS_FORK, "fork", sys_fork},
+    {SYS_WAIT, "wait", sys_wait},
+    {SYS_TZ, "tz", sys_tz},
+    {SYS_LOCALTIME, "localtime", sys_localtime},
+    {SYS_FONT_TABLE, "font_table", sys_font_table},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be
  * visible in the log, not silently ignored. */
 static UINT32 g_unknown_calls;
 static UINT32 g_abi_denials;
+
+/* Run one service operation on behalf of a caller.
+ *
+ * The operations read their arguments from the trap frame, so the frame is
+ * built here: the service path and the trap path share one implementation
+ * and one table, and there is no second copy of the argument convention to
+ * drift. The result is what the operation left in the frame. */
+INT64 svc_invoke(UINT32 op, UINT64 a, UINT64 b, UINT64 c, UINT64 d) {
+  trap_frame_t f;
+  UINT32       i;
+
+  memset(&f, 0, sizeof(f));
+  f.rax = (UINT64)op;
+  f.rdi = a;
+  f.rsi = b;
+  f.rdx = c;
+  f.r10 = d;
+  for (i = 0; i < sizeof(g_syscalls) / sizeof(g_syscalls[0]); i++) {
+    if (g_syscalls[i].num == op) {
+      g_syscalls[i].fn(&f);
+      return (INT64)f.rax;
+    }
+  }
+  return -1;
+}
 
 static void syscall_dispatch(trap_frame_t *f) {
   UINT32 i;
@@ -1103,7 +1569,7 @@ static void syscall_dispatch(trap_frame_t *f) {
   /* A compatibility process is confined to its own gate: only SYS_WIN32 and
    * SYS_EXIT are reachable, so a PE image can never touch IPC, files, power
    * or the installer even if it learns the native syscall numbers. */
-  if (t != NULL && t->abi == TASK_ABI_WIN32 &&
+  if (t != NULL && (t->abi == TASK_ABI_WIN32 || t->abi == TASK_ABI_WOW32) &&
       (UINT32)f->rax != SYS_WIN32 && (UINT32)f->rax != SYS_EXIT) {
     if (g_abi_denials < 8u) {
       g_abi_denials++;
@@ -1112,6 +1578,29 @@ static void syscall_dispatch(trap_frame_t *f) {
       kputs("\n");
     }
     f->rax = (UINT64)-1;
+    return;
+  }
+
+  /* The trap is the transport now. A service operation belongs to the
+   * service port, where the caller's identity is known and its capability
+   * can be checked; letting it through here would be an operation without
+   * an owner. */
+  if (svc_is_transport((UINT32)f->rax) == 0) {
+    if (g_unknown_calls < 8u) {
+      g_unknown_calls++;
+      kputs("[TRAP] service operation on the trap path, refused: ");
+      kputs_hex(f->rax);
+      kputs("\n");
+    }
+    f->rax = (UINT64)-1;
+    return;
+  }
+
+  /* This is the only place in the kernel that runs with a task's stack and
+   * interrupts enabled, which is what a deferred S5 needs to flush a write
+   * cache. It never returns once it starts servicing. */
+  if (power_shutdown_pending()) {
+    power_shutdown_service();
     return;
   }
 
@@ -1130,9 +1619,96 @@ static void syscall_dispatch(trap_frame_t *f) {
   f->rax = (UINT64)-1;
 }
 
+/* B-55: a ring-0 fault ends in the blue screen, with the numbers a reader
+ * needs to say which fault it was. The log gets the same line as before; the
+ * screen gets a stop code and the three registers that identify the fault. */
+static void kernel_fault_stop(const char *name, UINT64 err, UINT64 rip,
+                              UINT64 cr2, int have_cr2) {
+  char   buf[192];
+  UINT32 n = 0u;
+  UINT64 vals[3];
+  static const char *keys[3] = {"err=", "rip=", "cr2="};
+  UINT32 k;
+  UINT32 i;
+
+  /* First line names the fault; the screen already knows the machine
+   * stopped, what it needs is which exception it was. */
+  for (i = 0u; name != 0 && name[i] != '\0' && i < 64u; i++) {
+    buf[n++] = name[i];
+  }
+  if (n + 2u < sizeof(buf)) {
+    buf[n++] = '\n';
+  }
+
+  {
+    UINT64 offset;
+    const char *sym = nksym_nearest(rip, &offset);
+    const char *prefix = "at ";
+    for (i = 0u; prefix[i] != '\0'; i++) buf[n++] = prefix[i];
+    if (sym == NULL) {
+      buf[n++] = '?';
+    } else {
+      UINT32 digits = 1u;
+      for (i = 0u; sym[i] != '\0' && i < 40u; i++) buf[n++] = sym[i];
+      buf[n++] = '+';
+      buf[n++] = '0';
+      buf[n++] = 'x';
+      while ((offset >> (digits * 4u)) != 0u && digits < 15u) digits++;
+      while (digits > 0u) {
+        UINT32 digit = (UINT32)((offset >> (--digits * 4u)) & 0xFu);
+        buf[n++] = "0123456789abcdef"[digit];
+      }
+    }
+    buf[n++] = '\n';
+  }
+
+  vals[0] = err;
+  vals[1] = rip;
+  vals[2] = cr2;
+  for (k = 0u; k < ((have_cr2 != 0) ? 3u : 2u); k++) {
+    UINT64 v = vals[k];
+
+    for (i = 0u; keys[k][i] != '\0' && n + 2u < sizeof(buf); i++) {
+      buf[n++] = keys[k][i];
+    }
+    if (n + 3u < sizeof(buf)) {
+      buf[n++] = '0';
+      buf[n++] = 'x';
+    }
+    for (i = 16u; i > 0u && n + 2u < sizeof(buf); i--) {
+      UINT32 d = (UINT32)((v >> ((i - 1u) * 4u)) & 0xFu);
+
+      buf[n++] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+    }
+    if (k + 1u < ((have_cr2 != 0) ? 3u : 2u) && n + 2u < sizeof(buf)) {
+      buf[n++] = ' ';
+    }
+  }
+  buf[n] = '\0';
+  kpanic("KERNEL_FAULT", buf);
+}
+
+_Static_assert(offsetof(trap_frame_t, r15) == 0 &&
+               offsetof(trap_frame_t, rax) == 112 &&
+               offsetof(trap_frame_t, vector) == 120 &&
+               offsetof(trap_frame_t, errcode) == 128 &&
+               offsetof(trap_frame_t, rip) == 136 &&
+               offsetof(trap_frame_t, cs) == 144 &&
+               offsetof(trap_frame_t, rflags) == 152 &&
+               offsetof(trap_frame_t, rsp) == 160 &&
+               offsetof(trap_frame_t, ss) == 168 &&
+               sizeof(trap_frame_t) == 176, "trap.S frame layout");
+
 static void trap_exception(trap_frame_t *f) {
+  const char *nm = trap_name(f->vector);
+  UINT64 cr2 = 0;
+
+  if (f->vector == 14u) {
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+  }
+
   kputs("[TRAP] ");
-  kputs(trap_name(f->vector));
+  kputs(nm);
   kputs(" err=");
   kputs_hex(f->errcode);
   kputs(" rip=");
@@ -1145,11 +1721,18 @@ static void trap_exception(trap_frame_t *f) {
     /* Which address faulted, not only where the instruction was: the error
      * code says read or write, CR2 says what was touched. A fault inside a
      * pixel copy is meaningless without it. */
-    UINT64 cr2;
-
-    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     kputs(" cr2=");
     kputs_hex(cr2);
+    kputs("\n");
+
+    if ((f->cs & 3u) == 3u) {
+      kputs("[TRAP] fault in user code: task terminated, kernel continues\n");
+      sched_exit_current(-1);
+      return;
+    }
+    kputs("[TRAP] kernel fault: stopping on the blue screen\n");
+    kernel_fault_stop(nm, f->errcode, f->rip, cr2, 1);
+    return;
   }
   kputs("\n");
 
@@ -1158,15 +1741,21 @@ static void trap_exception(trap_frame_t *f) {
     sched_exit_current(-1);
     return;
   }
-  kputs("[TRAP] kernel fault: halting\n");
-  for (;;) {
-    cpu_halt();
-  }
+  kputs("[TRAP] kernel fault: stopping the machine\n");
+  /* The A-core stop path owns the glass directly; it never returns. */
+  bsod_fault(f);
 }
 
 UINT64 trap_dispatch(trap_frame_t *f) {
+#if CONFIG_NOVUS_SMEP_SMAP
+  /* IDT entry preserves AC in the live flags. The saved user flags stay
+   * intact for iret, but kernel dispatch always starts with AC clear. */
+  cpu_clear_ac();
+#endif
   if (f->vector == IDT_SYSCALL_MARK) {
     syscall_dispatch(f);
+  } else if (f->vector == IDT_WOW32_MARK) {
+    wow32_syscall(f);
   } else if (f->vector == IDT_TIMER_VECTOR) {
     /* Retire the LAPIC timer interrupt before running tick work; the
      * timer branch then shares the ordinary frame-return scheduler path.

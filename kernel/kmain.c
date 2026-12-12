@@ -22,6 +22,7 @@
 #include "shared_mem.h"
 #include "pmm.h"
 #include "mm.h"
+#include "pci.h"
 #include "acpi.h"
 #include "ide.h"
 #include "heap.h"
@@ -32,20 +33,23 @@
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
  * path, so the kernel stage can reach its public header directly. */
 #include "../fs/vfs.h"
-#include "../fs/vfs_mount.h"
 #include "mountcfg.h"
 #include "../fs/novusfs/novusfs.h"
 /* M12: the ext4 driver, built from fs/ext4. */
 #include "../fs/ext4/ext4.h"
+/* M13: the NTFS driver. */
+#include "../fs/ntfs/ntfs.h"
 /* M3: block device table (to adopt the live root) and the signed module
  * loader, both new this milestone. */
 #include "blkdev.h"
 #include "ahci.h"
 #include "nvme.h"
 #include "usb.h"
+#include "hid.h"
 /* M12: the device table the device manager reads. */
 #include "devtab.h"
 #include "touchpad.h"
+#include "i2c_hid.h"
 #include "gpt.h"
 #include "power.h"
 #include "session.h"
@@ -70,17 +74,30 @@
 #include "nd_icon.h"
 /* M6: kernel-assisted IPC and the Novus-WM window manager. */
 #include "ipc.h"
+#include "svc.h"
+#include "uid.h"
 #include "nwm.h"
 #include "apps.h"
+#include "sysapps.h"
 #include "install.h"
 #include "lang.h"
 #include "sysinfo.h"
 #include "gpu.h"
+#include "gpu_intel.h"
 #include "gpu2d.h"
+#include "gfx3d.h"
+#include "vidmem.h"
+#include "crtc.h"
+#include "rtc.h"
 #include "net.h"
+#include "hda.h"
 #include "irq.h"
+#include "klog.h"
+/* Local test aid: kernel log mirror on the boot USB stick. */
+#include "usblog.h"
 
-/* Unified output entry: mirror text to both VGA and COM1. */
+/* Unified output entry: mirror text to VGA, COM1 and the ring the boot
+ * splash paints over its backdrop. */
 void kputs(const char *s) {
   /* Reentrant: the timer ISR (and other interrupt handlers) also call kputs
    * to mirror to the UART, whose byte-wise writes are not concurrency-safe.
@@ -88,12 +105,46 @@ void kputs(const char *s) {
   UINT64 flags = irq_save();
   vga_puts(s);
   serial_puts(s);
+  klog_puts(s);
+  /* Local test aid: keep a copy of the whole boot log in RAM until there is
+   * a USB device to put it on (usblog.c). No device I/O on this path. */
+  usblog_puts(s);
 #if CONFIG_NOVUS_DISPLAY
   /* Third sink: the framebuffer, when the graphical splash is not running.
    * It is what makes a laptop without a serial port readable at all. */
   fbcon_puts(s);
+  /* Fourth sink: the splash's own log panel, repainted once per finished
+   * line. Interrupts are masked on this path (the timer is only armed far
+   * later), so the repaint cannot run inside an ISR. Without this the panel
+   * is only as fresh as the last nd_boot_stage(), and a machine that stops
+   * inside a driver probe shows a log that already looks finished. */
+  if (nd_boot_splash_active()) {
+    const char *p;
+
+    for (p = s; *p != '\0'; p++) {
+      if (*p == '\n') {
+        nd_boot_log_refresh();
+        break;
+      }
+    }
+  }
 #endif
   irq_restore(flags);
+}
+
+void kputs_dec(UINT64 v) {
+  char  buf[22];
+  UINTN i = sizeof(buf) - 1u;
+
+  buf[i] = '\0';
+  if (v == 0u) {
+    buf[--i] = '0';
+  }
+  while (v != 0u && i > 0u) {
+    buf[--i] = (char)('0' + (char)(v % 10u));
+    v /= 10u;
+  }
+  kputs(&buf[i]);
 }
 
 void kputs_hex(UINT64 v) {
@@ -112,6 +163,35 @@ void kputs_hex(UINT64 v) {
 static UINT64 g_timeline_start;
 static UINT64 g_timeline_hz;
 static UINT16 g_pm_timer_port; /* from the FADT, 0 when none */
+/* 1 when the boot stage published a live root, i.e. when the ramdisk file
+ * system instance is NOT the root and its selftest can leave the critical
+ * path (see the deferred phase in boot_deferred()). */
+static UINT8 g_boot_have_live_root;
+/* The live root itself, at file scope so the block that adopts it and the
+ * code that reads the size can share one instance without a second static
+ * inside a brace. */
+static novusfs_fs_t g_livefs;
+
+/* The firmware stage probes the TSC rate against the ACPI PM timer at the
+ * very start of the boot, while its own FADT port is already known, and then
+ * calls novus_timeline() from the graphics code before ExitBootServices.
+ * Left to itself that first call would run the full probe with no port from
+ * the FADT, and each failing fallback port costs PM_TIMER_SPINS port reads -
+ * four seconds in which the firmware logo sits frozen on the panel. Seeding
+ * the already measured pair makes those firmware-stage lines free. The kernel
+ * stage clears the seed on entry and keeps its own numbering. */
+void novus_timeline_seed(UINT64 start_tsc, UINT64 hz) {
+  if (hz == 0u || g_timeline_hz != 0u) {
+    return;
+  }
+  g_timeline_start = start_tsc;
+  g_timeline_hz = hz;
+}
+
+void novus_timeline_reset(void) {
+  g_timeline_start = 0u;
+  g_timeline_hz = 0u;
+}
 
 #define PM_TIMER_PORT    0x608u /* only a fallback when the FADT says nothing */
 #define PM_TIMER_MASK    0x00FFFFFFu
@@ -198,6 +278,170 @@ static UINT64 timeline_probe_hz(void) {
   }
 }
 
+/* Microseconds since the boot timeline's start, from the same TSC and the same
+ * rate novus_timeline() calibrated. Split into whole seconds and a remainder
+ * before multiplying, so the intermediate value stays far below 2^64 for any
+ * uptime this kernel can reach (a single (cycles * 1e6) would overflow after
+ * roughly an hour at 3 GHz). */
+UINT64 cpu_uptime_us(void) {
+  UINT64 elapsed;
+
+  if (g_timeline_hz == 0u) {
+    return 0u;
+  }
+  elapsed = timeline_rdtsc();
+  if (elapsed <= g_timeline_start) {
+    return 0u;
+  }
+  elapsed -= g_timeline_start;
+  return (elapsed / g_timeline_hz) * 1000000u +
+         ((elapsed % g_timeline_hz) * 1000000u) / g_timeline_hz;
+}
+
+#define HPET_CONFIG_OFFSET 0x10u
+#define HPET_COUNTER_OFFSET 0xf0u
+#define HPET_FS_PER_US 1000000000ULL
+#define PIT_HZ 1193182ULL
+
+static volatile UINT8 *g_hpet;
+static UINT64 g_hpet_period;
+static UINT64 g_hpet_mask;
+
+#if CONFIG_NOVUS_SMEP_SMAP
+static void cpu_enable_smep_smap(void) {
+  UINT32 max_leaf, features;
+  const UINT32 mask = (1u << 7) | (1u << 20);
+  UINT64 cr4;
+
+  cpuid(0, 0, &max_leaf, 0, 0, 0);
+  if (max_leaf < 7u) {
+    kputs("[CPU] SMEP/SMAP unavailable\n");
+    return;
+  }
+  cpuid(7, 0, 0, &features, 0, 0);
+  if ((features & mask) != mask) {
+    kputs("[CPU] SMEP/SMAP unavailable\n");
+    return;
+  }
+  cr4 = cpu_read_cr4() | CPU_CR4_SMEP | CPU_CR4_SMAP;
+  __asm__ volatile("clac; mov %0, %%cr4" : : "r"(cr4) : "memory");
+  kputs("[CPU] SMEP/SMAP enabled\n");
+}
+#endif
+
+static UINT64 hpet_ticks(void) {
+  if (g_hpet_mask == 0xffffffffu) {
+    return *(volatile UINT32 *)(g_hpet + HPET_COUNTER_OFFSET);
+  }
+  return *(volatile UINT64 *)(g_hpet + HPET_COUNTER_OFFSET);
+}
+
+UINT64 hpet_us(void) {
+  UINT64 ticks;
+  if (g_hpet == NULL) return 0u;
+  ticks = hpet_ticks();
+  return (ticks / HPET_FS_PER_US) * g_hpet_period +
+         ((ticks % HPET_FS_PER_US) * g_hpet_period) / HPET_FS_PER_US;
+}
+
+static void hpet_init(UINT64 mmap, UINT64 size, UINT64 stride) {
+  const acpi_table_t *table = acpi_find_table(mmap, size, stride, "HPET");
+  UINT64 base, caps, period;
+  volatile UINT8 *regs;
+  volatile UINT64 *config;
+  const UINT8 *gas;
+
+  if (table == NULL || table->length < 56u) goto absent;
+  gas = (const UINT8 *)table + 40u;
+  if (gas[0] != 0u || gas[2] != 0u) goto absent; /* system memory, bit offset 0 */
+  memcpy(&base, gas + 4u, sizeof(base));
+  if (base == 0u || (base & 7u) != 0u || base > (UINT64)-1 - 1024u) goto absent;
+  regs = mm_map_phys(base, 1024u, MM_MAP_UC);
+  if (regs == NULL) goto absent;
+  caps = *(volatile UINT64 *)regs;
+  period = caps >> 32;
+  if (period == 0u || period > 100000000u) goto absent;
+
+  config = (volatile UINT64 *)(regs + HPET_CONFIG_OFFSET);
+  /* Enable only the main counter. Leave legacy replacement disabled when
+   * taking ownership of a disabled timer. An already-running firmware
+   * counter retains its settings and current count. */
+  if ((*config & 1u) == 0u) *config = 1u;
+  g_hpet_period = period;
+  g_hpet_mask = (caps & (1u << 13)) != 0u ? (UINT64)-1 : 0xffffffffu;
+  g_hpet = regs;
+  kputs("[HPET] base=");
+  kputs_hex(base);
+  kputs(" period=");
+  kputs_hex(period);
+  kputs(" fs frequency=");
+  kputs_hex(1000000000000000ULL / period);
+  kputs(" Hz\n");
+  return;
+
+absent:
+  kputs("[HPET] not present\n");
+}
+
+static int delay_pm(UINT32 us) {
+  UINT32 ticks, start, spins;
+  if (g_pm_timer_port == 0u) return 0;
+  ticks = (UINT32)(((UINT64)us * PM_TIMER_HZ + 999999u) / 1000000u);
+  start = io_in32(g_pm_timer_port) & PM_TIMER_MASK;
+  for (spins = 0u; spins < PM_TIMER_SPINS; spins++) {
+    UINT32 now = io_in32(g_pm_timer_port) & PM_TIMER_MASK;
+    if (((now - start) & PM_TIMER_MASK) >= ticks) return 1;
+    nd_boot_spin_tick();
+    __asm__ volatile("pause");
+  }
+  return 0;
+}
+
+static int delay_hpet(UINT32 us) {
+  UINT64 ticks, start;
+  UINT32 spins;
+  if (g_hpet == NULL) return 0;
+  ticks = ((UINT64)us * HPET_FS_PER_US + g_hpet_period - 1u) / g_hpet_period;
+  if (ticks >= g_hpet_mask) return 0;
+  start = hpet_ticks();
+  for (spins = 0u; spins < 1000000u; spins++) {
+    if (((hpet_ticks() - start) & g_hpet_mask) >= ticks) return 1;
+    nd_boot_spin_tick();
+    __asm__ volatile("pause");
+  }
+  return 0;
+}
+
+static void delay_pit(UINT32 us) {
+  UINT32 ticks = (UINT32)(((UINT64)us * PIT_HZ + 999999u) / 1000000u);
+  UINT64 flags = irq_save();
+  UINT8 gate = io_in8(0x61u);
+  UINT32 spins;
+
+  /* PIT channel 2, mode 0 and speaker disconnected. Channel 0 is untouched. */
+  io_out8(0x61u, (UINT8)(gate & ~3u));
+  io_out8(0x43u, 0xb0u);
+  io_out8(0x42u, (UINT8)ticks);
+  io_out8(0x42u, (UINT8)(ticks >> 8));
+  io_out8(0x61u, (UINT8)((gate & ~2u) | 1u));
+  for (spins = 0u; spins < 100000u; spins++) {
+    if ((io_in8(0x61u) & 0x20u) != 0u) break;
+    nd_boot_spin_tick();
+    __asm__ volatile("pause");
+  }
+  io_out8(0x61u, gate);
+  irq_restore(flags);
+}
+
+void cpu_delay_us(UINT32 us) {
+  while (us != 0u) {
+    /* Fit the PIT divisor and keep PM counter wrap unambiguous. */
+    UINT32 chunk = us > 10000u ? 10000u : us;
+    if (!delay_pm(chunk) && !delay_hpet(chunk)) delay_pit(chunk);
+    us -= chunk;
+  }
+}
+
 void novus_timeline(const char *stage) {
   UINT64 elapsed;
   UINT64 value;
@@ -250,6 +494,9 @@ void novus_timeline(const char *stage) {
   buf[j++] = '\n';
   buf[j] = '\0';
   kputs(buf);
+  /* Local test aid: stage markers are the natural flush points for the boot
+   * USB log; they run with interrupts on, which the USB backend needs. */
+  usblog_flush(0);
 }
 
 typedef struct {
@@ -352,13 +599,263 @@ static void storage_mount_ahci_novusfs(void) {
   }
 }
 
+/* Adopt the boot stage's live root as a memory-backed block device. This is
+ * the whole live-root principle: the image is already in RAM, so mounting it
+ * must never wait for a disk. It has to run before any real-disk probe, and
+ * it has to survive firmware placing the reserved pages above the direct-map
+ * window (mm_map_phys maps them on demand). */
+static int adopt_live_root(void) {
+  shared_mem_t *shm = shared_mem_get();
+  UINT64        base;
+  UINT64        bytes;
+  UINT64        ram_top;
+  void         *va;
+  blkdev_t     *dev;
+  UINT8         root[NOVUSFS_MERKLE_ROOT_LEN];
+  UINT32        status;
+
+  if (shm == NULL || shm->live_root_base == 0u || shm->live_root_size == 0u) {
+    return 0;
+  }
+  base = shm->live_root_base;
+  bytes = shm->live_root_size;
+  ram_top = mm_ram_top();
+  if (base <= ram_top && bytes <= ram_top - base) {
+    va = phys_to_virt(base);
+  } else {
+    va = mm_map_phys(base, bytes, 0);
+  }
+  if (va == NULL) {
+    kputs("[WARN] live root lies outside the reachable window\n");
+    return 0;
+  }
+  dev = blkdev_memimg_init_va("liveimg", va, bytes);
+  if (dev == NULL) {
+    kputs("[WARN] live root could not be adopted\n");
+    return 0;
+  }
+  if (novusfs_mount(&g_livefs, dev) != 0) {
+    kputs("[WARN] live root mount failed\n");
+    return 0;
+  }
+  novus_timeline("live root mounted");
+  /* The verdict is taken before sysapps_seed()/mountcfg_apply() write: a
+   * mutation invalidates sb.merkle_valid and the check would answer NOT
+   * BUILT afterwards. */
+  status = novusfs_merkle_verify(&g_livefs, root);
+  novus_timeline("live root verified");
+  kputs("[M3] live root integrity ");
+  kputs(status == NOVUSFS_MERKLE_OK ? "PASS\n"
+        : status == NOVUSFS_MERKLE_MISMATCH ? "MISMATCH\n"
+        : status == NOVUSFS_MERKLE_NOT_BUILT ? "NOT BUILT\n"
+                                             : "UNREADABLE\n");
+  nd_font_load_from(&g_livefs);
+  (void)nd_font_load_ttf(&g_livefs);
+  nd_icon_init(&g_livefs);
+  novusfs_set_root(&g_livefs);
+  novus_timeline("live root");
+  return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Local framebuffer beacon - diagnosis only, not part of the shipped  */
+/* system. The boot stage leaves its splash on the glass; if the kernel */
+/* dies before it repaints, the screen still shows that splash and says  */
+/* nothing about how far kmain got. These 10x10 blocks go straight into */
+/* the scanout through the physical address the boot stage already drew  */
+/* with, one per checkpoint, left to right. Reading the screen then   */
+/* answers "did the kernel enter, and where did it stop".              */
+/* ------------------------------------------------------------------ */
+/* Off in shipped builds: the blocks are a local diagnosis aid, and a row
+ * of colour squares in the corner of the boot screen is not part of it. */
+#define KMAIN_BEACONS 0
+
+static void kbm(UINT32 slot, UINT8 r, UINT8 g, UINT8 b) {
+#if CONFIG_NOVUS_DISPLAY && KMAIN_BEACONS
+  const nd_display_t *d = nd_display();
+  UINT32              c;
+  UINT32              x;
+  UINT32              y;
+
+  if (d == 0 || d->fb_phys == 0u || d->pitch == 0u) {
+    return;
+  }
+  /* GOP scanout is BGRX: the low byte of the word lands in memory first,
+   * so the value has to be b | g<<8 | r<<16 to look like its colour. */
+  c = (UINT32)b | ((UINT32)g << 8) | ((UINT32)r << 16);
+  for (y = 0; y < 10u && y < d->height; y++) {
+    volatile UINT32 *row =
+        (volatile UINT32 *)(UINTN)(d->fb_phys + (UINT64)y * d->pitch * 4u);
+
+    for (x = 0; x < 10u; x++) {
+      UINT32 px = 6u + slot * 14u + x;
+
+      if (px < d->width) {
+        row[px] = c;
+      }
+    }
+  }
+#else
+  (void)slot;
+  (void)r;
+  (void)g;
+  (void)b;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Deferred boot phase                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Everything here verifies the kernel against itself, builds malformed images
+ * to feed a refusal path, or exercises a file system on a throwaway ramdisk.
+ * None of it produces anything the desktop needs, and none of it changes
+ * state a later stage reads - so none of it belongs in the window between
+ * ExitBootServices and the first frame. Linux draws exactly this line: its
+ * async core exists "to reduce the kernel boot time by doing various
+ * independent hardware delays and discovery operations decoupled and not
+ * strictly serialized" (kernel/async.c), and systemd pulls timers in
+ * asynchronously "to allow timers units to depend on services which become
+ * only available later in boot" (bootup(7)). A checking pass that can fail
+ * without changing the outcome is the same kind of work.
+ *
+ * The phase runs after nd_demo_init() has presented the first desktop frame
+ * and before sched_start(), so a failure is still reported on the log and
+ * still costs only a warning (README 3.4 / 17), while the user is already
+ * looking at a desktop. Every step keeps its own timeline beacon, so the
+ * numbers on the boot log say what moved out of the critical path and what
+ * it now costs.
+ */
+static void boot_deferred(void) {
+  /* USB first: usb_init() stopped at "the controller runs and its ports have
+   * been looked at once". The reset and descriptor walk per port happens
+   * here, after the first frame is on the glass, which is the moment Linux
+   * gives it too (hub_event, not xhci_pci_probe). It runs before anything
+   * below looks at the input devices or asks for a medium to write the log
+   * to, so both see what the pass found. */
+  usb_hub_probe_all();
+  novus_timeline("usb hub done");
+  /* The stick only exists after the pass above, so the log medium is looked
+   * for again here; usblog_init() at boot time only saw what had been
+   * enumerated by then. */
+  usblog_retry();
+  if (g_boot_have_live_root != 0u) {
+    /* Skip nothing here: this IS the test that used to cost a second. With
+     * a live root published it no longer provides the fallback root, it only
+     * reports. */
+    if (novusfs_selftest() != 0) {
+      kputs("[WARN] NovusFS selftest failed (deferred)\n");
+    }
+    novus_timeline("deferred novusfs");
+    /* Real disks are for extra volumes, never for the root, and their
+     * AHCI/NVMe/IDE polling has no place in the boot critical path: a
+     * spun-down or unresponsive drive there used to look like a hang at
+     * "挂载文件系统". The desktop is already up when this runs. */
+    storage_mount_ahci_novusfs();
+    novus_timeline("deferred storage");
+  }
+  if (vfs_selftest() != 0) {
+    kputs("[WARN] VFS selftest failed (deferred)\n");
+  }
+  novus_timeline("deferred vfs");
+  /* M12: exercise the ext4 read/write/mkfs/mount paths on a ramdisk. */
+  if (ext4_selftest() != 0) {
+    kputs("[WARN] ext4 selftest failed (deferred)\n");
+  }
+  novus_timeline("deferred ext4");
+  if (ntfs_selftest() != 0) {
+    kputs("[WARN] NTFS selftest failed (deferred)\n");
+  }
+  novus_timeline("deferred ntfs");
+  nksym_selftest();
+  if (nkm_selftest() != 0) {
+    kputs("[WARN] NKM selftest failed (deferred)\n");
+  }
+  novus_timeline("deferred nkm");
+#if CONFIG_NOVUS_IPC
+  ipc_selftest();
+#endif
+  novus_timeline("deferred ipc");
+#if CONFIG_NOVUS_SCHED
+  if (nuc_selftest() != 0) {
+    kputs("[NUC] self test could not load its own image\n");
+  }
+  /* B-32: the "spin" task is a `jmp $` loop - a preemption experiment, not
+   * a service. Left in the boot path it pegs one core at 100 % for the
+   * whole session (task manager showed spin 13 460 ticks against fileman's
+   * 20) and forces a switch on every timer tick, which costs battery, heat
+   * and desktop latency on the real machine. nuc_create_spin() stays
+   * available for a deliberate preemption run; boot does not call it. */
+  (void)nuc_nx_probe();
+  novus_timeline("deferred nuc");
+#endif
+#if CONFIG_NOVUS_WIN32
+  (void)pe_selftest();
+  novus_timeline("deferred pe");
+#endif
+#if CONFIG_NOVUS_DWM
+  (void)vidmem_selftest();
+  (void)crtc_selftest();
+  novus_timeline("deferred vidmem crtc");
+#endif
+  kputs("[BOOT] deferred phase done\n");
+}
+
 void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
-  shared_mem_kernel_init();
+  /* B-27: the boot stage's own ring holds the last 4 KiB of what the firmware
+   * stage printed - including its `[T] +…ms` stamps - but klog_init() only
+   * puts those lines into the in-RAM ring. The medium log therefore used to
+   * start at the first kernel line, which left the whole firmware stage
+   * (the longest part of a cold boot) with no record at all. Replay the
+   * handoff ring into the medium log first, so a post-mortem sees the same
+   * chronology the splash panel does. */
+  static char boot_tail[4096];
+
+  kbm(0u, 0xFFu, 0x00u, 0xFFu); /* magenta: kmain entered */  shared_mem_kernel_init();
+  {
+    UINT32 n = klog_snapshot(boot_tail, (UINT32)sizeof(boot_tail));
+
+    if (n != 0u) {
+      usblog_puts("[BOOT] firmware stage, tail of the handoff ring:\n");
+      usblog_puts(boot_tail);
+      if (boot_tail[n - 1u] != '\n') {
+        usblog_puts("\n");
+      }
+      usblog_puts("[BOOT] kernel stage follows\n");
+    }
+  }
+  /* Inherit the boot stage's lines before the first kernel line goes out,
+   * so the splash's log panel stays chronological across the handoff. */
+  klog_init();
   serial_init();
   vga_init();
+  /* B-19: what the two text sinks cost per character on this machine, and
+   * what was done about it. One line, and it is the only line that says why
+   * a serial capture or the VGA cursor is missing. */
+  kputs("[CON] text sinks: uart ");
+  kputs_hex(serial_io_cost());
+  kputs(" cyc/access, ");
+  kputs_hex(serial_char_cost());
+  kputs(" cyc/char, ");
+  kputs_hex(serial_spent());
+  kputs(" cyc spent, ");
+  kputs_hex(serial_chars());
+  kputs(" chars avg ");
+  kputs_hex(serial_avg_cost());
+  kputs(" cyc ");
+  kputs(serial_is_quiet() != 0 ? "(quiet)" : "(on)");
+  kputs(", vga crtc ");
+  kputs_hex(vga_io_cost());
+  kputs(" + text ");
+  kputs_hex(vga_store_cost());
+  kputs(" cyc/write ");
+  kputs(vga_is_quiet() != 0 ? "(quiet)\n" : "(on)\n");
   /* The PM timer port comes from the FADT, which is the only place that says
    * where it is; 0x608 is just what one firmware generation happened to use. */
   g_pm_timer_port = acpi_pm_timer_port(mmap_addr, map_size, desc_size);
+  /* The firmware stage shared its calibrated clock with novus_timeline();
+   * from here on the numbering is the kernel's own, as it always was. */
+  novus_timeline_reset();
   novus_timeline("kmain start");
 
   /* The boot stage hands over either with the splash on the glass or with
@@ -368,16 +865,30 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * here, before the first line is printed, so the whole kernel stage is
    * readable on screen. The desktop repaints over it at the end. */
 #if CONFIG_NOVUS_DISPLAY
-  if (nd_boot_splash() == 0) {
-    (void)fbcon_begin();
+  /* The boot stage set QUIET when Shift was not held. In that case leave
+   * the firmware logo on the glass: no splash, no framebuffer text console;
+   * the desktop paints over it at the end of startup. */
+  if (shared_mem_get() == 0 ||
+      shared_mem_get()->boot_mode != SHM_BOOT_MODE_QUIET) {
+    if (nd_boot_splash() == 0) {
+      (void)fbcon_begin();
+    }
   }
 #endif
 
   kputs("Novus OS M1 - A-core (BSP) kernel stage\n");
+  kbm(1u, 0xFFu, 0x00u, 0x00u); /* red: console up */
   /* Which build this is, in the log itself. Every diagnosis so far has
    * started by guessing from a photo whether the running image was the one
    * just built; a timestamp ends that. */
   kputs("[BOOT] kernel built " __DATE__ " " __TIME__ " rev 42\n");
+  /* Runtime load address of this image. Firmware relocates the EFI
+   * application, so a RIP from a panic or a serial log is not an offset into
+   * the file on disk: without this line every crash address has to be
+   * reverse matched against the disassembly by hand. */
+  kputs("[BOOT] kernel base ");
+  kputs_hex((UINT64)(UINTN)&kmain);
+  kputs("\n");
 
   /* From here until sched_init() installed one, a fault was a triple fault:
    * no IDT meant the CPU reset, and a machine that reboots mid-boot looks
@@ -389,6 +900,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * until much later; interrupts stay masked until the boot menu. */
   gdt_init();
   idt_init();
+  kbm(2u, 0xFFu, 0xFFu, 0x00u); /* yellow: GDT/IDT live, faults printable */
   novus_timeline("gdt idt init");
 
   /* The boot stage handed over with the splash on the glass. Keep it
@@ -401,9 +913,11 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * nd_init() below. */
 #if CONFIG_NOVUS_DISPLAY
   /* Boot-stage splash: drawn through the firmware's framebuffer mapping
-   * before the kernel page tables exist. Brief; the kernel re-paints it onto
-   * an uncacheable mapping once the display is bound below. */
-  (void)nd_boot_splash();
+   * before the kernel page tables exist. fbcon has just painted its own
+   * black box over it, so the frame has to be laid down again - otherwise
+   * the machine shows a black screen until nd_init() much later, which is
+   * exactly what a user reads as "it hung". */
+  (void)nd_boot_splash_rebind();
 #endif
 
   /* Spec 2.3 handoff block filled by the boot stage: verify magic and
@@ -417,6 +931,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* PMM first: the page-table pages below are allocated through it. */
   pmm_init(mmap_addr, map_size, desc_size);
   pmm_selftest();
+  kbm(3u, 0x00u, 0xFFu, 0x00u); /* green: PMM up */
   novus_timeline("pmm init");
 
   /* Build the page tables and switch CR3 (identity map of the described
@@ -442,11 +957,62 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     mm_init(pmm_ram_top(), mmap_addr, map_size, desc_size, fb_phys, fb_size);
   }
   mm_selftest();
+  kbm(4u, 0x00u, 0xFFu, 0xFFu); /* cyan: kernel CR3 installed */
   novus_timeline("mm init");
+#if CONFIG_NOVUS_SMEP_SMAP
+  cpu_enable_smep_smap();
+#endif
+  hpet_init(mmap_addr, map_size, desc_size);
 
   heap_init();
   heap_selftest();
+  kbm(5u, 0x00u, 0x00u, 0xFFu); /* blue: heap up */
   novus_timeline("heap init");
+
+  /* B-20: adopt memory-mapped configuration space before anything scans the
+   * bus. Every config access on 0xCF8/0xCFC costs a trapped port pair on a
+   * laptop (~110 us), and the boot walks the whole 256-bus tree once per
+   * caller - devtab once, then net five times, hda, i2c, touchpad. Adopted
+   * only when the MCFG window is inside the identity map, so a read can never
+   * fault: firmware that puts the window above RAM keeps mechanism #1. */
+  {
+    UINT64 ecam_base = 0u;
+    UINT8  ecam_first = 0u;
+    UINT8  ecam_last = 0u;
+
+    if (pci_ecam_from_mcfg(mmap_addr, map_size, desc_size) == 0 &&
+        pci_ecam_info(&ecam_base, &ecam_first, &ecam_last) != 0 &&
+        ecam_base != 0u &&
+        ecam_base + ((UINT64)(ecam_last - ecam_first + 1u) << 20) <=
+            mm_ram_top()) {
+      UINT64 ecam_cost = 0u;
+      UINT64 io_cost = 0u;
+
+      pci_config_cost(&ecam_cost, &io_cost);
+      kputs("[PCI] config space is memory-mapped at ");
+      kputs_hex(ecam_base);
+      kputs(", buses ");
+      kputs_hex((UINT64)ecam_first);
+      kputs("..");
+      kputs_hex((UINT64)ecam_last);
+      kputs(", ");
+      kputs_dec(ecam_cost);
+      kputs(" cycles/access vs ");
+      kputs_dec(io_cost);
+      kputs(" on 0xCF8\n");
+    } else {
+      UINT64 ecam_cost = 0u;
+      UINT64 io_cost = 0u;
+
+      pci_config_cost(&ecam_cost, &io_cost);
+      pci_ecam_init(0u, 0u, 0u);
+      kputs("[PCI] configuration stays on 0xCF8/0xCFC (");
+      kputs_dec(io_cost);
+      kputs(" cycles/access, ECAM ");
+      kputs_dec(ecam_cost);
+      kputs(")\n");
+    }
+  }
 
 #if CONFIG_NOVUS_DISPLAY
   /* Bind the display now the heap exists and re-paint the splash onto an
@@ -467,7 +1033,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     }
     novus_timeline("nd init done");
   }
-  nd_boot_splash();
+  nd_boot_splash_rebind();
+  novus_timeline("splash rebind");
+  kbm(6u, 0xFFu, 0xFFu, 0xFFu); /* white: display rebound by the kernel */
   nd_boot_stage(88, "初始化内存");
   nd_boot_stage(90, "映射内存");
   nd_boot_stage(91, "初始化堆");
@@ -479,16 +1047,39 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   kputs("[BOOT] display bound\n");
 
   power_init(mmap_addr, map_size, desc_size);
+  kbm(7u, 0xFFu, 0x8Cu, 0x00u); /* orange: power init done */
+  novus_timeline("power init done");
+  nd_boot_stage(92, "探测 AHCI");
   (void)ahci_init();
+  kbm(8u, 0xA0u, 0x00u, 0xFFu); /* purple: AHCI probed */
+  novus_timeline("ahci probe done");
+  nd_boot_stage(92, "探测 NVMe");
   (void)nvme_init();
+  kbm(9u, 0xFFu, 0x00u, 0x80u); /* pink: NVMe probed */
+  novus_timeline("nvme probe done");
   /* M11: USB sticks are ordinary block devices to everything above. */
+  nd_boot_stage(92, "探测 USB");
   (void)usb_init();
+  kbm(10u, 0x00u, 0xFFu, 0xA0u); /* teal: USB init returned */
+  novus_timeline("usb probe done");
+  /* Local test aid: once the boot medium is a block device, the buffered
+   * log can be written to it (raw sectors after the GPT image). */
+  usblog_init();
+  kbm(11u, 0x80u, 0xFFu, 0x00u); /* lime: kernel log opened on the stick */
   /* Storage milestone: the onboard IDE/ATA controller (the QEMU "pc"
    * machine's default disk) is gone from the firmware block-device list
    * after ExitBootServices, so drive it natively. */
+  nd_boot_stage(92, "探测 IDE");
   (void)ide_init();
+  kbm(12u, 0x00u, 0x80u, 0xFFu); /* sky: IDE probed */
   novus_timeline("power storage probes");
   kputs("[BOOT] power and storage probed\n");
+  /* B-53: the rail is driven from the drivers' own waits while this stage runs,
+   * and this is the only place its frames can be counted - a screenshot of a
+   * directly written scanout proves a frame, not motion. */
+  kputs("[BA] stage spin ticks=");
+  kputs_dec(nd_boot_spin_ticks());
+  kputs("\n");
   /* Storage power: arm the idle timer explicitly instead of trusting the
    * static initialiser in blkdev.c - the kernel's .data is laid out behind
    * the boot-stage handoff block, so a default that lives there is not
@@ -504,11 +1095,30 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * disturb a transfer: every storage driver has probed and the network
    * stack has not started yet. */
   devtab_init(mmap_addr, map_size, desc_size);
+  novus_timeline("devtab table");
+  kbm(13u, 0x96u, 0x5Au, 0x00u); /* brown: PCI table built */
+  nd_boot_stage(92, "探测触控板");
   /* The touchpad is the one input device the boot log has never mentioned:
    * it is HID behind the PCH's I2C controller, not the PS/2 aux port. The
    * probe prints the firmware's own description of it (controller + slave
    * address) and the PCI serial-bus list it has to match against. */
   touchpad_probe(mmap_addr, map_size, desc_size);
+  novus_timeline("touchpad probe");
+  /* The probe above only reads firmware tables; this talks to the device.
+   * It runs before the display is initialised so a device that answers is
+   * already polling by the time the first pointer event could be needed. */
+  i2c_hid_init();
+  novus_timeline("i2c hid");
+  /* Audio: the boot log has never said whether this machine has an HDA
+   * controller or a codec. The probe answers that with the codec's own node
+   * tree; the tone runs only in builds that ask for it (make HDA=1). */
+  nd_boot_stage(92, "探测音频");
+  (void)hda_init();
+  novus_timeline("hda probe");
+#if NOVUS_HDA_SELFTEST
+  (void)hda_selftest();
+#endif
+  kbm(14u, 0x00u, 0x6Eu, 0x00u); /* dark green: touchpad probe done */
   nd_boot_stage(93, "检测设备");
   novus_timeline("device table done");
   kputs("[BOOT] device table built\n");
@@ -516,6 +1126,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_DISPLAY
   /* Both need the heap; neither needs the scheduler. */
   nd_boot_stage(95, "初始化显示");
+  /* Descriptor parsing and multi-contact decoding, against canned
+   * descriptors: no device is touched, this only proves the parser. */
+  hid_selftest();
   nd_selftest();
   novus_timeline("display selftest done");
   kputs("[BOOT] display selftest done\n");
@@ -526,9 +1139,18 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * inbox per pid), and before the WM opens its port. */
 #if CONFIG_NOVUS_IPC
   ipc_init();
-  ipc_selftest();
+  /* ipc_selftest() moved to boot_deferred(): it proves the port layer with
+   * messages nothing else reads, so it does not have to hold the desktop. */
   novus_timeline("ipc ready");
   kputs("[BOOT] ipc ready\n");
+  /* The identity table and the single service entry. Both have to be up
+   * before the first program starts: the service port answers the requests
+   * of the applications, and every program gets its identity and its
+   * resource budget when it is started. */
+  uid_init();
+  svc_init();
+  novus_timeline("service entry ready");
+  kputs("[BOOT] service entry ready\n");
 #endif
 
   /* M2: NovusFS on the ramdisk. It runs here because the filesystem
@@ -537,11 +1159,44 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * drives them. A failure degrades to a warning and the boot
    * continues (README 3.4 / 17). */
   nd_boot_stage(96, "挂载文件系统");
-  if (novusfs_selftest() != 0) {
-    kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
+  /* The ramdisk format + WAL + Merkle exercise is a *test*, and it used to be
+   * the single largest kernel stage (QEMU: 1,060 ms). It has exactly one
+   * boot-time side effect: it leaves g_novusfs mounted, and novusfs_root()
+   * falls back to that instance when the firmware published no live root.
+   * So it stays on the critical path only in the case it exists for; when a
+   * live root IS published - every normal boot - it runs in the deferred
+   * phase, after the first desktop frame. This is the split Linux makes
+   * between mounting the root and fscking it: a checking pass is not
+   * something a desktop should wait for. */
+  {
+    shared_mem_t *shm_fs = shared_mem_get();
+
+    g_boot_have_live_root = (shm_fs != NULL && shm_fs->live_root_base != 0u &&
+                             shm_fs->live_root_size != 0u) ? 1u : 0u;
   }
-  novus_timeline("filesystem selftests");
-  storage_mount_ahci_novusfs();
+  if (g_boot_have_live_root != 0u) {
+    /* Memory-disk first: the image is already in RAM, so mounting it must
+     * not wait for any AHCI/NVMe/IDE/USB command. This also settles the root
+     * before storage_mount_ahci_novusfs(), which otherwise mounts a real
+     * NovusFS partition and steals novusfs_set_root() from the live root. */
+    kputs("[BOOT] live root from RAM, disk probe off the critical path\n");
+    if (adopt_live_root() == 0) {
+      kputs("[WARN] live root adoption failed, using ramdisk fallback root\n");
+      if (novusfs_selftest() != 0) {
+        kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
+      }
+      novus_timeline("novusfs fallback root");
+      g_boot_have_live_root = 0u;
+      storage_mount_ahci_novusfs();
+    }
+  } else {
+    kputs("[BOOT] no live root, probing storage for a system partition\n");
+    if (novusfs_selftest() != 0) {
+      kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
+    }
+    novus_timeline("novusfs fallback root");
+    storage_mount_ahci_novusfs();
+  }
   /* M5: pull the Unicode font out of the mounted system partition (an
    * installed GPT partition, if present) so the desktop has CJK glyphs.
    * Then look for an outline face in /Novus/font: when one is present it
@@ -553,14 +1208,8 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * the decoder where the system partition is lets a user icon dropped
    * into /Novus/icons override one of them. */
   nd_icon_init(novusfs_root());
-  if (vfs_selftest() != 0) {
-    kputs("[WARN] VFS selftest failed, continuing degraded\n");
-  }
-  /* M12: exercise the ext4 read/write/mkfs/mount paths on a ramdisk. */
-  if (ext4_selftest() != 0) {
-    kputs("[WARN] ext4 selftest failed, continuing degraded\n");
-  }
-  kputs("[BOOT] filesystem selftests done\n");
+  novus_timeline("fonts and icons");
+  kputs("[BOOT] root, fonts and icons ready\n");
 
   /* M3: report what the boot stage found. The verification itself had to
    * happen before ExitBootServices - only the boot stage can still read
@@ -590,62 +1239,27 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     }
   }
 
-  /* M3: adopt the live root. The boot stage read the NovusFS image off
-   * the ESP into reserved pages; the memimg backend turns those pages
-   * back into a block device, so the kernel has a root filesystem
-   * without a disk driver of its own. Failure degrades: the selftest
-   * above already exercised the filesystem on the ramdisk. */
-  {
-    shared_mem_t *shm = shared_mem_get();
-
-    if (shm->live_root_base != 0 && shm->live_root_size != 0) {
-      blkdev_t *dev = blkdev_memimg_init("liveimg", shm->live_root_base,
-                                        shm->live_root_size);
-
-      if (dev == NULL) {
-        kputs("[WARN] live root could not be adopted\n");
-      } else {
-        static novusfs_fs_t livefs;
-        UINT8               root[NOVUSFS_MERKLE_ROOT_LEN];
-
-        if (novusfs_mount(&livefs, dev) != 0) {
-          kputs("[WARN] live root mount failed\n");
-        } else {
-          UINT32 status = novusfs_merkle_verify(&livefs, root);
-
-          kputs("[M3] live root mounted: ");
-          kputs_hex(shm->live_root_size);
-          kputs(" bytes, integrity ");
-          kputs(status == NOVUSFS_MERKLE_OK ? "PASS\n"
-                : status == NOVUSFS_MERKLE_MISMATCH ? "MISMATCH\n"
-                : status == NOVUSFS_MERKLE_NOT_BUILT ? "NOT BUILT\n"
-                                                     : "UNREADABLE\n");
-          /* M5: cache the font from the live root, then keep it mounted:
-           * it is the VFS root for the whole live session, so nsh and the
-           * file manager can browse the standard tree. Persistence stays
-           * off, so session_init() still starts a login-free live desktop. */
-          nd_font_load_from(&livefs);
-          (void)nd_font_load_ttf(&livefs);
-          nd_icon_init(&livefs);
-          novusfs_set_root(&livefs);
-        }
-      }
-    } else {
-      kputs("[M3] no live root published by the boot stage\n");
-    }
-  }
-
   /* All candidate roots are mounted by now. Register the root in the mount
    * table, then apply /.novusfs/mounts.json to the detected block devices.
    * This runs before lang_init / win32_init / session_init, so every
    * consumer of a canonical path sees the finished VFS. */
   (void)mountcfg_apply();
+  /* System applications live in the tree as NUC files: publish them once
+   * the root volume is mounted, before anything tries to start one. A
+   * volume that refuses the write is not fatal - the embedded images stay
+   * the fallback, and the log says which one the desktop actually ran. */
+  (void)sysapps_seed();
+  novus_timeline("mounts and sysapps");
   kputs("[BOOT] mounts applied\n");
+  /* The boot USB volume is only registered once the storage stack has walked
+   * the ports, which happens after the first usblog_init(). This is where
+   * the copy onto the stick actually starts. */
+  usblog_retry();
 
   /* M3: the symbol table modules resolve against. A module that binds to
    * a symbol the kernel does not export is a link error, not a runtime
-   * surprise, so the table is checked before anything tries to use it. */
-  nksym_selftest();
+   * surprise. The check itself moved to boot_deferred(); what stays here is
+   * the staged module load below, which really changes state. */
 
   /* M3: signed module loader. Runs here because it needs the heap and
    * the PMM, neither of which is up in the boot stage. A module staged by
@@ -677,9 +1291,8 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     }
   }
 
-  if (nkm_selftest() != 0) {
-    kputs("[WARN] NKM selftest failed, continuing degraded\n");
-  }
+  /* NKM's refusal-path self test moved to boot_deferred(); the staged module
+   * load above is the part that changes state and stays here. */
 
   /* Update subsystem foundation: the frozen 128-byte header, the 8-step
    * verification pipeline and the five-level queue are linked and ready.
@@ -687,13 +1300,17 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   novu_queue_init();
   novu_index_init();
   novu_service_init(0);
-  if (novus_cabundle_count > 0u &&
-      novus_cabundle_count <= NOVUS_CABUNDLE_MAX) {
+  /* Pick the journal back up now that the root is mounted: a job that was
+   * mid-flight when the machine died must come back as an error, not as
+   * "checking" forever. */
+  novu_service_restore();
+  if (g_novus_cabundle_count > 0u &&
+      g_novus_cabundle_count <= NOVUS_CABUNDLE_MAX) {
     if (net_http_set_ca_set(novus_cabundle_der, novus_cabundle_off,
                             novus_cabundle_root_len,
-                            novus_cabundle_count) == 0) {
+                            g_novus_cabundle_count) == 0) {
       kputs("[NET] https cabundle: vendor roots=");
-      kputs_hex((UINT64)novus_cabundle_count);
+      kputs_hex((UINT64)g_novus_cabundle_count);
       kputs("\n");
     }
   } else {
@@ -702,7 +1319,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if NOVUS_HTTPS_E2E_PROBE
   /* The QEMU reference server uses a dedicated test CA. It is trusted ONLY in
    * an E2E build, and its private key never enters the OS image. */
-  if (net_http_add_ca(novus_e2e_root_der, novus_e2e_root_len) == 0) {
+  if (net_http_add_ca(novus_e2e_root_der, g_novus_e2e_root_len) == 0) {
     kputs("[E2E] QEMU test anchor added, total roots=");
     kputs_hex((UINT64)net_http_root_count());
     kputs("\n");
@@ -747,22 +1364,26 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_IRQ
   irq_init(mmap_addr, map_size, desc_size);
   serial_irq_init();
+  /* B-89: the xHCI controllers were programmed with INTE clear because there
+   * was no IDT yet. Now that there is one, hand them their line and switch the
+   * event ring to interrupt-driven delivery; controllers that cannot register
+   * keep polling. */
+  usb_irq_start();
 #endif
 
   if (nuc_create_idle() != 0) {
     kputs("[SCHED] ERROR: idle task could not be created\n");
   }
-  if (nuc_selftest() != 0) {
-    kputs("[NUC] self test could not load its own image\n");
-  }
-  /* M4: a task that never yields, so the log can show the timer taking
-   * the CPU away from it; and one that starts on a non-executable page,
-   * so the log can show NX refusing it. */
-  (void)nuc_create_spin();
-  (void)nuc_nx_probe();
+  /* nuc_selftest(), nuc_create_spin() and nuc_nx_probe() moved to
+   * boot_deferred(): they create throwaway tasks to exercise the loader, the
+   * timer and NX, and the desktop does not depend on any of them. */
   /* M11: pick up the persisted language before any UI text is built. */
   nd_boot_stage(98, "启动会话");
   lang_init();
+  /* The display timezone is picked in the first-boot wizard and has to
+   * survive the reboot that follows it: the taskbar clock, the calendar, the
+   * browser date stamps and the automatic light/dark switch all read it. */
+  rtc_tz_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
@@ -773,7 +1394,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * use. */
 #if CONFIG_NOVUS_WIN32
   win32_init();
-  (void)pe_selftest();
+  /* pe_selftest() moved to boot_deferred(): it feeds malformed images to the
+   * loader on purpose, which is a check of the refusal paths and not
+   * something the first frame waits for. */
 #endif
 
   /* M5: the boot splash reaches its final stage here. The desktop is painted
@@ -782,6 +1405,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_DISPLAY && !CONFIG_NOVUS_WM
   nd_boot_stage(99, "绘制桌面");
   nd_demo_init();
+  /* The display-only build has presented its frame: the rest is checks. */
+  novus_timeline("first frame");
+  boot_deferred();
 #endif
 
   /* M6: the window manager takes over the tick from here (it drives the
@@ -801,13 +1427,35 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       /* These do not need the window manager: net_init() enumerates the USB
        * HID keyboard and the network, devtab_refresh() fills the device table.
        * nd_input_init() arms the keyboard queue and con_init() binds the
-       * framebuffer text console nsh will draw into. */
+       * framebuffer text console nsh will draw into. The port pass has to run
+       * first: this boot path has no desktop to wait for, and the keyboard the
+       * shell reads does not exist until the ports are enumerated. */
+      usb_hub_probe_all();
+      novus_timeline("usb hub done");
+      usblog_retry();
       (void)net_init();
       net_ntp_init();
       devtab_refresh();
       nd_input_init();
       con_init(nd_screen());
-      (void)apps_launch_name("nsh");
+      /* The console owns the glass from here. Recorded because the later
+       * no-desktop block would otherwise clear the screen (boot_menu_finish
+       * repaints it black) and try to launch nsh a second time, which left
+       * the shell build sitting on a blank panel. */
+      /* Every built-in app but the login window and the installer needs a
+       * session; nsh is refused with APPS_EAUTH without one, which is what
+       * left this branch with a cleared screen and nothing on it. */
+      session_init();
+      novus_timeline("session init");
+      kputs("[BOOT] session started\n");
+      g_console_session = 1;
+      {
+        int rc = apps_launch_name("nsh");
+
+        kputs("[BOOT] no-graphics: nsh launch rc=");
+        kputs_hex((UINT64)(UINT32)rc);
+        kputs("\n");
+      }
     } else {
       nwm_init();
       /* M8: the sysinfo service and the three built-in applications. The
@@ -819,21 +1467,60 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
        * GOP framebuffer; this puts the chip where the settings page and
        * the boot log can show it. */
       gpu_init();
+      /* Claim an Intel integrated controller if the probe found one. This
+       * maps its MMIO/aperture windows but leaves GOP in charge of scanout,
+       * so the desktop is never blanked by a register rewrite. */
+      intel_gpu_init();
       /* 2D engine seam: decide who performs spans and blits before the
        * first window is painted. The software path runs on the CPU over the
        * firmware framebuffer; a vendor engine plugs in here when it exists. */
       gpu2d_init();
-      kputs("[BOOT] gpu and 2d ready\n");
+      /* Simple 3D engine: transform and z-buffer triangles into vidmem
+       * objects that the display controller scans out. */
+      gfx3d_init();
+      kputs("[BOOT] gpu, 2d and 3d ready\n");
+      /* Mini-DWM display base: video-memory objects and the CRTC/scanout
+       * abstraction sit on top of the bound display stack. They are inert
+       * until a compositor submits a present; the existing nwm keeps drawing
+       * the desktop, so this is additive and cannot blank the screen. */
+#if CONFIG_NOVUS_DWM
+      vidmem_init();
+      (void)gpu_ggtt_init();
+      (void)gpu_ring_init();
+      intel_gpu_blit_init();
+      crtc_init();
+      /* vidmem_selftest() and crtc_selftest() moved to boot_deferred(). */
+      kputs("[BOOT] vidmem and crtc ready\n");
+      /* The compositor listens on a well-known port for v2 layer updates.
+       * Register it in the kernel (apps cannot create named ports), then
+       * start the user-space dwm process as a system service. The in-kernel
+       * WM stays up as the fallback desktop. */
+      {
+        UINT64 dwm_port = 0u;
+
+        if (ipc_port_create("dwm", 0u, 0u, &dwm_port) == IPC_OK) {
+          int rc = apps_launch_service("dwm");
+          (void)rc;
+          kputs("[BOOT] dwm compositor port ready\n");
+        } else {
+          kputs("[WARN] dwm port registration failed; kernel WM only\n");
+        }
+      }
+#endif
       sysinfo_init();
       kputs("[BOOT] sysinfo ready\n");
       {
         int install_mode = (shared_mem_get() != NULL &&
                             shared_mem_get()->boot_mode == SHM_BOOT_MODE_INSTALL);
 
-        /* The installer is the only session in install mode; on a live medium
-         * session_init() marks the session live and logged in (no login window);
-         * an installed system still asks for an account. */
-        if (!install_mode) {
+        /* The session decides whether the file system may be used at all.
+         * It has to exist in install mode as well: the install medium is a
+         * live medium (its root is an image in memory), so session_init()
+         * marks it live and logged in, and the installer - and any shell
+         * opened next to it - can read the volumes. Skipping it there
+         * locked the file system and the terminal reported every path as
+         * missing. */
+        if (!g_console_session) {
           session_init();
         }
         novus_timeline("session init");
@@ -842,22 +1529,41 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
          * the applications, so the network app has a link to show, the device
          * manager sees the adapter, and the boot menu can read arrow keys. */
         (void)net_init();
+        /* B-12: three marks instead of one, because this block measured 7.3 s
+         * on the EliteBook and the three calls do unrelated things - a PCI
+         * log, the driver probes and a second device-table pass. */
+        novus_timeline("net probes");
         net_ntp_init();
+        novus_timeline("ntp init");
         devtab_refresh();
+        novus_timeline("network probes done");
         kputs("[BOOT] session and network ready\n");
+
 
         if (install_mode) {
           nd_boot_stage(99, "绘制桌面");
           nd_demo_init();
+          novus_timeline("first frame");
+          boot_deferred();
           kputs("[BOOT] install mode: starting the graphical installer\n");
           (void)apps_launch_name("setup");
         } else {
-          /* The boot stage's text menu can already have chosen the shell:
-           * SHM_BOOT_MODE_NO_DESKTOP skips the graphical menu entirely. */
-          int no_desktop = (shared_mem_get() != NULL &&
-                            shared_mem_get()->boot_mode == SHM_BOOT_MODE_NO_DESKTOP);
-          if (no_desktop) {
-            kputs("[BOOT] boot stage chose no-desktop: skipping the menu\n");
+          /* A split image carries its own choice in its own ESP - DESKTOP.YES
+           * or SHELL.YES, read by the boot stage - so it boots straight into
+           * that session. There is nothing left to ask, and no countdown to
+           * miss on a machine whose keyboard answers late. */
+          UINT32 mode = (shared_mem_get() != NULL) ? shared_mem_get()->boot_mode
+                                                   : SHM_BOOT_MODE_LIVE;
+          int no_desktop = (mode == SHM_BOOT_MODE_NO_DESKTOP);
+          int image_chose = (mode == SHM_BOOT_MODE_DESKTOP ||
+                             mode == SHM_BOOT_MODE_NO_DESKTOP ||
+                             mode == SHM_BOOT_MODE_QUIET);
+          if (image_chose) {
+            kputs(mode == SHM_BOOT_MODE_QUIET
+                  ? "[BOOT] silent boot: no menu (hold Shift to show it)\n"
+                  : (no_desktop
+                     ? "[BOOT] this image is the shell build: no menu\n"
+                     : "[BOOT] this image is the desktop build: no menu\n"));
           } else {
             /* Boot menu: choose the desktop (default) or a bare shell. It draws on
              * the framebuffer, reads the USB keyboard and counts down two seconds
@@ -865,16 +1571,74 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
             boot_menu_select();
           }
           if (no_desktop || g_boot_no_desktop) {
-            /* No desktop: end the splash, clear the screen and launch the shell
-             * directly. The window manager stays up to host the terminal. */
-            boot_menu_finish();
-            kputs("[BOOT] no-desktop mode: launching the shell\n");
-            (void)apps_launch_name("nsh");
+            if (g_console_session) {
+              /* The shell build already handed the screen to the framebuffer
+               * console above; clearing it here would black it out again. */
+              kputs("[BOOT] shell build: text console already up\n");
+            } else {
+              /* No desktop: end the splash, clear the screen and launch the
+               * shell directly. The window manager stays up to host it. */
+              boot_menu_finish();
+              kputs("[BOOT] no-desktop mode: launching the shell\n");
+              (void)apps_launch_name("nsh");
+            }
           } else {
             nd_boot_stage(99, "绘制桌面");
             nd_demo_init();
+            /* First frame is on the glass: the whole deferred phase (checks
+             * that cannot change the outcome) runs from here, so the boot
+             * time a person perceives stops being the sum of every test. */
+            novus_timeline("first frame");
+            /* B-18: the scanout's real memory type and the cost of one
+             * non-temporal burst into it. The "present ... us=" numbers above
+             * say how slow a frame is; this says why. */
+            nd_report_scanout();
+            nd_fb_bench();
+            /* Printed again here, not only at kmain's start: the log medium
+             * drops the head of the boot (no device accepts writes until late),
+             * so a verdict written at +700 ms is gone by the time the file is
+             * read back. This copy is the one that survives. */
+            kputs("[CON] text sinks late: uart ");
+            kputs_hex(serial_io_cost());
+            kputs(" cyc/access, ");
+            kputs_hex(serial_char_cost());
+            kputs(" cyc/char, ");
+            kputs_hex(serial_spent());
+            kputs(" cyc spent, ");
+            kputs_hex(serial_chars());
+            kputs(" chars avg ");
+            kputs_hex(serial_avg_cost());
+            kputs(" cyc ");
+            kputs(serial_is_quiet() != 0 ? "(quiet)" : "(on)");
+            kputs(", vga crtc ");
+            kputs_hex(vga_io_cost());
+            kputs(" + text ");
+            kputs_hex(vga_store_cost());
+            kputs(" cyc/write ");
+            kputs(vga_is_quiet() != 0 ? "(quiet)\n" : "(on)\n");
+            boot_deferred();
+            /* The PS/2 bring-up happens inside nd_demo_init(), so this is the
+             * first moment the verdict is known. It goes to the log and to
+             * the desktop's own status line, where it stays readable after
+             * the splash is gone: a pointer that will not move is either a
+             * device that never answered (aux/rst/dev), a port that never
+             * delivered a byte (byt), or a USB mouse that was never
+             * enumerated (usb). */
+            nd_input_report();
+            /* Last chance to attach a log medium and flush before the desktop
+             * starts. USB HID enumeration continues on the input tick once the
+             * scheduler is up, so no boot-time hold is needed for it. */
+            usblog_retry();
+            usblog_flush(1);
+            nwm_repaint_all();
             if (session_live()) {
               session_start_desktop();
+            } else if (!session_ready()) {
+              /* Installed disk with no account: the first-run guide owns the
+               * language, zone, look and the account itself. It falls back to
+               * the plain login form if it cannot start. */
+              kputs("[BOOT] first run: starting the setup guide\n");
+              (void)apps_launch_name("oobe");
             } else {
               (void)apps_launch_name("session");
             }
@@ -885,7 +1649,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   }
 #endif
 
+
   kputs("[HALT] entering the scheduler (the A core stays parked)\n");
+  usblog_flush(1);
   sched_start();
 #else
   kputs("[HALT] System halted.\n");

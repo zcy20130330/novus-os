@@ -32,7 +32,8 @@ typedef enum {
   VFS_KIND_EXT4 = 1,
   VFS_KIND_NTFS = 2,   /* reserved: name only, no back end */
   VFS_KIND_FAT = 3,
-  VFS_KIND_ISO9660 = 4
+  VFS_KIND_ISO9660 = 4,
+  VFS_KIND_EXFAT = 5
 } vfs_kind_t;
 
 /* File type bits. These are the values the syscall ABI hands to user
@@ -85,6 +86,11 @@ struct vfs_fs {
    * (e.g. a read-only or foreign file system). */
   int    (*rename)(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                    UINT32 newdir, const char *newname);
+  /* Drop every byte of `ino` and hand its blocks back; the size becomes 0.
+   * NULL when the back end has no way to give storage back (NTFS today, and
+   * every read-only volume), in which case the caller falls back to removing
+   * the entry and creating it again. */
+  int    (*trunc)(vfs_fs_t *fs, UINT32 ino);
 };
 
 /* ---- the root the syscalls talk to ------------------------------------ */
@@ -114,6 +120,28 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path);
  * the byte at the last '/' becomes NUL and *leaf points after it. */
 int vfs_parent_path(vfs_fs_t *fs, char *path, UINT32 *parent, char **leaf);
 
+/* 1 when `name` is exactly "." or "..". Resolution treats both as ordinary
+ * entries (a back end may hold them, and `/a/../b` has to work), but they are
+ * never a *leaf* for remove or rename: those act on the entry itself, and the
+ * two dot entries are the directory's own identity and its parent link.
+ * NovusFS stores them literally, so removing "." emptied the directory's last
+ * record and freed its inode while the name stayed in the parent (the next
+ * file to reuse that number appeared under it), and renaming *from* "." put
+ * the directory's second name on something it never owned. */
+static inline int vfs_name_is_dot(const char *name) {
+  if (name == NULL || name[0] != '.') {
+    return 0;
+  }
+  if (name[1] == '\0') {
+    return 1;
+  }
+  return (name[1] == '.' && name[2] == '\0') ? 1 : 0;
+}
+
+/* Count the user-visible entries of a directory, skipping the synthetic
+ * "." and ".." records that some back ends report. Returns 0 on success. */
+int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count);
+
 /* Remove a file, or an empty directory, by path. Returns 0 on success and
  * -1 on failure (including a non-empty directory, which is refused so the
  * shell's `rm` has to recurse explicitly). */
@@ -126,10 +154,34 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path);
 
 /* Read or write a whole small file by path. The file is created when it
  * is missing (write only). Both return 0 on success and -1 on failure;
- * the read requires the file to be exactly `len` bytes long. */
+ * the read requires the file to be exactly `len` bytes long.
+ *
+ * The write replaces the file: writing fewer bytes than the file already
+ * holds shrinks it, it does not leave the old tail behind. A back end that
+ * cannot give the tail blocks back answers -6 instead of pretending. */
 int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len);
+/* Create the missing components of `path` as directories. */
+int vfs_mkdir_path(vfs_fs_t *fs, const char *path);
+/* Make the content of `path` exactly `buf[0..len)` - see the comment above
+ * vfs_read_file for the shrink rule and for -6.
+ *
+ * Returns 0 only when the content also reached the medium: the commit flush
+ * at the end is part of the operation. -7 means the bytes were handed to the
+ * back end but the flush that makes them durable failed (on NovusFS the redo
+ * is in the WAL and the mount pointer is not), so a power cut would lose the
+ * write. Callers must treat -7 as "not saved", not as a partial success. */
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len);
+
+/* Empty the file `ino` (size 0, blocks back). Returns 0 on success, -1 when
+ * the inode is not a file, the volume is read-only, or the back end failed.
+ *
+ * This is what an open with O_TRUNC means, and why it cannot be faked with a
+ * write: writing `len` bytes at offset 0 leaves everything the file already
+ * held past `len` in place, so `echo short > f` over a longer f kept the old
+ * tail. The syscall layer used to reach for unlink + creat instead, which
+ * destroys the entry outright if the create then fails. */
+int vfs_truncate(vfs_fs_t *fs, UINT32 ino);
 
 /* ---- NovusFS adapter -------------------------------------------------- */
 

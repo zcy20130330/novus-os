@@ -27,6 +27,7 @@ int ext4_probe(blkdev_t *dev) {
 
 int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   UINT32 i;
+  int    clamped = 0;
 
   if (fs == NULL || dev == NULL) {
     return -1;
@@ -36,12 +37,53 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   if (ext4_sb_load(fs) != 0) {
     return -1;
   }
+  /* s_blocks_count is what the formatter wrote, not what the medium holds: an
+   * image that stopped downloading, or a partition shrunk without telling
+   * ext4, leaves the volume describing blocks no sector backs. The allocator
+   * bounds itself with blocks_count (alloc.c), so a phantom tail is not
+   * "free space that fails later": ext4_alloc_block() hands a tail block to
+   * the write path, the bitmap bit and the free counters are already on the
+   * medium when the data write fails, and the block is leaked with an I/O
+   * error on top. The medium is the authority, as in fs/fat and fs/ntfs:
+   * shrink the volume to what exists and say so. */
+  if (dev->sector_count != 0u) {
+    UINT64 device_blocks = (UINT64)dev->sector_count /
+                           (UINT64)(fs->block_size / BLKDEV_SECTOR_SIZE);
+
+    if (fs->blocks_count > device_blocks) {
+      kputs("[EXT4] volume claims ");
+      kputs_hex(fs->blocks_count);
+      kputs(" blocks, device has ");
+      kputs_hex(device_blocks);
+      kputs(" blocks; using the device size\n");
+      fs->blocks_count = device_blocks;
+      clamped = 1;
+    }
+  }
   if (fs->blocks_count <= (UINT64)fs->first_data_block) {
     return -1;
   }
+  /* An unknown incompat feature means the on-disk layout is not the one
+   * this driver knows; reading it at all is a guess. An unknown ro_compat
+   * feature is safe to read but not to write. Checksummed metadata is
+   * readable and writable now: every metadata block the driver touches is
+   * re-checksummed in csum.c, so a default mkfs.ext4 volume (which has had
+   * metadata_csum on for a decade) mounts read-write. The old 32-bit
+   * GDT_CSUM variant is a different algorithm and still forces read-only. */
+  if ((fs->feature_incompat & ~EXT4_INCOMPAT_KNOWN) != 0u) {
+    kputs("[EXT4] unknown incompat feature; refusing to mount\n");
+    return -1;
+  }
+  if ((fs->feature_ro_compat & ~EXT4_RO_COMPAT_KNOWN) != 0u ||
+      (fs->feature_ro_compat & EXT4_RO_COMPAT_GDT_CSUM) != 0u) {
+    fs->read_only = 1u;
+  }
+  if ((fs->feature_ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0u) {
+    fs->metadata_csum = 1u;
+  }
   fs->group_count = (UINT32)((fs->blocks_count - fs->first_data_block +
-                               fs->blocks_per_group - 1u) /
-                              fs->blocks_per_group);
+                              fs->blocks_per_group - 1u) /
+                             fs->blocks_per_group);
   if (fs->group_count == 0u || fs->group_count > EXT4_MAX_GROUPS) {
     kputs("[EXT4] too many block groups\n");
     return -1;
@@ -52,7 +94,26 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
       return -1;
     }
   }
+  /* The counters the formatter wrote describe the volume it saw. Once the
+   * volume has been shrunk to the medium, they count blocks that no longer
+   * exist, so the bitmaps are counted again under the real end. */
+  if (clamped != 0) {
+    if (ext4_recount_free(fs) == 0) {
+      kputs("[EXT4] free blocks recounted over the device: ");
+      kputs_hex(fs->free_blocks);
+      kputs(" free\n");
+    } else {
+      kputs("[EXT4] free counts left as recorded (bitmap unreadable)\n");
+    }
+  }
   fs->mounted = 1;
+  /* s_state's "needs recovery" is a hint; INCOMPAT_RECOVER is the contract.
+   * Either one means the journal holds transactions this driver never
+   * replayed, and a write would land on top of state the next replay expects
+   * to find. Mount read-only instead of pretending the volume is clean. */
+  if ((fs->feature_incompat & EXT4_INCOMPAT_RECOVER) != 0u) {
+    fs->read_only = 1u;
+  }
   kputs("[EXT4] mounted: ");
   kputs_hex(fs->blocks_count);
   kputs(" blocks, ");
@@ -68,6 +129,9 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   if ((fs->feature_compat & EXT4_COMPAT_HAS_JOURNAL) != 0u) {
     kputs("[EXT4] volume has a journal, not replayed yet\n");
   }
+  if (fs->read_only != 0u) {
+    kputs("[EXT4] journal needs replay: mounted read-only, writes refused\n");
+  }
   return 0;
 }
 
@@ -82,6 +146,12 @@ int ext4_sync(ext4_fs_t *fs) {
 
   if (fs == NULL || !fs->mounted) {
     return -1;
+  }
+  if (fs->read_only != 0u) {
+    /* Nothing was allowed to change, so there is nothing to store. Writing
+     * the cached group descriptors back would be a write to a volume whose
+     * journal still owns the metadata. */
+    return 0;
   }
   for (i = 0; i < fs->group_count; i++) {
     if (ext4_group_update(fs, i) != 0) {
@@ -142,7 +212,7 @@ int ext4_selftest(void) {
   UINT32        i;
   int           ok = 1;
 
-  dev = ramdisk_init(EXT4_TEST_BYTES);
+  dev = blkdev_ramdisk_init(EXT4_TEST_BYTES);
   if (dev == NULL) {
     kputs("[EXT4] selftest FAIL (ramdisk)\n");
     return -1;

@@ -1,0 +1,114 @@
+# ---------------------------------------------------------------------------
+# Automated test pipeline (included from the top-level Makefile)
+# ---------------------------------------------------------------------------
+#   make check-host       host C and Python regressions; no QEMU
+#   make check            fast hard gate: syntax, generated drift, hygiene,
+#                         cargo check for both freestanding Rust crates
+#   make check-lint       clippy/rustfmt baseline gate (fails on new issues)
+#   make check-lint-update
+#                         deliberately refresh tools/ci/lint-baseline.json
+#   make check-format     clang-format baseline gate (fails on new issues)
+#   make check-format-update
+#                         refresh tools/ci/clang-format-baseline.json
+#   make check-artifacts  artifact integrity and image content hygiene
+#   make check-repro      two clean builds must hash identically
+#   make smoke            build the live ISO, then a 300 s bounded QEMU boot
+#   make pipeline / ci    run all stages in order and write out/ci/report.txt
+#
+# The QEMU smoke test stops as soon as the desktop is up, but never runs for
+# more than SMOKE_TIMEOUT seconds (hard-capped at 300 in ci_smoke.py).
+#
+# Precheck (scripts/precheck.py, also run by .github/workflows/precheck.yml):
+#   make precheck         five stages over the changed files
+#   make precheck-all     the same five stages over the whole tracked tree
+#   make precheck-env / precheck-changes / precheck-static /
+#        precheck-files / precheck-summary
+#                         one stage each, in CI order; results accumulate in
+#                         out/ci/precheck/ and the summary aggregates them
+#
+# Stage order: environment -> changes -> static-analysis -> file-integrity ->
+# summary. Scope defaults to the changed files; set PRECHECK_SCOPE=all for the
+# whole tree and PRECHECK_BASE=<rev> to reproduce a CI run exactly. Exit codes:
+# 0 = all stages passed, 1 = a stage failed (blocked stages count as failed),
+# 2 = usage/internal error.
+
+PYTHON ?= python3
+CI_DIR := out/ci
+SMOKE_TIMEOUT ?= 300
+SMOKE_SETTLE ?= 15
+SMOKE_IMAGE ?= out/novus-live.iso
+
+# Precheck scope and diff base. Both are read from the environment when set,
+# so `PRECHECK_BASE=<sha> make precheck` reproduces the CI comparison.
+PRECHECK_SCOPE ?= changed
+PRECHECK_BASE ?=
+PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
+                 $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
+
+.PHONY: check-host check check-lint check-lint-update check-format \
+        check-format-update check-artifacts check-repro smoke pipeline ci \
+        precheck precheck-all precheck-env precheck-changes precheck-static \
+        precheck-files precheck-summary
+
+$(CI_DIR):
+	mkdir -p $@
+
+check-host: | $(CI_DIR)
+	HOSTCC="$(HOSTCC)" $(PYTHON) scripts/ci_host.py
+
+check: | $(CI_DIR)
+	$(PYTHON) scripts/ci_check.py
+
+check-lint: | $(CI_DIR)
+	$(PYTHON) scripts/ci_lint.py
+
+check-lint-update: | $(CI_DIR)
+	$(PYTHON) scripts/ci_lint.py --update-baseline
+
+check-format: | $(CI_DIR)
+	$(PYTHON) scripts/ci_format.py
+
+check-format-update: | $(CI_DIR)
+	$(PYTHON) scripts/ci_format.py --update-baseline
+
+# Artifact checks need the images, so they run after the build stage.
+check-artifacts: out/novus-live.iso | $(CI_DIR)
+	$(PYTHON) scripts/artifact_check.py
+	$(PYTHON) scripts/image_content_check.py
+
+# Two clean builds must produce byte-identical artifacts. Slow (it builds
+# twice), so it is a separate target rather than part of the pipeline.
+check-repro:
+	$(PYTHON) scripts/repro_check.py
+
+smoke: $(SMOKE_IMAGE) | $(CI_DIR)
+	$(PYTHON) scripts/ci_smoke.py --image $(SMOKE_IMAGE) --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE) --output $(CI_DIR)/smoke
+
+pipeline ci:
+	$(PYTHON) scripts/ci_pipeline.py
+
+# ---------------------------------------------------------------------------
+# Precheck: the developer-facing gate, identical to the GitHub Actions run
+# ---------------------------------------------------------------------------
+precheck:
+	$(PYTHON) scripts/precheck.py $(PRECHECK_ARGS)
+
+precheck-all:
+	$(PYTHON) scripts/precheck.py --scope all
+
+precheck-env:
+	$(PYTHON) scripts/precheck.py --stage environment
+
+precheck-changes:
+	$(PYTHON) scripts/precheck.py --stage changes $(PRECHECK_ARGS)
+
+precheck-static:
+	$(PYTHON) scripts/precheck.py --stage static-analysis $(PRECHECK_ARGS)
+
+precheck-files:
+	$(PYTHON) scripts/precheck.py --stage file-integrity $(PRECHECK_ARGS)
+
+# Always runnable: it aggregates whatever stage JSON exists and fails when any
+# stage failed or never ran, which is what makes the workflow job fail.
+precheck-summary:
+	$(PYTHON) scripts/precheck.py --stage summary

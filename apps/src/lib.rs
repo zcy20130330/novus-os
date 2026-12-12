@@ -18,6 +18,10 @@
 #![no_std]
 
 pub mod ipc;
+pub mod http_chunk;
+pub mod url;
+pub mod tzfmt;
+pub mod svc;
 pub mod fs;
 pub mod sinfo;
 pub mod sys;
@@ -32,6 +36,8 @@ pub mod shell;
 pub mod nuomi;
 pub mod devmgr;
 pub mod novusd_proto;
+pub mod dwm;
+pub mod py;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;
@@ -47,3 +53,4 @@ fn panic(_info: &PanicInfo) -> ! {
     sys::write(b"[APP] panic\n");
     sys::exit(3)
 }
+

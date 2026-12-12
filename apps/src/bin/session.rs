@@ -5,8 +5,6 @@
 
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
-const CW: i16 = 420;
-const CH: i16 = 252;
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ENTER: u32 = wm::KEY_ENTER;
 
@@ -18,27 +16,34 @@ fn draw(w: &mut wm::Win, username: &[u8; 32], user_len: usize,
         password_len: usize, focus: u8, setup: bool, logged: bool, note: &str,
         menu: &ui::Menu) {
     w.clear();
-    ui::shell(w, CW, CH, "本地账户", ui::accent());
-    w.text(18, 38, ui::dim(), if setup { "首次启动：创建本地账户" } else { "Novus OS 登录" });
-    w.text(22, 72, ui::text(), "用户名");
-    w.fill(112, 64, 278, 28, ui::bg());
-    w.frame(112, 64, 278, 28, if focus == 0 { ui::accent() } else { ui::line() });
-    w.text(120, 72, ui::text(), as_str(username, user_len));
-    w.text(22, 112, ui::text(), "密码");
-    w.fill(112, 104, 278, 28, ui::bg());
-    w.frame(112, 104, 278, 28, if focus == 1 { ui::accent() } else { ui::line() });
+    ui::shell(w, ui::cw(), ui::ch(), "本地账户", ui::accent());
+    w.text(ui::px(18), ui::px(38), ui::dim(), if setup { "首次启动：创建本地账户" } else { "Novus OS 登录" });
+    w.text(ui::px(22), ui::px(72), ui::text(), "用户名");
+    /* Field box and its frame were on different axes: the fill used px(64)
+     * while the border used a bare 64, so at 1.5x the border sat 32 px above
+     * the field it outlines - and the click test matched the border, not the
+     * box the user can see. */
+    w.fill(ui::px(112), ui::px(64), ui::px(278), ui::px(28), ui::bg());
+    w.frame(ui::px(112), ui::px(64), ui::px(278), ui::px(28),
+            if focus == 0 { ui::accent() } else { ui::line() });
+    w.text(ui::px(120), ui::px(72), ui::text(), as_str(username, user_len));
+    w.text(ui::px(22), ui::px(112), ui::text(), "密码");
+    w.fill(ui::px(112), ui::px(104), ui::px(278), ui::px(28), ui::bg());
+    w.frame(ui::px(112), ui::px(104), ui::px(278), ui::px(28),
+            if focus == 1 { ui::accent() } else { ui::line() });
     let mut masked = [b' '; 64];
     for ch in masked.iter_mut().take(password_len) { *ch = b'*'; }
-    w.text(120, 112, ui::text(), core::str::from_utf8(&masked[..password_len]).unwrap_or(""));
+    w.text(ui::px(120), ui::px(112), ui::text(), core::str::from_utf8(&masked[..password_len]).unwrap_or(""));
     if !logged {
-        ui::button(w, 112, 150, 112, 28, if setup { "创建账户" } else { "登录" }, ui::accent());
+        ui::button(w, ui::px(112), ui::px(150), ui::px(112), ui::px(28),
+                   if setup { "创建账户" } else { "登录" }, ui::accent());
     } else {
-        w.text(114, 158, ui::good(), "会话已登录");
-        ui::button(w, 240, 150, 76, 28, "注销", ui::accent());
+        w.text(ui::px(114), ui::px(158), ui::good(), "会话已登录");
+        ui::button(w, ui::px(240), ui::px(150), ui::px(76), ui::px(28), "注销", ui::accent());
     }
-    ui::button(w, 112, 192, 96, 26, "关机", ui::warn());
-    ui::button(w, 218, 192, 96, 26, "重启", ui::accent());
-    w.text(18, 232, ui::dim(), note);
+    ui::button(w, ui::px(112), ui::px(192), ui::px(96), ui::px(26), "关机", ui::warn());
+    ui::button(w, ui::px(218), ui::px(192), ui::px(96), ui::px(26), "重启", ui::accent());
+    w.text(ui::px(18), ui::px(232), ui::dim(), note);
     menu.draw(w);
     w.invalidate();
 }
@@ -70,6 +75,27 @@ fn erase(buf: &mut [u8], len: &mut usize) {
 /* The session operation travels as a fixed-size syscall request, while the
  * username/password buffers stay owned by this process. The syscall copies
  * the request before returning, so these stack buffers need no shared memory. */
+/* B-42: one place that performs the session call and maps its return code to
+ * the line under the buttons. It used to be copy-pasted into the context menu
+ * and into the button handler, which is how Enter ended up with no submit
+ * path at all: with the pointer dead (the reason this window exists as the
+ * session bootstrap service) a keyboard-only user could never log in, because
+ * Enter only toggled focus between the two fields. */
+fn attempt(op: u8, username: &[u8; 32], user_len: usize, password: &[u8; 64],
+           pass_len: usize) -> (i64, &'static str) {
+    let rc = sys::session(op, username, user_len, password, pass_len);
+    let note = match rc {
+        0 => {
+            if op == 1 { "账户已创建并登录" } else { "登录成功" }
+        }
+        -2 => "账户已存在或尚未创建",
+        -3 => "尝试次数过多，请稍后再试",
+        -4 => "需要可写持久 NovusFS 磁盘才能创建账户",
+        _ => "登录失败：检查用户名和密码",
+    };
+    (rc, note)
+}
+
 fn session_menu(menu: &mut ui::Menu, x: i32, y: i32, logged: bool) {
     if logged {
         menu.set(&[
@@ -89,15 +115,19 @@ fn session_menu(menu: &mut ui::Menu, x: i32, y: i32, logged: bool) {
             ui::MenuItem::new("重启", 5, 0),
         ]);
     }
-    menu.open(x, y, CW, CH);
+    menu.open(x, y, ui::cw(), ui::ch());
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] session manager up\n");
     let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
-    let Some(mut win) = wm::Win::create(wm_port, 302, 210, CW as i32 + 2,
-                                    CH as i32 + wm::FRAME_H, "用户会话") else { sys::exit(2) };
+    let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 420, 252);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "用户会话") else { sys::exit(2) };
+    ui::set_layout(cw, ch, 420, 252);
     let mut username = [0u8; 32];
     let mut password = [0u8; 64];
     let mut user_len = 0usize;
@@ -105,7 +135,6 @@ pub extern "C" fn _start() -> ! {
     let mut focus = 0u8;
     let mut setup = sys::session(0, &username, 0, &password, 0) == 0;
     let mut logged = false;
-    let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
     if sys_port != 0 {
         ui::init(sys_port);
     }
@@ -154,23 +183,14 @@ pub extern "C" fn _start() -> ! {
                                     note = "已注销";
                                 } else {
                                     let op = if setup { 1 } else { 2 };
-                                    let rc = sys::session(op, &username, user_len, &password, pass_len);
+                                    let (rc, msg) = attempt(op, &username, user_len, &password, pass_len);
                                     if rc == 0 {
                                         logged = true;
                                         setup = false;
-                                        note = if op == 1 { "账户已创建并登录" } else { "登录成功" };
-                                        pass_len = 0;
-                                        password = [0; 64];
-                                    } else {
-                                        note = match rc {
-                                            -2 => "账户已存在或尚未创建",
-                                            -3 => "尝试次数过多，请稍后再试",
-                                            -4 => "需要可写持久 NovusFS 磁盘才能创建账户",
-                                            _ => "登录失败：检查用户名和密码",
-                                        };
-                                        pass_len = 0;
-                                        password = [0; 64];
                                     }
+                                    note = msg;
+                                    pass_len = 0;
+                                    password = [0; 64];
                                 }
                             }
                             4 => { let _ = sys::power_off(); }
@@ -197,43 +217,66 @@ pub extern "C" fn _start() -> ! {
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
-                    if m.y >= 64 && m.y < 94 { focus = 0; }
-                    else if m.y >= 104 && m.y < 134 { focus = 1; }
-                    else if m.y >= 150 && m.y < 180 {
-                        if logged && m.x >= 240 && m.x < 316 {
+                    /* Same scaled boxes the painter uses: a bare 64..94 used
+                     * to accept the click 32 px above the visible field. */
+                    let uy0 = ui::px(64) as i32;
+                    let uy1 = uy0 + ui::px(28) as i32;
+                    let py0 = ui::px(104) as i32;
+                    let py1 = py0 + ui::px(28) as i32;
+                    let by0 = ui::px(150) as i32;
+                    let by1 = by0 + ui::px(28) as i32;
+                    let sy0 = ui::px(192) as i32;
+                    let sy1 = sy0 + ui::px(26) as i32;
+
+                    if m.y >= uy0 && m.y < uy1 { focus = 0; }
+                    else if m.y >= py0 && m.y < py1 { focus = 1; }
+                    else if m.y >= by0 && m.y < by1 {
+                        if logged && m.x >= ui::px(240) as i32
+                            && m.x < (ui::px(240) + ui::px(76)) as i32 {
                             let _ = sys::session(3, &username, user_len, &password, pass_len);
                             logged = false;
                             pass_len = 0;
                             password = [0; 64];
                             note = "已注销";
-                        } else if !logged && m.x >= 112 && m.x < 224 {
+                        } else if !logged && m.x >= ui::px(112) as i32
+                            && m.x < (ui::px(112) + ui::px(112)) as i32 {
                             let op = if setup { 1 } else { 2 };
-                            let rc = sys::session(op, &username, user_len, &password, pass_len);
+                            let (rc, msg) = attempt(op, &username, user_len, &password, pass_len);
                             if rc == 0 {
                                 logged = true;
                                 setup = false;
-                                note = if op == 1 { "账户已创建并登录" } else { "登录成功" };
-                                pass_len = 0;
-                                password = [0; 64];
-                            } else {
-                                note = match rc {
-                                    -2 => "账户已存在或尚未创建",
-                                    -3 => "尝试次数过多，请稍后再试",
-                                        -4 => "需要可写持久 NovusFS 磁盘才能创建账户",
-                                    _ => "登录失败：检查用户名和密码",
-                                };
-                                pass_len = 0;
-                                password = [0; 64];
                             }
+                            note = msg;
+                            pass_len = 0;
+                            password = [0; 64];
                         }
-                    } else if m.y >= 192 && m.y < 222 {
-                        if m.x >= 112 && m.x < 208 { let _ = sys::power_off(); }
-                        else if m.x >= 218 && m.x < 314 { let _ = sys::reboot(); }
+                    } else if m.y >= sy0 && m.y < sy1 {
+                        if m.x >= ui::px(112) as i32
+                            && m.x < (ui::px(112) + ui::px(96)) as i32 {
+                            let _ = sys::power_off();
+                        } else if m.x >= ui::px(218) as i32
+                            && m.x < (ui::px(218) + ui::px(96)) as i32 {
+                            let _ = sys::reboot();
+                        }
                     }
                     draw(&mut win, &username, user_len, pass_len, focus, setup, logged, note, &menu);
                 }
                 wm::Ev::Key(key, _mods) => {
-                    if key == KEY_ENTER || key == wm::KEY_TAB {
+                    /* B-42: Enter is the submit key, not just a focus switch.
+                     * In the password field it behaves exactly like pressing
+                     * 登录; in the username field it still moves to the
+                     * password. Tab keeps cycling. */
+                    if key == KEY_ENTER && focus == 1 && !logged {
+                        let op = if setup { 1 } else { 2 };
+                        let (rc, msg) = attempt(op, &username, user_len, &password, pass_len);
+                        if rc == 0 {
+                            logged = true;
+                            setup = false;
+                        }
+                        note = msg;
+                        pass_len = 0;
+                        password = [0; 64];
+                    } else if key == KEY_ENTER || key == wm::KEY_TAB {
                         focus = 1 - focus;
                     } else if key == KEY_BACK {
                         if focus == 0 { erase(&mut username, &mut user_len); }
@@ -251,6 +294,7 @@ pub extern "C" fn _start() -> ! {
         if sys_port != 0 && ui::poll(sys_port) {
             draw(&mut win, &username, user_len, pass_len, focus, setup, logged, note, &menu);
         }
-        sys::yield_now();
+        /* B-39: block for a tick between event polls instead of spinning. */
+        sys::sleep_ticks(1);
     }
 }

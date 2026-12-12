@@ -13,6 +13,7 @@
  */
 
 #include "kernel.h"
+#include "heap.h"
 #include "install.h"
 #include "blkdev.h"
 #include "gpt.h"
@@ -21,6 +22,8 @@
 #include "nd_lang.h"
 #include "novusfs.h"
 #include "nvus_paths.h"
+#include "vfs.h"
+#include "../fs/ntfs/ntfs.h"
 
 #if CONFIG_NOVUS_INSTALLER
 
@@ -47,6 +50,12 @@ static UINT64 g_owner_pid;
 static UINT64 g_off_esp;
 static UINT64 g_off_sys;
 static install_progress_t g_prog;
+static UINT8      g_fs_kind;
+static UINT8      g_ntfs_done;
+static ntfs_fs_t  g_ntfs_fs;
+static install_part_t g_plan[INSTALL_MAX_PARTS];
+static UINT32     g_plan_count;
+static UINT8      g_data_formatted;
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                               */
@@ -132,17 +141,27 @@ static UINT8 disk_reason(blkdev_t *dev) {
   /* A raw disk is a target. A table with any other layout belongs to
    * someone else and is refused. The one exception is our own layout -
    * exactly an ESP plus a NovusFS partition - so that a failed or
-   * aborted install can be retried without a host-side wipe. */
-  if (gpt_read(dev, &table) == 0) {
-    gpt_part_t esp;
-    gpt_part_t novus;
+   * aborted install can be retried without a host-side wipe.
+   *
+   * A table that is present but damaged is refused for the same reason as
+   * a foreign one: the CRC failing means a sector went bad, not that the
+   * disk is blank, and wiping it would destroy whatever is on it. */
+  {
+    int gr = gpt_read(dev, &table);
 
-    if (table.count == 2u &&
-        gpt_find_esp(&table, &esp) == 0 &&
-        gpt_find_novusfs(&table, &novus) == 0) {
-      return INSTALL_OK;
-    }
-    if (table.count > 0u) {
+    if (gr == 0) {
+      gpt_part_t esp;
+      gpt_part_t novus;
+
+      if (table.count == 2u &&
+          gpt_find_esp(&table, &esp) == 0 &&
+          gpt_find_novusfs(&table, &novus) == 0) {
+        return INSTALL_OK;
+      }
+      if (table.count > 0u) {
+        return INSTALL_E_FOREIGN;
+      }
+    } else if (gr == GPT_E_DAMAGED) {
       return INSTALL_E_FOREIGN;
     }
   }
@@ -177,23 +196,87 @@ static UINT64 round_up_mib(UINT64 sectors) {
   return (sectors + 2047u) & ~(UINT64)2047u;
 }
 
-static void build_specs(gpt_part_spec_t specs[2]) {
+int install_set_plan(const install_part_t *parts, UINT32 count) {
+  UINT32 i;
+  UINT32 esp = 0u;
+  UINT32 system = 0u;
+
+  if (count > INSTALL_MAX_PARTS || (count != 0u && parts == NULL)) {
+    return -1;
+  }
+  memset(g_plan, 0, sizeof(g_plan));
+  for (i = 0u; i < count; i++) {
+    if (parts[i].sectors == 0u || parts[i].role > INSTALL_PART_DATA) {
+      return -1;
+    }
+    if (parts[i].role == INSTALL_PART_ESP) {
+      esp++;
+    } else if (parts[i].role == INSTALL_PART_SYSTEM) {
+      system++;
+    }
+    g_plan[i] = parts[i];
+  }
+  if (count != 0u && (esp != 1u || system != 1u)) {
+    return -1;
+  }
+  g_plan_count = count;
+  return 0;
+}
+
+static UINT32 plan_count(void) {
+  return g_plan_count != 0u ? g_plan_count : 2u;
+}
+
+static void build_specs(blkdev_t *dev, gpt_part_spec_t *specs, UINT8 fs,
+                        UINT32 count) {
   static const UINT8 esp_guid[16] = GPT_TYPE_ESP_BYTES;
   static const UINT8 novusfs_guid[16] = GPT_TYPE_NOVUSFS_BYTES;
-  UINTN i;
+  static const UINT8 ntfs_guid[16] = GPT_TYPE_NTFS_BYTES;
+  UINT32 spb = blkdev_sectors_per_block(dev);
+  UINT32 i;
 
-  memset(specs, 0, sizeof(gpt_part_spec_t) * 2u);
-  memcpy(specs[0].type_guid, esp_guid, 16);
-  specs[0].first_lba = g_esp_lba;
-  specs[0].last_lba = g_esp_lba + g_esp_sectors - 1u;
-  for (i = 0; i < 4u; i++) {
-    specs[0].name[i] = L"EFI "[i];
+  if (spb == 0u) {
+    spb = 1u;
   }
-  memcpy(specs[1].type_guid, novusfs_guid, 16);
-  specs[1].first_lba = g_sys_lba;
-  specs[1].last_lba = g_sys_lba + g_sys_sectors - 1u;
-  for (i = 0; i < 6u; i++) {
-    specs[1].name[i] = L"NOVUS "[i];
+  memset(specs, 0, sizeof(gpt_part_spec_t) * count);
+  for (i = 0u; i < count; i++) {
+    UINT64 first;
+    UINT64 sectors;
+    UINT8  role;
+    UINT8  pfs;
+    const char *name;
+    UINT32 k;
+
+    if (g_plan_count != 0u) {
+      first = g_plan[i].first_sector;
+      sectors = g_plan[i].sectors;
+      role = g_plan[i].role;
+      pfs = g_plan[i].fs;
+      name = g_plan[i].name;
+    } else if (i == 0u) {
+      first = g_esp_lba;
+      sectors = g_esp_sectors;
+      role = INSTALL_PART_ESP;
+      pfs = INSTALL_FS_NOVUS;
+      name = "EFI";
+    } else {
+      first = g_sys_lba;
+      sectors = g_sys_sectors;
+      role = INSTALL_PART_SYSTEM;
+      pfs = fs;
+      name = "NOVUS";
+    }
+    if (role == INSTALL_PART_ESP) {
+      memcpy(specs[i].type_guid, esp_guid, 16);
+    } else {
+      memcpy(specs[i].type_guid,
+             pfs == INSTALL_FS_NTFS ? ntfs_guid : novusfs_guid, 16);
+    }
+    specs[i].first_lba = first / spb;
+    specs[i].last_lba = (first + sectors) / spb - 1u;
+    for (k = 0u; k < 35u && name[k] != '\0'; k++) {
+      specs[i].name[k] = (CHAR16)(UINT8)name[k];
+    }
   }
 }
 
@@ -214,16 +297,15 @@ int install_begin(UINT8 index, UINT8 fs) {
   if (!install_available()) {
     return -1;
   }
-  /* The ABI accepts the choice so the wizard can offer the full matrix;
-   * the kernel only knows how to write NovusFS today. Refusing before any
-   * write is the honest answer. */
-  if (fs != INSTALL_FS_NOVUS) {
+  if (fs != INSTALL_FS_NOVUS && fs != INSTALL_FS_NTFS) {
     memset(&g_prog, 0, sizeof(g_prog));
     g_prog.phase = INSTALL_PHASE_FAIL;
     g_prog.err = INSTALL_ERR_FS;
     kputs("[INST] file system not supported\n");
     return -1;
   }
+  g_fs_kind = fs;
+  g_ntfs_done = 0u;
   dev = blkdev_get_at((UINTN)index);
   if (dev == NULL || disk_reason(dev) != INSTALL_OK) {
     return -1;
@@ -236,16 +318,71 @@ int install_begin(UINT8 index, UINT8 fs) {
     return -1;
   }
 
-  g_esp_lba = 2048u; /* 1 MiB: firmware and GPT alignment convention */
-  g_esp_sectors = round_up_mib((g_esp_bytes + BLKDEV_SECTOR_SIZE - 1u) /
-                               BLKDEV_SECTOR_SIZE);
-  g_sys_lba = g_esp_lba + g_esp_sectors;
-  g_sys_sectors = round_up_mib((g_sys_bytes + BLKDEV_SECTOR_SIZE - 1u) /
-                               BLKDEV_SECTOR_SIZE);
-  need = g_sys_lba + g_sys_sectors + 64u; /* room for the backup GPT */
+  if (g_plan_count != 0u) {
+    UINT32 i;
+
+    g_esp_lba = 0u;
+    g_esp_sectors = 0u;
+    g_sys_lba = 0u;
+    g_sys_sectors = 0u;
+    need = 0u;
+    for (i = 0u; i < g_plan_count; i++) {
+      UINT64 end = g_plan[i].first_sector + g_plan[i].sectors;
+
+      if (g_plan[i].first_sector < 34u || end > dev->sector_count - 33u ||
+          (i != 0u && g_plan[i].first_sector < need)) {
+        return -1;
+      }
+      if (g_plan[i].role == INSTALL_PART_ESP) {
+        if (g_plan[i].sectors < (g_esp_bytes + BLKDEV_SECTOR_SIZE - 1u) /
+                                    BLKDEV_SECTOR_SIZE) {
+          return -1;
+        }
+        g_esp_lba = g_plan[i].first_sector;
+        g_esp_sectors = g_plan[i].sectors;
+      } else if (g_plan[i].role == INSTALL_PART_SYSTEM) {
+        /* The custom table must have room for the payload; otherwise the
+         * write runs into the next partition or the backup GPT. */
+        if (g_plan[i].sectors <
+            (g_sys_bytes + BLKDEV_SECTOR_SIZE - 1u) / BLKDEV_SECTOR_SIZE) {
+          return -1;
+        }
+        g_sys_lba = g_plan[i].first_sector;
+        g_sys_sectors = g_plan[i].sectors;
+        g_fs_kind = g_plan[i].fs;
+      }
+      if (end > need) {
+        need = end;
+      }
+    }
+    if (g_esp_sectors == 0u || g_sys_sectors == 0u ||
+        (g_fs_kind != INSTALL_FS_NOVUS && g_fs_kind != INSTALL_FS_NTFS)) {
+      return -1;
+    }
+    if (g_fs_kind == INSTALL_FS_NTFS &&
+        g_sys_sectors < (512ull * 1024ull * 1024ull) / BLKDEV_SECTOR_SIZE) {
+      return -1;
+    }
+    need += 34u;
+  } else {
+    g_esp_lba = 2048u; /* 1 MiB: firmware and GPT alignment convention */
+    g_esp_sectors = round_up_mib((g_esp_bytes + BLKDEV_SECTOR_SIZE - 1u) /
+                                 BLKDEV_SECTOR_SIZE);
+    g_sys_lba = g_esp_lba + g_esp_sectors;
+    g_sys_sectors = round_up_mib((g_sys_bytes + BLKDEV_SECTOR_SIZE - 1u) /
+                                 BLKDEV_SECTOR_SIZE);
+    if (g_fs_kind == INSTALL_FS_NTFS) {
+      UINT64 min_sectors = (512ull * 1024ull * 1024ull) / BLKDEV_SECTOR_SIZE;
+      if (g_sys_sectors < min_sectors) {
+        g_sys_sectors = min_sectors;
+      }
+    }
+    need = g_sys_lba + g_sys_sectors + 64u;
+  }
   if (need > dev->sector_count) {
     return -1;
   }
+  g_data_formatted = 0u;
 
   g_target = dev;
   g_active = 1u;
@@ -355,6 +492,216 @@ static int verify_system(void) {
   return -1;
 }
 
+/* ---- NTFS target ---------------------------------------------------- */
+
+/* NovusFS readdir borrows fs->blkbuf. Recursing into a child from inside
+ * that callback would overwrite the parent's directory block and make the
+ * outer loop read the child's entries (the install used to copy only the
+ * first directory for exactly this reason). Collect the whole directory
+ * first, then recurse after readdir has returned. */
+#define NTF_COPY_MAX 96
+
+typedef struct {
+  UINT32 ino;
+  char   name[VFS_NAME_MAX + 1u];
+} ntf_copy_item_t;
+
+typedef struct {
+  ntf_copy_item_t items[NTF_COPY_MAX];
+  UINT32          n;
+  int             overflow;
+} ntf_collect_t;
+
+static void ntf_collect_entry(void *arg, UINT32 ino, const char *name) {
+  ntf_collect_t *c = (ntf_collect_t *)arg;
+  UINTN i = 0u;
+
+  if (name == NULL || name[0] == '\0' ||
+      (name[0] == '.' && name[1] == '\0') ||
+      (name[0] == '.' && name[1] == '.' && name[2] == '\0')) {
+    return;
+  }
+  if (c->n >= NTF_COPY_MAX) {
+    c->overflow = 1;
+    return;
+  }
+  while (name[i] != '\0' && i < VFS_NAME_MAX) {
+    c->items[c->n].name[i] = name[i];
+    i++;
+  }
+  c->items[c->n].name[i] = '\0';
+  c->items[c->n].ino = ino;
+  c->n++;
+}
+
+static int ntf_copy_one(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir,
+                        UINT32 ddir, const ntf_copy_item_t *item, UINT32 depth);
+
+static int ntf_copy_dir(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir, UINT32 ddir,
+                        UINT32 depth) {
+  ntf_collect_t c;
+  UINT32        i;
+
+  if (depth > 16u) {
+    return -1;
+  }
+  memset(&c, 0, sizeof(c));
+  if (src->readdir(src, sdir, ntf_collect_entry, &c) != 0 ||
+      c.overflow != 0) {
+    return -1;
+  }
+  for (i = 0u; i < c.n; i++) {
+    if (ntf_copy_one(src, dst, sdir, ddir, &c.items[i], depth) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int ntf_copy_one(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir,
+                        UINT32 ddir, const ntf_copy_item_t *item, UINT32 depth) {
+  UINT64 size = 0u;
+  UINT16 mode = 0u;
+
+  (void)sdir;
+  if (src->stat(src, item->ino, &size, &mode) != 0) {
+    return -1;
+  }
+  if (mode == VFS_MODE_DIR) {
+    UINT32 nd = ntfs_lookup(dst, ddir, item->name);
+    if (nd == 0u) {
+      nd = ntfs_mkdir(dst, ddir, item->name);
+    }
+    if (nd == 0u) {
+      return -1;
+    }
+    return ntf_copy_dir(src, dst, item->ino, nd, depth + 1u);
+  }
+  {
+    UINT8 *buf = (UINT8 *)kmalloc(size == 0u ? 1u : size);
+    UINT32 got = 0u;
+
+    if (buf == NULL) {
+      return -1;
+    }
+    while (got < (UINT32)size) {
+      INT64 n = src->read(src, item->ino, got, buf + got,
+                          (UINT32)(size - got));
+      if (n <= 0) {
+        kfree(buf);
+        return -1;
+      }
+      got += (UINT32)n;
+    }
+    if (ntfs_create_with_data(dst, ddir, item->name, buf, got) == 0u) {
+      kfree(buf);
+      return -1;
+    }
+    kfree(buf);
+  }
+  return 0;
+}
+
+static int ntfs_install_system(void) {
+  blkdev_t   *part;
+  blkdev_t   *srcdev;
+  novusfs_fs_t srcfs;
+  vfs_fs_t    srcview;
+  int         rc = -1;
+
+  part = blkdev_partition_init("instntfs", g_target, g_sys_lba,
+                               g_sys_sectors);
+  if (part == NULL) {
+    kputs("[INST] NTFS partition registration failed\n");
+    return -1;
+  }
+  if (ntfs_format(&g_ntfs_fs, part, g_sys_sectors * BLKDEV_SECTOR_SIZE) != 0 ||
+      ntfs_mount(&g_ntfs_fs, part) != 0) {
+    kputs("[INST] NTFS format/mount failed\n");
+    (void)blkdev_release(part);
+    return -1;
+  }
+  srcdev = blkdev_memimg_init_va("instsrc", (void *)g_sys_img, g_sys_bytes);
+  if (srcdev == NULL || novusfs_mount(&srcfs, srcdev) != 0) {
+    kputs("[INST] source root unreadable\n");
+    ntfs_unmount(&g_ntfs_fs);
+    (void)blkdev_release(part);
+    if (srcdev != NULL) {
+      (void)blkdev_release(srcdev);
+    }
+    return -1;
+  }
+  vfs_novusfs_init(&srcview, &srcfs);
+  kputs("[INST] copying system tree to NTFS\n");
+  if (ntf_copy_dir(&srcview, &g_ntfs_fs, srcview.root, g_ntfs_fs.root_record,
+                   0u) == 0) {
+    (void)ntfs_sync(&g_ntfs_fs);
+    kputs("[INST] NTFS system image written\n");
+    rc = 0;
+  } else {
+    kputs("[INST] NTFS copy failed\n");
+  }
+  novusfs_unmount(&srcfs);
+  ntfs_unmount(&g_ntfs_fs);
+  (void)blkdev_release(srcdev);
+  (void)blkdev_release(part);
+  return rc;
+}
+
+static int ntfs_verify_system(void) {
+  blkdev_t *part = blkdev_partition_init("instntfs", g_target, g_sys_lba,
+                                         g_sys_sectors);
+  ntfs_fs_t fs;
+  int       ok = -1;
+
+  if (part == NULL) {
+    return -1;
+  }
+  if (ntfs_mount(&fs, part) == 0) {
+    if (ntfs_lookup(&fs, fs.root_record, "Novus") != 0u) {
+      ok = 0;
+    }
+    ntfs_unmount(&fs);
+  }
+  (void)blkdev_release(part);
+  return ok;
+}
+
+/* Format every DATA partition in the plan. They carry no system payload;
+ * formatting them here makes the layout usable immediately after install. */
+static int format_data_parts(void) {
+  UINT32 i;
+
+  for (i = 0u; i < g_plan_count; i++) {
+    blkdev_t *part;
+    int       rc = 0;
+
+    if (g_plan[i].role != INSTALL_PART_DATA) {
+      continue;
+    }
+    part = blkdev_partition_init("instdata", g_target, g_plan[i].first_sector,
+                                 g_plan[i].sectors);
+    if (part == NULL) {
+      return -1;
+    }
+    if (g_plan[i].fs == INSTALL_FS_NTFS) {
+      ntfs_fs_t fs;
+      rc = (ntfs_format(&fs, part, g_plan[i].sectors * BLKDEV_SECTOR_SIZE) == 0)
+               ? 0
+               : -1;
+    } else if (g_plan[i].fs == INSTALL_FS_NOVUS) {
+      novusfs_fs_t fs;
+      rc = novusfs_format(&fs, part);
+    }
+    (void)blkdev_release(part);
+    if (rc != 0) {
+      kputs("[INST] DATA partition format failed\n");
+      return -1;
+    }
+  }
+  return 0;
+}
+
 static void fail(UINT8 err) {
   g_prog.phase = INSTALL_PHASE_FAIL;
   g_prog.err = err;
@@ -384,10 +731,10 @@ int install_step(install_progress_t *out) {
 
   switch (g_prog.phase) {
   case INSTALL_PHASE_TABLE: {
-    gpt_part_spec_t specs[2];
+    gpt_part_spec_t specs[INSTALL_MAX_PARTS];
 
-    build_specs(specs);
-    if (gpt_write(g_target, specs, 2) != 0) {
+    build_specs(g_target, specs, g_fs_kind, plan_count());
+    if (gpt_write(g_target, specs, plan_count()) != 0) {
       fail(INSTALL_ERR_TABLE);
       break;
     }
@@ -410,6 +757,25 @@ int install_step(install_progress_t *out) {
     break;
 
   case INSTALL_PHASE_SYSTEM:
+    if (g_data_formatted == 0u) {
+      if (format_data_parts() != 0) {
+        fail(INSTALL_ERR_FS);
+        break;
+      }
+      g_data_formatted = 1u;
+    }
+    if (g_fs_kind == INSTALL_FS_NTFS) {
+      if (g_ntfs_done == 0u) {
+        if (ntfs_install_system() != 0) {
+          fail(INSTALL_ERR_FS);
+          break;
+        }
+        g_ntfs_done = 1u;
+      }
+      g_prog.phase = INSTALL_PHASE_VERIFY;
+      g_prog.permille = 970u;
+      break;
+    }
     if (copy_step(g_sys_img, g_sys_bytes, g_sys_lba, &g_off_sys) != 0) {
       fail(INSTALL_ERR_WRITE);
       break;
@@ -423,10 +789,12 @@ int install_step(install_progress_t *out) {
     break;
 
   case INSTALL_PHASE_VERIFY:
-    if (verify_system() != 0) {
+    if (g_fs_kind == INSTALL_FS_NTFS ? (ntfs_verify_system() != 0)
+                                     : (verify_system() != 0)) {
       fail(INSTALL_ERR_VERIFY);
       break;
     }
+    kputs("[INST] verify root ok\n");
     g_prog.phase = INSTALL_PHASE_DONE;
     g_prog.permille = 1000u;
     g_active = 0u;

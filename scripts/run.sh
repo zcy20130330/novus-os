@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 #
 # Novus OS - QEMU runner
 #
@@ -24,6 +26,25 @@ if [ ! -f out/NOVUS.EFI ]; then
 fi
 cp out/NOVUS.EFI esp/EFI/BOOT/BOOTX64.EFI
 
+# The live root is the system image, not a directory the kernel can read
+# later: the boot stage reads SYSTEM.IMG off this ESP before it exits boot
+# services. Copying only the EFI binary here left the kernel with no root,
+# every file-manager/terminal path lookup failed, and the desktop showed
+# "未检测到可用的文件系统" although the image existed in out/. Always stage
+# the exact image this build produced, so a stale esp/ cannot make the
+# symptom reappear.
+if [ ! -f out/novus.img ]; then
+    echo "out/novus.img not found. Run 'make' first." >&2
+    exit 1
+fi
+cp out/novus.img esp/SYSTEM.IMG
+
+# The installer template is optional for a live desktop, but carrying it
+# keeps the "安装系统" entry working in a make run session too.
+if [ -f out/esp-tpl.img ]; then
+    cp out/esp-tpl.img esp/ESP.IMG
+fi
+
 # Stage the wallpaper package on the ESP so the live desktop shows a photo
 # rather than a flat colour. The boot stage reads WPAPERS.PKG off the ESP
 # before ExitBootServices; without it the loader falls back to a solid fill.
@@ -36,7 +57,7 @@ fi
 # Copy pristine OVMF non-volatile variables on first use only, so boot
 # entries and firmware state persist across runs.
 if [ ! -f out/OVMF_VARS.fd ]; then
-    cp /usr/share/OVMF/OVMF_VARS_4M.fd out/OVMF_VARS.fd
+    cp ${OVMF_VARS} out/OVMF_VARS.fd
 fi
 
 # Show a window when a display is available; otherwise run headless.
@@ -58,7 +79,7 @@ fi
 # Pick one with NOVUS_NIC, e.g.  NOVUS_NIC=virtio-net-pci make run
 NIC="${NOVUS_NIC:-e1000}"
 exec qemu-system-x86_64 -machine q35 -smp 2 -m "$MEM" \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
     -drive if=pflash,format=raw,file=out/OVMF_VARS.fd \
     -drive format=raw,file=fat:rw:esp \
     -serial stdio -no-reboot $DISPLAY_ARGS \

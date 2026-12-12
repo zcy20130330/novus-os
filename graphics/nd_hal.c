@@ -38,6 +38,7 @@
 #include "fbcon.h"
 #include "nd.h"
 #include "boot_scanout.h"
+#include "serial.h"
 #include <stddef.h>
 
 #define ND_FB_MAX_WIDTH  8192u
@@ -59,7 +60,22 @@
  * common large present (a dragged window, a theme switch) lands inside
  * the blank whenever its phase allows, and the row-wise blit that
  * follows is short enough to stay there. */
-#define ND_BLANK_SPINS   800u
+#define ND_BLANK_SPINS   64u
+/* Hard time bound for the blank wait. The status port can be trapped by the
+ * firmware, which turns one read into ~1 ms; a spin count alone therefore
+ * cannot bound the wait. 250k cycles is about 100 us on a 2.5 GHz core. */
+#define ND_BLANK_CYCLES 250000u
+/* B-31: how long the one-shot retrace probe may take, in TSC cycles. The probe
+ * has to see the bit both set and clear, which on a real CRTC means watching
+ * for more than one frame - a fifth of a second of reads is not unreasonable
+ * when each of them costs a microsecond. What is unreasonable is that the
+ * count alone bounded it: 20000 reads of a port the firmware traps (the same
+ * trap that made COM1 cost 0.76 ms a character on the EliteBook) is fifteen
+ * seconds spent before the first frame, and the loop had no way to notice. So
+ * the loop is bounded by time as well, and the verdict says which bound ended
+ * it - "unavailable" after 40 ms and "unavailable" after 20000 reads are
+ * different facts about the machine. */
+#define ND_PROBE_CYCLES  100000000ULL /* 40 ms at 2.5 GHz, 100 ms at 1 GHz */
 /* Presents smaller than this skip the wait. Kept above the cursor/icon size so
  * latency-sensitive pointer moves are not delayed, but low enough that the
  * common window drag repaint (a few hundred squared pixels) lands in the blank.
@@ -81,6 +97,17 @@ static int          g_frame_ok;
 
 /* Vertical retrace probe: 0 not yet run, 1 usable, 2 not usable. */
 static UINT8 g_retrace;
+/* B-31: what the probe cost and how it ended - the read count and the
+ * microseconds, reported on the same line as the verdict, because "no retrace
+ * bit" on a machine whose every port read costs a millisecond is a different
+ * statement about that machine than the same words on a machine where the reads
+ * were free. */
+static UINT32 g_retrace_probe_reads;
+static UINT32 g_retrace_probe_us;
+
+/* Used by the boot-time report above, defined with the pointer diagnostics
+ * further down. */
+static void hal_dec(UINT32 v);
 
 /* ---- frame timing ----------------------------------------------------- */
 
@@ -122,8 +149,7 @@ UINT64 nd_tsc_khz(void) {
 
 /* Console-safe decimal writer: kputs_hex would make a cycle count unreadable
  * and a second serializer here would itself skew the measurement. */
-static void nd_dec(UINT64 v) {
-  char  buf[24];
+static void nd_dec(UINT64 v) {  char  buf[24];
   UINT32 i = sizeof(buf) - 1u;
 
   buf[i] = '\0';
@@ -134,11 +160,51 @@ static void nd_dec(UINT64 v) {
   kputs(&buf[i]);
 }
 
+/* Temporary boot-stage bisect: real milliseconds per capture phase. The
+ * clock comes from the boot stage through nd_boot_clock_set(); the kernel
+ * build never calls it, so the probe falls back to the guest TSC. */
+static UINT64 (*g_boot_clock)(void);
+
+void nd_boot_clock_set(UINT64 (*fn)(void)) {
+  g_boot_clock = fn;
+}
+
+static UINT64 cap_now(void) {
+  return g_boot_clock != 0 ? g_boot_clock() : 0u;
+}
+
+static void cap_ms(const char *tag, UINT64 t0) {
+  UINT64 now = cap_now();
+  UINT64 cyc = nd_tsc() - t0;
+  UINT64 khz = nd_tsc_khz();
+
+  kputs("[CAP] ");
+  kputs(tag);
+  kputs(" ");
+  if (now != 0u && now >= t0) {
+    nd_dec(now - t0);
+    kputs("ms real at ");
+    nd_dec(now);
+  } else {
+    nd_dec(khz != 0u ? cyc / khz : cyc);
+    kputs(khz != 0u ? "ms tsc\n" : "cyc\n");
+  }
+  kputs("\n");
+}
+
 void nd_frame_timing(const char *label, UINT64 t0, UINT64 t1,
                      UINT32 w, UINT32 h) {
   UINT64 cycles = (t1 >= t0) ? (t1 - t0) : 0u;
   UINT64 khz = nd_tsc_khz();
 
+  /* B-34: per-frame timing is a boot instrument. Once the console is down to
+   * the post-budget trickle a key press emits a handful of these, and each one
+   * occupies the port for a tenth of a second - long enough to fill the
+   * pending-line ring and push out the one line that says why a connect
+   * failed. Measured frame times are for the boot, not for the desktop. */
+  if (serial_is_quiet()) {
+    return;
+  }
   kputs("[NDF] ");
   kputs(label);
   kputs(" ");
@@ -164,6 +230,8 @@ void nd_frame_stats(nd_frame_stats_t *out) {
  * mm_map_phys() accepts any physical address but aligns the mapping to a 2
  * MiB boundary, so the offset between fb_phys and that boundary is added
  * back: otherwise pixel (0,0) would land up to 2 MiB into the device. */
+static int  g_fb_wc;
+
 static void *nd_map_framebuffer(UINT64 phys, UINT64 size) {
   void *base;
 
@@ -204,10 +272,27 @@ static void *nd_map_framebuffer(UINT64 phys, UINT64 size) {
   /* Only the scanout mm_init() marked write-combining may be used as it
    * stands. A second, mirrored output that happens to sit below ram_top is
    * inside the identity map but follows the generic MMIO policy (UC), so it
-   * still needs its own WC mapping. */
-  if (phys != 0u && phys == g_disp.fb_phys &&
-      size <= mm_ram_top() && phys <= mm_ram_top() - size) {
-    kputs("[ND] framebuffer inside the identity map, used as it stands\n");
+   * still needs its own WC mapping.
+   *
+   * Note the condition: the primary scanout is used as it stands whenever the
+   * boot stage could reach it, *including* when it sits above ram_top. That
+   * is the HP case - the panel's scanout is at 0x4000000000 - and mm_init()
+   * was handed fb_phys/fb_size precisely so it would identity-map that range
+   * uncached even though the firmware memory map does not describe it. The
+   * boot splash has been drawing through that address since the first frame,
+   * so it is known good. Building a second mapping for the same 8 MiB was
+   * the step that stopped this machine dead. */
+  if (phys != 0u && phys == g_disp.fb_phys && g_disp.fb_boot_usable) {
+    kputs("[ND] primary scanout used as it stands (boot mapping)\n");
+    /* B-12: this mapping is the one mm_init() built, and since that point
+     * mm_enable_pat_late() has had the chance to repaint it write-combining.
+     * mm_pat_available() is the single source of truth for which type it
+     * ended up with, so the full-frame paths can pick their strategy from
+     * this instead of assuming the worst. */
+    g_fb_wc = (mm_pat_available() != 0) ? 1 : 0;
+    kputs(g_fb_wc != 0
+              ? "[ND] boot scanout is write-combining (PAT)\n"
+              : "[ND] boot scanout stays uncached; full-frame copies stay slow\n");
     return (void *)(UINTN)phys;
   }
   /* Write-combining, not uncacheable. The scanout is written far more than
@@ -219,15 +304,36 @@ static void *nd_map_framebuffer(UINT64 phys, UINT64 size) {
    * uncached, so they stay correct, just slow. */
   base = mm_map_phys(phys, size, MM_MAP_WC);
   if (base == 0) {
+    g_fb_wc = 0;
     return 0;
   }
+  /* The mapping request is a wish; mm decides what the CPU can actually
+   * do. Recorded here so the desktop knows whether a full-screen copy is
+   * a few milliseconds or most of a frame: the hand-over animation should
+   * never be attempted on an uncached scanout. */
+  g_fb_wc = (mm_wc_fell_back() == 0) ? 1 : 0;
+  kputs(g_fb_wc != 0 ? "[ND] scanout is write-combining\n"
+                     : "[ND] scanout fell back to uncached; full-frame copies stay slow\n");
   return (void *)((char *)base + (phys & 0x1FFFFFull));
 }
+
+int nd_framebuffer_is_wc(void) { return g_fb_wc; }
 
 static INT32     g_cx;
 static INT32     g_cy;
 static int       g_cursor_visible;
-static nd_rect_t g_cursor_damage;
+static nd_color_t g_cursor_under[ND_CURSOR_W * ND_CURSOR_H];
+static INT32      g_cursor_under_x;
+static INT32      g_cursor_under_y;
+static int        g_cursor_under_valid;
+/* Pointer damage accumulated since the last present. A mouse that samples at
+ * 1 kHz sends many positions per frame; each one used to save the pixels
+ * under the old arrow and repaint the new one straight into the scan buffer,
+ * so N events cost 2N save/restore passes for one visible frame. Positions
+ * are now collected here and one present does a single restore/overlay at
+ * the final position. */
+static int        g_cursor_damage_valid;
+static nd_rect_t  g_cursor_damage_rect;
 
 static void present_probe(void);
 
@@ -292,69 +398,327 @@ static int mode_drawable(const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info,
   return 1;
 }
 
-/* What does the display ask for?
- *
- * The EDID block names the preferred timing and whether the link is
- * digital (DP, eDP, HDMI) or analog (VGA). A display without EDID keeps
- * the mode the firmware picked. */
-static void edid_preferred(EFI_SYSTEM_TABLE *st, EFI_HANDLE handle,
-                           UINT32 *w, UINT32 *h, UINT8 *digital) {
-  EFI_GUID                  guid = EFI_EDID_ACTIVE_PROTOCOL_GUID;
-  EFI_EDID_ACTIVE_PROTOCOL *edid = NULL;
-  UINT8                    *d;
+/* ---- EDID and mode choice --------------------------------------------- */
 
-  *w = 0u;
-  *h = 0u;
-  *digital = 0u;
-  if (EFI_ERROR(st->BootServices->HandleProtocol(handle, &guid,
-                                                (VOID **)&edid)) ||
-      edid == 0 || edid->Data == 0) {
-    return;
+/* Installed by some firmware for an output that exists but is not the
+ * active one. A laptop panel usually only carries Active, and a fair number
+ * of 2012-era firmwares carry neither - which is exactly why nothing below
+ * requires EDID to succeed. */
+#define ND_EDID_DISCOVERED_GUID                                          \
+  NOVUS_EFI_GUID(0x1C0C34F6, 0xD380, 0x41FA, 0xA0, 0x49, 0x8A, 0xD0, 0x6C, \
+                 0x1A, 0x66, 0xAA)
+
+typedef struct {
+  UINT32      w;
+  UINT32      h;
+  UINT8       digital;
+  const char *source; /* which protocol answered, for the serial log */
+} nd_pref_t;
+
+/* Byte 54 starts the first 18-byte descriptor. Bytes 56..61 are only a
+ * resolution when that descriptor is a detailed timing: a descriptor with a
+ * zero pixel clock is a monitor name/serial/range block, and reading a
+ * resolution out of it invents a mode (0x0, or 52x68) that matches no GOP
+ * entry. That silent mismatch is why the old exact-match loop could do
+ * nothing at all on a panel whose EDID was readable. */
+static int edid_parse(const UINT8 *d, UINT32 size, nd_pref_t *p) {
+  UINT32 w;
+  UINT32 h;
+
+  if (d == 0 || size < 128u || d[0] != 0x00u || d[1] != 0xFFu ||
+      d[18] != 0x01u) {
+    return 0;
   }
-  d = edid->Data;
-  if (d[0] != 0x00u || d[1] != 0xFFu || d[18] == 0x00u) {
-    return; /* not an EDID block, or no detailed timing descriptor */
+  if (d[54] == 0x00u && d[55] == 0x00u) {
+    return 0;
   }
-  /* Byte 20, bit 7: 1 = digital input, 0 = analog. */
-  *digital = (d[20] & 0x80u) ? 1u : 0u;
-  /* The first detailed timing descriptor starts at byte 54. */
-  *w = (UINT32)d[56] | ((UINT32)(d[58] & 0xF0u) << 4);
-  *h = (UINT32)d[59] | ((UINT32)(d[61] & 0xF0u) << 4);
+  w = (UINT32)d[56] | ((UINT32)(d[58] & 0xF0u) << 4);
+  h = (UINT32)d[59] | ((UINT32)(d[61] & 0xF0u) << 4);
+  if (w < 320u || h < 200u || w > ND_FB_MAX_WIDTH || h > ND_FB_MAX_HEIGHT) {
+    return 0;
+  }
+  p->w = w;
+  p->h = h;
+  /* Byte 20, bit 7: 1 = digital input (DP, eDP, HDMI), 0 = analog. */
+  p->digital = (d[20] & 0x80u) ? 1u : 0u;
+  return 1;
 }
 
-/* Switch the output to the mode the display prefers, when the controller
- * offers one. The firmware's own mode is kept when it does not. */
-static void gop_apply_preferred(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, UINT32 pw,
-                                UINT32 ph) {
-  UINT32 m;
+static int edid_try(EFI_SYSTEM_TABLE *st, EFI_HANDLE handle, EFI_GUID *guid,
+                    const char *source, nd_pref_t *p) {
+  EFI_EDID_ACTIVE_PROTOCOL *edid = NULL;
 
-  if (pw == 0u || ph == 0u || gop->QueryMode == 0) {
+  if (EFI_ERROR(st->BootServices->HandleProtocol(handle, guid,
+                                                (VOID **)&edid)) ||
+      edid == 0 || edid->Data == 0 || edid->Size < 128u) {
+    return 0;
+  }
+  if (!edid_parse(edid->Data, edid->Size, p)) {
+    return 0;
+  }
+  p->source = source;
+  return 1;
+}
+
+/* What does the display ask for? Only a hint: the mode list is what the
+ * output can actually do, and the choice below still works without this. */
+static void edid_preferred(EFI_SYSTEM_TABLE *st, EFI_HANDLE handle,
+                           nd_pref_t *p) {
+  EFI_GUID  active = EFI_EDID_ACTIVE_PROTOCOL_GUID;
+  EFI_GUID  discovered = ND_EDID_DISCOVERED_GUID;
+  nd_pref_t t;
+
+  memset(p, 0, sizeof(*p));
+  p->source = "none";
+  if (edid_try(st, handle, &active, "edid-active", &t)) {
+    *p = t;
     return;
   }
-  for (m = 0; m < gop->Mode->MaxMode; m++) {
+  if (edid_try(st, handle, &discovered, "edid-discovered", &t)) {
+    *p = t;
+    return;
+  }
+}
+
+static UINT32 mode_distance(UINT32 w, UINT32 h, UINT32 pw, UINT32 ph) {
+  return (w > pw ? w - pw : pw - w) + (h > ph ? h - ph : ph - h);
+}
+
+/* A desktop shape: 5:4 through 19:10. Mode lists also carry 1:1 entries that
+ * no laptop or monitor presents - QEMU's OVMF lists 2048x2048 among the VBE
+ * modes - and "largest area" walks straight into one. Without EDID there is
+ * nothing better to go on than "a screen is not square". */
+static int mode_aspect_sane(UINT32 w, UINT32 h) {
+  return (UINT64)w * 10u >= (UINT64)h * 12u &&
+         (UINT64)w * 10u <= (UINT64)h * 19u;
+}
+
+/* Below this the firmware is not presenting a desktop: 640x480 is its VGA
+ * fallback, 800x600 one step above it. A mode at or above 1024x768 is left
+ * alone unless EDID names something larger, so a machine that already boots
+ * at a usable size pays no mode set and sees no change. */
+#define ND_MODE_GOOD_AREA (1024ULL * 768ULL)
+
+/* One line with everything the firmware admits to offering. On a machine
+ * stuck at 640x480 this line alone answers the only question that matters:
+ * did POST leave a better mode unused (our selection bug), or does the
+ * controller genuinely have nothing above the VGA fallback (a native mode
+ * set is the only way out)? */
+static void gop_mode_report(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                            UINT32 out_index) {
+  UINT32 m;
+  UINT32 shown = 0u;
+
+  if (gop->Mode == 0 || gop->QueryMode == 0) {
+    return;
+  }
+  kputs("[ND] output ");
+  kputs_hex(out_index);
+  kputs(" modes(");
+  kputs_hex(gop->Mode->MaxMode);
+  kputs("):");
+  for (m = 0; m < gop->Mode->MaxMode && shown < 24u; m++) {
     UINTN                                size = 0;
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
-    UINT32                               bgr = 0;
 
     if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0) {
       continue;
     }
-    if (info->HorizontalResolution != pw || info->VerticalResolution != ph) {
+    kputs(" ");
+    kputs_hex(m);
+    kputs("=");
+    kputs_hex(info->HorizontalResolution);
+    kputs("x");
+    kputs_hex(info->VerticalResolution);
+    if (m == gop->Mode->Mode) {
+      kputs("*");
+    }
+    shown++;
+  }
+  if (shown < gop->Mode->MaxMode) {
+    kputs(" ...");
+  }
+  kputs("\n");
+}
+
+/* Pick the best mode this output offers.
+ *
+ * The firmware's mode at handover is whatever its POST left behind, and on a
+ * machine that could not read the panel EDID at POST that is the VGA
+ * fallback, 640x480. The previous logic switched only when EDID named a
+ * resolution and the list contained that exact one, and its EDID probe was
+ * skipped entirely above 1024x600. A single failed or misparsed EDID read
+ * therefore pinned the desktop at 640x480 for the life of the install even
+ * when 1366x768 sat unused in the list.
+ *
+ * Order now: (1) the mode closest to the display's preferred timing, when one
+ * is known and it is not smaller than what is on screen; (2) when the firmware
+ * left a fallback (below 1024x768), the largest desktop-shaped mode. A switch
+ * only happens when it improves on the current mode, so firmware that already
+ * picked a usable mode is left alone and no mode set is paid for. */
+static void gop_choose_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                            const nd_pref_t *pref, UINT32 out_index) {
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *cur;
+  UINT32 best = 0xFFFFFFFFu;
+  UINT32 best_w = 0u;
+  UINT32 best_h = 0u;
+  UINT32 best_dist = 0xFFFFFFFFu;
+  UINT64 best_area = 0u;
+  UINT64 cur_area;
+  UINT32 cur_w;
+  UINT32 cur_h;
+  UINT32 bgr = 0;
+  UINT32 m;
+
+  if (gop->Mode == 0 || gop->Mode->Info == 0 || gop->QueryMode == 0 ||
+      gop->SetMode == 0) {
+    return;
+  }
+  cur = gop->Mode->Info;
+  cur_w = cur->HorizontalResolution;
+  cur_h = cur->VerticalResolution;
+  cur_area = (UINT64)cur_w * (UINT64)cur_h;
+  if (!mode_drawable(cur, &bgr)) {
+    cur_area = 0u; /* not drawable: any drawable mode is an improvement */
+  }
+
+  for (m = 0; m < gop->Mode->MaxMode; m++) {
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
+    UINTN                                 size = 0;
+    UINT64                                area;
+    UINT32                                d;
+
+    if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0) {
       continue;
     }
-    if (!mode_drawable(info, &bgr)) {
+    if (info->HorizontalResolution < 320u || info->VerticalResolution < 200u ||
+        info->HorizontalResolution > ND_FB_MAX_WIDTH ||
+        info->VerticalResolution > ND_FB_MAX_HEIGHT ||
+        !mode_drawable(info, &bgr)) {
       continue;
     }
-    if (EFI_ERROR(gop->SetMode(gop, m))) {
-      continue;
+    area = (UINT64)info->HorizontalResolution *
+           (UINT64)info->VerticalResolution;
+    /* A near match to the preferred timing is the panel mode. Anything
+     * further away than 64 lines/pixels is not "the panel at a different
+     * timings", it is a different mode, and size judges it better. */
+    if (pref->w != 0u && pref->h != 0u) {
+      d = mode_distance(info->HorizontalResolution, info->VerticalResolution,
+                        pref->w, pref->h);
+      if (d <= 64u && area >= cur_area &&
+          (d < best_dist || (d == best_dist && area > best_area))) {
+        best_dist = d;
+        best_area = area;
+        best = m;
+        best_w = info->HorizontalResolution;
+        best_h = info->VerticalResolution;
+      }
+    }
+  }
+
+  if (best_dist == 0xFFFFFFFFu && cur_area < ND_MODE_GOOD_AREA) {
+    /* No preferred timing, or none near enough, and the firmware is sitting
+     * on a fallback: take the largest desktop-shaped mode. Rescuing a
+     * 640x480 boot is the whole point; re-sizing a machine that already came
+     * up at 1024x768 or better is not, so that case never enters here and
+     * never pays a SetMode. */
+    for (m = 0; m < gop->Mode->MaxMode; m++) {
+      EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
+      UINTN                                 size = 0;
+      UINT64                                area;
+
+      if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0 ||
+          !mode_drawable(info, &bgr)) {
+        continue;
+      }
+      if (info->HorizontalResolution > ND_FB_MAX_WIDTH ||
+          info->VerticalResolution > ND_FB_MAX_HEIGHT ||
+          !mode_aspect_sane(info->HorizontalResolution,
+                            info->VerticalResolution)) {
+        continue;
+      }
+      area = (UINT64)info->HorizontalResolution *
+             (UINT64)info->VerticalResolution;
+      if (area > cur_area && area > best_area) {
+        best_area = area;
+        best = m;
+        best_w = info->HorizontalResolution;
+        best_h = info->VerticalResolution;
+      }
+    }
+  }
+
+  if (best == 0xFFFFFFFFu || best == gop->Mode->Mode) {
+    if (cur_area <= 640u * 480u) {
+      /* The evidence a native mode set needs: the firmware left the VGA
+       * fallback and has nothing better to give. */
+      kputs("[ND] output ");
+      kputs_hex(out_index);
+      kputs(": no mode better than ");
+      kputs_hex(cur_w);
+      kputs("x");
+      kputs_hex(cur_h);
+      kputs(", firmware left its fallback\n");
     }
     return;
   }
+
+  if (EFI_ERROR(gop->SetMode(gop, best))) {
+    kputs("[ND] output ");
+    kputs_hex(out_index);
+    kputs(": SetMode ");
+    kputs_hex(best);
+    kputs(" failed, keeping ");
+    kputs_hex(cur_w);
+    kputs("x");
+    kputs_hex(cur_h);
+    kputs("\n");
+    return;
+  }
+  /* SetMode re-reads the mode block; a firmware that lies about what it
+   * switched to is caught here instead of producing a stretched desktop
+   * nobody can explain. */
+  if (gop->Mode->Info == 0 ||
+      gop->Mode->Info->HorizontalResolution != best_w ||
+      gop->Mode->Info->VerticalResolution != best_h) {
+    kputs("[ND] output ");
+    kputs_hex(out_index);
+    kputs(": SetMode ");
+    kputs_hex(best);
+    kputs(" did not stick\n");
+    return;
+  }
+  kputs("[ND] output ");
+  kputs_hex(out_index);
+  kputs(": mode ");
+  kputs_hex(cur_w);
+  kputs("x");
+  kputs_hex(cur_h);
+  kputs(" -> ");
+  kputs_hex(best_w);
+  kputs("x");
+  kputs_hex(best_h);
+  kputs(" (index ");
+  kputs_hex(best);
+  kputs("/");
+  kputs_hex(gop->Mode->MaxMode);
+  kputs(", ");
+  kputs(pref->source);
+  if (pref->w != 0u) {
+    kputs(" ");
+    kputs_hex(pref->w);
+    kputs("x");
+    kputs_hex(pref->h);
+  }
+  kputs(")\n");
 }
 
 int nd_capture_boot(void *system_table) {
   EFI_SYSTEM_TABLE *st = (EFI_SYSTEM_TABLE *)system_table;
   novus_timeline("nd boot capture start");
+  UINT64            t_scan = 0;
+  UINT64            t_step;
+  UINT64            t_all = cap_now();
   EFI_GUID          gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
   EFI_HANDLE       *handles = NULL;
   UINTN             n = 0;
@@ -368,18 +732,21 @@ int nd_capture_boot(void *system_table) {
   if (st == 0 || st->BootServices == 0) {
     return 0;
   }
-
-  /* Every graphics output the firmware offers, not just the first one. */
-  if (!EFI_ERROR(st->BootServices->LocateHandleBuffer(AllHandles, &gop_guid,
+  t_step = cap_now();
+  /* Every graphics output the firmware offers, not just the first one. Ask
+   * for the protocol, not for every handle: walking the whole handle table
+   * and failing HandleProtocol on each non-display handle costs more than
+   * the display work itself on a firmware with a long device list. */
+  if (!EFI_ERROR(st->BootServices->LocateHandleBuffer(ByProtocol, &gop_guid,
                                                       NULL, &n, &handles)) &&
       handles != 0) {
+    cap_ms("locate handles", t_step);
+    t_step = cap_now();
     for (i = 0; i < n && count < ND_MAX_OUTPUTS; i++) {
       EFI_GRAPHICS_OUTPUT_PROTOCOL         *gop = NULL;
       EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
       nd_output_t *o = &g_outputs[count];
-      UINT32       pw = 0;
-      UINT32       ph = 0;
-      UINT8        digital = 0;
+      nd_pref_t    pref;
       UINT32       bgr = 0;
       UINT64       size;
 
@@ -388,8 +755,25 @@ int nd_capture_boot(void *system_table) {
           gop == 0 || gop->Mode == 0 || gop->Mode->Info == 0) {
         continue;
       }
-      edid_preferred(st, handles[i], &pw, &ph, &digital);
-      gop_apply_preferred(gop, pw, ph);
+      /* What the firmware admits to offering, always - this is the line a
+       * machine stuck at 640x480 is diagnosed from. Asking for it costs one
+       * QueryMode per entry and no mode set. */
+      gop_mode_report(gop, count);
+      /* EDID only refines the choice between modes of similar size; it is
+       * no longer the gate that decides whether a better mode is used at
+       * all. Probing it unconditionally is also what makes a panel whose
+       * post-1024x600 firmware mode was stretched to the wrong timing get
+       * its native mode back. */
+      edid_preferred(st, handles[i], &pref);
+      if (count == 0u) {
+        cap_ms("edid probe", t_step);
+      }
+      t_step = cap_now();
+      gop_choose_mode(gop, &pref, count);
+      if (count == 0u) {
+        cap_ms("mode choose", t_step);
+      }
+      t_step = cap_now();
 
       info = gop->Mode->Info;
       if (!mode_drawable(info, &bgr)) {
@@ -411,19 +795,20 @@ int nd_capture_boot(void *system_table) {
 
       o->available = 1;
       o->bgr = (UINT8)bgr;
-      o->digital = digital;
+      o->digital = pref.digital;
       o->primary = (count == 0u) ? 1u : 0u;
       o->width = info->HorizontalResolution;
       o->height = info->VerticalResolution;
       o->pitch = info->PixelsPerScanLine;
-      o->pref_width = pw;
-      o->pref_height = ph;
+      o->pref_width = pref.w;
+      o->pref_height = pref.h;
       o->fb_phys = gop->Mode->FrameBufferBase;
       o->fb_size = (UINT32)size;
       count++;
     }
   }
   g_output_count = count;
+  cap_ms("output loop done", t_step);
   if (count == 0u) {
     return 0;
   }
@@ -437,7 +822,9 @@ int nd_capture_boot(void *system_table) {
      * physical address before the kernel's tables exist, so ask the live
      * boot tables whether it is reachable - and build the mapping when it
      * is not, instead of refusing every scanout above 4 GiB. */
+    t_scan = cap_now();
     boot_map = boot_scanout_map(st->BootServices, p->fb_phys, p->fb_size);
+    cap_ms("scanout map", t_scan);
     kputs("[ND] scanout ");
     kputs_hex(p->fb_phys);
     kputs((boot_map == BOOT_SCANOUT_PRESENT)
@@ -460,6 +847,8 @@ int nd_capture_boot(void *system_table) {
     g_disp.backend = (count > 1u) ? "GOP framebuffer, mirrored"
                                   : "GOP framebuffer";
   }
+  novus_timeline("nd boot capture done");
+  cap_ms("capture total", t_all);
   return 1;
 }
 
@@ -486,7 +875,7 @@ int nd_init(void) {
   memset(g_mirror, 0, sizeof(g_mirror));
   g_mirror_count = 0;
   g_cursor_visible = 0;
-  g_cursor_damage = nd_rect(0, 0, 0, 0);
+  g_cursor_under_valid = 0;
 
   if (!g_disp.available) {
     kputs("[ND] no linear framebuffer captured, VGA text stays active\n");
@@ -518,7 +907,9 @@ int nd_init(void) {
     kputs(", ");
     kputs_hex(g_disp.fb_size);
     kputs(" bytes\n");
+    kputs("[ND] cache flush start\n");
     cpu_wbinvd(); /* drop WB data the boot splash wrote through the identity map */
+    kputs("[ND] cache flush done\n");
   }
   g_screen.w = (INT32)g_disp.width;
   g_screen.h = (INT32)g_disp.height;
@@ -546,6 +937,26 @@ int nd_init(void) {
     }
     g_reported[g_reported_count++] = g_outputs[i];
   }
+  /* Mirroring a second scanout is cosmetic; the desktop must never be held
+   * hostage by a head the firmware felt like listing. On the HP this machine
+   * stopped answering while the second framebuffer was being mapped, with no
+   * log line in between, so the list is now printed and no mirror is bound
+   * unless this is turned back on after the address has been looked at. */
+#define ND_MIRRORS_ENABLE 0
+  for (i = 0; i < g_reported_count; i++) {
+    kputs("[ND] reported ");
+    kputs_hex((UINT64)i);
+    kputs(" phys=");
+    kputs_hex(g_reported[i].fb_phys);
+    kputs(" size=");
+    kputs_hex(g_reported[i].fb_size);
+    kputs(" ");
+    kputs_hex(g_reported[i].width);
+    kputs("x");
+    kputs_hex(g_reported[i].height);
+    kputs("\n");
+  }
+#if ND_MIRRORS_ENABLE
   for (i = 1; i < g_reported_count && i < ND_MAX_OUTPUTS; i++) {
     nd_surface_t *m = &g_mirror[g_mirror_count];
     void         *fb;
@@ -566,16 +977,30 @@ int nd_init(void) {
     m->clip = nd_rect(0, 0, m->w, m->h);
     g_mirror_count++;
   }
+#endif
 
+#if !ND_MIRRORS_ENABLE
+  kputs("[ND] mirror binding disabled\n");
+#endif
+
+  kputs("[ND] display state commit\n");
   g_screen_ready = 1;
   g_cx = g_screen.w / 2;
   g_cy = g_screen.h / 2;
+  kputs("[ND] outputs prepared: ");
+  kputs_hex(g_reported_count);
+  kputs(" reported, ");
+  kputs_hex(g_mirror_count);
+  kputs(" mirrored\n");
+  kputs("[ND] compositor buffer alloc start\n");
 
   /* One compositor buffer for the whole display stack. Everything below
    * this line - the shell, the WM, client windows - draws into it and
    * reaches the glass only through nd_present(). A failed allocation is
    * not fatal: the stack falls back to the old direct path. */
   g_frame_ok = (nd_surface_create(&g_frame, g_screen.w, g_screen.h) == 0);
+  kputs("[ND] compositor buffer ");
+  kputs(g_frame_ok ? "ready\n" : "unavailable, direct scanout\n");
 
   kputs("[ND] NovusDisplay: ");
   kputs(g_disp.backend);
@@ -636,7 +1061,14 @@ int nd_init(void) {
 
   kputs("[ND] compositor: ");
   kputs(g_frame_ok ? "off-screen buffer" : "direct to framebuffer");  kputs(", vsync ");
-  kputs(g_retrace == 1u ? "available\n" : "unavailable\n");
+  kputs(g_retrace == 1u ? "available" : "unavailable");
+  /* B-31: the probe's own cost, so a machine where the port is trapped shows
+   * it here instead of inside an unexplained gap before the first frame. */
+  kputs(" (probe ");
+  hal_dec(g_retrace_probe_reads);
+  kputs(" reads, ");
+  hal_dec(g_retrace_probe_us);
+  kputs(" us)\n");
 
   if (nd_boot_splash_active()) {
     /* The boot progress bar is on the glass; leave it there until the
@@ -684,22 +1116,60 @@ static UINT32 swap_rb(UINT32 px) {
          ((px & 0x00FF0000u) >> 16);
 }
 
+/* The same exchange on two pixels carried in one 64-bit word: each 32-bit
+ * lane keeps its green byte and swaps the red and blue ones. */
+#define SWAP_RB64(v) ((((v) & 0x000000FF000000FFull) << 16) |               \
+                      (((v) & 0x00FF000000FF0000ull) >> 16) |               \
+                      ((v) & 0xFF00FF00FF00FF00ull))
+
+/* One 16-byte store to the framebuffer. Wide, in-order stores still form
+ * whole-line bursts on write-combining memory, so this keeps the B-12 win
+ * without `movntdq`: a non-temporal store into a UC-mapped GOP framebuffer
+ * raises #GP(0) (QEMU's firmware maps it UC), which used to kill every boot
+ * on the first partial present. */
+static void nt_copy16(void *d, const void *s) {
+  __asm__ volatile("movdqu (%1), %%xmm0\n\t"
+                   "movdqu %%xmm0, (%0)"
+                   :
+                   : "r"(d), "r"(s)
+                   : "xmm0", "memory");
+}
+
+/* The same, with red and blue exchanged on the way out. */
+static void nt_copy16_swap(void *d, UINT64 lo, UINT64 hi) {
+  __asm__ volatile("movq %1, %%xmm0\n\t"
+                   "movq %2, %%xmm1\n\t"
+                   "punpcklqdq %%xmm1, %%xmm0\n\t"
+                   "movdqu %%xmm0, (%0)"
+                   :
+                   : "r"(d), "r"(lo), "r"(hi)
+                   : "xmm0", "xmm1", "memory");
+}
+
+static void nt_fence(void) { __asm__ volatile("sfence" ::: "memory"); }
+
 /* Copy `r` between two surfaces that share a coordinate system, one whole
  * row at a time. The row copy is a memcpy whenever the byte orders agree,
  * which is every GOP mode that names BGR - the common case, and the
  * difference between a present that fits inside the blank and one that
- * does not. */
+ * does not. A framebuffer destination always takes the 16-byte non-temporal
+ * path instead: that is the only copy in this system that lands in device
+ * memory. */
 static void surface_copy(nd_surface_t *dst, const nd_surface_t *src,
                          nd_rect_t r) {
   INT32  y;
   UINT64 bytes = (UINT64)r.w * 4u;
   int    swap = (surface_swapped(dst) != surface_swapped(src));
   /* The first two copies of a boot say where they read and where they
-   * write, and then every 128th row: a fault inside the copy has no
-   * meaningful RIP, only a faulting address, and this is the only way to
-   * tell which side of the copy it came from. */
+   * write: a fault inside the copy has no meaningful RIP, only a faulting
+   * address, and this is the only way to tell which side of the copy it came
+   * from. B-18 dropped the per-128-row echo that went with it - nine log
+   * lines per full-screen present, each of them a splash-panel repaint over
+   * an uncached scanout, which is itself a large part of the 586 ms that
+   * present was measured at. */
   static UINT32 copies;
   int    noisy = (copies < 2u);
+  int    nt = (dst->fb != 0) ? 1 : 0;
 
   if (noisy) {
     kputs("[ND] copy ");
@@ -710,31 +1180,127 @@ static void surface_copy(nd_surface_t *dst, const nd_surface_t *src,
     kputs_hex((UINT64)(UINTN)src->px);
     kputs(" dst=");
     kputs_hex((UINT64)(UINTN)dst->px);
-    kputs(swap ? " swap\n" : " direct\n");
+    kputs(swap ? " swap" : " direct");
+    kputs(nt ? " nt\n" : "\n");
+    noisy = 0;
   }
   for (y = 0; y < r.h; y++) {
     const UINT32 *s = src->px + (UINT32)(r.y + y) * src->stride + (UINT32)r.x;
     UINT32       *d = dst->px + (UINT32)(r.y + y) * dst->stride + (UINT32)r.x;
 
-    if (noisy && (y % 128) == 0) {
-      kputs("[ND] copy row ");
-      kputs_hex((UINT64)y);
-      kputs(" read 0x");
-      kputs_hex((UINT64)(UINTN)s);
-      kputs(" write 0x");
-      kputs_hex((UINT64)(UINTN)d);
-      kputs("\n");
-    }
-    if (!swap) {
+    if (nt && !swap) {
+      UINT64 i = 0u;
+
+      for (; i + 16u <= bytes; i += 16u) {
+        nt_copy16((UINT8 *)(void *)d + i, (const UINT8 *)(const void *)s + i);
+      }
+      if (i < bytes) {
+        /* Same ordering requirement as the swap path: cached byte stores
+         * must not retire before the non-temporal lines ahead of them. */
+        nt_fence();
+        memcpy((UINT8 *)(void *)d + i, (const UINT8 *)(const void *)s + i,
+               bytes - i);
+      }
+    } else if (nt && swap) {
+      UINT32 x = 0u;
+
+      for (; x + 4u <= (UINT32)r.w; x += 4u) {
+        UINT64 lo = SWAP_RB64(*(const UINT64 *)(const void *)(s + x));
+        UINT64 hi = SWAP_RB64(*(const UINT64 *)(const void *)(s + x + 2));
+
+        nt_copy16_swap((UINT8 *)(void *)(d + x), lo, hi);
+      }
+      /* The tail has to be fenced off before the byte stores: they go
+       * through the cache, and without the fence the processor may retire
+       * them before the non-temporal lines ahead of them land. */
+      nt_fence();
+      for (; x < (UINT32)r.w; x++) {
+        d[x] = swap_rb(s[x]);
+      }
+    } else if (!swap) {
       memcpy(d, s, bytes);
     } else {
-      INT32 x;
-      for (x = 0; x < r.w; x++) {
+      /* Reorder two pixels per 64-bit load. The per-pixel version this
+       * replaces cost four masked shifts and a store for every pixel, and
+       * on a 1872x1080 panel that is the difference between a present that
+       * lands inside one blank and a full-screen copy the eye can watch
+       * crawling down the glass. */
+      UINT32 x = 0u;
+
+      for (; x + 4u <= (UINT32)r.w; x += 4u) {
+        UINT64 lo = SWAP_RB64(*(const UINT64 *)(const void *)(s + x));
+        UINT64 hi = SWAP_RB64(*(const UINT64 *)(const void *)(s + x + 2));
+
+        *(UINT64 *)(void *)(d + x) = lo;
+        *(UINT64 *)(void *)(d + x + 2) = hi;
+      }
+      for (; x < (UINT32)r.w; x++) {
         d[x] = swap_rb(s[x]);
       }
     }
   }
+  if (nt) {
+    /* One fence for the whole rectangle, not one per row: the stores are
+     * already in order, the fence only has to come before anything reads
+     * the scanout back (the cursor save/restore path does). */
+    nt_fence();
+  }
   copies++;
+}
+
+/* B-18: what the scanout's memory type resolves to, and how fast a pixel
+ * store into it really is. Both go to the log once, after the first frame,
+ * because the log medium loses the head of the boot - the earlier "present
+ * ... us=" numbers are measured but the PAT verdict that explains them is
+ * printed at +700 ms, where nobody can read it. */
+void nd_report_scanout(void) {
+  mm_report_scanout(g_disp.fb_phys, (UINT64)g_disp.fb_size);
+}
+
+void nd_fb_bench(void) {
+  UINT8   pattern[16];
+  UINT8  *dst;
+  UINT64  bytes;
+  UINT64  i;
+  UINT64  t0;
+  UINT64  cyc;
+  UINT32  k;
+
+  if (g_screen.px == 0 || g_screen.stride <= 0 || g_screen.h <= 0 ||
+      g_screen.w <= 0) {
+    return;
+  }
+  for (k = 0; k < 16u; k++) {
+    pattern[k] = (UINT8)(0x40u + k);
+  }
+  /* The last visible row, not the middle of the desktop: the bench overwrites
+   * what it touches and one row below the taskbar is the cheapest thing on
+   * the glass to lose. */
+  dst = (UINT8 *)(void *)g_screen.px +
+        (UINT64)(UINT32)(g_screen.h - 1) * (UINT64)(UINT32)g_screen.stride * 4u;
+  bytes = (UINT64)(UINT32)g_screen.w * 4u;
+  bytes &= ~15ULL;
+
+  t0 = nd_tsc();
+  for (i = 0; i + 16u <= bytes; i += 16u) {
+    nt_copy16(dst + i, pattern);
+  }
+  nt_fence();
+  cyc = nd_tsc() - t0;
+  if (bytes == 0u) {
+    return;
+  }
+  kputs("[ND] fb bench ");
+  kputs_hex(bytes);
+  kputs(" B in ");
+  kputs_hex(cyc);
+  kputs(" cycles, ");
+  kputs_hex(cyc / bytes);
+  kputs(" cycles/byte\n");
+  /* Put the row back. The canvas still holds the composed frame, so this is
+   * one row of copy rather than a repaint; when there is no canvas the glass
+   * keeps the pattern until the next present, which is a single dirty row. */
+  nd_present(nd_rect(0, g_screen.h - 1, g_screen.w, 1));
 }
 
 static void present_probe(void) {
@@ -744,12 +1310,23 @@ static void present_probe(void) {
   {
     UINT32 i;
     UINT8  seen = 0;
-
+    UINT64 t0 = nd_tsc();
+    /* B-31: bounded by count and by time. Both bounds exist because the two
+     * machines this has to survive are opposite: an emulator answers each read
+     * in a few dozen cycles and needs many reads to span a frame, a laptop with
+     * a firmware-trapped 0x3DA answers in a millisecond and needs almost none.
+     * The clock check runs once every 256 reads so it cannot itself become the
+     * cost. */
     for (i = 0; i < 20000u && seen != 3u; i++) {
       seen |= (UINT8)(1u << ((io_in8(ND_VGA_STATUS) & ND_VGA_VRETRACE) ? 1u
                                                                      : 0u));
+      if ((i & 255u) == 255u && (nd_tsc() - t0) > ND_PROBE_CYCLES) {
+        break;
+      }
     }
     g_retrace = (seen == 3u) ? 1u : 2u;
+    g_retrace_probe_us = (UINT32)((nd_tsc() - t0) / 1000u);
+    g_retrace_probe_reads = i;
   }
 }
 
@@ -758,18 +1335,26 @@ static void present_probe(void) {
  * that runs off the same timer for up to 16 ms. */
 static void present_wait_blank(nd_rect_t r) {
   UINT32 spins;
+  UINT64 t0;
 
   if (g_retrace != 1u) {
     return;
   }
-  if ((INT64)r.w * (INT64)r.h < ND_BLANK_MIN_AREA) {
+  /* A present this large cannot finish inside the blank interval, so
+   * waiting for it only adds latency: the copy would start visible anyway.
+   * Wait for small updates, where the copy really can hide in the blank. */
+  if ((INT64)r.w * (INT64)r.h >= ND_BLANK_MIN_AREA) {
     return;
   }
   if ((io_in8(ND_VGA_STATUS) & ND_VGA_VRETRACE) != 0u) {
     return;
   }
+  t0 = nd_tsc();
   for (spins = 0; spins < ND_BLANK_SPINS; spins++) {
     if ((io_in8(ND_VGA_STATUS) & ND_VGA_VRETRACE) != 0u) {
+      return;
+    }
+    if ((spins & 7u) == 7u && (nd_tsc() - t0) > ND_BLANK_CYCLES) {
       return;
     }
     __asm__ volatile("pause");
@@ -784,6 +1369,79 @@ static void fb_pixel(nd_surface_t *s, INT32 x, INT32 y, nd_color_t c) {
     return;
   }
   s->px[(UINT32)y * s->stride + (UINT32)x] = nd_hw_pixel(s, c);
+}
+
+/* Save-under for the software pointer. The old design composited the arrow
+ * on the glass and asked the compositor to repaint its rectangle on every
+ * move; that made a 12x20 pointer expand the WM damage union, sometimes to
+ * the whole screen, and any present path that did not consume the damage
+ * left a ghost. Keeping the pixels under the arrow makes pointer movement
+ * independent of scene damage and keeps present rectangles small. */
+static void cursor_mark_damage(INT32 x, INT32 y) {
+  nd_rect_t r = nd_rect(x, y, ND_CURSOR_W, ND_CURSOR_H);
+
+  g_cursor_damage_rect = g_cursor_damage_valid
+                             ? nd_rect_union(g_cursor_damage_rect, r)
+                             : r;
+  g_cursor_damage_valid = 1;
+}
+
+static void cursor_restore(void) {
+  INT32 row;
+  INT32 col;
+
+  if (!g_cursor_under_valid) {
+    return;
+  }
+  /* Fill the hole from the compositor's buffer, not from the snapshot taken
+   * when the arrow was drawn. The scene under the pointer changes - a
+   * window moves, the clock ticks, the wallpaper is repainted - and
+   * replaying a stale snapshot paints a 12x20 ghost of the old scene onto
+   * the glass that nothing ever repaints. The canvas is the authority for
+   * what the screen shows, so the hole is filled from it. */
+  if (g_frame_ok) {
+    for (row = 0; row < ND_CURSOR_H; row++) {
+      for (col = 0; col < ND_CURSOR_W; col++) {
+        INT32 x = g_cursor_under_x + col;
+        INT32 y = g_cursor_under_y + row;
+
+        if (x < 0 || y < 0 || x >= g_frame.w || y >= g_frame.h) {
+          continue;
+        }
+        fb_pixel(&g_screen, x, y, nd_get_pixel(&g_frame, x, y));
+      }
+    }
+    /* The mirrors carry their own copy of the arrow; refill their hole from
+     * the canvas the same way the primary does. */
+    nd_mirror_rect(nd_rect(g_cursor_under_x, g_cursor_under_y, ND_CURSOR_W,
+                           ND_CURSOR_H));
+  } else {
+    /* No canvas: the scanout is the scene, and the snapshot is the only
+     * copy of it that exists. */
+    for (row = 0; row < ND_CURSOR_H; row++) {
+      for (col = 0; col < ND_CURSOR_W; col++) {
+        fb_pixel(&g_screen, g_cursor_under_x + col, g_cursor_under_y + row,
+                 g_cursor_under[row * ND_CURSOR_W + col]);
+      }
+    }
+  }
+  g_cursor_under_valid = 0;
+}
+
+static void cursor_save_under(void) {
+  INT32 row;
+  INT32 col;
+
+  for (row = 0; row < ND_CURSOR_H; row++) {
+    for (col = 0; col < ND_CURSOR_W; col++) {
+      g_cursor_under[row * ND_CURSOR_W + col] =
+          g_frame_ok ? nd_get_pixel(&g_frame, g_cx + col, g_cy + row)
+                     : nd_get_pixel(&g_screen, g_cx + col, g_cy + row);
+    }
+  }
+  g_cursor_under_x = g_cx;
+  g_cursor_under_y = g_cy;
+  g_cursor_under_valid = 1;
 }
 
 /* Where a rectangle of `src` lands on `dst`: 1:1 with no offset when the
@@ -841,6 +1499,13 @@ static void cursor_overlay(void) {
   if (!g_cursor_visible) {
     return;
   }
+  if (g_cursor_under_valid &&
+      (g_cursor_under_x != g_cx || g_cursor_under_y != g_cy)) {
+    cursor_restore();
+  }
+  if (!g_cursor_under_valid) {
+    cursor_save_under();
+  }
   cursor_paint(&g_screen, g_cx, g_cy);
   for (i = 0; i < g_mirror_count; i++) {
     nd_surface_t *dst = &g_mirror[i];
@@ -854,38 +1519,102 @@ static void cursor_overlay(void) {
 
 /* Forward declarations for the pointer diagnostics, which nd_present()
  * reports but whose state lives with the cursor code below. */
-static nd_rect_t cursor_rect(void);
 static int        nd_diag_rate(UINT32 n, UINT32 period);
 static void       hal_dec(UINT32 v);
 static UINT32     g_diag_present_diag;
 
-void nd_present(nd_rect_t r) {
-  nd_rect_t area;
-  UINT64    t0;
-  UINT64    cycles;
-  int       full;
+/* The first present and the first one after an external writer must cover
+ * the whole glass. A damage-only copy leaves every pixel outside its
+ * rectangle at whatever the previous owner put there - black after the
+ * framebuffer was cleared, or a stale boot/splash band. */
+static int g_present_full = 1;
+static int g_presented_once;
 
-  if (!g_screen_ready || g_screen.px == 0) {
+void nd_present_invalidate(void) {
+  g_present_full = 1;
+}
+
+void nd_present_region(const nd_damage_t *d) {
+  nd_damage_t vis;
+  nd_rect_t   area;
+  UINT64      t0;
+  UINT64      t1;
+  UINT64      t2;
+  UINT64      cycles;
+  UINT32      i;
+  int         full;
+  int         first_full = 0;
+
+  if (!g_screen_ready || g_screen.px == 0 || d == 0 || d->n == 0u) {
     return;
   }
-  area = nd_rect_intersect(r, nd_rect(0, 0, g_screen.w, g_screen.h));
-  if (nd_rect_empty(area)) {
+  /* Clip once, up front: the copy loop is the hot path of the whole system
+   * and must not repeat work the caller already did. */
+  vis.n = 0u;
+  for (i = 0u; i < d->n && i < ND_DAMAGE_MAX; i++) {
+    nd_rect_t r = nd_rect_intersect(d->r[i],
+                                    nd_rect(0, 0, g_screen.w, g_screen.h));
+
+    if (!nd_rect_empty(r)) {
+      vis.r[vis.n] = r;
+      vis.n++;
+    }
+  }
+  /* The pointer's own damage belongs to this frame too. Without it, a move
+   * over an otherwise idle desktop would wait for scene damage that never
+   * comes - with it, the arrow still advances once per frame. */
+  if (g_cursor_damage_valid) {
+    nd_rect_t r = nd_rect_intersect(g_cursor_damage_rect,
+                                    nd_rect(0, 0, g_screen.w, g_screen.h));
+
+    g_cursor_damage_valid = 0;
+    if (!nd_rect_empty(r)) {
+      if (vis.n < ND_DAMAGE_MAX) {
+        vis.r[vis.n] = r;
+        vis.n++;
+      } else {
+        vis.r[0] = nd_rect_union(vis.r[0], r);
+      }
+    }
+  }
+  if (vis.n == 0u) {
     return;
   }
+  if (g_frame_ok && (g_present_full || !g_presented_once)) {
+    /* The canvas is authoritative and this is the first (or first after a
+     * mode change) commit: do not trust any caller-supplied rectangle. */
+    vis.n = 1u;
+    vis.r[0] = nd_rect(0, 0, g_screen.w, g_screen.h);
+    g_present_full = 0;
+    g_presented_once = 1;
+  }
+  area = nd_damage_bounds(&vis);
   /* Start before the blank wait: on a machine whose CRTC has no usable
    * retrace bit that wait is a bounded spin, and it is part of what the
    * caller experiences as a frame. The serial line is written after the
    * final TSC read, so logging is never inside the measured interval. */
   t0 = nd_tsc();
-  present_wait_blank(area);
-  if (g_frame_ok) {
-    surface_copy(&g_screen, &g_frame, area);
+  /* Take the pointer out of the glass before the copy, otherwise the old
+   * arrow is either baked into the new frame or left behind when the
+   * rectangle does not cover it. */
+  if (g_cursor_visible) {
+    cursor_restore();
   }
+  present_wait_blank(area);
+  t1 = nd_tsc();
+  if (g_frame_ok) {
+    for (i = 0u; i < vis.n; i++) {
+      surface_copy(&g_screen, &g_frame, vis.r[i]);
+    }
+  }
+  t2 = nd_tsc();
   /* The mirrors are refreshed from the composed buffer, not from the
    * primary: reading the primary back would mean reading uncached MMIO a
    * pixel at a time, and it would copy whatever the scanout happens to
    * hold halfway through the blit above. */
-  nd_mirror_rect(area);
+  for (i = 0u; i < vis.n; i++) {
+    nd_mirror_rect(vis.r[i]);
+  }
   cursor_overlay();
   /* A write-combining framebuffer keeps stores in a buffer until a fence
    * or another serialising event. Without this the scanout can read old
@@ -894,31 +1623,65 @@ void nd_present(nd_rect_t r) {
   __asm__ volatile("sfence" : : : "memory");
   cycles = nd_tsc() - t0;
 
-  full = (area.w == g_screen.w && area.h == g_screen.h);
+  full = (vis.n == 1u && area.w == g_screen.w && area.h == g_screen.h);
   g_present_stats.frames++;
   g_present_stats.cycles += cycles;
-  g_present_stats.pixels += (UINT64)area.w * (UINT64)area.h;
+  g_present_stats.pixels += nd_damage_area(&vis);
   if (cycles > g_present_stats.max_cycles) {
     g_present_stats.max_cycles = cycles;
+  }
+  if (full && g_present_stats.frames <= 3u) {
+    first_full = 1;
+  }
+  /* B-28: split the first whole-screen presents into the three things they
+   * actually do - wait for blank, copy, everything else - and say what the
+   * scanout's memory type is at that moment. Measured on the EliteBook the
+   * first two whole-screen presents cost 586 ms and 707 ms while the third
+   * onward cost 1.4 ms; only a breakdown taken on the machine can say
+   * whether that was an uncached mapping (fixable) or something that
+   * resolves itself (not). */
+  if (first_full) {
+    kputs("[NDP] full present#");
+    hal_dec((UINT32)g_present_stats.frames);
+    kputs(" wait=");
+    hal_dec((UINT32)(t1 - t0));
+    kputs(" copy=");
+    hal_dec((UINT32)(t2 - t1));
+    kputs(" rest=");
+    hal_dec((UINT32)(cycles - (t2 - t0)));
+    kputs(" wc=");
+    hal_dec((UINT32)nd_framebuffer_is_wc());
+    kputs("\n");
   }
   g_present_seq++;
   /* (d) Paint/present geometry. The arrow is composited only where this
    * present covers it, so `cur_in=0` on a pointer move is the difference
    * between "damage was eaten by the clip" and "the pointer was never
    * composited". Full-screen presents and the first few partials are logged
-   * one by one; steady state every 60th. */
+   * one by one; steady state every 60th. The rectangle count is part of the
+   * line because that is what a region present is for: one 32x32 rect and
+   * the pointer's two are cheap, eight means the frame really moved. */
   {
-    nd_rect_t cur = cursor_rect();
+    nd_rect_t cur = nd_rect(g_cx, g_cy, ND_CURSOR_W, ND_CURSOR_H);
     int in = !nd_rect_empty(nd_rect_intersect(area, cur));
 
     g_diag_present_diag++;
-    if (full || nd_diag_rate(g_diag_present_diag, 60u)) {
+    /* B-34: same reason as the scheduler beacon - a per-sixtieth-frame line
+     * has no business outbidding a real diagnostic once the console is down
+     * to a trickle. The first four presents (the ones that prove the pipeline
+     * came up) still go out. */
+    if ((full || nd_diag_rate(g_diag_present_diag, 60u)) &&
+        (g_diag_present_diag <= 4u || !serial_is_quiet())) {
       kputs("[NDP] present#");
       hal_dec(g_diag_present_diag);
       kputs(" area=");
       hal_dec((UINT32)area.w);
       kputs("x");
       hal_dec((UINT32)area.h);
+      kputs(" rects=");
+      hal_dec(vis.n);
+      kputs(" px=");
+      hal_dec((UINT32)nd_damage_area(&vis));
       kputs(" cur=");
       hal_dec((UINT32)g_cx);
       kputs(",");
@@ -939,6 +1702,14 @@ void nd_present(nd_rect_t r) {
   }
 }
 
+void nd_present(nd_rect_t r) {
+  nd_damage_t d;
+
+  nd_damage_reset(&d);
+  nd_damage_add(&d, r);
+  nd_present_region(&d);
+}
+
 const nd_output_t *nd_outputs(UINT32 *count) {
   if (count != 0) {
     *count = g_reported_count;
@@ -947,6 +1718,66 @@ const nd_output_t *nd_outputs(UINT32 *count) {
 }
 
 nd_surface_t *nd_screen(void) { return g_screen_ready ? &g_screen : 0; }
+
+int nd_wait_vsync(void) {
+  present_probe();
+  if (g_retrace != 1u) {
+    return 0;
+  }
+  if ((io_in8(ND_VGA_STATUS) & ND_VGA_VRETRACE) != 0u) {
+    return 1;
+  }
+  present_wait_blank(nd_rect(0, 0, g_screen.w, g_screen.h));
+  return 1;
+}
+
+void nd_crtc_blit(UINT32 index, const UINT32 *src, UINT32 src_stride,
+                  INT32 x, INT32 y, UINT32 w, UINT32 h) {
+  nd_surface_t *dst;
+  nd_rect_t     r;
+  INT32         row;
+
+  if (src == 0 || w == 0u || h == 0u || src_stride < w) {
+    return;
+  }
+  if (index == 0u) {
+    dst = &g_screen;
+  } else {
+    UINT32 m = index - 1u;
+    if (m >= g_mirror_count) {
+      return;
+    }
+    dst = &g_mirror[m];
+  }
+  if (!g_screen_ready || dst->px == 0) {
+    return;
+  }
+  r = nd_rect_intersect(nd_rect(x, y, (INT32)w, (INT32)h),
+                        nd_rect(0, 0, dst->w, dst->h));
+  if (nd_rect_empty(r)) {
+    return;
+  }
+  {
+    int swap = surface_swapped(dst); /* source is canonical ARGB, not fb */
+    UINT32 sx0 = (UINT32)(r.x - x);  /* source offsets that clipping removed */
+    UINT32 sy0 = (UINT32)(r.y - y);
+
+    for (row = 0; row < r.h; row++) {
+      const UINT32 *s = src + (UINT32)(sy0 + (UINT32)row) * src_stride + sx0;
+      UINT32       *d = dst->px + (UINT32)(r.y + row) * dst->stride +
+                        (UINT32)r.x;
+      UINT32        col;
+
+      if (!swap) {
+        memcpy(d, s, (UINT64)r.w * 4u);
+      } else {
+        for (col = 0; col < (UINT32)r.w; col++) {
+          d[col] = swap_rb(s[col]);
+        }
+      }
+    }
+  }
+}
 
 /* Present a rectangle of the composed frame on every other output. A
  * mirror that matches the primary is a straight row-wise clone (the same
@@ -1029,16 +1860,6 @@ void nd_mirror_rect(nd_rect_t r) {
 
 /* ---- software pointer ------------------------------------------------- */
 
-/* The arrow's rectangle at its current position; the whole of it has to
- * stay inside the framebuffer, which nd_cursor_set() guarantees. */
-static nd_rect_t cursor_rect(void) {
-  return nd_rect(g_cx, g_cy, ND_CURSOR_W, ND_CURSOR_H);
-}
-
-static void cursor_touch(nd_rect_t r) {
-  g_cursor_damage = nd_rect_union(g_cursor_damage, r);
-}
-
 /* ---- permanent pointer diagnostics -------------------------------------
  * "The cursor does not move" has three distinct causes that look identical
  * on the glass: nobody calls nd_cursor_set, the damage is consumed but the
@@ -1048,8 +1869,6 @@ static void cursor_touch(nd_rect_t r) {
  * rebuild. Quiet by construction: nothing is printed while the mouse is
  * idle. */
 static UINT32 g_diag_cur_set;
-static UINT32 g_diag_cur_take;
-static UINT32 g_diag_cur_take_hit;
 
 static int nd_diag_rate(UINT32 n, UINT32 period) {
   return n <= 4u || (n % period) == 0u;
@@ -1075,11 +1894,11 @@ void nd_cursor_hide(void) {
   if (!g_screen_ready || !g_cursor_visible) {
     return;
   }
-  /* Hiding is a composite request, not a pixel operation: the area under
-   * the arrow has to be repainted from the real scene, which only the
-   * compositor can do. */
+  cursor_restore();
   g_cursor_visible = 0;
-  cursor_touch(cursor_rect());
+  /* The arrow is gone from the glass right now; a pending move must not
+   * bring it back on the next present. */
+  g_cursor_damage_valid = 0;
 }
 
 void nd_cursor_set(INT32 x, INT32 y) {
@@ -1102,10 +1921,17 @@ void nd_cursor_set(INT32 x, INT32 y) {
     return;
   }
   g_diag_cur_set++;
-  cursor_touch(cursor_rect()); /* where it was: needs the scene back */
+  /* Collect, do not paint. Every point the pointer passed through in this
+   * frame belongs to the same visible movement, and the present at the end of
+   * the frame restores once from the old spot and overlays once at the final
+   * one. Painting here would do that pair per sample, and with a 1 kHz tablet
+   * that is dozens of full save/restore passes for one frame on the glass. */
+  if (g_cursor_visible) {
+    cursor_mark_damage(g_cx, g_cy);
+    cursor_mark_damage(x, y);
+  }
   g_cx = x;
   g_cy = y;
-  cursor_touch(cursor_rect()); /* where it is now */
   if (nd_diag_rate(g_diag_cur_set, 200u)) {
     kputs("[NDC] cursor set#");
     hal_dec(g_diag_cur_set);
@@ -1132,44 +1958,22 @@ void nd_cursor_draw(void) {
   if (!g_screen_ready || g_cursor_visible) {
     return;
   }
-  /* No damage and no pixels: the arrow is composited on top of the next
-   * present, so an appearing pointer costs nothing extra. */
   g_cursor_visible = 1;
+  cursor_overlay();
+  g_cursor_damage_valid = 0;
 }
 
 int nd_cursor_take_damage(nd_rect_t *out) {
-  nd_rect_t d = g_cursor_damage;
-
-  g_diag_cur_take++;
-  if (nd_rect_empty(d)) {
-    if (nd_diag_rate(g_diag_cur_take, 600u)) {
-      kputs("[NDC] take#");
-      hal_dec(g_diag_cur_take);
-      kputs(" empty (hits=");
-      hal_dec(g_diag_cur_take_hit);
-      kputs(")\n");
-    }
+  /* The union of every position the pointer occupied since the last call:
+   * the caller adds it to its own damage list so one present covers the
+   * movement. The compositor also drains it inside nd_present_region(), so a
+   * desktop that never asks still shows the pointer. */
+  if (!g_cursor_damage_valid) {
     return 0;
   }
-  g_diag_cur_take_hit++;
-  g_cursor_damage = nd_rect(0, 0, 0, 0);
   if (out != 0) {
-    *out = d;
+    *out = g_cursor_damage_rect;
   }
-  if (nd_diag_rate(g_diag_cur_take_hit, 200u)) {
-    kputs("[NDC] take#");
-    hal_dec(g_diag_cur_take);
-    kputs(" damage ");
-    hal_dec((UINT32)d.x);
-    kputs(",");
-    hal_dec((UINT32)d.y);
-    kputs(" ");
-    hal_dec((UINT32)d.w);
-    kputs("x");
-    hal_dec((UINT32)d.h);
-    kputs(" visible=");
-    hal_dec((UINT32)g_cursor_visible);
-    kputs("\n");
-  }
+  g_cursor_damage_valid = 0;
   return 1;
 }

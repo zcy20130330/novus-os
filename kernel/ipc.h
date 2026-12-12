@@ -17,6 +17,14 @@
  * "queue length limit against message floods". No allocation happens on
  * the send path at all; the port table is static.
  *
+ * 32 slots, not 8 (B-35): a window repaint is a burst of shape and text
+ * messages, and the WM drains a bounded number per tick. With 8 slots the
+ * client's retry loop spent its whole slice re-attempting EBUSY sends -
+ * measured 35 000 refused sends per second against 670 delivered - which
+ * both wasted the CPU the WM needed and made every frame take far longer
+ * than the messages did. 32 slots are 80 KB of static BSS across the whole
+ * port table, which is nothing next to the round trips they save.
+ *
  * Blocking: ipc_recv(block=1) parks the calling task on the port and
  * returns IPC_ERETRY. The syscall layer rewrites the return frame's RIP to
  * point back at the `syscall` instruction, so the task re-executes the
@@ -32,7 +40,14 @@
 #define IPC_MAGIC       0x4E495043u /* "NIPC" */
 #define IPC_HDR_SIZE    32u
 #define IPC_PAYLOAD_MAX 128u
-#define IPC_QUEUE_LEN   8u
+/* Deep enough to hold one whole frame from every visible client at once.
+ * A client repaints by sending CLEAR, then one FILL/TEXT per row: a 24-row
+ * terminal is ~27 messages, and four open windows are ~110. At 32 the ring
+ * was full before the second client's frame got in, so each refused message
+ * cost the sender a tick (EBUSY -> sleep_ticks(1)) and a keystroke echo took
+ * ~100 ticks to reach the compositor. 16 ports * 128 * 160 B = 320 KiB of
+ * zero-filled BSS, which is cheap next to a frame's worth of round trips. */
+#define IPC_QUEUE_LEN   128u
 #define IPC_MAX_PORTS   16u
 #define IPC_NAME_MAX    16u
 
@@ -80,6 +95,8 @@ typedef struct {
   UINT32 bad;      /* rejected: bad magic, length or checksum */
   UINT32 blocked;  /* tasks parked by a blocking receive */
   UINT32 woke;     /* blocked tasks woken by a message */
+  UINT32 rescue;   /* parked, found the message waiting anyway (lost wakeup) */
+  UINT32 late;     /* park expired, but the answer was already queued */
 } ipc_stats_t;
 
 void ipc_init(void);
@@ -111,9 +128,31 @@ int ipc_recv(UINT64 port, ipc_msg_t *out, int block);
 
 /* Non-blocking convenience used by kernel servers: 0 when a message was
  * taken, IPC_EAGAIN when the queue is empty. */
+typedef void (*ipc_handler_fn)(UINT64 dst_port, UINT64 sender, UINT16 type,
+                               UINT16 flags, const void *payload, UINT32 len,
+                               void *ctx);
+
+/* Make a port a service port: its messages are handled in the sender's
+ * context instead of being queued. The handler writes the result into the
+ * caller's own memory, so nothing lands in the caller's inbox. */
+int ipc_port_set_handler(UINT64 port, ipc_handler_fn fn, void *ctx);
+
 int ipc_try_recv(UINT64 port, ipc_msg_t *out);
 
 const ipc_stats_t *ipc_stats(void);
+
+/* Bumped when a blocking receive that had already timed out found the
+ * answer queued anyway (see sys_ipc_recv). */
+void ipc_note_late_delivery(void);
+
+/* Dump every live port (index, id, owner, queued, name) to the log once. */
+void ipc_dump_ports(void);
 void ipc_selftest(void);
+
+/* Timestamp the next messages one task sends. The keystroke ladder measures
+ * when the WM *takes* a client's first request; this measures when the
+ * client *hands it over*, which is the only way to tell "the client did
+ * nothing for a second" from "the WM did not look for a second". */
+void ipc_probe_sender(UINT64 pid);
 
 #endif /* NOVUS_IPC_H */

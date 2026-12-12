@@ -57,6 +57,9 @@
 #define ND_KEY_TAB    (ND_KEY_BASE + 8u)
 #define ND_KEY_ENTER  (ND_KEY_BASE + 9u)
 #define ND_KEY_BACK   (ND_KEY_BASE + 10u)
+#define ND_KEY_F5     (ND_KEY_BASE + 11u)
+#define ND_KEY_PGUP   (ND_KEY_BASE + 12u)
+#define ND_KEY_PGDN   (ND_KEY_BASE + 13u)
 
 typedef struct {
   UINT8  type;
@@ -71,10 +74,32 @@ typedef struct {
 
 void nd_input_init(void);
 
+/* Decode two synthetic IntelliMouse packets (wheel +1 and -1) so the 4-byte
+ * packet path is checked even on a host that cannot inject a wheel notch. */
+void nd_input_selftest_ps2(void);
+
 /* Decode the ISR byte queue, without reading hardware. Bounded per call. */
 void nd_input_poll(void);
 
+/* Print one line with the PS/2 statistics the pointer diagnosis needs:
+ * bytes delivered from the AUX (mouse) and keyboard sources, completed
+ * packets, discarded packets, committed moves. */
+void nd_input_report(void);
+
+/* One line with the pointer's live state: position, button mask, controller
+ * bytes, ring occupancy and popped-event count. Cheap enough to call from a
+ * periodic tick when the pointer looks frozen. */
+void nd_input_trace(void);
+
+/* 1 when nothing in the machine looks like a pointer at all: no PS/2 mouse
+ * answered its reset and no USB HID mouse is enumerated. Callers use it to
+ * keep the diagnostic line on the glass long enough to read. */
+int nd_input_pointer_missing(void);
+
 int nd_input_pop(nd_event_t *out);
+/* Tick stamp of the most recent key event the decoder produced, for the
+ * keystroke ladder the WM keeps (see nwm.c). */
+UINT32 nd_input_key_tick(void);
 void nd_input_push(const nd_event_t *ev);
 
 void nd_input_mouse(INT32 *x, INT32 *y, UINT8 *buttons);

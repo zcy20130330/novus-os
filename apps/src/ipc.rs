@@ -17,6 +17,7 @@ pub const F_BLOCK: u64 = 0x0004;
 pub const EBUSY: i64 = -4;
 pub const ETIMEDOUT: i64 = -8;
 
+#[derive(Clone, Copy)]
 pub struct Msg {
     pub ty: u16,
     pub flags: u16,
@@ -69,6 +70,42 @@ pub fn recv(port: u64, block: bool) -> Option<Msg> {
 
 pub fn send(port: u64, ty: u16, flags: u16, payload: &[u8]) -> i64 {
     sys::ipc_send(port, ty, flags, payload)
+}
+
+/// A message that arrived while a synchronous query was waiting must not be
+/// dropped: the WM and the kernel services share one inbox. Park it here
+/// and let the window event loop drain it later.
+///
+/// FIFO, not a stack: the stashed messages are keystrokes and clicks in the
+/// order they happened, and popping them in reverse turned "abc" typed while
+/// a theme query was in flight into "cba" on screen. A ring keeps the order
+/// for free and needs no shifting.
+const STASH_MAX: usize = 16;
+static mut STASH: [Option<Msg>; STASH_MAX] = [None; STASH_MAX];
+static mut STASH_HEAD: usize = 0;
+static mut STASH_N: usize = 0;
+
+pub fn stash_push(m: Msg) -> bool {
+    unsafe {
+        if STASH_N >= STASH_MAX {
+            return false;
+        }
+        STASH[(STASH_HEAD + STASH_N) % STASH_MAX] = Some(m);
+        STASH_N += 1;
+        true
+    }
+}
+
+pub fn stash_pop() -> Option<Msg> {
+    unsafe {
+        if STASH_N == 0 {
+            return None;
+        }
+        let m = STASH[STASH_HEAD].take();
+        STASH_HEAD = (STASH_HEAD + 1) % STASH_MAX;
+        STASH_N -= 1;
+        m
+    }
 }
 
 /// Look a well-known port up by name. `name` must be NUL terminated and

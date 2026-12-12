@@ -1,0 +1,99 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    for input in [
+        "imgview_jpeg.c",
+        "../graphics/nd_jpeg.c",
+        "../graphics/nd_jpeg.h",
+        "../graphics/nd.h",
+        "../kernel/kernel.h",
+        "../kernel/heap.h",
+        "../arch/x86_64/include/uefi.h",
+        "src/py/py.h",
+        "src/py/arena.c",
+        "src/py/obj.c",
+        "src/py/gc.c",
+        "src/py/vm.c",
+        "src/py/stdlib/math_impl.c",
+        "src/py/stdlib/json_impl.c",
+        "src/py/stdlib/time_impl.c",
+        "src/py/stdlib/sys_impl.c",
+        "src/py/stdlib/io_impl.c",
+    ] {
+        println!("cargo:rerun-if-changed={input}");
+    }
+    println!("cargo:rerun-if-env-changed=CLANG");
+    if env::var("TARGET").as_deref() != Ok("x86_64-unknown-none") {
+        return;
+    }
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let clang = env::var_os("CLANG").unwrap_or_else(|| "clang".into());
+    let cc_flags = [
+        "--target=x86_64-unknown-none",
+        "-Os", "-ffreestanding", "-fno-builtin",
+        "-fno-stack-protector", "-fno-pic", "-mno-red-zone", "-fwrapv",
+        "-I../kernel", "-I../arch/x86_64/include",
+        "-Isrc/py", "-Isrc/py/stdlib",
+    ];
+    let py_srcs = [
+        ("src/py/arena.c", "py_arena.o"),
+        ("src/py/obj.c", "py_obj.o"),
+        ("src/py/gc.c", "py_gc.o"),
+        ("src/py/vm.c", "py_vm.o"),
+        ("src/py/stdlib/math_impl.c", "py_math.o"),
+        ("src/py/stdlib/json_impl.c", "py_json.o"),
+        ("src/py/stdlib/time_impl.c", "py_time.o"),
+        ("src/py/stdlib/sys_impl.c", "py_sys.o"),
+        ("src/py/stdlib/io_impl.c", "py_io.o"),
+    ];
+
+    // imgview JPEG decoder
+    let imgview_object = out_dir.join("imgview_jpeg.o");
+    let clang_res = Command::new(&clang)
+        .args(cc_flags)
+        .args(["-c", "imgview_jpeg.c", "-o", imgview_object.to_str().unwrap()])
+        .status();
+    match clang_res {
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg-bin=imgview={}", imgview_object.display());
+        }
+        // Failing here is the only honest answer: imgview.rs calls
+        // imgview_decode() unconditionally, so skipping the object only moves
+        // the error to the linker, where it reads "undefined symbol:
+        // imgview_decode" and says nothing about clang or the missing tool.
+        other => fail(&format!(
+            "imgview JPEG decoder did not compile: {:?} (clang = {}); \
+             install clang and retry",
+            other, clang.to_string_lossy()
+        )),
+    }
+
+    // nus-python C core
+    for (src, obj_name) in py_srcs {
+        let object = out_dir.join(obj_name);
+        let status = Command::new(&clang)
+            .args(cc_flags)
+            .args(["-c", src, "-o", object.to_str().unwrap()])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                println!("cargo:rustc-link-arg-bin=nuspython={}", object.display());
+            }
+            // A source that is not written yet may be skipped; one that is
+            // present and does not compile is an error, for the same reason
+            // as above: nuspython.rs links py_vm_init/py_vm_exec openly.
+            _ if !std::path::Path::new(src).exists() => {
+                println!("cargo:warning=nus-python C source {src} not present yet; skipping");
+            }
+            other => fail(&format!(
+                "nus-python C source {src} did not compile: {:?} (clang = {})",
+                other, clang.to_string_lossy()
+            )),
+        }
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    println!("cargo:warning={msg}");
+    panic!("{msg}");
+}

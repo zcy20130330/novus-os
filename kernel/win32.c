@@ -114,9 +114,12 @@ enum {
   WIN32_API_HEAP_ALLOC,
   WIN32_API_HEAP_FREE,
   WIN32_API_GET_SYSTEM_TIME,
-  /* GetLocalTime shares this id: the layer has no time zone, so the two
-   * calls answer the same thing and the table gives both names to the one
-   * handler. A separate id for it would be an id nothing can ever reach. */
+  /* GetLocalTime used to share the id above because the layer had no time
+   * zone to apply. The first-boot wizard now picks one and the kernel keeps
+   * it, so the two calls answer different things and each needs its own
+   * handler: a program that reads GetLocalTime to stamp a file must see the
+   * user's wall clock, not UTC. */
+  WIN32_API_GET_LOCAL_TIME,
   WIN32_API_QUERY_PERFORMANCE_COUNTER,
   WIN32_API_QUERY_PERFORMANCE_FREQUENCY,
   WIN32_API_GET_CURRENT_PROCESS_ID,
@@ -315,7 +318,7 @@ static const win32_api_t g_api[] = {
     {"kernel32.dll", "HeapAlloc", WIN32_API_HEAP_ALLOC},
     {"kernel32.dll", "HeapFree", WIN32_API_HEAP_FREE},
     {"kernel32.dll", "GetSystemTime", WIN32_API_GET_SYSTEM_TIME},
-    {"kernel32.dll", "GetLocalTime", WIN32_API_GET_SYSTEM_TIME},
+    {"kernel32.dll", "GetLocalTime", WIN32_API_GET_LOCAL_TIME},
     {"kernel32.dll", "QueryPerformanceCounter", WIN32_API_QUERY_PERFORMANCE_COUNTER},
     {"kernel32.dll", "QueryPerformanceFrequency", WIN32_API_QUERY_PERFORMANCE_FREQUENCY},
     {"kernel32.dll", "GetCurrentProcessId", WIN32_API_GET_CURRENT_PROCESS_ID},
@@ -636,7 +639,38 @@ static void reg_seed(void) {
   }
 }
 
+static void win32_fill_time(UINT16 st[8], int local);
+
+/* One line at boot for the pair of clock calls. They share a filler and differ
+ * only in whether the kernel time zone is applied, so a regression here means
+ * every Win32 program that stamps a local time silently shows UTC - nothing on
+ * screen would reveal that until someone reads a timestamp. */
+static void clock_selftest(void) {
+  UINT16 sysst[8];
+  UINT16 locst[8];
+  int    delta;
+  int    want;
+
+  win32_fill_time(sysst, 0);
+  win32_fill_time(locst, 1);
+  if (sysst[0] < 1970u || locst[0] < 1970u) {
+    kputs("[WIN32] clock: no RTC, both calls answer 1970-01-01\n");
+    return;
+  }
+  want = ((rtc_tz_hours() % 24) + 24) % 24;
+  delta = (((int)locst[4] - (int)sysst[4]) % 24 + 24) % 24;
+  kputs("[WIN32] clock: system=");
+  kputs_dec(sysst[4]);
+  kputs("h local=");
+  kputs_dec(locst[4]);
+  kputs("h offset=+");
+  kputs_dec((UINT32)want);
+  kputs("h self-check ");
+  kputs(delta == want ? "PASS\n" : "FAIL\n");
+}
+
 void win32_init(void) {
+  clock_selftest();
   reg_seed();
   if (!vfs_root_persistent()) {
     kputs("[WIN32] registry: in-memory only (live root is read-only)\n");
@@ -1214,40 +1248,44 @@ static void api_heap_free(trap_frame_t *f) {
 
 /* SYSTEMTIME is eight WORDs: year, month, day of week, day, hour, minute,
  * second, millisecond - in that order, which is why the day of week sits
- * between the month and the day. */
-static void api_system_time(trap_frame_t *f) {
+ * between the month and the day. GetSystemTime and GetLocalTime differ only
+ * in whether the kernel's time zone is applied, so both go through this
+ * filler. */
+static void win32_fill_time(UINT16 st[8], int local) {
+  rtc_calendar_t now = {.year = 1970u, .month = 1u, .day = 1u, .weekday = 4u};
+  UINT64 ms;
+
+  (void)rtc_calendar_read(local, &now);
+  ms = (UINT64)sched_ticks() * 10u;
+  st[0] = now.year;
+  st[1] = now.month;
+  st[2] = now.weekday;
+  st[3] = now.day;
+  st[4] = now.hour;
+  st[5] = now.minute;
+  st[6] = now.second;
+  st[7] = (UINT16)(ms % 1000u);
+}
+
+static void win32_put_time(trap_frame_t *f, int local) {
   task_t *t = sched_current();
   UINT16 st[8];
-  UINT16 year = 1970u;
-  UINT8  month = 1u;
-  UINT8  day = 1u;
-  UINT8  hour = 0u;
-  UINT8  minute = 0u;
-  UINT64 secs;
-  UINT64 ms;
 
   if (t == NULL || f->rdi == 0u) {
     f->rax = 0u;
     return;
   }
-  secs = rtc_unix();
-  (void)rtc_now_date(&year, &month, &day);
-  (void)rtc_now(&hour, &minute);
-  ms = (UINT64)sched_ticks() * 10u;
-  st[0] = year;
-  st[1] = month;
-  st[2] = (UINT16)((secs / 86400u + 4u) % 7u); /* 1970-01-01 was a Thursday */
-  st[3] = day;
-  st[4] = hour;
-  st[5] = minute;
-  st[6] = (UINT16)(secs % 60u);
-  st[7] = (UINT16)(ms % 1000u);
+  win32_fill_time(st, local);
   if (user_copy(t->cr3, f->rdi, st, (UINT32)sizeof(st), 1) != 0) {
     f->rax = 0u;
     return;
   }
-  f->rax = 0u; /* GetSystemTime returns nothing */
+  f->rax = 0u; /* neither call returns anything */
 }
+
+static void api_system_time(trap_frame_t *f) { win32_put_time(f, 0); }
+
+static void api_local_time(trap_frame_t *f) { win32_put_time(f, 1); }
 
 static void api_qpc(trap_frame_t *f) {
   task_t *t = sched_current();
@@ -1750,6 +1788,9 @@ static UINT32 vk_for_special(UINT32 nd_key) {
   case ND_KEY_TAB:    return 0x09u; /* VK_TAB */
   case ND_KEY_ENTER:  return 0x0Du; /* VK_RETURN */
   case ND_KEY_BACK:   return 0x08u; /* VK_BACK */
+  case ND_KEY_F5:     return 0x74u; /* VK_F5 */
+  case ND_KEY_PGUP:   return 0x21u; /* VK_PRIOR */
+  case ND_KEY_PGDN:   return 0x22u; /* VK_NEXT */
   default:            return 0u;
   }
 }
@@ -3136,7 +3177,7 @@ static void gui_menu_draw(task_t *t, win32_gui_t *gu, win32_wnd_t *w) {
 
         if (it->sep) {
           (void)nwm_owner_shape(t->pid, w->win, NWM_OP_HLINE,
-                                (INT16)(sx + 6), (INT16)(y + 3), 
+                                (INT16)(sx + 6), (INT16)(y + 3),
                                 WIN32_MENU_POPUP_W - 12, 1, 0xC0C0C0u);
           gu->nshape++;
           y += 7;
@@ -3370,7 +3411,12 @@ static void api_destroy_menu(trap_frame_t *f) {
   f->rax = 1u;
 }
 
-static void api_draw_menu_bar(trap_frame_t *f) {
+/* UpdateWindow() and DrawMenuBar() both mean the same thing here: the
+ * compositor owns the pixels, so a caller can only ask for a repaint, and
+ * Win32 programs observe exactly that (the call returns and the next frame
+ * is whole). One helper keeps the two entry points honest instead of two
+ * copies that will drift apart. */
+static void api_touch_window(trap_frame_t *f) {
   task_t      *t = sched_current();
   win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
   win32_wnd_t *w = gui_window(gu, (UINT32)f->rdi);
@@ -3381,6 +3427,10 @@ static void api_draw_menu_bar(trap_frame_t *f) {
   }
   w->dirty = 1u;
   f->rax = 1u;
+}
+
+static void api_draw_menu_bar(trap_frame_t *f) {
+  api_touch_window(f);
 }
 
 /* TrackPopupMenu(hMenu, flags, x, y, reserved, hwnd, reserved).
@@ -4616,16 +4666,7 @@ static void api_post_quit_message(trap_frame_t *f) {
 }
 
 static void api_update_window(trap_frame_t *f) {
-  task_t      *t = sched_current();
-  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
-  win32_wnd_t *w = gui_window(gu, (UINT32)f->rdi);
-
-  if (w == NULL) {
-    f->rax = 0u;
-    return;
-  }
-  w->dirty = 1u;
-  f->rax = 1u;
+  api_touch_window(f);
 }
 
 static void api_set_window_text(trap_frame_t *f) {
@@ -6781,7 +6822,11 @@ void win32_syscall(trap_frame_t *f) {
   UINT32  api;
 
 
-  if (t == NULL || t->abi != TASK_ABI_WIN32) {
+  /* A WOW32 task reaches this table through wow32_syscall(), which builds a
+   * translated frame with the API id in R10. It uses the same handlers, so
+   * accept both compatibility ABIs here. */
+  if (t == NULL ||
+      (t->abi != TASK_ABI_WIN32 && t->abi != TASK_ABI_WOW32)) {
     f->rax = (UINT64)-1;
     return;
   }
@@ -6860,6 +6905,9 @@ void win32_syscall(trap_frame_t *f) {
     return;
   case WIN32_API_GET_SYSTEM_TIME:
     api_system_time(f);
+    return;
+  case WIN32_API_GET_LOCAL_TIME:
+    api_local_time(f);
     return;
   case WIN32_API_QUERY_PERFORMANCE_COUNTER:
     api_qpc(f);

@@ -21,6 +21,13 @@ pub const REQ_CLEAR: u16 = 0x010D;
 pub const REQ_SHAPE: u16 = 0x010E;
 pub const REQ_TEXT: u16 = 0x010F;
 pub const REQ_INVALIDATE: u16 = 0x0110;
+/* v2 (Mini-DWM): surface redirection. */
+pub const REQ_SURFACE_CREATE: u16 = 0x0111;
+pub const REQ_SURFACE_DESTROY: u16 = 0x0112;
+pub const REQ_FLIP_PRESENT: u16 = 0x0113;
+pub const REQ_BLT_SUBMIT: u16 = 0x0114;
+pub const REQ_SET_EXCLUSIVE: u16 = 0x0115;
+pub const REQ_THUMBNAIL: u16 = 0x0116;
 
 pub const RSP_OK: u16 = 0x0001;
 pub const RSP_ERR: u16 = 0x0002;
@@ -92,6 +99,8 @@ struct Shape {
     w: i16,
     h: i16,
     color: u32,
+    seq: u16,   /* assigned by the WM; the client always sends 0 */
+    pad3: u16,
 }
 
 #[repr(C)]
@@ -103,6 +112,50 @@ struct Text {
     len: u8,
     color: u32,
     text: [u8; TEXT_MAX],
+    seq: u16,   /* assigned by the WM; the client always sends 0 */
+    pad3: u16,
+}
+
+/* v2 surface-redirection payloads (wm/novus-wm/nwm_proto.h). */
+#[repr(C)]
+struct SurfaceCreate {
+    win: u32,
+    handle: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    flags: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct FlipPresent {
+    win: u32,
+    handle: u32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+struct BltSubmit {
+    win: u32,
+    handle: u32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+struct SetExclusive {
+    crtc: u32,
+    handle: u32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+struct Thumbnail {
+    win: u32,
+    handle: u32,
+    w: u32,
+    h: u32,
 }
 
 #[repr(C)]
@@ -114,7 +167,9 @@ pub struct MouseEvent {
     pub kind: u8,
     pub button: u8,
     pub mods: u8,
-    pub pad: u8,
+    /// Only meaningful for `MOUSE_WHEEL`: notches, positive is away from the
+    /// user. It occupies the byte the WM used to send as padding.
+    pub wheel: i8,
 }
 
 #[repr(C)]
@@ -129,6 +184,9 @@ struct KeyEvent {
 pub const MOUSE_MOVE: u8 = 1;
 pub const MOUSE_DOWN: u8 = 2;
 pub const MOUSE_UP: u8 = 3;
+/// A wheel notch delivered to the window under the pointer; the amount and
+/// the sign are in `MouseEvent.wheel`.
+pub const MOUSE_WHEEL: u8 = 5;
 
 /// Mouse button masks carried by `MouseEvent.button` (matches ND_BUTTON_*).
 pub const BUTTON_LEFT: u8 = 1;
@@ -149,6 +207,9 @@ pub const KEY_END: u32 = KEY_BASE + 7;
 pub const KEY_TAB: u32 = KEY_BASE + 8;
 pub const KEY_ENTER: u32 = KEY_BASE + 9;
 pub const KEY_BACK: u32 = KEY_BASE + 10;
+pub const KEY_F5: u32 = KEY_BASE + 11;
+pub const KEY_PGUP: u32 = KEY_BASE + 12;
+pub const KEY_PGDN: u32 = KEY_BASE + 13;
 
 pub enum Ev {
     Mouse(MouseEvent),
@@ -168,14 +229,29 @@ pub struct Win {
 /// Send, retrying while the WM's queue is full. A repaint is a burst of
 /// messages; without the retry a burst longer than the queue would leave
 /// the frame half drawn.
+///
+/// B-40: the first retries yield, which is right when the queue is merely
+/// one message short and the WM is about to drain. After eight in a row
+/// this task is the one holding the queue full, and a bare yield then spins
+/// at ring-3 speed against the WM's one-drain-per-tick rate: measured at
+/// 13k refused sends per second on QEMU. Sleeping a tick hands the slice
+/// to the WM, which drains 32 messages in it, so the retry succeeds on the
+/// next attempt instead of burning the interval.
 fn send(port: u64, ty: u16, flags: u16, payload: &[u8]) -> i64 {
+    let mut spins: u32 = 0;
+
     loop {
         let rc = ipc::send(port, ty, flags, payload);
 
         if rc != ipc::EBUSY {
             return rc;
         }
-        crate::sys::yield_now();
+        spins = spins.saturating_add(1);
+        if spins <= 8 {
+            crate::sys::yield_now();
+        } else {
+            crate::sys::sleep_ticks(1);
+        }
     }
 }
 
@@ -198,6 +274,59 @@ fn copy_title(title: &str) -> [u8; TITLE_MAX] {
 
     out[..src.len()].copy_from_slice(src);
     out
+}
+
+fn decode_any(m: ipc::Msg) -> Option<(u32, Ev)> {
+    match m.ty {
+        EV_MOUSE => {
+            if let Some(e) = m.read::<MouseEvent>() {
+                return Some((e.win, Ev::Mouse(e)));
+            }
+        }
+        EV_CLOSE => {
+            if let Some(w) = ipc::read::<u32>(m.payload()) {
+                return Some((w, Ev::Close));
+            }
+        }
+        EV_KEY => {
+            if let Some(e) = m.read::<KeyEvent>() {
+                return Some((e.win, Ev::Key(e.key, e.mods)));
+            }
+        }
+        EV_FOCUS => {
+            let w = ipc::read::<u32>(m.payload()).unwrap_or(0);
+            return Some((w, Ev::Focus(w)));
+        }
+        other => return Some((0, Ev::Other(other))),
+    }
+    None
+}
+
+fn decode_for(m: ipc::Msg, id: u32) -> Option<Ev> {
+    match m.ty {
+        EV_MOUSE => {
+            if let Some(e) = m.read::<MouseEvent>() {
+                if e.win == id {
+                    return Some(Ev::Mouse(e));
+                }
+            }
+        }
+        EV_CLOSE => {
+            if ipc::read::<u32>(m.payload()) == Some(id) {
+                return Some(Ev::Close);
+            }
+        }
+        EV_KEY => {
+            if let Some(e) = m.read::<KeyEvent>() {
+                if e.win == id {
+                    return Some(Ev::Key(e.key, e.mods));
+                }
+            }
+        }
+        EV_FOCUS => return Some(Ev::Focus(id)),
+        other => return Some(Ev::Other(other)),
+    }
+    None
 }
 
 impl Win {
@@ -247,6 +376,9 @@ impl Win {
             if m.ty == RSP_ERR {
                 return None;
             }
+            /* Keep unrelated messages (WM events, another query's reply)
+             * for the event loop instead of dropping them. */
+            let _ = ipc::stash_push(m);
         }
     }
 
@@ -256,6 +388,13 @@ impl Win {
         self.shapes = 0;
         self.texts = 0;
         send(self.port, REQ_CLEAR, 0, &w);
+    }
+
+    /// Items the committed display list holds right now. A client that appends
+    /// without a clear (a one-field refresh) grows the list, and the WM drops
+    /// whatever goes past the budget, so it has to know how much room is left.
+    pub fn list_used(&self) -> (u16, u16) {
+        (self.shapes, self.texts)
     }
 
     pub fn shape(&mut self, op: u8, x: i16, y: i16, w: i16, h: i16, color: u32) {
@@ -273,6 +412,8 @@ impl Win {
             w,
             h,
             color,
+            seq: 0,
+            pad3: 0,
         };
 
         self.shapes = self.shapes.saturating_add(1);
@@ -315,6 +456,8 @@ impl Win {
             len: 0,
             color,
             text: [0u8; TEXT_MAX],
+            seq: 0,
+            pad3: 0,
         };
         let src = fit_bytes(s, TEXT_MAX - 1);
         let n = src.len();
@@ -368,35 +511,81 @@ impl Win {
         send(self.port, REQ_DESTROY, 0, &w);
     }
 
+    /* ---- v2 surface redirection (Mini-DWM) --------------------------- */
+
+    /// Attach a shared vidmem object as this window's redirected surface.
+    pub fn surface_create(&self, handle: u32, x: i32, y: i32, w: u32, h: u32) {
+        let s = SurfaceCreate {
+            win: self.id, handle, x, y, w, h, flags: 0, pad: 0,
+        };
+        send(self.port, REQ_SURFACE_CREATE, 0, ipc::bytes_of(&s));
+    }
+
+    /// Fit a packed ARGB surface below a client-area toolbar.
+    pub fn surface_fit(&self, handle: u32, top: i32, w: u32, h: u32) -> bool {
+        let s = SurfaceCreate { win: self.id, handle, x: 0, y: top, w, h, flags: 1, pad: 0 };
+        if send(self.port, REQ_SURFACE_CREATE, ipc::F_SYNC, ipc::bytes_of(&s)) != 0 {
+            return false;
+        }
+        // This request is issued from the key handler. Ignore asynchronous
+        // events here except close, which must terminate the blocked client.
+        while let Some(msg) = ipc::recv(0, true) {
+            if msg.ty == RSP_OK || msg.ty == RSP_ERR {
+                return msg.ty == RSP_OK;
+            }
+            if msg.ty == EV_CLOSE && ipc::read::<u32>(msg.payload()) == Some(self.id) {
+                self.destroy();
+                crate::sys::exit(0);
+            }
+        }
+        false
+    }
+
+    pub fn surface_destroy(&self) {
+        let w = self.id.to_le_bytes();
+        send(self.port, REQ_SURFACE_DESTROY, 0, &w);
+    }
+
+    /// Flip to a new front-buffer handle with zero pixel copies.
+    pub fn flip(&self, handle: u32) {
+        let f = FlipPresent { win: self.id, handle, pad: [0, 0] };
+        send(self.port, REQ_FLIP_PRESENT, 0, ipc::bytes_of(&f));
+    }
+
+    /// Submit a legacy display-list window to the compositor's Blt path.
+    pub fn blt_submit(&self, handle: u32) {
+        let b = BltSubmit { win: self.id, handle, pad: [0, 0] };
+        send(self.port, REQ_BLT_SUBMIT, 0, ipc::bytes_of(&b));
+    }
+
+    /// Take/release a full-screen exclusive lease of an output.
+    pub fn set_exclusive(port: u64, crtc: u32, handle: u32) {
+        let e = SetExclusive { crtc, handle, pad: [0, 0] };
+        send(port, REQ_SET_EXCLUSIVE, 0, ipc::bytes_of(&e));
+    }
+
+    /// Request a thumbnail of this window into a destination object.
+    pub fn thumbnail(&self, handle: u32, w: u32, h: u32) {
+        let t = Thumbnail { win: self.id, handle, w, h };
+        send(self.port, REQ_THUMBNAIL, 0, ipc::bytes_of(&t));
+    }
+
     /// Next event for any window of this process, tagged with its window
     /// id. A client that owns two windows (the device manager and its
     /// property dialog) routes on the id; next_event() would drop the other
     /// window's events because it only looks at its own.
     pub fn next_event_any(&self) -> Option<(u32, Ev)> {
         loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_any(m) {
+                    return Some(ev);
+                }
+                continue;
+            }
             let m = ipc::recv(0, false)?;
 
-            match m.ty {
-                EV_MOUSE => {
-                    if let Some(e) = m.read::<MouseEvent>() {
-                        return Some((e.win, Ev::Mouse(e)));
-                    }
-                }
-                EV_CLOSE => {
-                    if let Some(w) = ipc::read::<u32>(m.payload()) {
-                        return Some((w, Ev::Close));
-                    }
-                }
-                EV_KEY => {
-                    if let Some(e) = m.read::<KeyEvent>() {
-                        return Some((e.win, Ev::Key(e.key, e.mods)));
-                    }
-                }
-                EV_FOCUS => {
-                    let w = ipc::read::<u32>(m.payload()).unwrap_or(0);
-                    return Some((w, Ev::Focus(w)));
-                }
-                other => return Some((0, Ev::Other(other))),
+            if let Some(ev) = decode_any(m) {
+                return Some(ev);
             }
         }
     }
@@ -404,31 +593,41 @@ impl Win {
     /// Next event for this window, or None when the queue is empty.
     pub fn next_event(&self) -> Option<Ev> {
         loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_for(m, self.id) {
+                    return Some(ev);
+                }
+                continue;
+            }
             let m = ipc::recv(0, false)?;
 
-            match m.ty {
-                EV_MOUSE => {
-                    if let Some(e) = m.read::<MouseEvent>() {
-                        if e.win == self.id {
-                            return Some(Ev::Mouse(e));
-                        }
-                    }
+            if let Some(ev) = decode_for(m, self.id) {
+                return Some(ev);
+            }
+        }
+    }
+
+    /// Next event for this window, parking in the kernel until one arrives.
+    ///
+    /// Polling with `sleep_ticks(1)` only gets the task looked at when its
+    /// slice comes round again, and with five windows open a full rotation
+    /// is tens of ticks - that is the "the characters show up a second or
+    /// more after the key" symptom. Parking on the inbox instead puts the
+    /// task on the port's wait list, where ipc_send() wakes exactly it.
+    /// Returns None when the park timed out with nothing to do, which is the
+    /// caller's cue to repaint and wait again.
+    pub fn wait_event(&self) -> Option<Ev> {
+        loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_for(m, self.id) {
+                    return Some(ev);
                 }
-                EV_CLOSE => {
-                    let w = ipc::read::<u32>(m.payload());
-                    if w == Some(self.id) {
-                        return Some(Ev::Close);
-                    }
-                }
-                EV_KEY => {
-                    if let Some(e) = m.read::<KeyEvent>() {
-                        if e.win == self.id {
-                            return Some(Ev::Key(e.key, e.mods));
-                        }
-                    }
-                }
-                EV_FOCUS => return Some(Ev::Focus(self.id)),
-                other => return Some(Ev::Other(other)),
+                continue;
+            }
+            let m = ipc::recv(0, true)?;
+
+            if let Some(ev) = decode_for(m, self.id) {
+                return Some(ev);
             }
         }
     }

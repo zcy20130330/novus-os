@@ -7,6 +7,11 @@
  * place instead of compacting the array, which keeps removal a single
  * block update and keeps slot indices stable.
  *
+ * An entry with ino != 0 owns its name: dir_add() walks the records it is
+ * about to write next to and refuses a name that is already there. Two
+ * entries for one name leave the first inode unreachable while it still
+ * holds its blocks, and make unlink() clear only one of them.
+ *
  * Directory size therefore always stays a multiple of the record size,
  * and the slot count is derived from it - there is no separate entry
  * count to keep in sync.
@@ -66,7 +71,7 @@ static UINT64 dir_slots(const novusfs_inode_t *din) {
 static int dir_write_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
                            const UINT8 *buf) {
   if (txid != 0) {
-    return wal_log_block(fs, txid, blk, buf, NOVUSFS_BLOCK_SIZE);
+    return novusfs_wal_log_block(fs, txid, blk, buf, NOVUSFS_BLOCK_SIZE);
   }
   return novusfs_write_block(fs, blk, buf);
 }
@@ -97,6 +102,8 @@ UINT32 novusfs_dir_lookup(novusfs_fs_t *fs, UINT32 dir_ino,
     return 0;
   }
   if (novusfs_inode_read(fs, dir_ino, &din) != 0) {
+    /* Not "the name is absent": the directory itself could not be read. */
+    fs->lookup_err = 1u;
     return 0;
   }
   if (din.mode != NOVUSFS_IDIR) {
@@ -113,6 +120,8 @@ UINT32 novusfs_dir_lookup(novusfs_fs_t *fs, UINT32 dir_ino,
     }
     if (!have || cached != blk) {
       if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
+        /* The scan stopped before the end: "not found" is not established. */
+        fs->lookup_err = 1u;
         return 0;
       }
       cached = blk;
@@ -153,6 +162,28 @@ int novusfs_dir_add(novusfs_fs_t *fs, novusfs_inode_t *din,
   memcpy(de.name, name, nlen);
 
   slots = dir_slots(din);
+
+  /* One name, one entry - checked here as well as in the creators.
+   *
+   * This is the only layer that can see what is actually stored, and every
+   * caller above had to decide "the name is free" from a lookup that answers 0
+   * both for "absent" and for "the block could not be read". Appending on top of
+   * a name that is already there leaves the first inode unreachable while it
+   * still holds its blocks, and unlink() then clears only one record - "rm"
+   * reports success and the name still resolves. The scan cannot be left to the
+   * free-slot loop below either: that loop returns at the first free record,
+   * which is in front of an entry that a removal earlier in the directory put
+   * there. dir_lookup() walks every block once and reports a failed walk
+   * through fs->lookup_err. */
+  fs->lookup_err = 0u;
+  if (novusfs_dir_lookup(fs, din->ino, name) != 0u) {
+    kputs("[NOVS] dir_add: name already exists\n");
+    return -1;
+  }
+  if (fs->lookup_err != 0u) {
+    kputs("[NOVS] dir_add: directory unreadable, refusing to add\n");
+    return -1;
+  }
 
   /* First pass: reuse a slot freed by an earlier removal. */
   for (i = 0; i < slots; i++) {
@@ -204,6 +235,15 @@ int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
   UINT64 i;
 
   if (fs == NULL || din == NULL || name == NULL || name[0] == '\0') {
+    return -1;
+  }
+  /* "." and ".." are this directory's own records, written by dir_init() and
+   * rewritten by dir_set_parent(). They are not removable entries: clearing
+   * them leaves a directory with no self reference (or, for "..", no parent
+   * link, which makes dir_set_parent() fail "no .. anywhere" on the next
+   * move). dir_add() still accepts both because dir_init() writes them. */
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
     return -1;
   }
   if (din->mode != NOVUSFS_IDIR) {
@@ -290,6 +330,50 @@ int novusfs_dir_init(novusfs_fs_t *fs, novusfs_inode_t *din,
   return 0;
 }
 
+/* Rewrite only the ".." entry's inode number. One block image, one redo
+ * record: a remove-then-add pair would stage the same block twice and the
+ * second record would undo the first at replay time. */
+int novusfs_dir_set_parent(novusfs_fs_t *fs, novusfs_inode_t *din,
+                           UINT32 parent_ino, UINT64 txid) {
+  UINT64 slots;
+  UINT64 i;
+
+  if (fs == NULL || din == NULL || parent_ino == 0u || din->ino == 0u) {
+    return -1;
+  }
+  if (din->mode != NOVUSFS_IDIR) {
+    return -1;
+  }
+  slots = dir_slots(din);
+  for (i = 0; i < slots; i++) {
+    UINT64 off;
+    UINT64 blk = dir_slot_block(fs, din, i, &off, 0);
+    novusfs_dirent_t de;
+
+    if (blk == 0) {
+      break;
+    }
+    if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+    memcpy(&de, fs->blkbuf + off, sizeof(de));
+    if (de.ino != 0 && de.name_len == 2u && de.name[0] == '.' &&
+        de.name[1] == '.') {
+      if (de.ino == parent_ino) {
+        return 0; /* already right: no block rewritten, no log record */
+      }
+      de.ino = parent_ino;
+      memcpy(fs->blkbuf + off, &de, sizeof(de));
+      if (dir_write_block(fs, txid, blk, fs->blkbuf) != 0) {
+        return -1;
+      }
+      din->mtime = ++fs->mtime_counter;
+      return 0;
+    }
+  }
+  return -1; /* no ".." anywhere: the directory is not one dir_init made */
+}
+
 int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
                         novusfs_readdir_cb cb, void *ctx) {
   novusfs_inode_t din;
@@ -330,6 +414,13 @@ int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
     }
     memcpy(nbuf, de.name, de.name_len);
     nbuf[de.name_len] = '\0';
+    /* The cached image lives in fs->blkbuf, and the callback is free to run
+     * any other FS call: novusfs_read(), novusfs_stat(), a lookup - each of
+     * them reuses that same buffer. Keeping the cache valid across the call
+     * made every entry after the first one decode from whatever the callback
+     * left behind (a host check saw a 26-entry directory read back as one
+     * entry). Drop it and re-read for the next slot. */
+    have = 0;
     cb(ctx, de.ino, nbuf);
   }
   return 0;

@@ -15,7 +15,7 @@
 
 #include "uefi.h"
 
-#define APPS_MAX 9
+#define APPS_MAX 12 /* built-in images: table entries plus room for one demo */
 #define APPS_EAUTH (-101)
 
 /* Number of embedded applications. */
@@ -44,6 +44,22 @@ int apps_find(const char *name);
  * application cannot silently shift what a table index means. */
 int apps_launch_name(const char *name);
 
+/* Start a system service by name without requiring a logged-in session.
+ * Used for the Mini-DWM compositor, which must be up for the desktop to
+ * composite. Same return codes as apps_launch(), minus the auth gate. */
+int apps_launch_service(const char *name);
+
+/* Deferred launch. Loading an image reads the file system and builds page
+ * tables, which must never happen inside the timer tick that carries the
+ * click. The request is parked here and serviced from a context where
+ * blocking work is legal. Requests queue up to APPS_DEFER_SLOTS deep, so two
+ * clicks that land in the same tick both start. */
+int apps_defer_launch(const char *name);
+
+/* Perform every parked launch, in request order. Returns 0 when nothing was
+ * pending, otherwise the code from the last apps_launch_name(). */
+int apps_service_deferred(void);
+
 /* ---- Win32 compatibility images (M9) ---------------------------------- */
 /* Kept as a second table so the NUC indices above (and everything the
  * sysinfo /apps listing publishes) stay unchanged. */
@@ -58,5 +74,13 @@ int apps_win32_find(const char *name);
 /* Load and start image `i` as a TASK_ABI_WIN32 process. Same return codes
  * as apps_launch(), plus the PE_E* codes from kernel/pe.h. */
 int apps_win32_launch(UINT32 i);
+
+/* ---- PE32 images on the WOW32 executor (M13) ------------------------- */
+/* A third table so neither the NUC indices above nor the PE32+ table move. */
+UINT32       apps_wow32_count(void);
+const char  *apps_wow32_name(UINT32 i);
+UINT32       apps_wow32_size(UINT32 i);
+int          apps_wow32_find(const char *name);
+int          apps_wow32_launch(UINT32 i);
 
 #endif /* NOVUS_APPS_H */

@@ -16,6 +16,7 @@
 #include "stage3.h"
 #include "nd.h"
 #include "nd_oemlogo.h"
+#include "blkdev.h"   /* local boot beacon: raw sectors on the boot device */
 
 /* A-core switch (README 2.2 step 7): 1 = skip the boot self-check
  * output. The Makefile passes -DCONFIG_NOVUS_A_CORE_DISABLE=0/1. */
@@ -260,6 +261,16 @@ static UINT64 timeline_ms(void) {
   }
 }
 
+/* The display code shares novus_timeline() with the kernel stage, and its
+ * first call there would probe the TSC rate again - with none of the fallback
+ * PM timer ports this firmware actually has, which costs about four seconds
+ * before the splash's first own line appears. Hand it the rate this stage
+ * measured at +0 ms instead. */
+static void boot_timeline_publish(void) {
+  (void)timeline_ms();
+  novus_timeline_seed(g_timeline_start, g_timeline_hz);
+}
+
 static void boot_serial_write(const CHAR16 *s);
 
 static UINT64 timeline_cycles(void) {
@@ -271,54 +282,83 @@ static UINT64 timeline_cycles(void) {
   return now >= g_timeline_start ? now - g_timeline_start : 0u;
 }
 
+void boot_log_str(const CHAR16 *s);
+
+/* The boot stage's calibrated TSC frequency, in Hz. stage3 keeps its own
+ * millisecond clock for the splash label and the load steps, and CPUID does
+ * not always name the frequency (QEMU's i440fx CPU exposes neither leaf
+ * 0x15 nor 0x16), so it asks here for the number the PM timer measured.
+ * 0 only when neither route could name it. */
+UINT64 boot_timeline_tsc_hz(void) {
+  (void)timeline_ms(); /* probes the frequency on the first call */
+  return g_timeline_hz;
+}
+
+UINT64 boot_now_ms(void) {
+  return timeline_ms();
+}
+
+/* Append `v` in decimal to buf at `at`, never past `cap`, and return the
+ * new end. The boot stage formats numbers in four places (timeline, beacon,
+ * the ASCII renderers); this is the one digit loop they all use. */
+static UINTN boot_buf_dec(CHAR16 *buf, UINTN at, UINT64 v, UINTN cap) {
+  CHAR16 rev[20];
+  UINTN n = 0;
+
+  do {
+    rev[n++] = (CHAR16)(L'0' + (CHAR16)(v % 10u));
+    v /= 10u;
+  } while (v != 0u && n < 20u);
+  while (n > 0u && at + 1u < cap) {
+    buf[at++] = rev[--n];
+  }
+  return at;
+}
+
+/* Append the ASCII string `s` as UTF-16 at `at`, never past `cap`. The
+ * boot stage builds every log line this way; one loop keeps the byte/width
+ * arithmetic in one place instead of three near-copies. */
+static UINTN boot_buf_ascii(CHAR16 *buf, UINTN at, const char *s, UINTN cap) {
+  while (s != 0 && *s != '\0' && at + 1u < cap) {
+    buf[at++] = (CHAR16)(UINT8)*s++;
+  }
+  return at;
+}
+
 static void boot_timeline(const char *stage) {
   CHAR16 buf[96];
   UINTN i = 0;
-  UINTN n;
   int in_cycles;
-  UINT64 ms = timeline_ms(); /* also probes the frequency on first call */
   UINT64 value;
-  CHAR16 rev[20];
 
   in_cycles = (g_timeline_hz == 0u);
-  value = in_cycles ? timeline_cycles() : ms;
+  value = in_cycles ? timeline_cycles() : timeline_ms(); /* probes hz */
 
   buf[i++] = L'[';
   buf[i++] = L'T';
   buf[i++] = L']';
   buf[i++] = L' ';
   buf[i++] = L'+';
-  n = 0;
-  do {
-    rev[n++] = (CHAR16)(L'0' + (CHAR16)(value % 10u));
-    value /= 10u;
-  } while (value != 0u && n < 20u);
-  while (n > 0u) {
-    buf[i++] = rev[--n];
-  }
+  i = boot_buf_dec(buf, i, value, 96u);
   if (in_cycles) {
-    const char *suffix = "cyc (tsc hz unknown) ";
-    const char *s = suffix;
-
-    while (*s != '\0' && i + 2u < 96u) {
-      buf[i++] = (CHAR16)(UINT8)*s++;
-    }
+    i = boot_buf_ascii(buf, i, "cyc (tsc hz unknown) ", 96u);
   } else {
     buf[i++] = L'm';
     buf[i++] = L's';
     buf[i++] = L' ';
   }
-  if (stage != 0) {
-    while (*stage != '\0' && i + 2u < 96u) {
-      buf[i++] = (CHAR16)(UINT8)*stage++;
-    }
-  }
+  i = boot_buf_ascii(buf, i, stage, 96u);
   buf[i++] = L'\r';
   buf[i++] = L'\n';
   buf[i] = 0;
 
+  boot_log_str(buf);
   boot_serial_write(buf);
-  if (g_con != 0) {
+  /* The firmware console draws with its own font straight onto the GOP
+   * scanout, so a stage line printed after the splash owns the screen lands
+   * on top of it (and its scrolling drags the splash's own rows with it).
+   * Once the splash is up, COM1 is the only place a timeline line goes. */
+  if (g_con != 0 && !g_quiet) {
     g_con->OutputString(g_con, buf);
   }
 }
@@ -328,6 +368,181 @@ static void boot_stall_ms(UINT32 ms) {
     (void)g_bs->Stall((UINTN)ms * 1000u);
   }
 }
+
+#if CONFIG_NOVUS_DISPLAY
+/* ---- boot animation ---------------------------------------------------
+ *
+ * The timeline is a table, not a curve: seven authored frames that carry the
+ * mark from 86% scale and nothing visible to full size and full opacity
+ * while the rail starts to move and the stage line names what the machine is
+ * doing. The rail's percentages are the boot's own: this opening fills it to
+ * 10%, stage3_load() takes it to 86% while it reads the medium, the kernel's
+ * stages carry it to 99%, and nd_demo_init() closes it at 100%. One rail,
+ * one animation, from the first frame to the desktop - instead of a splash
+ * that stops at ExitBootServices and a second one that starts over.
+ *
+ * `at_ms` is an absolute deadline on the TSC timeline (timeline_ms(), whose
+ * rate is the PM-timer-calibrated one this boot stage already publishes), so
+ * a frame's position in time does not depend on how long the previous frame
+ * took to draw. A slow machine draws fewer pixels per second, not a longer
+ * animation. */
+typedef struct {
+  UINT16      at_ms;  /* absolute TSC deadline, milliseconds */
+  UINT8       scale;  /* mark size, percent of its resting rectangle */
+  UINT8       fade;   /* mark opacity, 0..255 */
+  UINT8       bar;    /* rail fill, percent */
+  const char *label;  /* stage line under the rail */
+} boot_frame_t;
+
+static const boot_frame_t g_boot_frames[] = {
+    /* at_ms scale fade bar  label */
+    {    0,   86,   0,   0, "" },
+    {  120,   89,  56,   2, "硬件自检" },
+    {  240,   92, 104,   4, "初始化内存" },
+    {  360,   95, 150,   5, "初始化堆" },
+    {  480,   97, 190,   7, "检测设备" },
+    {  600,   99, 224,   9, "启动引导" },
+    {  720,  100, 255,  10, "进入内核" },
+};
+
+#define BOOT_FRAME_COUNT \
+  ((UINT32)(sizeof(g_boot_frames) / sizeof(g_boot_frames[0])))
+
+/* One line per frame on COM1: the frame's index, the deadline it was
+ * authored for and the TSC time it actually landed at, both measured from
+ * the first frame. The two numbers are the whole proof that the animation
+ * runs on the calibrated clock - they are equal on an idle machine and
+ * drift only by the cost of the frame itself. */
+static void boot_anim_log(UINT32 index, const boot_frame_t *f, UINT64 now_ms) {
+  boot_puts(L"[BA] frame ");
+  boot_put_dec((UINT64)index);
+  boot_puts(L"/");
+  boot_put_dec((UINT64)BOOT_FRAME_COUNT);
+  boot_puts(L" tsc=+");
+  boot_put_dec(now_ms);
+  boot_puts(L"ms (due +");
+  boot_put_dec((UINT64)f->at_ms);
+  boot_puts(L"ms) logo=");
+  boot_put_dec((UINT64)f->scale);
+  boot_puts(L"% fade=");
+  boot_put_dec((UINT64)f->fade);
+  boot_puts(L" bar=");
+  boot_put_dec((UINT64)f->bar);
+  boot_puts(L"% ");
+  boot_put_ascii((const CHAR8 *)f->label, 48);
+  boot_puts(L"\r\n");
+}
+
+/* Wait until the calibrated timeline reaches `deadline_ms`. The comparison is
+ * TSC-only; the firmware Stall is a yield, not a timer, so the deadline is
+ * what decides when the next frame starts. When the clock never calibrated
+ * (timeline_ms() stays 0) the frames are drawn back to back instead of
+ * spinning forever. */
+static void boot_anim_wait(UINT64 deadline_ms) {
+  for (;;) {
+    UINT64 now = timeline_ms();
+
+    if (now == 0u || now >= deadline_ms) {
+      return;
+    }
+    boot_stall_ms(1);
+  }
+}
+
+static void boot_anim_play(void) {
+  /* The table's deadlines are relative to the animation, and timeline_ms()
+   * counts from efi_main - the boot has been running for seconds by the time
+   * the splash opens. Pin the origin once, then every frame is scheduled
+   * against it. */
+  UINT64 base = timeline_ms();
+  UINT32 i;
+
+  for (i = 0; i < BOOT_FRAME_COUNT; i++) {
+    const boot_frame_t *f = &g_boot_frames[i];
+    UINT64              landed;
+
+    /* The medium is read in this same window. Between frame i-1 and frame i
+     * the loop would otherwise sit in boot_stall_ms(1) doing nothing, so it
+     * pumps one budgeted slice of the boot stage's load sequence first and
+     * waits out only the remainder. The budget is shorter than the frame
+     * interval, which keeps the frames on their deadlines; if the reads
+     * finish early the frames simply land with more slack. This is the same
+     * idea as systemd starting timers.target asynchronously instead of
+     * waiting for it before graphical.target: work that can overlap a wait
+     * does not get to extend it. Only the first frame is immediate - its
+     * deadline is zero by authoring. */
+    if (i > 0u) {
+      (void)stage3_load_pump(100u);
+    }
+    boot_anim_wait(base + (UINT64)f->at_ms);
+    /* The frame itself is drawn straight into the GOP scanout through the
+     * splash surface - no GPU, no kernel driver, no heap: the same software
+     * renderer the desktop uses, bound to the framebuffer the firmware left
+     * behind. */
+    nd_boot_anim_frame(f->scale, f->fade, f->bar, f->label);
+    landed = timeline_ms();
+    boot_anim_log(i + 1, f, landed >= base ? landed - base : 0u);
+  }
+
+  /* B-52: after the authored frames the boot is "entering the kernel", and
+   * the rest of the load has no honest percentage left - a cold medium can
+   * take ten times as long as a warm one. So the rail switches to an
+   * indeterminate comet while the last slices are read: the drawing is pure
+   * geometry (a few rounded rects), each wait is spent on real I/O, and the
+   * loop leaves the moment the load reports done. The tick ceiling is a
+   * safety valve, not a dwell: a boot stuck on a dead medium must not keep
+   * a pretty widget on screen forever.
+   *
+   * Minimum four ticks: on a warm medium the load finishes inside the authored
+   * frames, so without a floor the comet would never be drawn at all and the
+   * hand-off would still be a still image. Four ticks cost about 64 ms - under
+   * 2% of the boot - and buy the move this stage exists to show.
+   *
+   * Frame-paced, not I/O-paced. The first version pumped 20 ms and stalled the
+   * rest, which let one slow read (a flash erase, a sparse FAT lookup) swallow
+   * ten frames and leave the comet parked: the animation froze exactly when the
+   * medium was slow, i.e. when it was needed. Instead each turn draws, gives
+   * the load a short 8 ms slice, and then waits out the remainder of a 16 ms
+   * frame - so a slow medium lengthens the spin instead of stopping it, and
+   * the pump still gets half the wall time it had before. */
+  {
+    UINT32 tick = 0;
+    UINT64 next = timeline_ms();
+    int    done;
+
+    do {
+      UINT64 now;
+
+      nd_boot_spin(tick++);
+      done = stage3_load_pump(8u);
+      next += 16u;
+      now = timeline_ms();
+      if (now < next) {
+        boot_stall_ms((UINT32)(next - now));
+      } else {
+        next = now;
+      }
+      if (tick >= 240u) {
+        break;
+      }
+    } while (!done || tick < 4u);
+
+    /* Ceiling hit: stop animating and just finish the load, so a medium that
+     * never completes cannot hold the boot at a spinner. */
+    if (!done) {
+      (void)stage3_load_pump(0u);
+    }
+
+    boot_timeline("kernel handoff spin done");
+    /* The count is the only proof of motion that survives a screenshot: QEMU
+     * hands out stale surfaces while the boot writes the scanout directly, so
+     * a captured frame says the comet was drawn but not that it moved. */
+    boot_puts(L"[BA] handoff spin ticks=");
+    boot_put_dec((UINT64)tick);
+    boot_puts(L"\r\n");
+  }
+}
+#endif /* CONFIG_NOVUS_DISPLAY */
 
 /* CPU and memory facts gathered by the boot self-check. Collection
  * always runs (even with the A-core switch on, cpuid just stops
@@ -377,6 +592,60 @@ static void boot_serial_write(const CHAR16 *s) {
   }
 }
 
+/* The user can ask for the boot UI by holding (or pressing) Shift while the
+ * image starts. Everything else boots silently: no text menu, no splash, no
+ * countdown. The kernel receives the choice through boot_mode in the frozen
+ * shared-memory block. */
+static const EFI_GUID gSimpleTextInputExGuid = {
+  0xDD9E7534u, 0x7762u, 0x4698u,
+  { 0x8Cu, 0x14u, 0xF5u, 0x85u, 0x17u, 0xA6u, 0x25u, 0xAAu }
+};
+static int g_boot_ui_visible;
+
+static BOOLEAN boot_shift_held(EFI_SYSTEM_TABLE *st) {
+  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *ex = 0;
+  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *conin;
+  EFI_KEY_DATA key;
+  EFI_INPUT_KEY plain;
+  UINTN i;
+
+  if (st == 0 || st->BootServices == 0) {
+    return FALSE;
+  }
+  if (st->BootServices->LocateProtocol(
+          (EFI_GUID *)&gSimpleTextInputExGuid, 0, (VOID **)&ex) == EFI_SUCCESS &&
+      ex != 0 && ex->ReadKeyStrokeEx != 0) {
+    for (i = 0; i < 96; i++) {
+      key.KeyState.KeyShiftState = 0;
+      key.KeyState.KeyToggleState = 0;
+      if (ex->ReadKeyStrokeEx(ex, &key) == EFI_SUCCESS) {
+        if ((key.KeyState.KeyShiftState &
+             (EFI_SHIFT_STATE_VALID | EFI_LEFT_SHIFT_PRESSED |
+              EFI_RIGHT_SHIFT_PRESSED)) != 0) {
+          return TRUE;
+        }
+        if (key.Key.ScanCode == 0x2Au || key.Key.ScanCode == 0x36u) {
+          return TRUE;
+        }
+      }
+      st->BootServices->Stall(1000u);
+    }
+  }
+  /* Firmware without ReadKeyStrokeEx still queues the Shift make code on
+   * the plain console. It reports no modifier, so match the scan codes. */
+  conin = (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *)st->ConIn;
+  if (conin != 0 && conin->ReadKeyStroke != 0) {
+    for (i = 0; i < 48; i++) {
+      if (conin->ReadKeyStroke(conin, &plain) == EFI_SUCCESS &&
+          (plain.ScanCode == 0x2Au || plain.ScanCode == 0x36u)) {
+        return TRUE;
+      }
+      st->BootServices->Stall(1000u);
+    }
+  }
+  return FALSE;
+}
+
 void boot_quiet(int on) {
   g_quiet = on;
   if (g_con != 0) {
@@ -386,10 +655,59 @@ void boot_quiet(int on) {
   }
 }
 
+/* Mirror one byte into the handoff ring. The ring is carved out of the
+ * shared-memory reserved tail, so it survives ExitBootServices and the
+ * kernel can seed klog() with the firmware stage of the log. */
+static void boot_log_byte(UINT8 b) {
+  shared_mem_t *sh = shared_mem_get();
+  UINT32 cap;
+  UINT32 head;
+
+  if (sh == 0) {
+    return;
+  }
+  cap = (UINT32)sizeof(sh->boot_log);
+  if (cap == 0u) {
+    return;
+  }
+  head = sh->boot_log_head;
+  if (head >= cap) {
+    head = 0u;
+  }
+  sh->boot_log[head] = b;
+  sh->boot_log_head = head + 1u;
+  if (sh->boot_log_len < cap) {
+    sh->boot_log_len++;
+  }
+}
+
+/* Convert the firmware's UCS-2 string to UTF-8 bytes for the ring. CRLF is
+ * kept as-is: the kernel ring stores the same bytes kputs() writes, and the
+ * splash's line splitter treats CR as a control code. */
+void boot_log_str(const CHAR16 *s) {
+  if (s == 0) {
+    return;
+  }
+  while (*s != 0) {
+    UINT32 cp = *s++;
+    if (cp < 0x80u) {
+      boot_log_byte((UINT8)cp);
+    } else if (cp < 0x800u) {
+      boot_log_byte((UINT8)(0xC0u | (cp >> 6u)));
+      boot_log_byte((UINT8)(0x80u | (cp & 0x3Fu)));
+    } else {
+      boot_log_byte((UINT8)(0xE0u | (cp >> 12u)));
+      boot_log_byte((UINT8)(0x80u | ((cp >> 6u) & 0x3Fu)));
+      boot_log_byte((UINT8)(0x80u | (cp & 0x3Fu)));
+    }
+  }
+}
+
 void boot_puts(CHAR16 *s) {
   if (s == 0) {
     return;
   }
+  boot_log_str(s);
   if (g_quiet) {
     /* The screen belongs to the splash. Until then the firmware console
      * carries the log, and sends it to COM1 itself on machines that have a
@@ -515,6 +833,127 @@ static EFI_STATUS boot_exit_bs(EFI_HANDLE image, EFI_BOOT_SERVICES *bs,
     }
   }
   return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Local boot beacon - diagnosis only, not part of the shipped system  */
+/* ------------------------------------------------------------------ */
+/* A machine with no serial port and no readable log is a black box once a
+ * boot stops: the last thing on screen is a progress rail and no line says
+ * which call died. These markers go to raw sectors 0xC920.. (51500) of the
+ * boot disk, past the end of the GPT (which stops at LBA 51199), using the
+ * same block layer the built-in FAT reader already drives. The kernel's own
+ * log starts at 51200, so the two never meet. Read them back with
+ * .workbuddy/usblog/read-bootlog.ps1. */
+#define BEACON_LBA 51500u
+
+static blkdev_t *g_bcn_dev;
+static UINT8     g_bcn_buf[512];
+static UINT32    g_bcn_len;
+static int       g_bcn_init;
+
+static UINT32 bcn_dec(UINT8 *dst, UINT32 at, UINT64 v) {
+  char   rev[24];
+  UINT32 n = 0;
+  UINT32 i;
+
+  if (v == 0u) {
+    dst[at++] = (UINT8)'0';
+    return at;
+  }
+  while (v > 0u && n < 20u) {
+    rev[n++] = (char)('0' + (int)(v % 10u));
+    v /= 10u;
+  }
+  for (i = n; i > 0u; i--) {
+    dst[at++] = (UINT8)rev[i - 1u];
+  }
+  return at;
+}
+
+/* B-47/B-49: which device may take the boot breadcrumb, or NULL.
+ *
+ * Strict on purpose. A beacon is a write the firmware can fault on, and a
+ * scan for "some other writable disk" is exactly how a guess turns into a
+ * #GP before the kernel starts: the first version of this picked a device
+ * whose advertised size covered sector 51500 but whose backend only owned
+ * its own partition window, and the WriteBlocks call died right after the
+ * splash. So the breadcrumb goes only to the volume the firmware says it
+ * booted from, and only when that volume is the medium itself, writable,
+ * and long enough to own sector 51500. Everything else - the common
+ * partitioned ESP, an optical disc - is skipped with one log line, and the
+ * kernel's own usblog stays the source of truth. */
+static blkdev_t *beacon_host_for(blkdev_t *boot_dev) {
+  if (boot_dev == 0) {
+    return 0;
+  }
+  if ((boot_dev->flags & BLKDEV_FLAG_PARTITION) != 0) {
+    return 0; /* a partition window cannot address sector 51500 */
+  }
+  if (boot_dev->write == 0 ||
+      boot_dev->sector_count <= (UINT64)BEACON_LBA) {
+    return 0;
+  }
+  if (blkdev_medium_writable(boot_dev) == 0) {
+    return 0;
+  }
+  return boot_dev;
+}
+
+static void beacon(const char *tag) {
+  UINT8  line[96];
+  UINT32 n;
+  UINT32 t;
+
+  if (g_bcn_init == 0) {
+    int boot;
+
+    g_bcn_init = 1;
+    boot = blkdev_uefi_boot_device();
+    if (boot >= 0) {
+      blkdev_t *d = blkdev_get_at((UINTN)boot);
+
+      /* B-47 + B-49: pick the medium the breadcrumb may be written to.
+       *
+       * The firmware answers with the volume Novus was loaded from, which
+       * on every partitioned layout is a handle covering that one partition
+       * (16 MiB here) - sector 51500 does not exist in it, and the firmware
+       * partition handle carries no link back to the disk it lives on. So
+       * fall back to a whole medium: same removability as the boot volume
+       * first (a U disk boot must never beacon onto the internal SSD),
+       * writable, and long enough to own sector 51500. */
+      g_bcn_dev = beacon_host_for(d);
+      if (g_bcn_dev == 0 && d != 0) {
+        boot_timeline("boot beacon: no writable boot medium, no sector log");
+      }
+    }
+  }
+  if (g_bcn_dev == 0) {
+    return;
+  }
+
+  n = bcn_dec(line, 0, timeline_ms());
+  line[n++] = (UINT8)'m';
+  line[n++] = (UINT8)'s';
+  line[n++] = (UINT8)' ';
+  for (t = 0; tag[t] != '\0' && n < 92u; t++) {
+    line[n++] = (UINT8)tag[t];
+  }
+  line[n++] = (UINT8)'\n';
+
+  if (g_bcn_len + n > 500u) {
+    g_bcn_len = 0u; /* wrap: the reader then sees the newest window */
+    g_bcn_buf[0] = 0u;
+    g_bcn_len = 0u;
+  }
+  for (t = 0; t < n; t++) {
+    g_bcn_buf[g_bcn_len + t] = line[t];
+  }
+  g_bcn_len += n;
+  for (t = g_bcn_len; t < 512u; t++) {
+    g_bcn_buf[t] = 0u;
+  }
+  (void)g_bcn_dev->write(g_bcn_dev, (UINT64)BEACON_LBA, 1u, g_bcn_buf);
 }
 
 static void boot_check_cpu(void) {
@@ -665,6 +1104,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   g_bs = bs;
   g_st = SystemTable;
   boot_serial_init();
+  /* Silent by default. Holding Shift brings back the text menu, boot
+   * animation and kernel boot menu; otherwise the firmware logo stays on
+   * the panel until the first desktop frame. */
+  g_boot_ui_visible = boot_shift_held(SystemTable) ? 1 : 0;
+  if (!g_boot_ui_visible) {
+    boot_quiet(1);
+  }
+  /* Publish the handoff block before the first log line: boot_puts() and
+   * boot_timeline() now also fill the shared log ring, and the kernel seeds
+   * its own ring from it before printing its first line. */
+  shared_mem_bootstage_init(CONFIG_NOVUS_A_CORE_DISABLE ? 0 : 1);
   boot_timeline("efi_main start");
 
   /* The one picture worth keeping from the firmware: its own boot logo,
@@ -684,18 +1134,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     boot_puts(L"; the splash draws its own mark\r\n");
   }
 
-  /* Publish the spec 2.3 shared memory block before anything else.
-   * The A-core switch decides whether the self-check output happens;
-   * the plain boolean maps to the frozen field convention inside
-   * shared_mem_bootstage_init(). */
-  shared_mem_bootstage_init(CONFIG_NOVUS_A_CORE_DISABLE ? 0 : 1);
   boot_timeline("shared memory init");
 
   /* Disable the firmware watchdog timer. */
   bs->SetWatchdogTimer(0, 0, 0, 0);
 
-  g_con->Reset(g_con, FALSE);
-  g_con->ClearScreen(g_con);
+  if (g_boot_ui_visible) {
+    g_con->Reset(g_con, FALSE);
+    g_con->ClearScreen(g_con);
+  }
 
   boot_puts(L"=========================================\r\n");
   boot_puts(L"      Novus OS - Boot Stage\r\n");
@@ -736,7 +1183,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   /* M3: probe the block devices and open the ESP first, because the menu
    * operates on what they find; the payload reads come after the menu. */
   stage3_prepare();
-  stage3_menu();
+  if (g_boot_ui_visible) {
+    stage3_menu();
+  } else if (shared_mem_get() != 0) {
+    /* The medium's marker files are a boot request, not a menu feature:
+     * INSTALL.YES must reach the installer with no Shift held. */
+    if (!stage3_apply_boot_markers()) {
+      shared_mem_get()->boot_mode = SHM_BOOT_MODE_QUIET;
+    }
+  }
   boot_timeline("stage3 menu done");
 
 #if CONFIG_NOVUS_DISPLAY
@@ -744,48 +1199,72 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
    * protocol still exists. Only the numbers are kept; the framebuffer is
    * MMIO and stays valid after ExitBootServices. Done before the payload
    * reads so the progress bar is on screen while they run. */
-  if (nd_capture_boot(SystemTable)) {
-    const nd_display_t *d = nd_display();
+  /* The text phase ends here: the next thing on the panel is the splash, so
+   * the firmware console is muted before the capture. Its redraw is driven
+   * by the CPU (OVMF glyphs straight onto the GOP scanout), which is slow
+   * enough to show up in the boot timeline, and every character it paints
+   * after this point lands on top of the splash anyway. */
+  boot_quiet(1);
+  boot_timeline("splash capture start");
+  boot_timeline("splash capture print done");
+  boot_timeline_publish();
+  nd_boot_clock_set(boot_now_ms);
+  {
+    int cap_ok = nd_capture_boot(SystemTable);
 
-    boot_puts(L"[BOOT] NovusDisplay framebuffer: ");
-    boot_put_dec(d->width);
-    boot_puts(L"x");
-    boot_put_dec(d->height);
-    boot_puts(L" at ");
-    boot_put_hex(d->fb_phys);
-    boot_puts(L", ");
-    boot_put_dec(d->fb_size);
-    boot_puts(L" bytes\r\n");
-    if (nd_boot_splash()) {
-      /* The text phase is over: the screen now shows the splash and the
-       * rest of the boot log goes to COM1. */
-      boot_quiet(1);
-      /* Opening move: the logo lifts and fades in, with the firmware's
-       * own Stall providing the frames. ~200 ms, before the payload reads
-       * start, so it never delays anything the user is waiting for. */
-      nd_boot_splash_intro(boot_stall_ms);
-      nd_boot_stage(4, "正在启动");
-    } else if (d->fb_phys != 0 && !d->fb_boot_usable) {
-      /* The numbers are the point here: the splash is skipped only when the
-       * boot stage could not map the scanout at all, and on a laptop that is
-       * the difference between the splash and a text log. Print it where the
-       * firmware console can still show it. */
-      boot_puts(L"[BOOT] boot splash unavailable: framebuffer at ");
+    boot_timeline("splash capture returned");
+    if (cap_ok) {
+      const nd_display_t *d = nd_display();
+
+      boot_timeline("splash capture done");
+      boot_puts(L"[BOOT] NovusDisplay framebuffer: ");
+      boot_put_dec(d->width);
+      boot_puts(L"x");
+      boot_put_dec(d->height);
+      boot_puts(L" at ");
       boot_put_hex(d->fb_phys);
-      boot_puts(L" is not reachable from the boot page tables, "
-                L"kernel text console takes over\r\n");
-    } else {
-      boot_puts(L"[BOOT] boot splash unavailable, text console stays\r\n");
+      boot_puts(L", ");
+      boot_put_dec(d->fb_size);
+      boot_puts(L" bytes\r\n");
+      /* Without Shift the firmware logo stays untouched: capture its mode
+       * for the kernel, but never paint a splash or restore a text console
+       * over it. */
+      if (g_boot_ui_visible && nd_boot_anim_begin()) {
+        /* Opening move: seven authored frames on the TSC timeline - the mark
+         * scales and fades in, the rail fills, the stage line names the step.
+         * The kernel carries the same rail to 100% and the hand-over ends on
+         * the desktop's own first frame, so there is no cut and no black
+         * screen between the two halves. */
+        boot_anim_play();
+        boot_timeline("splash anim done");
+      } else if (g_boot_ui_visible && d->fb_phys != 0 &&
+                 !d->fb_boot_usable) {
+        /* The numbers are the point here: the splash is skipped only when the
+         * boot stage could not map the scanout at all, and on a laptop that is
+         * the difference between the splash and a text log. Print it where the
+         * firmware console can still show it. */
+        boot_quiet(0);
+        boot_puts(L"[BOOT] boot splash unavailable: framebuffer at ");
+        boot_put_hex(d->fb_phys);
+        boot_puts(L" is not reachable from the boot page tables, ");
+        boot_puts(L"kernel text console takes over\r\n");
+      } else if (g_boot_ui_visible) {
+        boot_quiet(0);
+        boot_puts(L"[BOOT] boot splash unavailable, text console stays\r\n");
+      }
+    } else if (g_boot_ui_visible) {
+      boot_quiet(0);
+      boot_puts(L"[BOOT] NovusDisplay: no linear framebuffer, VGA fallback\r\n");
     }
-  } else {
-    boot_puts(L"[BOOT] NovusDisplay: no linear framebuffer, VGA fallback\r\n");
   }
 #endif
 
   /* The slow half of the boot stage: integrity check, modules, application,
    * wallpaper, live root and install template. */
+  beacon("s3 load start");
   stage3_load();
   boot_timeline("stage3 load done");
+  beacon("s3 load done");
   nd_boot_stage(86, "进入内核");
 
   boot_puts(L"[BOOT] Exiting boot services, entering BSP kernel stage...\r\n");
@@ -794,7 +1273,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   /* Cut every tie to the firmware before the final map is taken: the
    * live root range is published here, and any allocation after this
    * point would land in a map the kernel then trusts. */
+  beacon("s3 finish start");
   stage3_finish();
+  beacon("s3 finish done");
 
   /* Final memory map. The pool buffer is EfiLoaderData memory, which
    * stays valid after ExitBootServices; it is handed to the kernel. */
@@ -803,6 +1284,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     boot_puts(L"[FATAL] Failed to fetch final memory map.\r\n");
     return EFI_LOAD_ERROR;
   }
+  beacon("final map ok, EBS next");
 
   status = boot_exit_bs(ImageHandle, bs, &mmap, &map_size, &map_key, &desc_size);
   if (EFI_ERROR(status)) {
@@ -813,6 +1295,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     boot_puts(L"[FATAL] ExitBootServices failed. status=");
     boot_put_hex((UINT64)status);
     boot_puts(L"\r\n");
+    beacon("EBS FAILED");
     for (;;) {
       __asm__ volatile("cli; hlt");
     }

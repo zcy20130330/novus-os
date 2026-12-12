@@ -52,6 +52,12 @@
   { 0x46, 0x53, 0x56, 0x4E, 0x53, 0x46, 0x4F, 0x4E,                    \
     0x56, 0x55, 0x53, 0x46, 0x53, 0x00, 0x00, 0x01 }
 
+/* Microsoft basic data partition (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7),
+ * what Windows calls an NTFS volume. */
+#define GPT_TYPE_NTFS_BYTES                                             \
+  { 0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,                    \
+    0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 }
+
 /* A partition as the table on disk describes it. `*_lba` are the values
  * straight out of the entry - counted in the disk's own blocks, which on
  * a 4Kn disk are 4096 bytes - and `first_sector` / `sector_count` are the
@@ -81,8 +87,17 @@ typedef struct {
  * Checks the header signature, revision, header size and header CRC-32
  * (computed with the CRC field zeroed, per the UEFI specification), then
  * walks the entry array and keeps every used entry up to
- * GPT_MAX_PARTITIONS. Returns 0 on success, -1 when the device is
- * unreadable or carries no valid GPT. */
+ * GPT_MAX_PARTITIONS. Returns 0 on success, GPT_E_NO_TABLE when the device
+ * carries no GPT at all, and GPT_E_DAMAGED when it does carry one but the
+ * table cannot be trusted.
+ *
+ * The caller that only asks "is there a usable table" can test != 0. The
+ * caller that decides whether a disk may be wiped must not conflate the
+ * two: a blank disk is a legitimate install target, a disk whose header
+ * CRC does not match is somebody's partition table with a damaged sector,
+ * and overwriting it destroys their data. */
+#define GPT_E_NO_TABLE (-1)
+#define GPT_E_DAMAGED  (-2)
 int gpt_read(blkdev_t *dev, gpt_table_t *out);
 
 /* Copy the first partition of type `type_guid` into `out`.

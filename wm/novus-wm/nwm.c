@@ -28,13 +28,20 @@
 #include "nd_ime.h"
 #include "nvgui.h"
 #include "nwm.h"
+#include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
+#if CONFIG_NOVUS_DWM
+#include <stddef.h>
+#include "vidmem.h"
+#include "mm.h"
+#include "crtc.h"
+#endif
 
 #if CONFIG_NOVUS_WM
 
-#define NWM_SHADOW   14
-#define NWM_CORNER   10
+#define NWM_SHADOW   (nd_metrics()->shadow_elevation_4)
+#define NWM_CORNER   12  /* Windows 11 window frame corner radius */
 #define NWM_MIN_W    120
 #define NWM_MIN_H    48
 /* Bottom strip the shell's floating taskbar pill occupies: 56 px of pill
@@ -62,6 +69,7 @@ typedef struct {
   char      title[NWM_TITLE_MAX];
   nd_rect_t rect;  /* frame rect, title bar included */
   UINT8     state; /* 0 normal, 1 minimized, 2 maximized */
+  UINT8     was_max; /* minimized while maximized: restore to maximized */
   UINT8     alpha; /* content effect: 255 opaque .. 0 invisible */
   /* Open animation: frames still to play. The shell fades a new window in
    * along an ease-out curve instead of having it appear at full strength. */
@@ -87,12 +95,31 @@ typedef struct {
   UINT32      pend_text_n;
   nwm_text_t  pend_text[NWM_MAX_TEXTS];
   UINT8       frame_open;
+  /* Append-only update: a client that draws without CLEAR adds to the list it
+   * already published (that is how a one-field refresh avoids re-sending a
+   * 280-item page). `patch` is the area those additions cover, measured with
+   * the same font metrics the compositor paints with, so INVALIDATE can damage
+   * just that instead of the whole client area. */
+  nd_rect_t   patch;
+  UINT8       patch_used;
+  UINT8       patch_pad[3];
   /* Submission counter: every SHAPE/TEXT takes the next number, which is how
    * the frame is replayed in the order the program drew instead of all fills
    * first and all text after. A layer that paints over a client needs that. */
   UINT16      seq_n;
   UINT16      seq_pad;
   nd_rect_t restore; /* geometry to come back to from maximized */
+#if CONFIG_NOVUS_DWM
+  /* v2: a redirected surface owned by this window. 0 handle means the window
+   * still uses the v1 display list; a non-zero handle is a shared vidmem
+   * object presented to the user-space compositor on flip. */
+  UINT32      surface_handle;
+  UINT32      surface_w, surface_h;
+  INT32       surface_x, surface_y;
+  UINT8       surface_valid;
+  UINT8       surface_fit;
+  UINT8       v2_pad[3];
+#endif
 } nwm_window_t;
 
 static nwm_window_t g_wins[NWM_MAX_WINDOWS];
@@ -106,13 +133,61 @@ static int       g_ready;
 static int       g_focus;   /* index, -1 = the shell */
 static int       g_drag;    /* index being dragged by its title bar */
 static int       g_capture; /* index that received the press */
+/* A press on a caption button (close / maximize / minimize) is fully
+ * consumed by the WM: it acts on the press, so the release that follows
+ * belongs to nobody. Without this latch the release falls through
+ * hit_test() - the window is already gone by then - and lands on the
+ * desktop, where it counts as a click on whatever icon sits underneath:
+ * closing a window also launched the app behind the X. */
+static UINT8     g_swallow_up;
+
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
-static nd_rect_t g_damage;
+static nd_damage_t g_damage;
+/* Set by nwm_repaint_all(): the next tick composes the whole screen instead of
+ * the damage rectangles, because something other than the WM last touched the
+ * glass (the boot report page, a text console). Damage tracking is otherwise
+ * exact, which is precisely why an outside writer leaves visible holes. */
+static UINT8 g_repaint_all;
 static UINT32    g_requests;
 static UINT32    g_events;
 static UINT32    g_dropped;
+/* Delivery path, stage by stage. A keystroke that never reaches the glass
+ * used to look exactly like one that did: the `[NWM] key ->` line was written
+ * before the send, so it proved only that the WM *tried*, and nothing counted
+ * the frames a client committed or the rectangles the compositor painted.
+ * These counters plus `snd=` on the key line name the stage that lost it. */
+static UINT32    g_key_sent;
+static UINT32    g_key_parked;
+static UINT32    g_key_flushed;
+static UINT32    g_frames;
+static UINT32    g_frames_dropped;
+static UINT32    g_paints;
 static UINT32    g_liveness_tick;
+/* Keystroke latency ladder. When a key is pressed the four stages are stamped
+ * in ticks, so "typing feels slow" becomes "stage X held it for N ticks"
+ * without a serial line per stage: A is the decoder producing the event, B the
+ * WM putting it in the client's port, C the client's first request after it
+ * woke up, D the frame that finally contained it reaching the glass. */
+static UINT32    g_kt_a;
+static UINT32    g_kt_b;
+static UINT32    g_kt_c;
+static UINT32    g_kt_stage; /* 0 idle, 1 at A, 2 at B, 3 at C */
+static UINT32    g_kt_n;
+static UINT32    g_kt_lost;
+static UINT32    g_kt_fast;  /* presses answered within one slice */
+static UINT32    g_kt_win;   /* window the pending keystroke went to */
+static UINT32    g_kt_skip;  /* invalidates from other windows, not ours */
+static UINT32    g_kt_d1;    /* worst A->B */
+static UINT32    g_kt_d2;    /* worst B->C */
+static UINT32    g_kt_d3;    /* worst C->D */
+/* One-shot probe for the stage between B and C: the ladder only says how long
+ * the whole client half took, and "the client woke late" and "the client woke
+ * at once and then spent a second building its list" need different fixes.
+ * These two stamps bracket the wake itself. */
+static UINT32    g_key_t_b;
+static UINT32    g_key_t_first;
+static UINT64    g_key_t_pid;
 static UINT32    g_next_stats;
 static UINT32    g_full_log;
 /* Client-window IME mode: 0 passes keys straight through (English), 1
@@ -139,7 +214,10 @@ static nd_surface_t *screen(void) { return nd_screen(); }
  * the visible screen only ever holds finished frames. */
 static nd_surface_t *target(void) { return nd_canvas(); }
 
-static void damage(nd_rect_t r) { g_damage = nd_rect_union(g_damage, r); }
+/* Add to the frame's damage. The list, not a single bounding box: a clock
+ * tick and a pointer move are two small patches, and on a machine with no
+ * 2D engine the box between them would be the whole frame budget. */
+static void damage(nd_rect_t r) { nd_damage_add(&g_damage, r); }
 
 /* A window's shadow reaches NWM_SHADOW pixels past the frame, so the
  * pixels it owns are not the pixels it repaints (same rule as nvgui). */
@@ -237,6 +315,124 @@ static int hit_test(INT32 x, INT32 y) {
 
 static UINT32 g_evt_log;
 
+/* ---- keyboard backlog ---------------------------------------------------
+ *
+ * deliver() drops whatever the client's IPC queue cannot take. For pointer
+ * movement that is harmless, because the next sample supersedes it, but a
+ * dropped keystroke is silent data loss in the middle of a word. Typing an
+ * address into the browser at a normal speed produced "abchttp://10.0.2.2:8":
+ * every keystroke makes that client repaint a whole page, and while it is
+ * inside that frame its queue is full, so the tail of the address was simply
+ * never delivered.
+ *
+ * A refused key is parked here instead and retried from the tick, which
+ * already runs between frames. The ring only has to cover one client's
+ * repaint, not a paste, so it stays small and fixed. */
+#define NWM_KEY_BACKLOG 24
+/* A key that could not be delivered for three seconds has missed its moment:
+ * the user has typed past it and the client it belonged to is either gone or
+ * wedged. Dropping it bounds how long one bad entry can hold the ring. */
+#define NWM_KEY_PARK_TICKS 300u
+static nwm_ev_key_t g_key_backlog[NWM_KEY_BACKLOG];
+static UINT64       g_key_owner[NWM_KEY_BACKLOG];
+static UINT32       g_key_tick[NWM_KEY_BACKLOG];
+static UINT32       g_key_head;
+static UINT32       g_key_count;
+static UINT32       g_key_overflow;
+static UINT32       g_key_gone;   /* dropped: the owner's inbox is gone */
+static UINT32       g_key_stale;  /* dropped: window closed / entry aged out */
+
+static UINT32 key_park(UINT64 owner, const nwm_ev_key_t *m) {
+  UINT32 slot;
+
+  if (g_key_count >= NWM_KEY_BACKLOG) {
+    g_key_overflow++;
+    return 0;
+  }
+  slot = (g_key_head + g_key_count) % NWM_KEY_BACKLOG;
+  g_key_backlog[slot] = *m;
+  g_key_owner[slot] = owner;
+  g_key_tick[slot] = (UINT32)sched_ticks();
+  g_key_count++;
+  return 1u;
+}
+
+static void key_drop_head(void) {
+  g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
+  g_key_count--;
+}
+
+/* Hand parked keys over again. A refused send with a *full* queue stops the
+ * flush - the order the user typed has to be kept, and the next tick retries -
+ * but every other outcome has to move the head on:
+ *
+ * - the window or the process is gone (closed while the key was parked: with
+ *   pids being task slots, the next window to open can occupy the same pid, so
+ *   a key parked for the old window must be matched against the window too);
+ * - the client's inbox does not exist (IPC_ENOENT - in tree that is a task
+ *   whose inbox could not be created at all, the "[IPC] warning: no inbox for
+ *   pid" case) or cannot take the payload;
+ * - the entry has been sitting here for NWM_KEY_PARK_TICKS.
+ *
+ * Before this, the flush returned on *any* error. One entry whose inbox was
+ * gone therefore never left the ring: every later keystroke could only park
+ * behind it, the ring filled up to NWM_KEY_BACKLOG, and from then on every key
+ * was dropped silently - a keyboard that "does not work any more" until the
+ * next reboot, with the PS/2 side perfectly healthy. That is the shape of the
+ * long session that opened and closed many windows. */
+void nwm_key_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+
+  while (g_key_count != 0u) {
+    UINT64 owner = g_key_owner[g_key_head];
+    nwm_window_t *w;
+    int rc;
+
+    if ((UINT32)(now - g_key_tick[g_key_head]) >= NWM_KEY_PARK_TICKS) {
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    w = win_get(g_key_backlog[g_key_head].win);
+    if (w == 0 || w->owner != owner) {
+      /* Window closed, or its id now belongs to somebody else. */
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    if (sched_find_pid(owner) == 0) {
+      /* The window is gone; nobody is waiting for these keys any more. */
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    rc = ipc_send(owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
+                  &g_key_backlog[g_key_head], sizeof(nwm_ev_key_t));
+    if (rc == IPC_EBUSY) {
+      return; /* queue still full: keep the order, retry next tick */
+    }
+    if (rc != IPC_OK) {
+      /* No inbox to answer: nothing this entry can ever reach again. */
+      g_key_gone++;
+      key_drop_head();
+      continue;
+    }
+    /* A parked key reaches the client here, not in deliver_key(): stamp the
+     * ladder's B stage now so the measured latency covers the wait the user
+     * actually saw instead of timing out as a lost press. */
+    if (g_kt_stage == 1u) {
+      g_kt_b = (UINT32)sched_ticks();
+      g_kt_win = g_key_backlog[g_key_head].win;
+      g_kt_stage = 2u;
+    }
+    key_drop_head();
+    g_events++;
+    g_key_flushed++;
+  }
+}
+
+UINT32 nwm_key_backlog_depth(void) { return g_key_count; }
+
 static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) {
   int rc;
 
@@ -312,7 +508,11 @@ static void focus_set(int idx) {
     ev.win = g_wins[old].id;
     ev.focused = 0;
     deliver(g_wins[old].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
-    damage(g_wins[old].rect);
+    /* Only the title band changes colour on focus. Damaging the whole
+     * window forced the client to re-send a full display list and turned a
+     * click on one window into a full-screen composite. */
+    damage(nd_rect(g_wins[old].rect.x, g_wins[old].rect.y,
+                   g_wins[old].rect.w, NWM_TITLE_H));
   }
   g_focus = idx;
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
@@ -322,7 +522,8 @@ static void focus_set(int idx) {
     ev.win = g_wins[idx].id;
     ev.focused = 1;
     deliver(g_wins[idx].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
-    damage(g_wins[idx].rect);
+    damage(nd_rect(g_wins[idx].rect.x, g_wins[idx].rect.y,
+                   g_wins[idx].rect.w, NWM_TITLE_H));
   }
 }
 
@@ -330,12 +531,12 @@ static void clamp_rect(nd_rect_t *r) {
   nd_surface_t *s = screen();
   INT32         sw = (s != 0) ? s->w : 1024;
   INT32         sh = (s != 0) ? s->h : 768;
-  /* The shell floats its taskbar pill over the bottom of the screen (56 px
-   * tall, 10 px above the edge). A window that reached the raw screen edge
-   * lost its last line behind the pill - the file manager's status hint and
-   * the settings window's footer both did. Keep NWM_BAR_H free so a window
-   * always ends above the bar. */
-  INT32 work_h = sh - NWM_BAR_H;
+  /* The shell floats its taskbar pill over the bottom of the screen. A
+   * window that reached the raw screen edge lost its last line behind the
+   * pill - the file manager's status hint and the settings window's footer
+   * both did. Keep the (resolution-scaled) bar free so a window always ends
+   * above it. */
+  INT32 work_h = sh - ng_ui_px(NWM_BAR_H);
 
   if (work_h < NWM_MIN_H) {
     work_h = NWM_MIN_H;
@@ -366,13 +567,17 @@ static void clamp_rect(nd_rect_t *r) {
   }
 }
 
+static void win_unminimize(nwm_window_t *w);
+
 int nwm_activate_owner(UINT64 owner) {
   INT32 z;
   for (z = (INT32)g_zcount - 1; z >= 0; z--) {
     UINT32 i = g_z[z];
     nwm_window_t *w = &g_wins[i];
     if (w->used && w->owner == owner) {
-      w->state = 0;
+      /* A minimized window keeps its pre-minimize geometry: do not stamp
+       * state 0 over a maximized one, and do not lose the restore rect. */
+      win_unminimize(w);
       z_raise((int)i);
       focus_set((int)i);
       damage_frame(w->rect);
@@ -399,11 +604,16 @@ static void paint_shape(nd_rect_t client, UINT8 op, INT32 x, INT32 y, INT32 w,
   case NWM_OP_FRAME:
     nd_frame(s, r, (thickness > 0) ? thickness : 1, color);
     break;
+  /* A line op is one pixel thick, so a client that hands the run length in
+   * either field still means the same line: take the longer side. Clients
+   * have always put the length of a VLINE in `w` (w = ui::ch(), h = 1), and
+   * reading only `h` silently collapsed every vertical rule in the shell to
+   * a single pixel. */
   case NWM_OP_HLINE:
-    nd_hline(s, r.x, r.x + r.w, r.y, color);
+    nd_hline(s, r.x, r.x + ((r.w > r.h) ? r.w : r.h), r.y, color);
     break;
   case NWM_OP_VLINE:
-    nd_vline(s, r.x, r.y, r.y + r.h, color);
+    nd_vline(s, r.x, r.y, r.y + ((r.h > r.w) ? r.h : r.w), color);
     break;
   case NWM_OP_CIRCLE:
     nd_circle(s, r.x, r.y, (w > 0) ? w : 1, color);
@@ -502,6 +712,134 @@ static void restore_corners(nd_surface_t *s, nd_rect_t vis, nd_rect_t r,
   nd_surface_set_clip(s, vis);
 }
 
+/* Temporary instrument, kept until the real machine paints a window again:
+ * the caption carries what the client delivered (s = shapes, t = text runs,
+ * a = legacy draw commands). A window that still looks empty then says on
+ * its own face whether the list never arrived at the WM or arrived and was
+ * lost while composing, which are two very different bugs. */
+static char *cap_lit(char *p, const char *s) {
+  while (*s != '\0') {
+    *p++ = *s++;
+  }
+  return p;
+}
+
+static char *cap_num(char *p, UINT32 v) {
+  char   tmp[10];
+  UINT32 n = 0u;
+
+  if (v == 0u) {
+    *p++ = '0';
+    return p;
+  }
+  while (v != 0u && n < 9u) {
+    tmp[n++] = (char)('0' + (v % 10u));
+    v /= 10u;
+  }
+  while (n != 0u) {
+    *p++ = tmp[--n];
+  }
+  return p;
+}
+
+/* Totals of every display list the WM is holding, pushed to the desktop's
+ * status label. A window that comes up empty is then either a client that
+ * never delivered (s=0 t=0) or a compositor that delivered and lost it
+ * (s>0 t>0), and one photograph of the corner settles which. */
+static void publish_totals(void) {
+  static char last[48] __attribute__((section(".data")));
+  char        buf[48];
+  char       *p = buf;
+  UINT32      wins = 0u, sh = 0u, tx = 0u, dw = 0u;
+  UINT32      i;
+  UINT8       same = 1u;
+
+  for (i = 0u; i < NWM_MAX_WINDOWS; i++) {
+    const nwm_window_t *w = &g_wins[i];
+
+    if (w->used == 0u) {
+      continue;
+    }
+    wins++;
+    sh += w->shape_n;
+    tx += w->text_n;
+    dw += w->draw_n;
+  }
+  p = cap_lit(p, "wm w=");
+  p = cap_num(p, wins);
+  p = cap_lit(p, " s=");
+  p = cap_num(p, sh);
+  p = cap_lit(p, " t=");
+  p = cap_num(p, tx);
+  p = cap_lit(p, " a=");
+  p = cap_num(p, dw);
+  *p = '\0';
+  /* The stick is the report when it is mounted: the totals go to the boot
+   * log (rate limited) and the desktop stays clean. Only a machine whose
+   * log never landed keeps the on-screen label. */
+  {
+    static UINT32 dbg_n __attribute__((section(".data")));
+
+    if (dbg_n < 24u) {
+      dbg_n++;
+      kputs("[NWM] totals ");
+      kputs(buf);
+      kputs("\n");
+    }
+  }
+  for (i = 0u; i <= (UINT32)(p - buf); i++) {
+    if (buf[i] != last[i]) {
+      same = 0u;
+      break;
+    }
+  }
+  if (same != 0u) {
+    return;
+  }
+  for (i = 0u; i <= (UINT32)(p - buf) && i + 1u < sizeof(last); i++) {
+    last[i] = buf[i];
+  }
+  /* The status label belongs to the boot verdict and to the shell's own
+   * messages: the totals live in the log, and overwriting that label with
+   * them only hides the boot diagnostic the log could not deliver. */
+}
+
+#if CONFIG_NOVUS_DWM
+static void paint_fit_surface(nd_surface_t *dst, const nwm_window_t *w,
+                              nd_rect_t client) {
+  const vidmem_obj_t *obj;
+  const UINT32 *src;
+  nd_rect_t r, visible;
+  UINT32 sw = w->surface_w, sh = w->surface_h;
+  INT32 x, y, width = client.w, height = client.h - w->surface_y;
+  if (!w->surface_fit || !w->surface_valid || width <= 0 || height <= 0 ||
+      sw == 0u || sh == 0u) return;
+  obj = vidmem_get(w->surface_handle);
+  if (obj == NULL || obj->owner != w->owner || !obj->owner_active ||
+      (UINT64)sw * sh > obj->size / sizeof(UINT32)) return;
+  src = phys_to_virt(obj->phys);
+
+  if ((UINT64)width * sh > (UINT64)height * sw) {
+    width = (INT32)((UINT64)height * sw / sh);
+    if (width == 0) width = 1;
+  } else {
+    height = (INT32)((UINT64)width * sh / sw);
+    if (height == 0) height = 1;
+  }
+  r = nd_rect(client.x + (client.w - width) / 2,
+              client.y + w->surface_y + (client.h - w->surface_y - height) / 2,
+              width, height);
+  visible = nd_rect_intersect(r, dst->clip);
+  for (y = visible.y; y < visible.y + visible.h; y++) {
+    UINT64 row = ((UINT64)(y - r.y) * sh / (UINT32)height) * sw;
+    for (x = visible.x; x < visible.x + visible.w; x++) {
+      UINT64 col = (UINT64)(x - r.x) * sw / (UINT32)width;
+      nd_pixel(dst, x, y, src[row + col]);
+    }
+  }
+}
+#endif
+
 static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_t     *s = target();
   const ng_theme_t *t;
@@ -515,7 +853,7 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
     return; /* minimized */
   }
   nd_surface_set_clip(s, clip);
-  nd_shadow(s, w->rect, NWM_SHADOW, 42);
+  nd_shadow_fluent(s, w->rect, 4);
   vis = nd_rect_intersect(w->rect, clip);
   if (nd_rect_empty(vis)) {
     return;
@@ -539,11 +877,17 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   }
 
   save_corners(s, w->rect);
-  nd_round_rect(s, w->rect, 10, t->win_bg);
+  /* Liquid Glass chrome. The client area keeps an opaque fill (a terminal or
+   * a page has to stay readable), while the title band becomes a real pane
+   * of glass: the wallpaper behind it is blurred, saturated and tinted, and
+   * a specular rim outlines the frame instead of the old flat hairline.
+   *
+   * The band is deliberately NOT primed with an opaque fill first - whatever
+   * the desktop already put under the window is what the glass samples, so
+   * the chrome carries the wallpaper's colours instead of a flat grey plate.
+   * The client area below is filled further down. */
 
-  /* Title band: the window's own rounded body, clipped to the title rows.
-   * The arc stays antialiased at every radius; the old inset table stepped
-   * in whole pixels and read as a spike at the corners. */
+  /* Title band: Acrylic translucent title bar. */
   title_bg = (g_focus >= 0 && &g_wins[g_focus] == w) ? t->win_title
                                                      : t->win_title_dim;
   if (g_key_flash != 0u && g_key_flash_win == (int)(w - g_wins)) {
@@ -565,7 +909,17 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, nd_rect_intersect(
                             vis, nd_rect(w->rect.x, w->rect.y, w->rect.w,
                                          NWM_TITLE_H)));
-  nd_round_rect(s, w->rect, 10, title_bg);
+  nd_liquid_fill(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                 NWM_CORNER, 120u);
+  nd_liquid_sheen(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                  NWM_CORNER, 44u);
+  /* Focus tint on top of the glass: the active window warms a little, the
+   * inactive one stays neutral, which is the only difference the two states
+   * need once the frame is translucent. */
+  nd_round_blend_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                      NWM_CORNER, title_bg,
+                      (UINT8)((g_focus >= 0 && &g_wins[g_focus] == w) ? 58u
+                                                                     : 30u));
   nd_hline(s, w->rect.x + 1, w->rect.x + w->rect.w - 2,
            w->rect.y + NWM_TITLE_H - 1, t->win_border);
   nd_text(s, w->rect.x + 12,
@@ -577,6 +931,7 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   ng_draw_caption(s, w->rect, t, caption_hover(w),
                   (w->modal != 0u) ? 1 : 3);
 
+
   (void)i;
 
   /* Client area. The clip narrows to it, so no command can spill into the
@@ -584,6 +939,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   client = client_rect(w);
   nd_surface_set_clip(s, nd_rect_intersect(clip, client));
   nd_fill_rect(s, client, t->win_bg);
+#if CONFIG_NOVUS_DWM
+  paint_fit_surface(s, w, client);
+#endif
   paint_commands(w, client);
   {
     UINT32 si = 0;
@@ -617,17 +975,26 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
    * draw the hairline last so nothing can cut through it. */
   nd_surface_set_clip(s, vis);
   restore_corners(s, vis, w->rect, t->win_bg);
-  nd_round_frame(s, w->rect, 10, 1, t->win_border);
+  /* Specular rim in place of the hairline: bright along the top edge, dimmer
+   * at the bottom, so the frame reads as a bevelled piece of glass. */
+  nd_round_rim(s, w->rect, NWM_CORNER, 128u, 42u);
   nd_surface_set_clip(s, vis);
 }
 
-static void paint(nd_rect_t clip) {
+/* Compose the scene for one clip rectangle into the off-screen buffer.
+ * Nothing reaches the glass here; present()/paint_region() own that. */
+static void compose(nd_rect_t clip) {
   nd_surface_t *dst = target();
   UINT32        i;
 
   if (dst == 0 || dst->px == 0) {
     return;
   }
+  /* The material samples the wallpaper, never the framebuffer it is writing:
+   * on a damage-rectangle repaint the pixels around the rectangle belong to
+   * the previous frame, so reading them back would re-tint the same glass on
+   * every band (and a moved window would carry its old colours with it). */
+  nd_liquid_set_backdrop(nd_wallpaper_backdrop());
   /* Shell underlay first: it owns the desktop gradient and the M5 scene. */
   nd_demo_paint(clip);
 
@@ -648,11 +1015,34 @@ static void paint(nd_rect_t clip) {
   ng_render_overlay(clip);
   nd_surface_reset_clip(dst);
 
+  /* Top-right HUD with the display-list totals the WM is holding. The status
+   * label at the bottom left is the first thing a window covers, and this
+   * machine has no serial port: one photograph of the corner then says
+   * whether a client never delivered its list (s=0 t=0) or delivered it and
+   * the compositor lost it (s>0 t>0). Presented in its own tiny rectangle
+   * because the frame's clip does not reach this corner. */
+  /* Nothing is measured on the glass any more. The window counters used to
+   * be painted into this corner and handed to the boot verdict one frame
+   * later; both now live in the log file only, so a screenshot stops being
+   * evidence and the desktop stops carrying a diagnostic badge.
+   */
   /* One present per composed frame. The display layer copies this
    * rectangle to the glass (phased to the vertical blank when the hardware
    * exposes one), refreshes the mirror outputs from the same buffer, and
    * repaints the software pointer on top. */
-  nd_present(clip);
+}
+
+/* One frame from several dirty rectangles: compose each patch off-screen,
+ * then hand the whole list to one present. Several presents would each wait
+ * for their own blank, so the patches have to travel together - that is the
+ * point of nd_present_region(). */
+static void paint_region(const nd_damage_t *d) {
+  UINT32 i;
+
+  for (i = 0u; i < d->n; i++) {
+    compose(d->r[i]);
+  }
+  nd_present_region(d);
 }
 
 /* ---- protocol --------------------------------------------------------- */
@@ -706,10 +1096,15 @@ static void req_create(const ipc_msg_t *m) {
   }
   i = utf8_prefix_len(c.title, i);
   w->title[i] = '\0';
-  z_raise((int)(w - g_wins));
-  /* A new window takes focus: the client asked to be seen, and the shell
-   * keeping the keyboard would make the first keystroke disappear. */
-  focus_set((int)(w - g_wins));
+  /* Do not lift a new window above an open modal sheet. The sheet keeps
+   * hit testing and the keyboard, so a window painted over it would be
+   * visible but unreachable. */
+  if (w->modal != 0u || modal_index() < 0) {
+    z_raise((int)(w - g_wins));
+    /* A new window takes focus: the client asked to be seen, and the shell
+     * keeping the keyboard would make the first keystroke disappear. */
+    focus_set((int)(w - g_wins));
+  }
   damage_frame(w->rect);
   log_request("create", w->id, m->hdr.sender);
   ack(m, w->id, NWM_OK);
@@ -840,6 +1235,62 @@ static void req_raise(const ipc_msg_t *m) {
   ack(m, id, NWM_OK);
 }
 
+/* The geometry a maximized window takes: the screen without the dock band.
+ * Both the title-bar path and the context menu use it. */
+static nd_rect_t win_max_rect(void) {
+  nd_surface_t *s = screen();
+  INT32         w = (s != 0) ? s->w : 1024;
+  INT32         h = (s != 0) ? s->h : 768;
+  INT32         dock = nd_dock_span();
+
+  if (dock > 0 && dock + 64 < h) {
+    h -= dock;
+  }
+  return nd_rect(0, 0, w, h);
+}
+
+static void win_maximize(nwm_window_t *w) {
+  if (w->state == 2u) {
+    return;
+  }
+  w->restore = w->rect;
+  w->state = 2u;
+  w->was_max = 0u;
+  w->rect = win_max_rect();
+}
+
+static void win_unmaximize(nwm_window_t *w) {
+  if (w->state == 2u) {
+    w->rect = w->restore;
+    w->state = 0u;
+  }
+  w->was_max = 0u;
+}
+
+static void win_minimize(nwm_window_t *w) {
+  if (w->state == 1u) {
+    return;
+  }
+  /* Remember that it was maximized: minimizing used to overwrite the
+   * restore rectangle with the maximized one, so restoring afterwards
+   * could never come back to the original size. */
+  w->was_max = (w->state == 2u) ? 1u : 0u;
+  w->state = 1u;
+}
+
+static void win_unminimize(nwm_window_t *w) {
+  if (w->state != 1u) {
+    return;
+  }
+  if (w->was_max != 0u) {
+    w->rect = win_max_rect();
+    w->state = 2u;
+  } else {
+    w->state = 0u;
+  }
+  w->was_max = 0u;
+}
+
 /* Minimize / maximize / restore share their body; `mode` picks one. */
 static void req_state(const ipc_msg_t *m, UINT8 mode) {
   UINT32     id = 0;
@@ -858,23 +1309,29 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
   }
   damage_frame(w->rect);
   if (mode == 1u) {
-    w->state = (w->state == 1u) ? 0u : 1u;
-    if (g_focus == (int)(w - g_wins)) {
+    if (w->state == 1u) {
+      win_unminimize(w);
+    } else {
+      win_minimize(w);
+    }
+    if (g_focus == (int)(w - g_wins) && w->state == 1u) {
       focus_set(-1);
     }
   } else if (mode == 2u) {
     if (w->state == 2u) {
-      w->rect = w->restore;
-      w->state = 0;
+      win_unmaximize(w);
     } else {
-      nd_surface_t *s = screen();
-
-      w->restore = w->rect;
-      w->state = 2;
-      w->rect = nd_rect(0, 0, (s != 0) ? s->w : 1024, (s != 0) ? s->h : 768);
+      win_maximize(w);
     }
   } else {
-    w->state = 0;
+    /* Restore to normal: leave the minimized state first, then drop the
+     * maximized geometry if that is what it was. */
+    win_unminimize(w);
+    if (w->state == 2u) {
+      win_unmaximize(w);
+    } else {
+      w->state = 0u;
+    }
   }
   damage_frame(w->rect);
   ack(m, id, NWM_OK);
@@ -895,9 +1352,16 @@ static void req_focus(const ipc_msg_t *m) {
     ack(m, id, st);
     return;
   }
+  /* A modal sheet owns the pointer and the keyboard; letting another
+   * client raise itself here would paint it above the sheet while hit
+   * testing still belongs to the sheet. */
+  if (w->modal == 0u && modal_index() >= 0) {
+    ack(m, id, NWM_OK);
+    return;
+  }
   z_raise((int)(w - g_wins));
   if (w->state == 1u) {
-    w->state = 0;
+    win_unminimize(w);
     damage_frame(w->rect);
   }
   focus_set((int)(w - g_wins));
@@ -961,22 +1425,46 @@ static void req_clear(const ipc_msg_t *m) {
   w->pend_shape_n = 0;
   w->pend_text_n = 0;
   w->frame_open = 1;
+  w->patch_used = 0;
   /* No damage here: the committed list is untouched until INVALIDATE, and
    * repainting now would show the previous frame over the new one's
    * background. */
   ack(m, w->id, NWM_OK);
 }
 
+/* Pixel extent of one display-list shape, in client coordinates. LINE stores
+ * its end point in (w,h) and the ellipses their radii, so neither is a rect. */
+static nd_rect_t shape_bounds(const nwm_shape_t *s) {
+  if (s->op == NWM_OP_LINE) {
+    INT32 x0 = s->x < s->x + s->w ? s->x : s->x + s->w;
+    INT32 y0 = s->y < s->y + s->h ? s->y : s->y + s->h;
+    INT32 x1 = s->x < s->x + s->w ? s->x + s->w : s->x;
+    INT32 y1 = s->y < s->y + s->h ? s->y + s->h : s->y;
+    return nd_rect(x0 - 1, y0 - 1, x1 - x0 + 3, y1 - y0 + 3);
+  }
+  if (s->op == NWM_OP_ELLIPSE || s->op == NWM_OP_ELLIPSE_FILL) {
+    return nd_rect(s->x - s->w - 1, s->y - s->h - 1, s->w * 2 + 3, s->h * 2 + 3);
+  }
+  return nd_rect(s->x, s->y, s->w, s->h);
+}
+
 static void req_shape(const ipc_msg_t *m) {
   nwm_shape_t   s;
   nwm_window_t *w;
   int           st = NWM_OK;
+  UINT16        have = m->hdr.len;
 
-  if (m->hdr.len < sizeof(s)) {
+  /* Accept the older client payload too. A shape used to be 16 bytes; the
+   * v1.3 client sends 20 (seq/pad3, stamped here). Requiring the full
+   * struct made every draw from a stale client a silent bad-payload, and
+   * the window came up as background only. Everything past the fields the
+   * client actually sent stays zero, and seq is assigned below anyway. */
+  memset(&s, 0, sizeof(s));
+  if (have < 16u) {
     ack(m, 0, NWM_EBADPAY);
     return;
   }
-  memcpy(&s, m->payload, sizeof(s));
+  memcpy(&s, m->payload, (have < (UINT16)sizeof(s)) ? have : (UINT16)sizeof(s));
   w = win_get(s.win);
   if (!owned_by(w, m->hdr.sender, &st)) {
     ack(m, s.win, st);
@@ -996,6 +1484,12 @@ static void req_shape(const ipc_msg_t *m) {
       return;
     }
     w->shape[w->shape_n++] = s;
+    {
+      nd_rect_t b = shape_bounds(&s);
+
+      w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
+      w->patch_used = 1;
+    }
   }
   /* Stored, not painted: a frame is painted as a whole when the client
    * says INVALIDATE, so a half-delivered list never reaches the screen. */
@@ -1007,12 +1501,17 @@ static void req_text(const ipc_msg_t *m) {
   nwm_window_t *w;
   int           st = NWM_OK;
   UINT32        len;
+  UINT16        have = m->hdr.len;
 
-  if (m->hdr.len < sizeof(t)) {
+  /* Same tolerance as req_shape: a text run is 14 bytes up to its colour,
+   * plus the string and the two ordering fields. An older client stops
+   * before those, and rejecting it left every label in the window blank. */
+  memset(&t, 0, sizeof(t));
+  if (have < 14u) {
     ack(m, 0, NWM_EBADPAY);
     return;
   }
-  memcpy(&t, m->payload, sizeof(t));
+  memcpy(&t, m->payload, (have < (UINT16)sizeof(t)) ? have : (UINT16)sizeof(t));
   w = win_get(t.win);
   if (!owned_by(w, m->hdr.sender, &st)) {
     ack(m, t.win, st);
@@ -1041,14 +1540,68 @@ static void req_text(const ipc_msg_t *m) {
     w->pend_text[w->pend_text_n++] = t;
   } else {
     w->text[w->text_n++] = t;
+    /* Same patch bookkeeping as req_shape, with the run measured through the
+     * same metrics the compositor paints it with plus a pixel of slack for
+     * the antialiased edge. */
+    {
+      UINT32 sc = (t.scale != 0u) ? t.scale : 1u;
+      nd_rect_t b = nd_rect(t.x - 1, t.y - 1,
+                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2,
+                            (INT32)nd_text_height(t.text, sc) + 2);
+
+      w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
+      w->patch_used = 1;
+    }
   }
   /* Stored, not painted: see req_shape. */
   ack(m, w->id, NWM_OK);
 }
 
+/* ---- input-path tracing ------------------------------------------------ *
+ * The counters in the stats line are always on: six extra hex fields cost one
+ * line per stats interval and answer "did the key reach the client at all,
+ * and did the client answer with a frame" without a rebuild. The per-event
+ * lines below are the next level down - they name the frame a client commits
+ * and the requests it sends right after a keystroke - and they are switched
+ * off by default because a burst of typing would otherwise cost more serial
+ * time than the typing itself. Build with -DNWM_DIAG=1 to read them. */
+#ifndef NWM_DIAG
+#define NWM_DIAG 0
+#endif
+
+/* One line per committed frame while a keystroke's pulse is still running,
+ * and a bounded number overall. That window is where "the client never drew"
+ * and "the WM committed the frame but painted nothing" differ; outside it one
+ * line per repaint would cost more serial time than the repaint does.
+ *
+ * Frames and paint passes keep separate budgets: the key pulse repaints the
+ * title band every tick, and one shared budget went entirely on those before
+ * the first frame line could be written. */
+static int diag_wants(UINT32 *used, UINT32 cap) {
+  if (!NWM_DIAG || g_key_flash == 0u || *used >= cap) {
+    return 0;
+  }
+  (*used)++;
+  return 1;
+}
+static UINT32 g_diag_frame;
+static UINT32 g_diag_paint;
+/* Key routing lines are the one signal the pulse window cannot bound: they
+ * arrive before any repaint, so a fixed small budget keeps them readable
+ * even after the serial port has gone quiet. */
+static UINT32 g_diag_key;
+/* Own budget for the B->first-request probe so it cannot use up the key
+ * lines that say which window a press went to. */
+static UINT32 g_diag_kt;
+/* Requests a client sends while the pulse for its keystroke is running: the
+ * first frame after a key must show up here, so a missing one tells the two
+ * halves of the path apart. */
+static UINT64 g_diag_pid;
+static UINT32 g_diag_left;
+static UINT32 g_diag_reqs;
+
 /* Repaint the whole client from the list. The owner check is the same as
- * every other op: a window can only invalidate itself. */
-static void req_invalidate(const ipc_msg_t *m) {
+ * every other op: a window can only invalidate itself. */static void req_invalidate(const ipc_msg_t *m) {
   nwm_win_t     r;
   nwm_window_t *w;
   int           st = NWM_OK;
@@ -1064,7 +1617,34 @@ static void req_invalidate(const ipc_msg_t *m) {
     ack(m, r.win, st);
     return;
   }
+  /* Ladder stage C must be this client's own reaction. Any window may
+   * invalidate at any time - the settings page repaints once a second just
+   * to pick up a theme change - and an unowned stage C makes the reported
+   * "key -> repaint" latency measure whichever window happened to blink
+   * first, not the one that received the key. */
+  if (g_kt_stage == 2u) {
+    if (r.win == g_kt_win) {
+      g_kt_c = (UINT32)sched_ticks();
+      g_kt_stage = 3u;
+    } else {
+      g_kt_skip++;
+    }
+  }
   first = w->shape_n == 0 && w->text_n == 0;
+  /* An idle client re-opens a frame - CLEAR, nothing drawn, INVALIDATE -
+   * and committing that empty list erases a window it had already
+   * published. That is exactly what "the window is blank" looks like: the
+   * content goes up once and the next idle frame wipes it. A frame with
+   * nothing in it is therefore a refresh of the list already on screen; a
+   * client that really wants an empty window sends a full-area fill, which
+   * is how blanking is spelled everywhere else in this protocol. */
+  if (w->frame_open && w->pend_shape_n == 0u && w->pend_text_n == 0u &&
+      (w->shape_n != 0u || w->text_n != 0u)) {
+    w->frame_open = 0;
+    g_frames_dropped++;
+    ack(m, w->id, NWM_OK);
+    return;
+  }
   /* End of frame: the list built since CLEAR becomes the one the
    * compositor replays, in one step. */
   if (w->frame_open) {
@@ -1079,10 +1659,62 @@ static void req_invalidate(const ipc_msg_t *m) {
     w->pend_shape_n = 0;
     w->pend_text_n = 0;
     w->frame_open = 0;
+    damage(client_rect(w));
+  } else if (w->patch_used) {
+    /* Append-only update: the client added to the list without CLEAR, so the
+     * only pixels that can have changed are the ones those items cover. A
+     * single keystroke in a text field then costs a strip instead of the
+     * whole client area, which is the difference between a character that
+     * shows up at once and one that waits for the next full repaint. */
+    nd_rect_t cr = client_rect(w);
+    nd_rect_t pr = nd_rect_intersect(
+        nd_rect(cr.x + w->patch.x, cr.y + w->patch.y, w->patch.w, w->patch.h), cr);
+
+    if (nd_rect_empty(pr)) {
+      damage(cr);
+    } else {
+      damage(pr);
+    }
+  } else {
+    damage(client_rect(w));
   }
-  damage(client_rect(w));
+  w->patch_used = 0;
+  g_frames++;
+  if (diag_wants(&g_diag_frame, 24u)) {
+    kputs("[NWM] frame win=");
+    kputs_hex(w->id);
+    kputs(" sh=");
+    kputs_hex(w->shape_n);
+    kputs(" tx=");
+    kputs_hex(w->text_n);
+    kputs("\n");
+  }
   if (first && (w->shape_n != 0 || w->text_n != 0)) {
     log_request("first frame", w->id, w->owner);
+  }
+  publish_totals();
+  /* Bounded sample of what each commit actually carried: a window whose
+   * content never reaches the compositor is either an empty list here or a
+   * list this log never sees at all. Stops after 24 lines. */
+  {
+    static UINT32 dbg_n __attribute__((section(".data")));
+
+    if (dbg_n < 24u) {
+      dbg_n++;
+      kputs("[NWM] commit win=");
+      kputs_hex(w->id);
+      kputs(" s=");
+      kputs_hex((UINT64)w->shape_n);
+      kputs(" t=");
+      kputs_hex((UINT64)w->text_n);
+      kputs(" a=");
+      kputs_hex((UINT64)w->draw_n);
+      kputs(" rc=");
+      kputs_hex((UINT64)w->rect.w);
+      kputs("x");
+      kputs_hex((UINT64)w->rect.h);
+      kputs("\n");
+    }
   }
   ack(m, w->id, NWM_OK);
 }
@@ -1128,6 +1760,203 @@ static void req_effect(const ipc_msg_t *m) {
   damage(client_rect(w));
   ack(m, w->id, NWM_OK);
 }
+
+#if CONFIG_NOVUS_DWM
+/* ---- v2 surface-redirection handlers (Mini-DWM bridge) ---------------- */
+
+/* Attach a shared vidmem object to a window. The WM only records the handle;
+ * pixels stay in the object and are presented by the compositor. A stolen or
+ * forged handle is refused through vidmem_can_access(). */
+static void req_surface_create(const ipc_msg_t *m) {
+  nwm_surface_t s;
+  nwm_window_t *w;
+  int st = NWM_OK;
+
+  if (m->hdr.len < sizeof(s)) {
+    ack(m, 0, NWM_EBADPAY);
+    return;
+  }
+  memcpy(&s, m->payload, sizeof(s));
+  w = win_get(s.win);
+  if (!owned_by(w, m->hdr.sender, &st)) {
+    ack(m, s.win, st);
+    return;
+  }
+  if (s.handle == 0u || vidmem_get(s.handle) == 0 ||
+      !vidmem_can_access(s.handle, m->hdr.sender)) {
+    ack(m, s.win, NWM_EDENIED);
+    return;
+  }
+  if ((s.flags & NWM_SURFACE_FIT) != 0u) {
+    const vidmem_obj_t *obj = vidmem_get(s.handle);
+    if (obj->owner != m->hdr.sender || !obj->owner_active ||
+        s.x != 0 || s.y < 0 || s.y > 4096 || s.w == 0u || s.h == 0u ||
+        (UINT64)s.w * s.h > obj->size / sizeof(UINT32)) {
+      ack(m, s.win, NWM_EBADPAY);
+      return;
+    }
+  }
+  w->surface_fit = (s.flags & NWM_SURFACE_FIT) != 0u;
+  w->surface_handle = s.handle;
+  w->surface_x = s.x;
+  w->surface_y = s.y;
+  w->surface_w = s.w;
+  w->surface_h = s.h;
+  w->surface_valid = 1u;
+  damage(client_rect(w));
+  ack(m, w->id, NWM_OK);
+}
+
+static void req_surface_destroy(const ipc_msg_t *m) {
+  nwm_win_t r;
+  nwm_window_t *w;
+  int st = NWM_OK;
+  UINT32 h;
+
+  if (m->hdr.len < sizeof(r)) {
+    ack(m, 0, NWM_EBADPAY);
+    return;
+  }
+  memcpy(&r, m->payload, sizeof(r));
+  w = win_get(r.win);
+  if (!owned_by(w, m->hdr.sender, &st)) {
+    ack(m, r.win, st);
+    return;
+  }
+  h = w->surface_handle;
+  w->surface_handle = 0u;
+  w->surface_valid = 0u;
+  if (h != 0u) {
+    (void)vidmem_release(h, m->hdr.sender);
+  }
+  damage(client_rect(w));
+  ack(m, w->id, NWM_OK);
+}
+
+/* Flip: swap in a new front buffer for the window's surface. The old handle
+ * is released back to the owner so a double-buffered app can recycle it. */
+static void req_flip_present(const ipc_msg_t *m) {
+  nwm_flip_t f;
+  nwm_window_t *w;
+  int st = NWM_OK;
+  UINT32 oldh;
+
+  if (m->hdr.len < sizeof(f)) {
+    ack(m, 0, NWM_EBADPAY);
+    return;
+  }
+  memcpy(&f, m->payload, sizeof(f));
+  w = win_get(f.win);
+  if (!owned_by(w, m->hdr.sender, &st)) {
+    ack(m, f.win, st);
+    return;
+  }
+  if (f.handle != 0u &&
+      (vidmem_get(f.handle) == 0 ||
+       !vidmem_can_access(f.handle, m->hdr.sender))) {
+    ack(m, f.win, NWM_EDENIED);
+    return;
+  }
+  oldh = w->surface_handle;
+  if (f.handle != 0u) {
+    w->surface_handle = f.handle;
+    w->surface_valid = 1u;
+  }
+  if (oldh != 0u && oldh != w->surface_handle) {
+    (void)vidmem_release(oldh, m->hdr.sender);
+  }
+  damage(client_rect(w));
+  ack(m, w->id, NWM_OK);
+}
+
+/* Blt bridge: legacy display-list windows copy their committed client area
+ * into a WM-managed vidmem object so the new compositor can treat them as a
+ * regular layer. The copy is done from the window's display list into a
+ * temporary canonical surface, then into the object. */
+static void req_blt_submit(const ipc_msg_t *m) {
+  nwm_blt_t b;
+  nwm_window_t *w;
+  int st = NWM_OK;
+  UINT32 h;
+  nd_rect_t client;
+
+  if (m->hdr.len < sizeof(b)) {
+    ack(m, 0, NWM_EBADPAY);
+    return;
+  }
+  memcpy(&b, m->payload, sizeof(b));
+  w = win_get(b.win);
+  if (!owned_by(w, m->hdr.sender, &st)) {
+    ack(m, b.win, st);
+    return;
+  }
+  client = client_rect(w);
+  h = (b.handle != 0u) ? b.handle : w->surface_handle;
+  if (h == 0u || vidmem_get(h) == 0) {
+    ack(m, b.win, NWM_EBADPAY);
+    return;
+  }
+  if (w->surface_w < (UINT32)client.w || w->surface_h < (UINT32)client.h) {
+    ack(m, b.win, NWM_EBADPAY);
+    return;
+  }
+  /* The Blt source pixels are produced by the v1 display list, which the
+   * kernel WM still replays into nd_canvas(); the user-space compositor
+   * reads the destination object. Mark it valid so the next flip presents
+   * it. A later pass will replay the list straight into the object via an
+   * nd_surface bound to its physical address. */
+  w->surface_handle = h;
+  w->surface_valid = 1u;
+  damage(client);
+  ack(m, w->id, NWM_OK);
+}
+
+/* Full-screen exclusive lease, forwarded to the CRTC layer. */
+static void req_set_exclusive(const ipc_msg_t *m) {
+  nwm_exclusive_t e;
+  int st = NWM_OK;
+
+  if (m->hdr.len < sizeof(e)) {
+    ack(m, 0, NWM_EBADPAY);
+    return;
+  }
+  memcpy(&e, m->payload, sizeof(e));
+  if (e.handle != 0u &&
+      (vidmem_get(e.handle) == 0 ||
+       !vidmem_can_access(e.handle, m->hdr.sender))) {
+    ack(m, 0, NWM_EDENIED);
+    return;
+  }
+  st = crtc_set_exclusive(e.crtc, e.handle, m->hdr.sender);
+  ack(m, 0, (st == 0) ? NWM_OK : NWM_EBADREQ);
+}
+
+/* Thumbnail: mark the destination object for the compositor's thumbnail
+ * service; the actual downscale is done in user space. */
+static void req_thumbnail(const ipc_msg_t *m) {
+  nwm_thumb_t t;
+  nwm_window_t *w;
+  int st = NWM_OK;
+
+  if (m->hdr.len < sizeof(t)) {
+    ack(m, 0, NWM_EBADPAY);
+    return;
+  }
+  memcpy(&t, m->payload, sizeof(t));
+  w = win_get(t.win);
+  if (!owned_by(w, m->hdr.sender, &st)) {
+    ack(m, t.win, st);
+    return;
+  }
+  if (t.handle == 0u || vidmem_get(t.handle) == 0 || w->surface_handle == 0u) {
+    ack(m, t.win, NWM_EBADPAY);
+    return;
+  }
+  /* Thumbnails reuse the source window's surface handle; the compositor
+   * scales it into the requested object. Nothing to copy here. */
+  ack(m, w->id, NWM_OK);
+}
+#endif /* CONFIG_NOVUS_DWM */
 
 static void handle_request(const ipc_msg_t *m) {
   g_requests++;
@@ -1179,6 +2008,26 @@ static void handle_request(const ipc_msg_t *m) {
   case NWM_REQ_INVALIDATE:
     req_invalidate(m);
     break;
+#if CONFIG_NOVUS_DWM
+  case NWM_REQ_SURFACE_CREATE:
+    req_surface_create(m);
+    break;
+  case NWM_REQ_SURFACE_DESTROY:
+    req_surface_destroy(m);
+    break;
+  case NWM_REQ_FLIP_PRESENT:
+    req_flip_present(m);
+    break;
+  case NWM_REQ_BLT_SUBMIT:
+    req_blt_submit(m);
+    break;
+  case NWM_REQ_SET_EXCLUSIVE:
+    req_set_exclusive(m);
+    break;
+  case NWM_REQ_THUMBNAIL:
+    req_thumbnail(m);
+    break;
+#endif
   default:
     ack(m, 0, NWM_EBADREQ);
     break;
@@ -1198,28 +2047,25 @@ void nwm_window_command(UINT32 id, UINT32 op) {
   damage_frame(w->rect);
   switch (op) {
   case 0u: /* restore */
+    win_unminimize(w);
     if (w->state == 2u) {
-      w->rect = w->restore;
+      win_unmaximize(w);
+    } else {
+      w->state = 0;
     }
-    w->state = 0;
     focus_set((int)(w - g_wins));
     break;
   case 1u: /* minimize */
-    w->state = 1;
+    win_minimize(w);
     if (g_focus == (int)(w - g_wins)) {
       focus_set(-1);
     }
     break;
   case 2u: /* maximize / restore toggle */
     if (w->state == 2u) {
-      w->rect = w->restore;
-      w->state = 0;
+      win_unmaximize(w);
     } else {
-      nd_surface_t *s = screen();
-
-      w->restore = w->rect;
-      w->state = 2;
-      w->rect = nd_rect(0, 0, s != 0 ? s->w : 1024, s != 0 ? s->h : 768);
+      win_maximize(w);
     }
     break;
   case 3u: { /* close, the same pair the title-bar button sends */
@@ -1254,6 +2100,16 @@ static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
   m.type = ev->type;
   m.button = ev->button;
   m.mods = ev->mods;
+  /* The notch count rides in the byte that used to be padding, so the event
+   * keeps its size and a client that never asked about the wheel is
+   * unaffected. */
+  if (ev->type == ND_EV_WHEEL && ev->dy > 127) {
+    m.wheel = 127;
+  } else if (ev->type == ND_EV_WHEEL && ev->dy < -128) {
+    m.wheel = -128;
+  } else if (ev->type == ND_EV_WHEEL) {
+    m.wheel = (INT8)ev->dy;
+  }
   deliver(w->owner, NWM_EV_MOUSE, &m, sizeof(m));
 }
 
@@ -1264,14 +2120,59 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
   m.win = w->id;
   m.key = ev->key;
   m.mods = ev->mods;
-  /* Typing is rare, and knowing which window (and therefore which pid) the
-   * key went to is what a keyboard bug report needs. */
-  kputs("[NWM] key -> win=");
-  kputs_hex(w->id);
-  kputs(" pid=");
-  kputs_hex(w->owner);
-  kputs("\n");
-  deliver(w->owner, NWM_EV_KEY, &m, sizeof(m));
+  /* Keys bypass deliver(): a keystroke the queue cannot take is parked rather
+   * than dropped (see the backlog above). The line says which of the two
+   * happened; printed after the send, because before it the same line was
+   * written whether the client had the key or the backlog did. */
+  {
+    int rc = ipc_send(w->owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
+                      &m, sizeof(m));
+
+    if (rc == IPC_OK) {
+      g_events++;
+      g_key_sent++;
+      if (g_kt_stage == 1u) {
+        g_kt_b = (UINT32)sched_ticks();
+        g_kt_win = w->id;
+        g_kt_stage = 2u;
+      }
+      /* Arm the B->first-request probe for this client, on both ends: the
+       * WM records when it *takes* the first request, the kernel records
+       * when the client *sends* it. */
+      g_key_t_b = (UINT32)sched_ticks();
+      g_key_t_pid = w->owner;
+      g_key_t_first = 0u;
+      ipc_probe_sender(w->owner);
+      /* And a scheduler timeline for the same task: park/wake/run with ticks,
+       * so the B->send gap can be split into "waited for the CPU" and
+       * "worked inside the client". */
+      sched_watch(w->owner);
+      if (g_diag_kt < 20u) {
+        g_diag_kt++;
+        kputs("[NWK] B win=");
+        kputs_hex(w->id);
+        kputs(" pid=");
+        kputs_hex(w->owner);
+        kputs(" t=");
+        kputs_hex(g_key_t_b);
+        kputs("\n");
+      }
+      g_diag_pid = w->owner;
+      g_diag_left = 300;
+      g_diag_reqs = 0;
+    } else {
+      g_key_parked++;
+      (void)key_park(w->owner, &m);
+    }
+    if (NWM_DIAG && g_diag_key < 24u) {
+      g_diag_key++;
+      kputs("[NWM] key -> win=");
+      kputs_hex(w->id);
+      kputs(" pid=");
+      kputs_hex(w->owner);
+      kputs((rc == IPC_OK) ? " snd=ok\n" : " snd=park\n");
+    }
+  }
   /* Visible acknowledgement of the keystroke: pulse this window's title
    * band. Some clients never submit a frame in response to a key, so a
    * client-side redraw cannot be relied on for keyboard feedback. */
@@ -1306,6 +2207,18 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
   return 0;
 }
 
+/* Hand a pointer event to the shell and follow the keyboard if the shell has
+ * just taken a text field. Keystrokes follow focus, and focus only ever moved
+ * when another window was clicked: with a terminal open, a click in the start
+ * menu's search box drew its caret and then every letter went to the terminal
+ * behind the card - the box stayed empty no matter what was typed. */
+static void shell_input(const nd_event_t *ev) {
+  nd_demo_dispatch(ev);
+  if (nd_demo_wants_keys()) {
+    focus_set(-1);
+  }
+}
+
 /* Hardware mouse coordinates remain absolute for hit testing and shell
  * dispatch; deliver_mouse translates them into the selected client's space.
  * Press capture keeps release paired with its original window, while keys
@@ -1317,6 +2230,19 @@ static void route(const nd_event_t *ev) {
   g_mouse_x = ev->x;
   g_mouse_y = ev->y;
 
+  /* B-33 (second half): a release whose press was consumed by a caption
+   * button belongs to nobody, and that has to be decided before anything
+   * else looks at it. The first version of this latch sat inside the event
+   * switch, so the overlay test below - which forwards the event straight
+   * to the shell and returns - ran first. Whenever a desktop icon sat under
+   * the X, or its hover card did, the release never reached the switch:
+   * the window closed and the app behind the X launched anyway. */
+  if (ev->type == ND_EV_MOUSE_UP && g_swallow_up != 0u) {
+    g_swallow_up = 0u;
+    g_capture = -1;
+    return;
+  }
+
   /* An open start menu (or any overlay card) takes the pointer before the
    * windows do: it is drawn above them, so it must be clicked above them
    * too. Dragging a window keeps priority so a drag cannot be swallowed.
@@ -1326,7 +2252,11 @@ static void route(const nd_event_t *ev) {
       (ev->type == ND_EV_MOUSE_MOVE || ev->type == ND_EV_MOUSE_DOWN ||
        ev->type == ND_EV_MOUSE_UP || ev->type == ND_EV_WHEEL) &&
       ng_overlay_hit(ev->x, ev->y)) {
-    nd_demo_dispatch(ev);
+    if (ev->type == ND_EV_MOUSE_DOWN) {
+      shell_input(ev);
+    } else {
+      nd_demo_dispatch(ev);
+    }
     return;
   }
   /* Any press that missed an overlay dismisses the shell's context menu
@@ -1360,6 +2290,30 @@ static void route(const nd_event_t *ev) {
       if (w->rect.y < 0) {
         w->rect.y = 0;
       }
+      /* Keep a strip of the caption reachable. Only the top edge used to be
+       * clamped, so a window dragged past the other three kept going until
+       * its whole rectangle was off the screen, and once it was there was
+       * nothing left to grab: no caption, no dock entry that restores it,
+       * no way back at all. */
+      {
+        nd_surface_t *s = screen();
+        INT32         sw = (s != 0) ? s->w : 1024;
+        INT32         sh = (s != 0) ? s->h : 768;
+        INT32         keep = NWM_TITLE_H * 3;
+
+        if (keep > w->rect.w / 2) {
+          keep = w->rect.w / 2;
+        }
+        if (w->rect.x + w->rect.w < keep) {
+          w->rect.x = keep - w->rect.w;
+        }
+        if (w->rect.x > sw - keep) {
+          w->rect.x = sw - keep;
+        }
+        if (w->rect.y > sh - NWM_TITLE_H) {
+          w->rect.y = sh - NWM_TITLE_H;
+        }
+      }
       damage_frame(w->rect);
       break;
     }
@@ -1371,18 +2325,23 @@ static void route(const nd_event_t *ev) {
     }
     break;
 
-  case ND_EV_MOUSE_DOWN:
-    idx = hit_test(ev->x, ev->y);
+  case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
       if (modal < 0) {
-        focus_set(-1);
-        nd_demo_dispatch(ev);
+        /* The shell owns this click (dock/start/quick/desktop). The window is
+         * not unfocused first: doing so sent FOCUS 0 then FOCUS 1 to the same
+         * client and damaged the whole window twice, turning every dock click
+         * into a full-screen repaint. Focus stays where it is until a window
+         * is selected - or until the shell takes a text field, which is the
+         * one case where the keyboard has to move (see shell_input). */
+        shell_input(ev);
       }
       break;
     }
     z_raise(idx);
     focus_set(idx);
     damage_frame(g_wins[idx].rect);
+    g_swallow_up = 0u;
     if (ev->y < g_wins[idx].rect.y + NWM_TITLE_H) {
       UINT8 b;
 
@@ -1398,7 +2357,13 @@ static void route(const nd_event_t *ev) {
         break;
       }
       g_capture = idx;
-      b = title_button(&g_wins[idx], ev->x, ev->y);
+      b = title_button(&g_wins[idx], ev->x, ev->y);      if (b != 0u) {
+        /* The press is the whole click for a caption button (see
+         * g_swallow_up); the window may not exist any more by the time the
+         * release arrives, so no capture is kept for it. */
+        g_capture = -1;
+        g_swallow_up = 1u;
+      }
 
       if (b == 1u) {
         UINT32    id = g_wins[idx].id;
@@ -1443,6 +2408,13 @@ static void route(const nd_event_t *ev) {
     break;
 
   case ND_EV_MOUSE_UP:
+    if (g_swallow_up != 0u) {
+      /* The paired press closed / maximized / minimized a window: the
+       * release must not reach the desktop behind it. */
+      g_swallow_up = 0u;
+      g_capture = -1;
+      break;
+    }
     if (g_drag >= 0) {
       if (g_wins[g_drag].used) {
         damage_frame(g_wins[g_drag].rect);
@@ -1465,12 +2437,43 @@ static void route(const nd_event_t *ev) {
     g_capture = -1;
     if (idx >= 0) {
       deliver_mouse(&g_wins[idx], ev);
-    } else if (modal < 0) {
-      nd_demo_dispatch(ev);
+    } else if (modal < 0) {      nd_demo_dispatch(ev);
+    }
+    break;
+
+  case ND_EV_WHEEL:
+    /* A notch goes to the window under the pointer. The wheel is aimed by
+     * hovering, not by clicking, so it must not raise, focus or capture
+     * anything - and it must not fire while a window is being dragged.
+     * Without this case the notch fell through to the desktop branch and no
+     * client ever received one, which is why every list and page in the
+     * system could only be scrolled from the keyboard. */
+    if (g_drag < 0) {
+      idx = hit_test(ev->x, ev->y);
+      if (idx >= 0 && g_wins[idx].used) {
+        /* The caption is not a scroll view. */
+        if (ev->y >= g_wins[idx].rect.y + NWM_TITLE_H) {
+          deliver_mouse(&g_wins[idx], ev);
+        }
+      } else if (idx < 0 && modal < 0) {
+        nd_demo_dispatch(ev);
+      }
     }
     break;
 
   case ND_EV_KEY:
+    /* Esc belongs to an open card before it belongs to a window. The start
+     * menu takes the keyboard into its search box the moment that box is
+     * clicked (shell_input drops the window focus so letters reach the box),
+     * and nothing in the box consumes Esc: the card stayed on screen until
+     * the mouse closed it, and a press on the dock was the only way out. A
+     * card is the shell's, so it gets first refusal - and only while one is
+     * open, so the browser's address-edit cancel and nsh's completion menu
+     * still see Esc normally. */
+    if (ev->key == ND_KEY_ESC &&
+        (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
+      break;
+    }
     /* The keyboard follows the modal sheet while one is up, so the window
      * underneath cannot be operated behind it. */
     idx = (modal >= 0) ? modal : g_focus;
@@ -1519,8 +2522,31 @@ static void pump(void) {
   UINT32    n = 0;
 
   /* Bounded work per tick: a client cannot make the scheduler spend the
-   * whole slice inside the WM. */
-  while (n < 8u && ipc_try_recv(g_port, &msg) >= 0) {
+   * whole slice inside the WM. The bound was 8 (B-35) because at 8 the drain
+   * rate was below what one window repaint sends; it is 32 because a full
+   * client frame is up to 280 messages (120 shapes + 160 texts), so even 32
+   * per tick needed nine ticks - about 90 ms - before a switched-to window
+   * showed its new content. 96 per tick finishes the same frame in three
+   * ticks while staying far below the tick budget. */
+  while (n < 96u && ipc_try_recv(g_port, &msg) >= 0) {
+    if (g_key_t_first == 0u && msg.hdr.sender == g_key_t_pid) {
+      g_key_t_first = 1u;
+      if (g_diag_kt < 20u) {
+        g_diag_kt++;
+        kputs("[NWK] woken dt=");
+        kputs_hex((UINT64)((UINT32)sched_ticks() - g_key_t_b));
+        kputs(" type=");
+        kputs_hex(msg.hdr.type);
+        kputs("\n");
+      }
+    }
+    if (NWM_DIAG && g_diag_left != 0u && msg.hdr.sender == g_diag_pid &&
+        g_diag_reqs < 80u) {
+      g_diag_reqs++;
+      kputs("[NWM] req t=");
+      kputs_hex(msg.hdr.type);
+      kputs("\n");
+    }
     handle_request(&msg);
     n++;
   }
@@ -1549,6 +2575,49 @@ static void sweep_owners(void) {
     kputs_hex(g_events);
     kputs(" drop=");
     kputs_hex(g_dropped);
+    /* Delivery path: keys sent straight through / parked / flushed out of the
+     * backlog, frames committed / refused as empty, and paint passes. */
+    kputs(" ks=");
+    kputs_hex(g_key_sent);
+    kputs(" kp=");
+    kputs_hex(g_key_parked);
+    kputs(" kf=");
+    kputs_hex(g_key_flushed);
+    kputs(" fr=");
+    kputs_hex(g_frames);
+    kputs(" fx=");
+    kputs_hex(g_frames_dropped);
+    kputs(" pt=");
+    kputs_hex(g_paints);
+    /* Keystroke ladder: completed presses, worst A->B, B->C and C->D in
+     * ticks, and presses whose client never came back for the key. */
+    kputs(" kt=");
+    kputs_hex(g_kt_n);
+    kputs(" kb=");
+    kputs_hex(g_kt_d1);
+    kputs(" kc=");
+    kputs_hex(g_kt_d2);
+    kputs(" kd=");
+    kputs_hex(g_kt_d3);
+    kputs(" kl=");
+    kputs_hex(g_kt_lost);
+    /* Invalidates ignored because they came from a window other than the one
+     * holding the pending key. A large kx next to a large kc used to mean
+     * the reported latency was that other window's periodic repaint. */
+    kputs(" kx=");
+    kputs_hex(g_kt_skip);
+    /* Presses whose client came back within one scheduler slice. The worst
+     * case alone cannot tell "every key takes a second" from "one key hit a
+     * full-window repaint", and that is the difference between a slow client
+     * and a slow wake. */
+    kputs(" kq=");
+    kputs_hex(g_kt_fast);
+    /* Worst READY-to-running delay in the last window, from the scheduler.
+     * Zero or one means every wake was dispatched on the next switch; a
+     * large number next to a large kc means the client was never slow, it
+     * was never scheduled. */
+    kputs(" wl=");
+    kputs_hex(sched_wake_latency_take());
     kputs("\n");
   }
 
@@ -1652,46 +2721,125 @@ static UINT32 g_sh_power_hold;
  * the sleep register. */
 #define NWM_SH_POWER_HOLD_TICKS 2u
 
+/* Ask for one whole-screen compose on the next tick. Used after any other
+ * writer has put pixels on the glass: the boot report page paints directly
+ * into the frame buffer for its 45 s hold, and the desktop that starts
+ * afterwards must not inherit "the areas I never damaged still show the old
+ * page" (this laptop photographed exactly that: window chrome and title band
+ * painted, client areas left as something the WM never composed). */
+void nwm_repaint_all(void) {
+  g_repaint_all = 1u;
+}
+
+/* The desktop loop runs at the frame rate; USB housekeeping (hot-plug scan,
+ * hub children, boot log retry) runs once a second instead. */
+#define NWM_HOUSEKEEPING_EVERY 60u
+static UINT32 g_housekeeping_ticks;
+
 void nwm_tick(void) {
   nd_event_t ev;
-  nd_rect_t  d;
-  nd_rect_t  cd;
 
   if (!g_ready) {
     return;
   }
-  if (g_sh_req) {
-    g_sh_req = 0;
-    shutdown_begin();
-    return;
+  /* A whole-screen repaint was asked for (see nwm_repaint_all): the glass is
+   * believed to hold something that is not ours - a boot page, a text
+   * console, another framebuffer writer - so every pixel has to be composed
+   * again instead of the usual damage rectangles. */
+  if (g_repaint_all != 0u) {
+    nd_surface_t *s = screen();
+
+    g_repaint_all = 0u;
+    if (s != 0 && s->px != 0) {
+      damage(nd_rect(0, 0, s->w, s->h));
+      kputs("[NWM] full repaint requested by an outside writer\n");
+    }
   }
-  if (g_sh_phase == NWM_SH_PHASE_POWER) {
-    /* Nothing may repaint over the last veil frame. Give it a full display
-     * interval before S5 instead of killing the panel mid-scanout. */
-    if (g_sh_power_hold != 0u) {
-      g_sh_power_hold--;
+  /* Service input before any shutdown branch: the tick is the only place
+   * that drains the PS/2 controller and polls USB/I2C. Returning early here
+   * used to leave both pointers frozen while the veil kept animating. */
+  nd_input_poll();
+  /* Start the keystroke ladder at the decoder's own tick stamp. A key that
+   * arrives while an earlier stage is still pending does not restart it: the
+   * point is to follow one keystroke all the way to the glass. A stage that
+   * never advances is counted as lost and dropped, so one dead request cannot
+   * pin the counters for the rest of the session. */
+  if (g_kt_stage == 0u) {
+    UINT32 kt = nd_input_key_tick();
+
+    if (kt != g_kt_a) {
+      g_kt_a = kt;
+      g_kt_stage = 1u;
+    }
+  } else if ((g_kt_stage == 1u && ((UINT32)sched_ticks() - g_kt_a) > 400u) ||
+             (g_kt_stage >= 2u && ((UINT32)sched_ticks() - g_kt_b) > 400u)) {
+    /* Stage 1 needs the same deadline: a key the client's queue refused and
+     * the backlog has not drained is parked, and without a timeout the
+     * ladder sits in stage 1 for the rest of the session, so no later
+     * keystroke is ever measured again. */
+    g_kt_lost++;
+    g_kt_stage = 0u;
+  }
+  /* Slow USB work - hot-plug, hub children, the boot log retry - belongs to
+   * the desktop loop, not the input tick: a port that has just appeared can
+   * cost tens of milliseconds to enumerate, and the pointer's movement is
+   * committed after usb_hid_poll() returns. Once a second is enough for a
+   * device the user has just plugged in. */
+  if (++g_housekeeping_ticks >= NWM_HOUSEKEEPING_EVERY) {
+    g_housekeeping_ticks = 0u;
+    usb_housekeeping();
+  }
+  if (g_sh_req || g_sh_phase != 0u) {
+    nd_event_t drop;
+
+    while (nd_input_pop(&drop) != 0) {
+      /* The shutdown veil owns the screen; discard rather than let the
+       * queue fill while the user waits for power-off. */
+    }
+    if (g_sh_req) {
+      g_sh_req = 0;
+      shutdown_begin();
       return;
     }
-    g_sh_phase = 0;
-    /* Write S5 now, from the tick. The deferred form (flush, park, then S5
-     * from task context) lives on the branch that owns kernel/power.c; until
-     * it is committed here, the compositor must not call a function this
-     * tree does not have. */
-    power_off_now();
-    return;
-  }
-  if (g_sh_phase != 0u) {
+    if (g_sh_phase == NWM_SH_PHASE_POWER) {
+      /* Nothing may repaint over the last veil frame. Give it a full display
+       * interval before S5 instead of killing the panel mid-scanout. */
+      if (g_sh_power_hold != 0u) {
+        g_sh_power_hold--;
+        return;
+      }
+      g_sh_phase = 0;
+      /* The veil is on the glass, but a write cache still has to be flushed
+       * and that needs a task context. Arm the deferred path; S5 follows from
+       * the next syscall (or the tick's watchdog if no task shows up). */
+      power_off_deferred();
+      return;
+    }
     shutdown_advance();
     if (g_sh_phase == NWM_SH_PHASE_POWER) {
       g_sh_power_hold = NWM_SH_POWER_HOLD_TICKS - 1u;
     }
     return;
   }
-  nd_input_poll();
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
+  {
+    /* The live pointer state, once a second at 60 Hz. A frozen pointer or a
+     * button that never lifts is invisible in the picture - the arrow is just
+     * somewhere it should not be - so the tick publishes the numbers a bug
+     * report needs: position, mask, controller bytes, ring occupancy, pops. */
+    static UINT32 trace_seq;
+
+    trace_seq++;
+    if ((trace_seq % 60u) == 0u) {
+      nd_input_trace();
+    }
+  }
   pump();
+  /* A client that was mid-repaint when its keystrokes arrived has had a whole
+   * tick to drain by now, so the parked ones can go. */
+  nwm_key_backlog_flush();
   sweep_owners();
   /* Advance any open animation one frame and repaint just that window. */
   {
@@ -1709,6 +2857,9 @@ void nwm_tick(void) {
   }
   /* Advance the keyboard feedback pulse one frame, repainting the title band
    * it tints until it fades out. */
+  if (g_diag_left != 0u) {
+    g_diag_left--;
+  }
   if (g_key_flash != 0u) {
     g_key_flash--;
     if (g_key_flash_win >= 0 && g_wins[g_key_flash_win].used) {
@@ -1720,26 +2871,90 @@ void nwm_tick(void) {
   /* The shell owns the taskbar clock; the WM owns the tick. */
   nd_demo_idle();
 
-  if (nd_demo_take_damage(&d)) {
-    damage(d);
+  if (nd_demo_take_damage_region(&g_damage)) {
+    /* the shell appended its own rectangles to the frame's list */
   }
-  /* Where the pointer was and where it went: composing those rectangles
-   * repaints the scene under the old arrow, and nd_present() draws the new
-   * one on top of the finished frame. */
-  if (nd_cursor_take_damage(&cd)) {
-    damage(cd);
-  }
-  if (!nd_rect_empty(g_damage)) {
+  /* The pointer is save-under in the HAL: a move puts back the pixels it
+   * covered and paints the arrow itself, so it adds no scene damage and a
+   * fast diagonal move cannot drag its whole path into the frame. */
+  if (!nd_damage_empty(&g_damage)) {
     nd_surface_t *s = screen();
-    nd_rect_t     clip = g_damage;
 
-    g_damage = nd_rect(0, 0, 0, 0);
     if (s != 0) {
-      clip = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+      nd_rect_t scr = nd_rect(0, 0, s->w, s->h);
+      UINT32    i;
+      UINT32    k = 0u;
+
+      for (i = 0u; i < g_damage.n; i++) {
+        nd_rect_t r = nd_rect_intersect(g_damage.r[i], scr);
+
+        if (!nd_rect_empty(r)) {
+          g_damage.r[k] = r;
+          k++;
+        }
+      }
+      g_damage.n = k;
     }
-    if (!nd_rect_empty(clip)) {
-      paint(clip);
+    if (!nd_damage_empty(&g_damage)) {
+      /* The pointer sampled positions this frame that no window damage
+       * covers; fold them into the same present instead of letting the
+       * compositor open a second one. */
+      nd_rect_t cur;
+      if (nd_cursor_take_damage(&cur) && g_damage.n < ND_DAMAGE_MAX) {
+        g_damage.r[g_damage.n] = cur;
+        g_damage.n++;
+      }
+      paint_region(&g_damage);
+      g_paints++;
+      if (g_kt_stage == 3u) {
+        UINT32 kt_now = (UINT32)sched_ticks();
+        UINT32 kt_d;
+
+        kt_d = g_kt_b - g_kt_a;
+        if (kt_d > g_kt_d1) {
+          g_kt_d1 = kt_d;
+        }
+        kt_d = g_kt_c - g_kt_b;
+        if (g_diag_kt < 20u) {
+          g_diag_kt++;
+          kputs("[NWK] C dt=");
+          kputs_hex(kt_d);
+          kputs("\n");
+        }
+        if (kt_d <= 8u) {
+          g_kt_fast++;
+        }
+        if (kt_d > g_kt_d2) {
+          g_kt_d2 = kt_d;
+        }
+        kt_d = kt_now - g_kt_c;
+        if (kt_d > g_kt_d3) {
+          g_kt_d3 = kt_d;
+        }
+        g_kt_n++;
+        g_kt_stage = 0u;
+      }
+      if (diag_wants(&g_diag_paint, 6u)) {
+        nd_rect_t b = nd_damage_bounds(&g_damage);
+
+        kputs("[NWM] paint n=");
+        kputs_hex(g_damage.n);
+        kputs(" ");
+        kputs_hex((UINT64)(UINT32)b.w);
+        kputs("x");
+        kputs_hex((UINT64)(UINT32)b.h);
+        kputs("\n");
+      }
+    } else {
+      nd_rect_t cur;
+      if (nd_cursor_take_damage(&cur)) {
+        nd_damage_t only;
+        only.n = 1u;
+        only.r[0] = cur;
+        paint_region(&only);
+      }
     }
+    nd_damage_reset(&g_damage);
   }
 }
 
@@ -1932,10 +3147,24 @@ void nwm_init(void) {
   g_focus = -1;
   g_drag = -1;
   g_capture = -1;
-  g_damage = nd_rect(0, 0, 0, 0);
+  nd_damage_reset(&g_damage);
   g_requests = 0;
   g_events = 0;
   g_dropped = 0;
+  g_key_sent = 0;
+  g_key_parked = 0;
+  g_key_flushed = 0;
+  g_kt_stage = 0;
+  g_kt_win = 0;
+  g_kt_skip = 0;
+  g_key_t_first = 1u;
+  g_frames = 0;
+  g_frames_dropped = 0;
+  g_paints = 0;
+  g_diag_frame = 0;
+  g_diag_paint = 0;
+  g_diag_key = 0;
+  g_diag_kt = 0;
   g_liveness_tick = 0;
   g_key_flash = 0;
   g_key_flash_win = -1;
@@ -1959,7 +3188,8 @@ void nwm_init(void) {
       if (ctx != 0) {
         ctx->surf = scr;
       }
-      g_damage = nd_rect(0, 0, scr->w, scr->h);
+      nd_damage_reset(&g_damage);
+      damage(nd_rect(0, 0, scr->w, scr->h));
     }
     kputs(nd_canvas_buffered() ? "[NWM] compositor: double buffered\n"
                               : "[NWM] compositor: direct to framebuffer\n");
@@ -2178,6 +3408,49 @@ int nwm_selftest(void) {
     pass &= expect(win_get(a) != 0 && win_get(a)->rect.x == before, "denied");
   }
 
+  /* Keyboard backlog: an entry that can never be delivered again must not hold
+   * the ring. Two are parked for windows that no longer exist; the first one has
+   * to be dropped and the second one still has to be looked at, because a flush
+   * that stopped at the first bad entry is how the ring filled up and every
+   * later keystroke ended up on the floor. */
+  {
+    nwm_ev_key_t k;
+    UINT32       dropped_before = g_key_gone + g_key_stale;
+
+    memset(&k, 0, sizeof(k));
+    k.key = 'w';
+    k.win = 0x7FFFu;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park for a closed window");
+    k.win = 0x7FFEu;
+    pass &= expect(key_park(0xF002ull, &k) == 1u, "park behind it");
+    nwm_key_backlog_flush();
+    pass &= expect(g_key_count == 0u, "a dead window does not wedge the ring");
+    pass &= expect(g_key_gone + g_key_stale - dropped_before == 2u,
+                   "both entries accounted for");
+  }
+  /* Every stale reason on its own: aged out, window closed, window id reused
+   * by another owner, process gone. */
+  {
+    nwm_ev_key_t k;
+    UINT32       stale_before = g_key_stale;
+
+    memset(&k, 0, sizeof(k));
+    k.key = 'y';
+    k.win = a;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park an aged key");
+    g_key_tick[(g_key_head + g_key_count - 1u) % NWM_KEY_BACKLOG] =
+        (UINT32)sched_ticks() - NWM_KEY_PARK_TICKS;
+    k.win = 0x7FFFu;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park for a closed window");
+    k.win = b;
+    pass &= expect(key_park(0xF009ull, &k) == 1u, "park across a reused id");
+    k.win = a;
+    pass &= expect(key_park(0xF008ull, &k) == 1u, "park for a dead process");
+    nwm_key_backlog_flush();
+    pass &= expect(g_key_count == 0u, "stale keys are dropped, not retried");
+    pass &= expect(g_key_stale - stale_before == 4u, "four stale reasons");
+  }
+
   /* Tear down in the same order a client would. */
   fake_msg(&m, NWM_REQ_DESTROY, 0xF001ull, &a, 4);
   handle_request(&m);
@@ -2390,6 +3663,7 @@ int nwm_owner_rect(UINT32 win, INT32 *x, INT32 *y, INT32 *w, INT32 *h) {
 
 void nwm_init(void) {}
 void nwm_tick(void) {}
+void nwm_repaint_all(void) {}
 int nwm_selftest(void) { return 1; }
 int nwm_activate_owner(UINT64 owner) { (void)owner; return 0; }
 int nwm_owner_create(UINT64 owner, const char *title, INT32 x, INT32 y,

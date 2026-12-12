@@ -112,6 +112,38 @@ static UINT16 tcp_window(void) {
   return (UINT16)((free > 4096u) ? 4096u : free);
 }
 
+/* Result of the most recent transmit attempt. A caller that gives up waiting
+ * for a SYN-ACK needs to know whether the SYN ever left the host at all; an
+ * ARP miss and an unanswered SYN look identical from the phase alone. */
+static int g_tx_rc = -127;
+
+int net_tcp_tx_rc(void) { return g_tx_rc; }
+
+/*
+ * Caller-driven SYN retransmit. net_tcp_tick() paces itself against
+ * sched_ticks(), and a service call runs with the timer tick stopped: the
+ * deadline never expires there, so a first SYN that failed on an ARP miss was
+ * never resent and every fetch ended in a connect timeout. The wait loop owns
+ * the real clock (cpu_uptime_us), so the retry is driven from there.
+ */
+static UINT64 g_kick_us;
+
+static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len);
+
+void net_tcp_kick(UINT64 now_us) {
+  if (g_phase != NET_TCP_WAIT) {
+    return;
+  }
+  if (g_kick_us != 0u && (now_us - g_kick_us) < 250000ull) {
+    return; /* 250 ms between attempts */
+  }
+  g_kick_us = now_us;
+  if (g_tries < 8u) {
+    g_tries++;
+  }
+  (void)tcp_emit(g_iss, TF_SYN, 0, 0);
+}
+
 /* Returns 0 when the frame went out, or the net_send_ip result. */
 static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len) {
   UINT8  seg[20u + NET_TCP_TX_CAP];
@@ -132,6 +164,7 @@ static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len) {
   }
   put16w(seg + 16, csum_tcp(net_cfg()->ip, g_dst, seg, 20u + len));
   rc = net_send_ip(g_dst, 6u, seg, 20u + len);
+  g_tx_rc = rc;
   return rc;
 }
 
@@ -164,6 +197,7 @@ int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
   g_tries = 0;
   g_phase = NET_TCP_WAIT;
   g_deadline = sched_ticks() + 100u;
+  g_kick_us = 0;
   (void)tcp_emit(g_iss, TF_SYN, 0, 0); /* ARP miss is retried by the tick */
   kputs("[NET] tcp connect\n");
   return 0;
@@ -292,6 +326,16 @@ void net_tcp_input(const UINT8 *p, UINT32 len, UINT32 src) {
   }
   plen = len - hdr;
 
+  /* The checksum covers the pseudo header and every byte of the segment, so a
+   * segment that arrived damaged sums to something other than zero. Without
+   * this check a flipped bit was copied into the receive buffer and ACKed:
+   * the page rendered a run of garbage and no counter anywhere said a word
+   * about it. A bad segment is dropped without an ACK - the peer's retransmit
+   * timer brings a clean copy back. */
+  if (csum_tcp(src, net_cfg()->ip, p, len) != 0u) {
+    return;
+  }
+
   if ((flags & TF_RST) != 0u) {
     g_phase = NET_TCP_FAIL;
     kputs("[NET] tcp reset\n");
@@ -339,7 +383,17 @@ void net_tcp_input(const UINT8 *p, UINT32 len, UINT32 src) {
         g_rx[g_rxlen + i] = p[hdr + i];
       }
       g_rxlen += take;
-      g_rcv += plen;
+      /* Only the bytes that actually reached the buffer are acknowledged.
+       * Advancing the edge by the whole segment told the peer we had taken
+       * bytes we had just dropped, so it never resent them and the middle of
+       * a reply vanished while every counter said "received". Anything left
+       * over stays owed and comes back at this edge. */
+      g_rcv += take;
+      if (take < plen) {
+        kputs("[NET] tcp window drop ");
+        kputs_hex((UINT64)(plen - take));
+        kputs("\n");
+      }
       kputs("[NET] tcp rx ");
       kputs_hex((UINT64)g_rxlen);
       kputs(" bytes\n");
@@ -348,11 +402,16 @@ void net_tcp_input(const UINT8 *p, UINT32 len, UINT32 src) {
       kputs("[TCP] OOO drop seq="); kputs_hex((UINT64)seq);
       kputs(" expect="); kputs_hex((UINT64)g_rcv);
       kputs(" seen="); kputs_hex((UINT64)g_seg_seen);
+      kputs(" ooo="); kputs_hex((UINT64)g_seg_ooo);
       kputs("\n");
     }
     (void)tcp_emit(g_snd, TF_ACK, 0, 0);
   }
-  if ((flags & TF_FIN) != 0u) {
+  /* The FIN sits one sequence number past the segment's data, so it only makes
+   * sense once that data is entirely in the buffer. If the window cut the tail
+   * off above, the edge stayed behind and this FIN still belongs to bytes we
+   * have not taken: leave the connection open and let the peer resend both. */
+  if ((flags & TF_FIN) != 0u && seq + plen == g_rcv) {
     g_rcv++;
     (void)tcp_emit(g_snd, TF_ACK, 0, 0);
     g_phase = NET_TCP_CLOSED;

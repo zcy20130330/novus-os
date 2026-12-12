@@ -40,6 +40,7 @@
 #define SYSINFO_REQ_NCSI      0x031Au /* start an NCSI connectivity probe */
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
+#define SYSINFO_REQ_INSTALL   0x031Fu /* are the installer payloads staged? */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -64,6 +65,7 @@ typedef struct {
 #define SYSINFO_RSP_DISPLAY 0x0319u
 #define SYSINFO_RSP_DEVLIST  0x031Cu
 #define SYSINFO_RSP_DEVFIELD 0x031Eu
+#define SYSINFO_RSP_INSTALL  0x0320u
 #define SYSINFO_RSP_ERR    0x03FFu
 
 /* Directories the file manager can browse. */
@@ -231,10 +233,17 @@ typedef struct {
   UINT16 total;
   UINT8  n;
   UINT8  pad;
-  UINT32 pad0; /* keeps rec 8-byte aligned, matching the Rust layout */
   /* sched_info2_t rec[3] follows; declared as raw bytes so this header
-   * does not depend on sched.h. */
-  UINT8  rec[3 * 32];
+   * does not depend on sched.h. Each record is 40 bytes.
+   *
+   * There is deliberately no padding word between the header and the
+   * records: the client (apps/src/sinfo.rs Tasks2Rsp) is `u16 total, u8 n,
+   * u8 pad, Task2 rec[3]`, so its first record starts at byte 4. A `UINT32
+   * pad0` here used to move the kernel's records to byte 8 while the client
+   * kept reading from byte 4 - every field came back one field late, which
+   * is why the task manager showed an empty name column and "idle" for the
+   * state of every process. Keep the two layouts identical. */
+  UINT8  rec[3 * 40];
 } sysinfo_tasks2_t;
 
 typedef struct {

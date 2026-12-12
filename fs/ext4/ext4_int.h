@@ -39,10 +39,42 @@ int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
 int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in, UINT32 lblk,
                     UINT32 len, UINT64 phys);
 
-/* Free every data block of an inode and reset its extent tree. */
+/* Does this volume describe file blocks with extent trees? An ext2/ext3 volume
+ * (or an ext4 one made with -O ^extent) does not: its inodes are classic block
+ * maps, and an extent header written there is an inode no other driver reads. */
+int ext4_extents_on(ext4_fs_t *fs);
+
+/* Name a block the caller allocated and filled at `lblk` in a classic block
+ * map, creating the indirect blocks the map is missing. The block itself is
+ * counted by the call, and stays with the caller when the call fails. */
+int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
+
+/* Free every data block of an inode and reset its extent tree. Returns -1
+ * when the tree is not one this driver can walk, in which case nothing was
+ * released. */
 int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino);
+
+/* Would ext4_inode_truncate() be able to free this inode's blocks? Answered
+ * before a name is removed, so an un-walkable tree leaves the name in place. */
+int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino);
 
 /* How many extents fit in one extent tree node. */
 #define EXT4_EXTENTS_PER_LEAF 4u
+
+/* metadata_csum: see csum.c. Every helper is a no-op on a volume without the
+ * feature, so callers never test it themselves. */
+UINT32 ext4_crc32c(UINT32 crc, const void *buf, UINT32 len);
+void   ext4_csum_seed_init(ext4_fs_t *fs);
+void   ext4_csum_super(ext4_fs_t *fs, UINT8 *sb);
+void   ext4_csum_group_desc(ext4_fs_t *fs, UINT32 g, UINT8 *desc);
+void   ext4_csum_inode(ext4_fs_t *fs, UINT32 ino, UINT8 *inode);
+void   ext4_csum_extent_block(ext4_fs_t *fs, UINT32 ino, UINT32 gen,
+                              UINT8 *blk);
+void   ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
+                              const UINT8 *bitmap);
+
+/* The group whose descriptor holds the block/inode bitmap of group `g`: in a
+ * flex group that is its first member. */
+UINT32 ext4_flex_leader(const ext4_fs_t *fs, UINT32 g);
 
 #endif /* NOVUS_EXT4_INT_H */

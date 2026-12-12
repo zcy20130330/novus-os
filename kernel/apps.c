@@ -7,15 +7,20 @@
  */
 
 #include "apps.h"
+#if CONFIG_NOVUS_APPS
 #include "apps_blobs.h"
+#endif
 #include "nuc.h"
+#include "nwm.h"
 #include "sched.h"
 #include "kernel.h"
 #include "session.h"
 #include "install.h"
+#include "sysapps.h"
 #if CONFIG_NOVUS_WIN32
 #include "win32_blobs.h"
 #include "pe.h"
+#include "pe32.h"
 #endif
 
 typedef struct {
@@ -24,6 +29,7 @@ typedef struct {
   const unsigned int  *size;
 } app_t;
 
+#if CONFIG_NOVUS_APPS
 static const app_t g_apps[] = {
     {"fileman", k_app_fileman, &k_app_fileman_len},
     {"taskman", k_app_taskman, &k_app_taskman_len},
@@ -33,7 +39,17 @@ static const app_t g_apps[] = {
     {"setup", k_app_setup, &k_app_setup_len},
     {"nsh", k_app_nsh, &k_app_nsh_len},
     {"devmgmt", k_app_devmgmt, &k_app_devmgmt_len},
+#if CONFIG_NOVUS_NOVUSD
     {"novusd", k_app_novusd, &k_app_novusd_len},
+#endif
+    {"dwm", k_app_dwm, &k_app_dwm_len},
+    /* 图形应用最小示例：docs/应用图形化开发指南.md 的配套程序。
+     * 追加在表尾，前面的索引不动 —— /apps 的顺序和 spawn 的 ID 都吃索引。 */
+    {"hello", k_app_hello, &k_app_hello_len},
+    {"imgview", k_app_imgview, &k_app_imgview_len},
+    /* 首次开机引导：持久盘上没有账户时由 kmain 拉起。 */
+    {"oobe", k_app_oobe, &k_app_oobe_len},
+    {"browser", k_app_browser, &k_app_browser_len},
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
@@ -88,13 +104,16 @@ static int name_is(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
+#if CONFIG_NOVUS_APPS
 /* Two applications are allowed before a session exists, and both are
  * bootstrap paths: the login window itself, and the installer (a machine
  * being installed has no account yet). Names, not table positions - the
  * setup app shifted every index once already. */
 static int app_is_bootstrap(const char *name) {
-  return name_is(name, "session") || name_is(name, "setup");
+  return name_is(name, "session") || name_is(name, "setup") ||
+         name_is(name, "oobe");
 }
+#endif
 
 int apps_launch(UINT32 i) {
   int rc;
@@ -120,7 +139,21 @@ int apps_launch(UINT32 i) {
   kputs(" bytes)\n");
   /* The blobs are linked at 0x400000, which is where nuc_spawn_blob maps
    * them; entry offset 0 is `_start`, forced by the linker script. */
-  rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+  /* The system tree first. /Novus/bin/<name>.nuc holds the same image that
+   * is embedded below, written out at boot; running the file means there is
+   * one definition of the program and it is a file the user can see. The
+   * embedded copy is still the answer when the medium has none (read-only
+   * ISO, or a volume the seed could not write). */
+  rc = sysapps_spawn(g_apps[i].name);
+  if (rc == 0) {
+    kputs("[APPS] image from " SYSAPP_DIR "\n");
+  } else {
+    if (rc != SYSAPP_ENOFILE) {
+      kputs("[APPS] " SYSAPP_DIR " load failed, falling back to the "
+            "embedded image\n");
+    }
+    rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+  }
   if (rc != 0) {
     kputs("[APPS] spawn failed: ");
     kputs_hex((UINT64)(INT64)rc);
@@ -148,7 +181,113 @@ int apps_launch_name(const char *name) {
   if (w >= 0) {
     return apps_win32_launch((UINT32)w);
   }
+  w = apps_wow32_find(name);
+  if (w >= 0) {
+    return apps_wow32_launch((UINT32)w);
+  }
   return -1;
+}
+
+int apps_launch_service(const char *name) {
+  int i = apps_find(name);
+
+  if (i < 0) {
+    return -1;
+  }
+  if (sched_find_name(name) != 0) {
+    return APPS_ERUNNING;
+  }
+  kputs("[APPS] launching service ");
+  kputs(name);
+  kputs("\n");
+  /* Same rule as a normal launch: the file in /Novus/bin is the one
+   * definition of the program, the embedded blob is the fallback. Running
+   * the embedded copy for services meant the same name could execute
+   * different bytes depending on who started it. */
+  {
+    int rc = sysapps_spawn(g_apps[i].name);
+
+    if (rc != 0) {
+      rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+    }
+    return rc;
+  }
+}
+
+#else /* !CONFIG_NOVUS_APPS */
+
+UINT32 apps_count(void) { return 0; }
+const char *apps_name(UINT32 i) { (void)i; return 0; }
+UINT32 apps_size(UINT32 i) { (void)i; return 0; }
+const UINT8 *apps_data(UINT32 i) { (void)i; return 0; }
+int apps_find(const char *name) { (void)name; return -1; }
+int apps_launch(UINT32 i) { (void)i; return -1; }
+int apps_launch_service(const char *name) { (void)name; return -1; }
+
+#endif /* CONFIG_NOVUS_APPS */
+
+/* ---- deferred launch ---------------------------------------------------
+ *
+ * The shell used to call apps_launch_name() straight from the timer tick
+ * that carried the click. That path reads the image out of the file system
+ * and builds a page table, both with interrupts off, so one click on a dock
+ * icon froze the machine for the length of the read. The request is parked
+ * here instead and serviced from a context where blocking work is legal.
+ */
+/* One slot per tick was not enough: the shell calls apps_defer_launch() from
+ * the widget handlers, and two handlers can run inside the same tick (a fast
+ * second click after the first one, or a double click that lands on two
+ * different dock icons). The second request used to be rejected and the icon
+ * simply did nothing. A small ring keeps every request of a tick and still
+ * bounds the state to a fixed size. */
+#define APPS_DEFER_SLOTS 4
+#define APPS_DEFER_NAME  32
+
+static char   g_defer_name[APPS_DEFER_SLOTS][APPS_DEFER_NAME];
+static UINT32 g_defer_head;   /* next entry to service */
+static UINT32 g_defer_tail;   /* next free entry */
+static UINT32 g_defer_count;
+
+int apps_defer_launch(const char *name) {
+  UINTN i = 0u;
+  char *dst;
+
+  if (name == 0 || g_defer_count >= APPS_DEFER_SLOTS) {
+    return -1;
+  }
+  dst = g_defer_name[g_defer_tail];
+  while (name[i] != '\0' && i + 1u < APPS_DEFER_NAME) {
+    dst[i] = name[i];
+    i++;
+  }
+  dst[i] = '\0';
+  g_defer_tail = (g_defer_tail + 1u) % APPS_DEFER_SLOTS;
+  g_defer_count++;
+  return 0;
+}
+
+int apps_service_deferred(void) {
+  char name[APPS_DEFER_NAME];
+  int  rc = 0;
+
+  while (g_defer_count != 0u) {
+    memcpy(name, g_defer_name[g_defer_head], sizeof(name));
+    g_defer_head = (g_defer_head + 1u) % APPS_DEFER_SLOTS;
+    g_defer_count--;
+    rc = apps_launch_name(name);
+    if (rc == APPS_ERUNNING) {
+      task_t *t = sched_find_name(name);
+
+      if (t != 0) {
+        (void)nwm_activate_owner(t->pid);
+      }
+    } else if (rc != 0) {
+      kputs("[APPS] deferred launch failed: ");
+      kputs(name);
+      kputs("\n");
+    }
+  }
+  return rc;
 }
 
 #if CONFIG_NOVUS_WIN32
@@ -252,6 +391,53 @@ int apps_win32_launch(UINT32 i) {
   return rc;
 }
 
+/* ---- PE32 images, executed by the WOW32 compatibility executor -------- */
+
+static const app_t g_wow32[] = {
+    {"wowdemo.exe", k_app_wowdemo32_exe, &k_app_wowdemo32_exe_len},
+};
+
+UINT32 apps_wow32_count(void) {
+  return (UINT32)(sizeof(g_wow32) / sizeof(g_wow32[0]));
+}
+
+const char *apps_wow32_name(UINT32 i) {
+  return (i < apps_wow32_count()) ? g_wow32[i].name : 0;
+}
+
+UINT32 apps_wow32_size(UINT32 i) {
+  return (i < apps_wow32_count()) ? *g_wow32[i].size : 0u;
+}
+
+int apps_wow32_find(const char *name) {
+  UINT32 i;
+
+  for (i = 0u; i < apps_wow32_count(); i++) {
+    if (name_is(g_wow32[i].name, name)) return (int)i;
+  }
+  return -1;
+}
+
+int apps_wow32_launch(UINT32 i) {
+  int rc;
+
+  if (i >= apps_wow32_count()) return -1;
+  if (!session_logged_in()) return APPS_EAUTH;
+  if (sched_find_name(g_wow32[i].name) != 0) return APPS_ERUNNING;
+  kputs("[APPS] launching PE32 ");
+  kputs(g_wow32[i].name);
+  kputs(" (");
+  kputs_hex(*g_wow32[i].size);
+  kputs(" bytes)\n");
+  rc = pe32_load(g_wow32[i].name, g_wow32[i].data, *g_wow32[i].size);
+  if (rc != 0) {
+    kputs("[APPS] WOW32 spawn failed: ");
+    kputs_hex((UINT64)(INT64)rc);
+    kputs("\n");
+  }
+  return rc;
+}
+
 #else /* !CONFIG_NOVUS_WIN32 */
 
 UINT32 apps_win32_count(void) { return 0; }
@@ -259,5 +445,10 @@ const char *apps_win32_name(UINT32 i) { (void)i; return 0; }
 UINT32 apps_win32_size(UINT32 i) { (void)i; return 0; }
 int apps_win32_find(const char *name) { (void)name; return -1; }
 int apps_win32_launch(UINT32 i) { (void)i; return -1; }
+UINT32 apps_wow32_count(void) { return 0; }
+const char *apps_wow32_name(UINT32 i) { (void)i; return 0; }
+UINT32 apps_wow32_size(UINT32 i) { (void)i; return 0; }
+int apps_wow32_find(const char *name) { (void)name; return -1; }
+int apps_wow32_launch(UINT32 i) { (void)i; return -1; }
 
 #endif /* CONFIG_NOVUS_WIN32 */

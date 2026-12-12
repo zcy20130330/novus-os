@@ -16,16 +16,20 @@
 #ifndef NOVUS_NOVU_FORMAT_H
 #define NOVUS_NOVU_FORMAT_H
 
-#ifndef UINT8
+#ifndef NOVUS_TYPES_DEFINED
+/* The kernel's <uefi.h> defines the same names with "unsigned long
+ * long"; on an LP64 host that is a different type than uint64_t, so a
+ * translation unit has to use one spelling only. */
 #include <stdint.h>
-typedef uint8_t  UINT8;
-typedef uint16_t UINT16;
-typedef uint32_t UINT32;
-typedef uint64_t UINT64;
-#endif
-#ifndef INT32
-typedef int32_t  INT32;
-typedef int64_t  INT64;
+/* The same spelling the kernel uses, so a translation unit that sees this
+ * header first and <uefi.h> second ends up with one set of types. */
+typedef unsigned char      UINT8;
+typedef unsigned short     UINT16;
+typedef unsigned int       UINT32;
+typedef unsigned long long UINT64;
+typedef int                INT32;
+typedef long long          INT64;
+#define NOVUS_TYPES_DEFINED 1
 #endif
 
 /* ---- carrier types (header.file_type) ---- */
@@ -144,9 +148,10 @@ typedef struct __attribute__((packed)) {
 #define NOVU_OP_INSTALL  3u   /* install by uuid               */
 #define NOVU_OP_DEFER    4u   /* defer an optional/recommend   */
 #define NOVU_OP_IGNORE   5u   /* ignore an update              */
-#define NOVU_OP_ROLLBACK 6u   /* withdraw/rollback by uuid     */
+#define NOVU_OP_ROLLBACK 6u   /* rollback latest (optional UUID) */
 #define NOVU_OP_RETRY    7u   /* retry a failed update         */
 #define NOVU_OP_CONFIG   8u   /* read/write policy             */
+#define NOVU_OP_APPLY_LOCAL 9u /* verify/apply package at path   */
 
 typedef struct __attribute__((packed)) {
     UINT32 op;
@@ -177,12 +182,17 @@ _Static_assert(sizeof(user_update_info_t) == 84u, "update info ABI drift");
 #define NOVU_HTTP_GET  0u
 #define NOVU_HTTP_HEAD 1u
 #define NOVU_HTTP_POST 2u
+/* Transport flags carried in `reserved`. With no flag the request is TLS
+ * (https://, port 443 by default); NOVU_HTTP_FLAG_PLAIN sends the same GET over
+ * bare TCP (http://, port 80 by default) and skips the trust-anchor check,
+ * because there is no certificate to verify. */
+#define NOVU_HTTP_FLAG_PLAIN 0x01u
 typedef struct __attribute__((packed)) {
     char   host[128];
     char   path[192];
     UINT16 port;
     UINT8  method;
-    UINT8  reserved;
+    UINT8  reserved;   /* NOVU_HTTP_FLAG_* */
     UINT64 range_start;
     UINT32 range_len;
     UINT32 response_cap;

@@ -16,9 +16,9 @@
 #
 # Defaults (all overridable):
 #   image URL   --url / NOVUS_IMAGE_URL / out/latest-image-url.txt / built-in
-#   QEMU        --qemu / QEMU_BIN (/home/user/local/bin/qemu-novus if present)
-#   OVMF        --ovmf-dir  (default /home/user/local/usr/share/OVMF)
-#   QEMU data   --qemu-share (default /home/user/local/usr/share/qemu)
+#   QEMU        --qemu / QEMU_BIN (~/local/bin/qemu-novus if present)
+#   OVMF        --ovmf-dir  (default ~/local/usr/share/OVMF)
+#   QEMU data   --qemu-share (default ~/local/usr/share/qemu)
 #   artifacts   --output    (default out/qemu-smoke)
 #
 set -uo pipefail
@@ -31,8 +31,9 @@ SCENARIOS=all
 IMAGE=""
 URL="${NOVUS_IMAGE_URL:-}"
 QEMU_BIN="${QEMU_BIN:-}"
-OVMF_DIR="${OVMF_DIR:-/home/user/local/usr/share/OVMF}"
-QEMU_SHARE="${QEMU_SHARE:-/home/user/local/usr/share/qemu}"
+QEMU_LOCAL="${HOME}/local"
+OVMF_DIR="${OVMF_DIR:-${QEMU_LOCAL}/usr/share/OVMF}"
+QEMU_SHARE="${QEMU_SHARE:-${QEMU_LOCAL}/usr/share/qemu}"
 KEEP=0
 
 # Latest build artifact published on the project CDN. Change this one line (or
@@ -134,8 +135,8 @@ command -v "$PYTHON" >/dev/null 2>&1 || die "python3 not found (set PYTHON)"
   die "Pillow is required: $PYTHON -m pip install pillow"
 
 if [[ -z "$QEMU_BIN" ]]; then
-  if [[ -x /home/user/local/bin/qemu-novus ]]; then
-    QEMU_BIN=/home/user/local/bin/qemu-novus
+  if [[ -x "${QEMU_LOCAL}/bin/qemu-novus" ]]; then
+    QEMU_BIN="${QEMU_LOCAL}/bin/qemu-novus"
   else
     QEMU_BIN=qemu-system-x86_64
   fi
@@ -143,10 +144,10 @@ fi
 QEMU_PATH=$(command -v "$QEMU_BIN" 2>/dev/null || true)
 [[ -n "$QEMU_PATH" && -x "$QEMU_PATH" ]] || die "QEMU is not executable: $QEMU_BIN"
 
-# The project ships QEMU under /home/user/local with its own shared libraries
+# A locally installed QEMU may carry its own shared libraries
 # (libfuse3, libpmem, ...). Only touch the loader path for that install.
-if [[ "$QEMU_PATH" == /home/user/local/* ]]; then
-  for d in /home/user/local/usr/lib/x86_64-linux-gnu /home/user/local/lib/x86_64-linux-gnu; do
+if [[ "$QEMU_PATH" == "$QEMU_LOCAL"/* ]]; then
+  for d in "${QEMU_LOCAL}/usr/lib/x86_64-linux-gnu" "${QEMU_LOCAL}/lib/x86_64-linux-gnu"; do
     [[ -d "$d" ]] && LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   done
   export LD_LIBRARY_PATH
@@ -463,14 +464,24 @@ def check_usb(lines, scenario):
 # ---------------------------------------------------------------- screenshots
 
 def clock_rect(width, height):
-    """Dock clock block, derived from nd_demo.c (ND_DOCK_W/H/GAP)."""
+    """Dock clock block, derived from nd_demo.c's scaled dock geometry."""
     if width < 700 or height < 600:
         return (0, 0, 0, 0)
-    dock_w, dock_h, gap = 660, 56, 10
+    # nvgui.h: 1920x1080 reference, 70%..160% clamped per-mille scale.
+    scale = min(width * 1000 // 1920, height * 1000 // 1080)
+    scale = max(700, min(1600, scale))
+
+    def px(v):
+        return (v * scale + 500) // 1000
+
+    dock_w, dock_h, gap = px(660), px(56), px(10)
     tx = (width - dock_w) // 2
     ty = height - dock_h - gap
-    # Time at (tx + dock_w - 112, ty + 9, 96, 18); date at ty + 31. Pad 4 px.
-    return (max(0, tx + dock_w - 112 - 4), max(0, ty + 9 - 4), 96 + 8, 48)
+    # Time at (tx + dock_w - px(112), ty + px(9), px(96), px(18)); date at
+    # ty + px(31). Pad 4 px around the pair.
+    return (max(0, tx + dock_w - px(112) - 4),
+            max(0, ty + px(9) - 4), px(96) + 8,
+            px(31) - px(9) + px(18) + 8)
 
 
 def changed_mask(image):

@@ -52,6 +52,13 @@
 /* M11: the live menu's "no desktop" choice - the kernel skips the graphical
  * boot menu and launches the shell terminal directly. */
 #define SHM_BOOT_MODE_NO_DESKTOP 2
+/* 3: the image itself is the desktop build (DESKTOP.YES on its ESP).
+ * Like 2 it means "no menu"; unlike 2 it is not a user choice. */
+#define SHM_BOOT_MODE_DESKTOP  3
+/* 4: no boot UI at all - the firmware logo stays until the desktop paints.
+ * The boot stage sets this by default and switches back to LIVE only when
+ * Shift is held, so the kernel can skip both its splash and boot menu. */
+#define SHM_BOOT_MODE_QUIET    4
 
 /* M3: module-loading outcome. Modules are verified in the boot stage
  * too, because they are read off the ESP with the firmware's FAT driver
@@ -125,7 +132,25 @@ typedef struct {
   UINT64 dbg_fat[4];               /* 0x388: fat reader diag: ndev,vlba0,init,0 */
   UINT64 dbg_ktest;                /* 0x3A8: kernel write/read test result    */
 
-  UINT8  reserved[7456 - 16 - 24 - 16 - 40 - 64 - 48]; /* 0x3B0: pad to 8 KiB */
+  /* ---- M11: boot-stage log ring, carved out of the reserved tail (spec 2.3
+   * permits repurposing reserved bytes; no field above moves). klog_init()
+   * seeds the kernel ring from this before its own first line, so the boot
+   * splash shows the firmware stage as well as the kernel. ---- */
+  volatile UINT32 boot_log_len;    /* 0x3B0: valid bytes, capped at 4096 */
+  volatile UINT32 boot_log_head;   /* 0x3B4: next write index */
+  UINT8  boot_log[4096];           /* 0x3B8: chronological byte ring */
+
+  /* ---- Firmware's own view of the USB roots, recorded by the boot stage
+   * from the device paths it finds before ExitBootServices. The kernel prints
+   * it beside its xHCI reading: on a machine with no serial port, a photo of
+   * both numbers says whether the ports are really idle or whether the two
+   * stacks disagree about which port the device sits on.
+   * Carved out of the reserved tail only: no field above moves. ---- */
+  UINT32 fw_usb_n;                 /* 0x13B8: valid entries in fw_usb[] */
+  UINT32 fw_usb[8];                /* 0x13BC: (bdf << 8) | port,
+                                    *        bdf = bus << 16 | dev << 8 | fn */
+
+  UINT8  reserved[7248u - 8u - 4096u - 4u - 32u]; /* 0x13DC: pad to 8 KiB */
 } shared_mem_t;
 
 #define SHM_INSTALL_FLAG_PAYLOADS 0x00000001u /* ESP and system images staged */
@@ -161,7 +186,16 @@ _Static_assert(__builtin_offsetof(shared_mem_t, boot_usb_port) == 0x304,
 /* The wallpaper package occupies the next bytes of the reserved tail. */
 _Static_assert(__builtin_offsetof(shared_mem_t, wpkg_img_base) == 0x308,
                "shared_mem frozen layout drift: wpkg_img_base");
-_Static_assert(__builtin_offsetof(shared_mem_t, reserved) == 0x3B0,
+/* The M11 log ring is the first carve-out of the reserved tail. */
+_Static_assert(__builtin_offsetof(shared_mem_t, boot_log_len) == 0x3B0,
+               "shared_mem frozen layout drift: boot_log_len");
+_Static_assert(__builtin_offsetof(shared_mem_t, boot_log) == 0x3B8,
+               "shared_mem frozen layout drift: boot_log");
+_Static_assert(__builtin_offsetof(shared_mem_t, fw_usb_n) == 0x13B8,
+               "shared_mem frozen layout drift: fw_usb_n");
+_Static_assert(__builtin_offsetof(shared_mem_t, fw_usb) == 0x13BC,
+               "shared_mem frozen layout drift: fw_usb");
+_Static_assert(__builtin_offsetof(shared_mem_t, reserved) == 0x13DC,
                "shared_mem frozen layout drift: reserved");
 
 /* Boot stage (pre-ExitBootServices): zero the loader-owned handoff copy

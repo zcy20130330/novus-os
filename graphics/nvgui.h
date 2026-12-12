@@ -39,6 +39,11 @@ struct nd_icon_s;
 /* Drawn by ng_render_overlay(), i.e. above client windows: the start menu
  * and anything else that has to float over the desktop. */
 #define NG_WF_OVERLAY  0x0008u
+/* Icon tiles that sit straight on the wallpaper re-derive their ink and
+ * their hover plate from the pixels underneath: with the light theme on, a
+ * tile caption that follows theme.text turns dark and disappears into a
+ * dark photo. */
+#define NG_WF_INK_PAPER 0x0010u
 
 /* Runtime state bits. */
 #define NG_ST_HOVER   0x0001u
@@ -49,12 +54,36 @@ struct nd_icon_s;
 /* Theme metrics, in pixels at text scale 2. */
 #define NG_TITLE_H  32
 /* Drop shadow falloff around a window, in pixels. Damage for a window has
- * to cover this ring as well as the window rectangle. */
-#define NG_SHADOW_SPREAD 14
+ * to cover this ring as well as the window rectangle. Elevation 4 is the
+ * window-level shadow from the Fluent Design System. */
+#define NG_SHADOW_SPREAD nd_metrics()->shadow_elevation_4
+/* Fluent Design corner radii, read from theme tokens so that one value change
+ * in theme.toml propagates to every control, card and window without hunting. */
+#define NG_WINDOW_CORNER  nd_metrics()->radius_window
+#define NG_CARD_CORNER    nd_metrics()->radius_card
+#define NG_CONTROL_CORNER nd_metrics()->radius_control
+#define NG_PROGRESS_CORNER nd_metrics()->radius_progress
+#define NG_PILL_CORNER    nd_metrics()->radius_pill
 #define NG_BORDER   1
 #define NG_PAD      10
 #define NG_ROW_H    24
 #define NG_TEXT_SCALE 2u
+
+/* Shell geometry is authored at 1920x1080. At any other resolution the
+ * dock and the desktop icon grid are laid out through ng_ui_px() so a
+ * small panel keeps a usable icon and a 4K panel does not get a postage
+ * stamp. The scale is the smaller of the two axis ratios (per mille),
+ * clamped so extreme aspect ratios cannot distort the shell. */
+#define NG_UI_REF_W     1920
+#define NG_UI_REF_H     1080
+#define NG_UI_SCALE_MIN 700   /* 70% */
+#define NG_UI_SCALE_MAX 1600  /* 160% */
+
+/* Set from the surface passed to ng_init(); when called before any context
+ * exists the scale is derived from nd_screen(). Returns per mille. */
+INT32 ng_ui_scale(void);
+void  ng_ui_scale_from_screen(INT32 w, INT32 h);
+INT32 ng_ui_px(INT32 px);
 
 typedef enum {
   NG_DESKTOP = 0,
@@ -105,6 +134,7 @@ typedef enum {
   NG_ICON_WIFI
 } ng_icon_kind_t;
 
+struct nd_icon_s;
 typedef struct ng_widget ng_widget_t;
 typedef struct ng_ctx ng_ctx_t;
 
@@ -150,6 +180,8 @@ struct ng_widget {
     struct {
       const char *text;
       UINT8       icon; /* ng_icon_kind_t, 0 = a plain text button */
+      /* A colour image replaces the monochrome vector glyph when set. */
+      const struct nd_icon_s *img;
     } button;
     struct {
       const char *text;
@@ -243,7 +275,7 @@ struct ng_ctx {
   UINT8         buttons;
   ng_widget_t  *menu;      /* the single shared context menu, if any */
   UINT32        frame;
-  nd_rect_t     damage;
+  nd_damage_t   damage;
   ng_theme_t    theme;
 };
 
@@ -294,6 +326,11 @@ void ng_menu_close(ng_widget_t *w);
 ng_widget_t *ng_button_icon(ng_widget_t *w, const char *text,
                             ng_icon_kind_t kind, ng_action_fn fn);
 
+/* Give a button a real colour icon. The vector kind stays as the fallback
+ * when no image is available. */
+ng_widget_t *ng_button_icon_image(ng_widget_t *w,
+                                  const struct nd_icon_s *img);
+
 /* A colour swatch (accent / wallpaper pickers). */
 ng_widget_t *ng_swatch(ng_widget_t *w, nd_color_t color, int selected,
                        ng_action_fn fn);
@@ -323,6 +360,12 @@ void ng_draw_caption(nd_surface_t *s, nd_rect_t frame, const ng_theme_t *t,
 /* Mark a widget (and its children) as overlay content. */
 void ng_set_overlay(ng_widget_t *w, int on);
 
+/* Make an icon tile sample the wallpaper under itself for its caption and
+ * glyph colour (and for the wash behind the pointer) instead of taking
+ * theme.text. Used by the desktop icon column, which is drawn on the photo
+ * rather than on a themed panel. */
+void ng_set_paper_ink(ng_widget_t *w, int on);
+
 /* True when (x,y) is over a visible overlay card (an open start menu). */
 int ng_overlay_hit(INT32 x, INT32 y);
 
@@ -340,6 +383,10 @@ void ng_dispatch(const nd_event_t *ev);
 
 void ng_damage(nd_rect_t r);
 void ng_damage_widget(ng_widget_t *w);
+/* Take the damage as rectangles: two widgets that changed at opposite
+ * corners stay two rectangles, so the compositor presents two patches
+ * instead of one screen-wide box. Returns 1 when anything was pending. */
+int  ng_take_damage_region(nd_damage_t *out);
 int  ng_take_damage(nd_rect_t *out);
 
 void ng_focus_set(ng_widget_t *w);
