@@ -37,6 +37,7 @@
 
 static UINT8 medium[BLOCKS][NOVUSFS_BLOCK_SIZE];
 static UINT8 base[BLOCKS][NOVUSFS_BLOCK_SIZE];
+static UINT8 scenario[BLOCKS][NOVUSFS_BLOCK_SIZE];
 static UINT8 data[FILE_LEN];
 static UINT8 back[FILE_LEN];
 static novusfs_fs_t fs;
@@ -204,6 +205,18 @@ static int file_matches(UINT32 ino) {
     return 0;
   }
   return memcmp(back, want, (size_t)FILE_LEN) == 0;
+}
+
+static int content_matches(UINT32 ino, UINT32 salt) {
+  UINT8 want[FILE_LEN];
+  UINT8 got[FILE_LEN];
+
+  pattern(want, FILE_LEN, salt);
+  memset(got, 0, sizeof(got));
+  if (novusfs_read(&fs, ino, 0, got, FILE_LEN) != (INT64)FILE_LEN) {
+    return 0;
+  }
+  return memcmp(got, want, (size_t)FILE_LEN) == 0;
 }
 
 static void restore_base(void) {
@@ -424,6 +437,179 @@ int main(void) {
     CHECK(file_matches(ino));
   }
   novusfs_unmount(&fs);
+
+  /* Pass 6: rename() over an existing file, failing each device write in
+   * turn. The old implementation removed the destination entry, committed,
+   * and freed the victim before inserting the new name: a failure while
+   * inserting the new name returned -1 after the destination file had
+   * already vanished. After every failed write the destination name must
+   * still resolve to either its original inode (nothing committed) or the
+   * source inode (commit outlived the error report); it must never be gone. */
+  {
+    UINT32 src_ino, dst_ino;
+    UINT64 writes_for_rename = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    src_ino = novusfs_creat(&fs, fs.sb.root_inode, "src");
+    CHECK(src_ino != 0u);
+    CHECK(novusfs_write(&fs, src_ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+    dst_ino = novusfs_creat(&fs, fs.sb.root_inode, "dst");
+    CHECK(dst_ino != 0u);
+    {
+      UINT8 other[FILE_LEN];
+
+      pattern(other, FILE_LEN, 9u);
+      CHECK(novusfs_write(&fs, dst_ino, 0, other, FILE_LEN) ==
+            (INT64)FILE_LEN);
+    }
+    novusfs_unmount(&fs);
+    memcpy(scenario, medium, sizeof(scenario));
+
+    /* Clean run first: count the writes a successful replacement issues. */
+    memcpy(medium, scenario, sizeof(medium));
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_rename(&fs, fs.sb.root_inode, "src", fs.sb.root_inode,
+                         "dst") == 0);
+    writes_for_rename = write_no;
+    novusfs_unmount(&fs);
+    CHECK(writes_for_rename >= 4u);
+    fprintf(stderr, "[rename] a clean same-dir replacement issues %d writes\n",
+            (int)writes_for_rename);
+
+    for (UINT64 k = 1u; k <= writes_for_rename; k++) {
+      int rc;
+      UINT32 s, d;
+      int ok = 1;
+
+      memcpy(medium, scenario, sizeof(medium));
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = novusfs_rename(&fs, fs.sb.root_inode, "src", fs.sb.root_inode,
+                          "dst");
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      s = novusfs_dir_lookup(&fs, fs.sb.root_inode, "src");
+      d = novusfs_dir_lookup(&fs, fs.sb.root_inode, "dst");
+      if (rc == 0) {
+        ok = (s == 0u && d == src_ino && content_matches(src_ino, 5u));
+      } else if (s == 0u && d == src_ino && content_matches(src_ino, 5u)) {
+        /* A post-publish write failed: the rename is committed even though
+         * the call reported an error. Nothing may be lost. */
+        committed_fail++;
+      } else {
+        ok = (s == src_ino && d == dst_ino &&
+              content_matches(src_ino, 5u) &&
+              content_matches(dst_ino, 9u));
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr,
+                "[rename-k=%d] rc=%d src_name=%u dst_name=%u (src=%u dst=%u)\n",
+                (int)k, rc, s, d, src_ino, dst_ino);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[RENAME-FAIL] same-dir trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_rename, violations, committed_fail);
+  }
+
+  /* Pass 7: the same replacement across two directories. Old and new
+   * directory blocks both change in one transaction, and a failure in the
+   * second directory must not delete the destination either. */
+  {
+    UINT32 d1_ino, d2_ino, src_ino, dst_ino;
+    UINT64 writes_for_rename = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    d1_ino = novusfs_mkdir(&fs, fs.sb.root_inode, "d1");
+    d2_ino = novusfs_mkdir(&fs, fs.sb.root_inode, "d2");
+    CHECK(d1_ino != 0u && d2_ino != 0u);
+    src_ino = novusfs_creat(&fs, d1_ino, "src");
+    dst_ino = novusfs_creat(&fs, d2_ino, "dst");
+    CHECK(src_ino != 0u && dst_ino != 0u);
+    CHECK(novusfs_write(&fs, src_ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+    {
+      UINT8 other[FILE_LEN];
+
+      pattern(other, FILE_LEN, 9u);
+      CHECK(novusfs_write(&fs, dst_ino, 0, other, FILE_LEN) ==
+            (INT64)FILE_LEN);
+    }
+    novusfs_unmount(&fs);
+    memcpy(scenario, medium, sizeof(scenario));
+
+    memcpy(medium, scenario, sizeof(medium));
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_rename(&fs, d1_ino, "src", d2_ino, "dst") == 0);
+    writes_for_rename = write_no;
+    novusfs_unmount(&fs);
+    CHECK(writes_for_rename >= 4u);
+    fprintf(stderr, "[rename] a clean cross-dir replacement issues %d writes\n",
+            (int)writes_for_rename);
+
+    for (UINT64 k = 1u; k <= writes_for_rename; k++) {
+      int rc;
+      UINT32 s, d;
+      int ok = 1;
+
+      memcpy(medium, scenario, sizeof(medium));
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = novusfs_rename(&fs, d1_ino, "src", d2_ino, "dst");
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      s = novusfs_dir_lookup(&fs, d1_ino, "src");
+      d = novusfs_dir_lookup(&fs, d2_ino, "dst");
+      if (rc == 0) {
+        ok = (s == 0u && d == src_ino && content_matches(src_ino, 5u));
+      } else if (s == 0u && d == src_ino && content_matches(src_ino, 5u)) {
+        committed_fail++;
+      } else {
+        ok = (s == src_ino && d == dst_ino &&
+              content_matches(src_ino, 5u) &&
+              content_matches(dst_ino, 9u));
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr,
+                "[rename-x-k=%d] rc=%d old_name=%u new_name=%u (src=%u dst=%u)\n",
+                (int)k, rc, s, d, src_ino, dst_ino);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[RENAME-FAIL] cross-dir trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_rename, violations, committed_fail);
+  }
 
   printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] backup superblock failure: truncate rc=-1, remount size=12288\n");

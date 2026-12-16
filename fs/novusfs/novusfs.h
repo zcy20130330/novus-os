@@ -447,6 +447,21 @@ int novusfs_dir_add(novusfs_fs_t *fs, novusfs_inode_t *din,
 int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
                        const char *name, UINT64 txid);
 
+/* Point an existing record at `ino` in place, keeping its name and slot.
+ * Used by rename() when the destination name already exists: the entry is
+ * handed to the source inode without first removing it, so a later failure
+ * cannot leave the destination file unreachable. */
+int novusfs_dir_replace(novusfs_fs_t *fs, novusfs_inode_t *din,
+                        const char *name, UINT32 ino, UINT64 txid);
+
+/* In one directory, give new_name to `ino` and clear old_name in one
+ * transaction. Both edits share a single block image when the records are
+ * in the same block, because the WAL keeps only one record per block per
+ * transaction. */
+int novusfs_dir_replace_and_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
+                                   const char *old_name, const char *new_name,
+                                   UINT32 ino, UINT64 txid);
+
 /* Initialise a freshly allocated directory inode with "." and "..". */
 int novusfs_dir_init(novusfs_fs_t *fs, novusfs_inode_t *din,
                      UINT32 parent_ino, UINT64 txid);

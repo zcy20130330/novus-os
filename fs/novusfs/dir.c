@@ -229,6 +229,130 @@ int novusfs_dir_add(novusfs_fs_t *fs, novusfs_inode_t *din,
   return 0;
 }
 
+/* Locate a live directory entry by name. Returns 1 and fills blk/off when
+ * found, 0 when the name is not in the directory, -1 when a block could not
+ * be read. */
+static int dir_find_entry(novusfs_fs_t *fs, novusfs_inode_t *din,
+                          const char *name, UINT64 *blk_out,
+                          UINT64 *off_out) {
+  UINT64 slots;
+  UINT64 i;
+
+  if (fs == NULL || din == NULL || name == NULL || blk_out == NULL ||
+      off_out == NULL) {
+    return -1;
+  }
+  if (din->mode != NOVUSFS_IDIR || name[0] == '\0') {
+    return -1;
+  }
+  slots = dir_slots(din);
+  for (i = 0; i < slots; i++) {
+    UINT64 off;
+    UINT64 blk = dir_slot_block(fs, din, i, &off, 0);
+    novusfs_dirent_t de;
+
+    if (blk == 0) {
+      break;
+    }
+    if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+    memcpy(&de, fs->blkbuf + off, sizeof(de));
+    if (de.ino != 0 && dir_name_eq(&de, name)) {
+      *blk_out = blk;
+      *off_out = off;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Give an existing record a new inode number without changing its name or
+ * slot. rename() over an existing destination uses this so the destination
+ * keeps naming a live inode until the whole rename commits, instead of
+ * removing it first and losing it if a later step fails. */
+int novusfs_dir_replace(novusfs_fs_t *fs, novusfs_inode_t *din,
+                        const char *name, UINT32 ino, UINT64 txid) {
+  UINT64 blk, off;
+  novusfs_dirent_t de;
+  int found;
+
+  if (ino == 0u) {
+    return -1;
+  }
+  found = dir_find_entry(fs, din, name, &blk, &off);
+  if (found != 1) {
+    return -1;
+  }
+  if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
+    return -1;
+  }
+  memcpy(&de, fs->blkbuf + off, sizeof(de));
+  de.ino = ino;
+  memcpy(fs->blkbuf + off, &de, sizeof(de));
+  if (dir_write_block(fs, txid, blk, fs->blkbuf) != 0) {
+    return -1;
+  }
+  din->mtime = ++fs->mtime_counter;
+  return 0;
+}
+
+/* In one directory, hand new_name to `ino` and clear old_name in the same
+ * transaction. The two slots may share a block, and the WAL records a block
+ * at most once per transaction, so the shared case edits both records in one
+ * block image and emits one record. Used by rename() when source and
+ * destination live in the same directory, where two separate transactions
+ * would leave a half-applied rename on failure. */
+int novusfs_dir_replace_and_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
+                                   const char *old_name, const char *new_name,
+                                   UINT32 ino, UINT64 txid) {
+  UINT64 old_blk = 0, old_off = 0, new_blk = 0, new_off = 0;
+  novusfs_dirent_t de;
+
+  if (ino == 0u) {
+    return -1;
+  }
+  if (dir_find_entry(fs, din, old_name, &old_blk, &old_off) != 1 ||
+      dir_find_entry(fs, din, new_name, &new_blk, &new_off) != 1) {
+    return -1;
+  }
+  if (old_blk == new_blk) {
+    if (novusfs_read_block(fs, new_blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+    memcpy(&de, fs->blkbuf + new_off, sizeof(de));
+    de.ino = ino;
+    memcpy(fs->blkbuf + new_off, &de, sizeof(de));
+    memcpy(&de, fs->blkbuf + old_off, sizeof(de));
+    de.ino = 0;
+    memcpy(fs->blkbuf + old_off, &de, sizeof(de));
+    if (dir_write_block(fs, txid, new_blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+  } else {
+    if (novusfs_read_block(fs, new_blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+    memcpy(&de, fs->blkbuf + new_off, sizeof(de));
+    de.ino = ino;
+    memcpy(fs->blkbuf + new_off, &de, sizeof(de));
+    if (dir_write_block(fs, txid, new_blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+    if (novusfs_read_block(fs, old_blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+    memcpy(&de, fs->blkbuf + old_off, sizeof(de));
+    de.ino = 0;
+    memcpy(fs->blkbuf + old_off, &de, sizeof(de));
+    if (dir_write_block(fs, txid, old_blk, fs->blkbuf) != 0) {
+      return -1;
+    }
+  }
+  din->mtime = ++fs->mtime_counter;
+  return 0;
+}
+
 int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
                        const char *name, UINT64 txid) {
   UINT64 slots;

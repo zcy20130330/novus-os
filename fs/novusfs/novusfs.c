@@ -495,6 +495,7 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   UINT64          txid;
   UINT32          ino;
   UINT32          done_ino;
+  int             dest_replaced = 0;
 
   if (fs == NULL || !fs->mounted || old_name == NULL || new_name == NULL) {
     return -1;
@@ -522,35 +523,14 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
     return -1;
   }
 
-  /* The write-ahead log records a given block at most once per
-   * transaction (fs/novusfs/dir.c). Adding the new name and removing the
-   * old one can both touch the same directory block, so running them in
-   * one transaction would collapse the two edits into one record and lose
-   * one of them. Each edit therefore gets its own transaction. A crash
-   * between them leaves the file under both names - recoverable - rather
-   * than losing it. */
-
-  /* Step 1: if the destination already exists, remove it first. Replacing a
-   * file this way takes away its last name, so its inode and every block it
-   * names have to go back to the bitmaps right after the entry is gone:
-   * otherwise "write the new copy to a temp name, rename it over the real
-   * file" - the atomic-replace pattern every updater uses - leaks the whole
-   * old file on every single update, and on an 8 MiB system volume a few
-   * updates fill it with blocks nothing can name any more.
-   *
-   * A directory is never overwritten: its subtree would be orphaned with no
-   * way to reach it. The usual caller contract (EEXIST/ENOTEMPTY) is to fail
-   * the rename instead. */
   /* "No destination" and "the destination directory could not be read" are the
    * same answer from dir_lookup(). Taking the second one as "the name is free"
    * is how the atomic-replace pattern ("write a temp name, rename it over the
-   * real file") produced a second entry for the real name: the removal below
-   * was skipped, the new name was appended on top, and the rename reported
-   * success with the old file unreachable but still holding its blocks. A
-   * transient read error is enough, and nothing has been written yet at this
-   * point, so refuse and leave the tree as it was. dir_add() refuses the
-   * duplicate as well; this check is what keeps the *destination* from being
-   * deleted first. */
+   * real file") produced a second entry for the real name: the new name was
+   * appended on top, and the rename reported success with the old file
+   * unreachable but still holding its blocks. A transient read error is
+   * enough, and nothing has been written yet at this point, so refuse and
+   * leave the tree as it was. */
   fs->lookup_err = 0u;
   done_ino = novusfs_dir_lookup(fs, new_dir, new_name);
   if (fs->lookup_err != 0u) {
@@ -566,58 +546,113 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
     if (victim.mode == NOVUSFS_IDIR) {
       return -1;
     }
-    txid = novusfs_wal_begin(fs);
-    if (txid == 0u) {
-      return -1;
+    /* Both names already point at the same inode (a hard link): POSIX says
+     * rename does nothing and succeeds. Removing one and re-adding it would
+     * only churn the directory and lose the old link count. */
+    if (done_ino == ino) {
+      return 0;
     }
-    if (novusfs_dir_remove(fs, &ndin, new_name, txid) != 0 ||
-        novusfs_inode_write_tx(fs, &ndin, txid) != 0 ||
-        novusfs_wal_commit(fs, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
+    /* Replace the destination without ever leaving it without an owner.
+     * The old code removed the destination entry, committed, freed its inode
+     * and blocks, and only then inserted the new name; any failure in the
+     * insertion (or in its transaction) returned -1 after the destination
+     * file had already vanished permanently. Handing the destination record
+     * to the source in place makes the whole swap one transaction, so a
+     * failure before the commit leaves both original names and their files
+     * exactly as they were. The victim's blocks are returned only after the
+     * rename is durable. */
+    if (old_dir == new_dir) {
+      txid = novusfs_wal_begin(fs);
+      if (txid == 0u) {
+        return -1;
+      }
+      if (novusfs_dir_replace_and_remove(fs, &ndin, old_name, new_name, ino,
+                                         txid) != 0 ||
+          novusfs_inode_write_tx(fs, &ndin, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      if (novusfs_wal_commit(fs, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+    } else {
+      novusfs_inode_t batch[2];
+
+      if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
+        return -1;
+      }
+      txid = novusfs_wal_begin(fs);
+      if (txid == 0u) {
+        return -1;
+      }
+      if (novusfs_dir_replace(fs, &ndin, new_name, ino, txid) != 0 ||
+          novusfs_dir_remove(fs, &odin, old_name, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      /* Both directories usually live in one inode-table block, so they are
+       * written as one batch to keep the WAL from logging that block twice. */
+      batch[0] = ndin;
+      batch[1] = odin;
+      if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      if (novusfs_wal_commit(fs, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
     }
-    /* The entry is committed, so no path reaches the victim any more. Two
+    /* The rename is committed, so no path reaches the victim any more. Two
      * names for one inode (a hard link) only lose the link that was
      * replaced; anything else loses the inode with its blocks. */
-    if (done_ino == ino) {
-      if (victim.nlinks > 1u) {
-        victim.nlinks--;
-        (void)novusfs_inode_write(fs, &victim);
-      }
+    if (victim.nlinks > 1u) {
+      victim.nlinks--;
+      (void)novusfs_inode_write(fs, &victim);
     } else {
       novusfs_free_inode_blocks(fs, &victim);
       novusfs_inode_free(fs, done_ino);
     }
+    dest_replaced = 1;
   }
 
-  /* Step 2: add the new name. */
-  if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
-    return -1;
-  }
-  txid = novusfs_wal_begin(fs);
-  if (txid == 0u) {
-    return -1;
-  }
-  if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
-      novusfs_inode_write_tx(fs, &ndin, txid) != 0 ||
-      novusfs_wal_commit(fs, txid) != 0) {
-    novusfs_wal_abort(fs, txid);
-    return -1;
-  }
+  if (!dest_replaced) {
+    /* Step 2: add the new name. */
+    if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
+      return -1;
+    }
+    txid = novusfs_wal_begin(fs);
+    if (txid == 0u) {
+      return -1;
+    }
+    if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
+        novusfs_inode_write_tx(fs, &ndin, txid) != 0) {
+      novusfs_wal_abort(fs, txid);
+      return -1;
+    }
+    if (novusfs_wal_commit(fs, txid) != 0) {
+      novusfs_wal_abort(fs, txid);
+      return -1;
+    }
 
-  /* Step 3: remove the old name. */
-  if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
-    return -1;
-  }
-  txid = novusfs_wal_begin(fs);
-  if (txid == 0u) {
-    return -1;
-  }
-  if (novusfs_dir_remove(fs, &odin, old_name, txid) != 0 ||
-      novusfs_inode_write_tx(fs, &odin, txid) != 0 ||
-      novusfs_wal_commit(fs, txid) != 0) {
-    novusfs_wal_abort(fs, txid);
-    return -1;
+    /* Step 3: remove the old name. */
+    if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
+      return -1;
+    }
+    txid = novusfs_wal_begin(fs);
+    if (txid == 0u) {
+      return -1;
+    }
+    if (novusfs_dir_remove(fs, &odin, old_name, txid) != 0 ||
+        novusfs_inode_write_tx(fs, &odin, txid) != 0) {
+      novusfs_wal_abort(fs, txid);
+      return -1;
+    }
+    if (novusfs_wal_commit(fs, txid) != 0) {
+      novusfs_wal_abort(fs, txid);
+      return -1;
+    }
   }
 
   /* Step 4: a directory that changed parent carries two stale facts. Its own
