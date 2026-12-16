@@ -2888,7 +2888,11 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     };
     w.set_title(title);
     let mut t = text();
-    let body = &buf[body_at..body_at + body_len];
+    /* `body` may already point at the charset-decoded or decompressed scratch
+     * buffer (with `body_len` updated). Re-slicing `buf` here silently threw
+     * that result away: GBK pages ran through to_utf8 and then painted the
+     * original non-UTF-8 bytes as an empty page, and gzip pages rendered the
+     * compressed bytes instead of the inflated text. */
 
     /* Pass one finds inline CSS/JS and <link>/<script src> URLs; pass two
      * paints with the rules now known. A stylesheet after the body therefore

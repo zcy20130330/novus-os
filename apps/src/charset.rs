@@ -180,6 +180,72 @@ fn tag_name(tag: &[u8]) -> (&[u8], bool) {
     (&tag[s..j], close)
 }
 
+/// Index of the `'>'` that closes the tag starting at `at`, or `None` when the
+/// body is cut off inside the tag.
+///
+/// A quoted attribute value may contain `'>'` (`content="1 > 0"` is valid HTML).
+/// Finding the nearest `'>'` cuts such a tag in the middle of the value, so
+/// attributes after it - including `charset=` - were never seen: `<meta
+/// name="x" content="a > b" charset=gbk>` was left undecoded and rendered as
+/// mojibake. Track single and double quotes; only an unquoted `'>'` ends a tag.
+fn tag_end(src: &[u8], at: usize) -> Option<usize> {
+    if src.get(at) != Some(&b'<') {
+        return None;
+    }
+    let mut quote = 0u8;
+    let mut j = at + 1;
+    while j < src.len() {
+        let c = src[j];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Where the raw-text element named `name` closes, starting at `from` (just
+/// past its start tag). Returns the index after the closing tag's `'>'`.
+///
+/// The old scan matched only the first four lowercase bytes of the name
+/// (`<scri`, `<styl`, `<text`, `<titl`) and accepted any suffix, so `<title>x
+/// </titlex><meta charset=gbk></title>` left title raw text early and treated
+/// the `<meta>` text as a real declaration. Require the full element name and a
+/// tag boundary (`>`, whitespace, or end of body) after it.
+fn raw_text_end(src: &[u8], from: usize, name: &[u8]) -> Option<usize> {
+    if name.is_empty() || from >= src.len() {
+        return None;
+    }
+    let mut j = from;
+    while j + 2 + name.len() <= src.len() {
+        if src[j] == b'<'
+            && src[j + 1] == b'/'
+            && eq_ci(&src[j + 2..j + 2 + name.len()], name)
+        {
+            let boundary = j + 2 + name.len();
+            let is_end = match src.get(boundary) {
+                Some(&c) => c == b'>' || is_ws(c),
+                None => true,
+            };
+            if is_end {
+                let mut k = boundary;
+                while k < src.len() && src[k] != b'>' {
+                    k += 1;
+                }
+                return Some(if k < src.len() { k + 1 } else { src.len() });
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Does this response say it is GB2312/GBK?
 ///
 /// The `Content-Type` header wins when it names a charset at all: a server that
@@ -217,10 +283,10 @@ pub fn declared(head: &[u8], body: &[u8]) -> bool {
                 None => break,
             }
         }
-        let Some(len) = body[i..].iter().position(|c| *c == b'>') else {
+        let Some(gt) = tag_end(body, i) else {
             break;
         };
-        let tag = &body[i..i + len];
+        let tag = &body[i..gt];
         let (name, close) = tag_name(tag);
         /* Raw text elements: their content is text, not markup. */
         if !close
@@ -229,12 +295,9 @@ pub fn declared(head: &[u8], body: &[u8]) -> bool {
                 || eq_ci(name, b"textarea")
                 || eq_ci(name, b"title"))
         {
-            let closing = [
-                b'<', b'/', name[0] | 0x20, name[1] | 0x20, name[2] | 0x20, name[3] | 0x20,
-            ];
-            match find_ci(body, &closing, i + len + 1) {
-                Some(p) => {
-                    i = p + closing.len();
+            match raw_text_end(body, gt + 1, name) {
+                Some(next) => {
+                    i = next;
                     continue;
                 }
                 None => break,
@@ -245,7 +308,7 @@ pub fn declared(head: &[u8], body: &[u8]) -> bool {
                 return is_gb_name(v);
             }
         }
-        i += len + 1;
+        i = gt + 1;
     }
     false
 }

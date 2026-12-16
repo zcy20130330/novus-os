@@ -192,6 +192,76 @@ fn main() {
         "<head><script>x()</script><meta charset=gbk></head>",
         true,
     );
+    /* 属性值引号里的 `>` 不是标签结束：以前按最近的 `>` 截断标签，
+     * 排在它后面的 charset 整段看不到，GBK 页会被当 UTF-8 显示成乱码。 */
+    r.declare(
+        "meta 双引号属性里有 > 仍认 charset",
+        "",
+        "<meta name=\"x\" content=\"a > b\" charset=gbk>",
+        true,
+    );
+    r.declare(
+        "meta 单引号属性里有 > 仍认 charset",
+        "",
+        "<meta name='x' data-tip='1 > 0' charset='gb2312'>",
+        true,
+    );
+    r.declare(
+        "http-equiv 前有带 > 的属性",
+        "",
+        "<meta data-note=\"1 > 0\" http-equiv=\"Content-Type\" content=\"text/html; charset=gb2312\">",
+        true,
+    );
+    r.declare(
+        "带 > 属性的 utf-8 meta 不误判",
+        "",
+        "<meta name=\"x\" content=\"a > b\" charset=\"utf-8\">",
+        false,
+    );
+    r.declare(
+        "引号未闭合的 meta 不算声明",
+        "",
+        "<meta name=\"x > y charset=gbk>",
+        false,
+    );
+    /* 原始文本元素的收尾必须写全名字：`</titlex>` / `</scriptx>` 不是结束，
+     * 它们后面的假 meta 仍属于原始文本，不能被当成页面声明。 */
+    r.declare(
+        "title 里的 </titlex> 不算收尾",
+        "",
+        "<head><title>x</titlex><meta charset=gbk></title></head>",
+        false,
+    );
+    r.declare(
+        "script 里的 </scriptx> 不算收尾",
+        "",
+        "<head><script>x</scriptx><meta charset=gbk></script></head>",
+        false,
+    );
+    r.declare(
+        "textarea 里的 </textareax> 不算收尾",
+        "",
+        "<head><textarea>x</textareax><meta charset=gbk></textarea></head>",
+        false,
+    );
+    r.declare(
+        "script 收尾带空格后仍认 meta",
+        "",
+        "<head><script>x</script ><meta charset=gbk></head>",
+        true,
+    );
+    r.declare(
+        "title 收尾后仍认 meta",
+        "",
+        "<head><title>x</title><meta charset=gbk></head>",
+        true,
+    );
+    r.declare(
+        "属性值里的假 meta 不声明",
+        "",
+        "<div title=\"<meta charset=gbk>\">x</div>",
+        false,
+    );
     /* 头里的声明仍然压过正文里的一切（包括注释）。 */
     r.declare(
         "头 gb2312 压过正文注释",
