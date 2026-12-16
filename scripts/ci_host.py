@@ -28,6 +28,9 @@ OPTIONAL_SHELL = (
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "ext4-clamp-selftest.sh",
+    # FLEX_BG only relocates metadata; each group still owns its own block and
+    # inode bitmap. The shared-bitmap assumption skipped groups 1..7 forever.
+    "ext4-flexbg-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",

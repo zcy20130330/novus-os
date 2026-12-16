@@ -100,14 +100,15 @@ int    ext4_csum_group_desc_ok(const ext4_fs_t *fs, UINT32 g, const UINT8 *desc)
 int    ext4_csum_inode_ok(const ext4_fs_t *fs, UINT32 ino, const UINT8 *inode);
 int    ext4_csum_extent_block_ok(const ext4_fs_t *fs, UINT32 ino, UINT32 gen,
                                  const UINT8 *blk);
-/* The bitmap check: the value lives in the descriptor of the flex group that
- * owns the bitmap, so this is also the check that ties a descriptor's claim to
- * the bits it points at. */
+/* The bitmap check: the value lives in the descriptor of the group that owns
+ * the bitmap, so this is also the check that ties a descriptor's claim to the
+ * bits it points at. Each group has its own bitmap even under FLEX_BG. */
 int    ext4_csum_bitmap_ok(const ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
                            const UINT8 *bitmap);
 
-/* The group whose descriptor holds the block/inode bitmap of group `g`: in a
- * flex group that is its first member. */
+/* The group whose descriptor holds the block/inode bitmap of group `g`.
+ * FLEX_BG only relocates metadata blocks; each group still owns its own
+ * bitmap, so this is always `g`. */
 UINT32 ext4_flex_leader(const ext4_fs_t *fs, UINT32 g);
 
 #endif /* NOVUS_EXT4_INT_H */

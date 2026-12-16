@@ -51,7 +51,7 @@ static UINT32 fixture_groups(const UINT8 *sb) {
   UINT32 bpg = ext4_rd32(sb + 0x20);
 
   if ((ext4_rd32(sb + 0x60) & EXT4_INCOMPAT_64BIT) != 0u) {
-    blocks |= (UINT64)ext4_rd32(sb + 0x164) << 32;
+    blocks |= (UINT64)ext4_rd32(sb + EXT4_SB_BLOCKS_HI_OFF) << 32;
   }
   if (bpg == 0u || blocks <= (UINT64)first) {
     return 0u;

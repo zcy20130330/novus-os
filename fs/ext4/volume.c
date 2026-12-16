@@ -180,10 +180,10 @@ int ext4_gd_read(ext4_fs_t *fs, UINT32 g, ext4_group_t *out) {
   return 0;
 }
 
+/* Every block group owns its own block and inode bitmap even when FLEX_BG is
+ * enabled: FLEX_BG only changes where those metadata blocks may be placed. */
 UINT32 ext4_flex_leader(const ext4_fs_t *fs, UINT32 g) {
-  if ((fs->feature_incompat & EXT4_INCOMPAT_FLEX_BG) != 0u) {
-    return (g / 8u) * 8u;
-  }
+  (void)fs;
   return g;
 }
 
