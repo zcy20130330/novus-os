@@ -384,11 +384,12 @@ static int ntf_indx_record_read(ntfs_fs_t *fs, const ntfs_attr_t *at,
   return 0;
 }
 
-/* Write index record 0 back. Unlike the old version this writes exactly one
+/* Write index record `vcn` back. Unlike the old version this writes exactly one
  * record: when a cluster holds several records, writing the whole cluster
  * put back the other records as they were read, undoing any fixup the
  * volume had in place for them. */
-static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf, UINT32 rsize) {
+static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf, UINT32 rsize,
+                          UINT32 vcn) {
   ntfs_attr_t at;
   int         rc;
 
@@ -401,7 +402,7 @@ static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf, UINT32 rsize) {
     kfree(at.value);
     return -1;
   }
-  rc = ntf_run_write(fs, at.runs, at.n_runs, 0u, buf, rsize);
+  rc = ntf_run_write(fs, at.runs, at.n_runs, (UINT64)vcn * rsize, buf, rsize);
   kfree(at.value);
   return rc;
 }
@@ -1323,7 +1324,7 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
   }
   memcpy(h, nv, nvlen);
   ntf_st32(h + 4, nvlen - base);
-  return ntf_indx_write(fs, dir, blk, rsize);
+  return ntf_indx_write(fs, dir, blk, rsize, 0u);
 }
 
 /* Rebuild the root index with `add` inserted (or `remove_name` removed). */
@@ -1785,10 +1786,14 @@ static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
 }
 
 /* Patch every entry that names `rec` in one entry list. Same geometry gate as
- * the add/remove paths: a list that cannot be trusted is not patched. */
-static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
-                                 UINT32 total, UINT32 limit, UINT32 rec,
-                                 UINT64 alloc, UINT64 real, int shrink) {
+ * the add/remove paths: a list that cannot be trusted is not patched.
+ * Returns 1 when at least one entry was patched, 0 when this list has no
+ * entry for `rec`, and -1 when the list is damaged or the record number is
+ * invalid, so a multi-record directory can keep searching after a miss
+ * without mistaking damage for "not in this record". */
+static int ntf_index_patch_list(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
+                                UINT32 total, UINT32 limit, UINT32 rec,
+                                UINT64 alloc, UINT64 real, int shrink) {
   const char *why = ntf_index_geom(v, base, total, limit);
   UINT32      at = base;
   UINT32      end;
@@ -1812,7 +1817,21 @@ static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
     hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real, shrink);
     at += elen;
   }
-  if (hits == 0u) {
+  return hits != 0u ? 1 : 0;
+}
+
+/* Single-list wrapper used by the resident root path: 0 when patched and -1
+ * when missing or damaged (the old return contract). */
+static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
+                                 UINT32 total, UINT32 limit, UINT32 rec,
+                                 UINT64 alloc, UINT64 real, int shrink) {
+  int rc = ntf_index_patch_list(fs, v, base, total, limit, rec, alloc, real,
+                                shrink);
+
+  if (rc < 0) {
+    return -1;
+  }
+  if (rc == 0) {
     static UINT32 reported;
 
     if (reported < 8u) {
@@ -1827,9 +1846,10 @@ static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
 }
 
 /* Record `alloc`/`real` in the parent's index entry for `rec`. Returns 0 when
- * the entry was rewritten, 1 when the tree cannot be patched yet (more than
- * one INDX record: the tree editor is not implemented) or the name is not in
- * it, and -1 on an I/O failure. */
+ * an entry was rewritten, 1 when no entry names `rec` (a test-built record,
+ * or a name that moved out from under us), and -1 on an I/O or index damage
+ * failure. A multi-record tree is searched record by record, honouring
+ * $BITMAP, so a file in a large directory no longer keeps its creation size. */
 static int ntf_index_set_size_x(ntfs_fs_t *fs, UINT32 dir, UINT32 rec,
                                 UINT64 alloc, UINT64 real, int shrink) {
   UINT8        rec_buf[NTFS_RECORD_SIZE];
@@ -1848,47 +1868,103 @@ static int ntf_index_set_size_x(ntfs_fs_t *fs, UINT32 dir, UINT32 rec,
     return -1;
   }
   rsize = ntf_index_block_size(v, vlen, fs->index_record_size);
+  ia.value = NULL;
   have_ia = (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) == 0 &&
              ia.non_resident && ia.n_runs != 0u);
   kfree(ia.value);
   if (have_ia) {
     UINT32 nrec = ntf_indx_records(fs, dir, rsize);
+    ntfs_attr_t bm;
+    int have_bm = 0;
+    int hits = 0;
+    int bad = 0;
+    UINT32 vcn;
     UINT8 *blk;
     UINT8 *h;
 
-    if (nrec != 1u || rsize > NTFS_CLUSTER_SIZE) {
+    if (nrec == 0u) {
+      return 1;
+    }
+    if (ntfs_attr_load(fs, dir, NTFS_AT_BITMAP, &bm) == 0) {
+      have_bm = 1;
+    }
+    blk = (UINT8 *)kmalloc(rsize);
+    if (blk == NULL) {
+      if (have_bm) {
+        kfree(bm.value);
+      }
+      return -1;
+    }
+    ia.value = NULL;
+    if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
+        !ia.non_resident || ia.n_runs == 0u) {
+      kfree(ia.value);
+      kfree(blk);
+      if (have_bm) {
+        kfree(bm.value);
+      }
+      return -1;
+    }
+    for (vcn = 0u; vcn < nrec && bad == 0; vcn++) {
+      int used = 1;
+      int one;
+
+      if (have_bm) {
+        used = ntf_indx_bit(fs, &bm, vcn);
+        if (used < 0) {
+          bad = 1;
+          break;
+        }
+      }
+      if (used == 0) {
+        continue;
+      }
+      if (ntf_indx_record_read(fs, &ia, rsize, vcn, blk) != 0) {
+        bad = 1;
+        break;
+      }
+      h = blk + 0x18;
+      if (ntf_le32(h) < 0x10u || ntf_le32(h) > rsize - 0x18u ||
+          ntf_le32(h + 4) < 0x10u || ntf_le32(h + 4) > rsize - 0x18u) {
+        bad = 1;
+        break;
+      }
+      one = ntf_index_patch_list(fs, h, ntf_le32(h), ntf_le32(h + 4),
+                                 rsize - 0x18u, rec, alloc, real, shrink);
+      if (one < 0) {
+        bad = 1;
+        break;
+      }
+      if (one > 0) {
+        if (ntf_indx_write(fs, dir, blk, rsize, vcn) != 0) {
+          bad = 1;
+          break;
+        }
+        hits++;
+      }
+    }
+    kfree(ia.value);
+    kfree(blk);
+    if (have_bm) {
+      kfree(bm.value);
+    }
+    if (bad != 0) {
+      return -1;
+    }
+    if (hits != 0) {
+      return 0;
+    }
+    {
       static UINT32 reported;
 
       if (reported < 8u) {
         reported++;
-        kputs("[NTFS] size update: parent index has ");
-        kputs_hex(nrec);
-        kputs(" INDX records; sizes left stale\n");
+        kputs("[NTFS] size update: record ");
+        kputs_hex(rec);
+        kputs(" is not in this directory index; sizes left stale\n");
       }
-      return 1;
     }
-    blk = (UINT8 *)kmalloc(rsize);
-    if (blk == NULL || ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
-        ntf_indx_record_read(fs, &ia, rsize, 0u, blk) != 0) {
-      kfree(blk);
-      kfree(ia.value);
-      return -1;
-    }
-    kfree(ia.value);
-    h = blk + 0x18;
-    rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
-                               rsize - 0x18u, rec, alloc, real, shrink);
-    if (rc != 0) {
-      /* No entry for this record (a test-built record, or a name that moved
-       * out from under us): the sizes stay stale but a data write must not
-       * fail for it. A damaged list is refused the same way, and both have
-       * said why. */
-      kfree(blk);
-      return 1;
-    }
-    rc = ntf_indx_write(fs, dir, blk, rsize);
-    kfree(blk);
-    return rc == 0 ? 0 : -1;
+    return 1;
   }
   {
     UINT32 entries_off = ntf_le32(v + 0x10);

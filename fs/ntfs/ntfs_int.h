@@ -90,9 +90,9 @@ int ntf_index_add(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, const char *name,
 int ntf_index_remove(ntfs_fs_t *fs, UINT32 dir, const char *name);
 
 /* After a data write, carry the new size into the places that repeat it: the
- * record's own unnamed $FILE_NAME and the copy in the parent's index entry.
- * 0 = recorded, 1 = parent index left stale (tree has more than one record;
- * the caller only warns), -1 = write failed. */
+ * record's own unnamed $FILE_NAME and the copy in the parent's index entry
+ * (any record of a multi-record index tree). 0 = recorded, 1 = no entry for
+ * this record so sizes stay stale (the caller only warns), -1 = write failed. */
 int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real);
 
 /* The same two copies, allowed to move down. Only truncate uses it: a file
