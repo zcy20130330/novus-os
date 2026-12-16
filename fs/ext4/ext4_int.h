@@ -11,6 +11,10 @@
 
 #include "ext4.h"
 
+/* Read the superblock into `fs`. Shared with the host formatter test so the
+ * canonical 64-bit / extra-isize offsets can be checked without a device. */
+int ext4_sb_load(ext4_fs_t *fs);
+
 /* Read or write one block of the volume. */
 int ext4_blk_read(ext4_fs_t *fs, UINT64 blk, void *buf);
 int ext4_blk_write(ext4_fs_t *fs, UINT64 blk, const void *buf);
