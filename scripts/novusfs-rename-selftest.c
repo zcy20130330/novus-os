@@ -405,6 +405,56 @@ int main(void) {
     CHECK(moved_in.nlinks == sub_links_before);
   }
 
+  /* --- 4c. rmdir must return the parent's link count and refuse non-empty --
+   * unlink() removed an empty directory's entry and cleared its inode, but
+   * left the parent's nlinks one too high forever: mkdir had added one for
+   * the child directory and nothing ever took it back. Repeating mkdir +
+   * rmdir drifted the parent's link count without bound. A back-end caller
+   * that skipped the VFS emptiness filter also handed a non-empty directory
+   * to unlink(), which orphaned its children and leaked their inodes. */
+  {
+    novusfs_inode_t root_before, root_after, gone;
+    UINT64 free_before;
+    UINT32 free_ino_before, free_ino_after;
+    UINT32 empty, nonempty, child;
+
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_before) == 0);
+    free_before = novusfs_balloc_free_count(&fs);
+    free_ino_before = count_free_inodes();
+
+    empty = novusfs_mkdir(&fs, NOVUSFS_ROOT_INO, "rmdir_empty");
+    CHECK(empty != 0u);
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_after) == 0);
+    CHECK(root_after.nlinks == root_before.nlinks + 1u);
+    CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "rmdir_empty") == 0);
+    CHECK(novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "rmdir_empty") == 0u);
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_after) == 0);
+    CHECK(root_after.nlinks == root_before.nlinks);
+    CHECK(novusfs_inode_read(&fs, empty, &gone) == 0);
+    CHECK(gone.mode == NOVUSFS_IFREE);
+    CHECK(novusfs_balloc_free_count(&fs) == free_before);
+    free_ino_after = count_free_inodes();
+    CHECK(free_ino_after == free_ino_before);
+
+    nonempty = novusfs_mkdir(&fs, NOVUSFS_ROOT_INO, "rmdir_nonempty");
+    CHECK(nonempty != 0u);
+    child = novusfs_creat(&fs, nonempty, "keep.txt");
+    CHECK(child != 0u);
+    CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "rmdir_nonempty") != 0);
+    CHECK(novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "rmdir_nonempty") ==
+          nonempty);
+    CHECK(novusfs_dir_lookup(&fs, nonempty, "keep.txt") == child);
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_after) == 0);
+    CHECK(root_after.nlinks == root_before.nlinks + 1u);
+    CHECK(novusfs_unlink(&fs, nonempty, "keep.txt") == 0);
+    CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "rmdir_nonempty") == 0);
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_after) == 0);
+    CHECK(root_after.nlinks == root_before.nlinks);
+    CHECK(novusfs_balloc_free_count(&fs) == free_before);
+    free_ino_after = count_free_inodes();
+    CHECK(free_ino_after == free_ino_before);
+  }
+
   /* --- 5. remount: the bitmap on disk is the one that was in memory ------ */
   {
     UINT64 free_before_remount = novusfs_balloc_free_count(&fs);

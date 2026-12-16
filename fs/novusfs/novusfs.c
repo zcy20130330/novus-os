@@ -412,6 +412,21 @@ static void novusfs_inode_reserve(novusfs_fs_t *fs,
   novusfs_inode_map_apply(fs, in, 0);
 }
 
+typedef struct {
+  UINT32 entries;
+} novusfs_unlink_scan_t;
+
+static void novusfs_unlink_count_entry(void *ctx, UINT32 ino, const char *name) {
+  (void)ino;
+  if (name == NULL || name[0] == '\0') {
+    return;
+  }
+  if (streq(name, ".") || streq(name, "..")) {
+    return;
+  }
+  ((novusfs_unlink_scan_t *)ctx)->entries++;
+}
+
 /* Remove one name from a directory. The change goes through the write
  * ahead log like every other metadata change, so a power cut leaves the
  * directory as it was. */
@@ -431,6 +446,14 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (ino == 0u || novusfs_inode_read(fs, ino, &target) != 0) {
     return -1;
   }
+  if (target.mode == NOVUSFS_IDIR) {
+    novusfs_unlink_scan_t scan;
+    scan.entries = 0u;
+    if (novusfs_dir_readdir(fs, ino, novusfs_unlink_count_entry, &scan) != 0 ||
+        scan.entries != 0u) {
+      return -1; /* rmdir must leave a non-empty directory intact */
+    }
+  }
   txid = novusfs_wal_begin(fs);
   if (txid == 0u) {
     return -1;
@@ -444,11 +467,16 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
    * where a power cut kept the name gone but the data block still marked
    * used (a leak), or worse, the other way round when the release itself
    * failed.  A file with more than one name keeps its blocks: drop one link
-   * and keep the inode. */
+   * and keep the inode.  Removing a directory also takes back the link
+   * mkdir added to its parent; without that the parent's nlinks grew by one
+   * for every directory ever deleted and never came down again. */
   {
     novusfs_inode_t ins[2];
     UINTN           n = 0;
 
+    if (target.mode == NOVUSFS_IDIR && din.nlinks > 0u) {
+      din.nlinks--;
+    }
     ins[n++] = din;
     if (target.nlinks > 1u && target.mode != NOVUSFS_IDIR) {
       target.nlinks--;
