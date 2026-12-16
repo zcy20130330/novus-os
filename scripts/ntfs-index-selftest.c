@@ -49,6 +49,9 @@ static UINT32    checks, failures;
 static UINT32 fail_after_writes = 0xFFFFFFFFu;
 /* Same for reads: a sector that fails to come back after the write landed. */
 static UINT32 fail_after_reads = 0xFFFFFFFFu;
+/* Fail the next write whose buffer is an INDX record, so a test can lose the
+ * parent index write after the file record's $FILE_NAME size already landed. */
+static UINT32 fail_next_indx_write = 0u;
 
 #define CHECK(c) do { \
   checks++; \
@@ -98,6 +101,11 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
   }
   if (fail_after_writes != 0xFFFFFFFFu) {
     fail_after_writes--;
+  }
+  if (fail_next_indx_write != 0u &&
+      (size_t)count * SECTOR >= 4u && memcmp(buf, "INDX", 4) == 0) {
+    fail_next_indx_write = 0u;
+    return -1;
   }
   memcpy(image + sector * SECTOR, buf, (size_t)count * SECTOR);
   return 0;
@@ -1305,6 +1313,68 @@ int main(void) {
         CHECK(ntfs_data_size(&fs, g, &gsize) == 0);
         CHECK(gsize == 512u);
       }
+    }
+  }
+
+  /* --- 21b. retrying after the parent index write failed repairs size - */
+  /* The file record's $FILE_NAME and the parent index entry are two copies
+   * of the size. If the record copy lands and the index write fails, the
+   * write returns -1; retrying it sees $FILE_NAME already at the new size.
+   * The old early return skipped the index patch on that retry, so the
+   * parent listing stayed at the old size until some later growth. */
+  {
+    const char *nm[1] = {"retry.bin"};
+    UINT32 refs[1] = {0u};
+    UINT32 d = 0u;
+    UINT32 frec = 0u;
+    UINT64 lcn_dir = 0u;
+    UINT64 lcn_file = 0u;
+    UINT64 size = 0u;
+    UINT8 *buf;
+    UINT8 *wr;
+    sz_ctx_t sz;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 1u, &lcn_dir) == 0);
+    CHECK(build_dir(&fs, d, "retrysz", fs.root_record, 1024u, lcn_dir, 1u, 1u,
+                    0, 0x01u, 0u, NULL) == 0);
+    CHECK(ntfs_record_alloc(&fs, &frec) == 0);
+    refs[0] = frec;
+    CHECK(ntf_cluster_alloc(&fs, 1u, &lcn_file) == 0);
+    CHECK(build_file(&fs, frec, "retry.bin", d, lcn_file, 1u, 100u) == 0);
+
+    buf = (UINT8 *)malloc(1024u);
+    CHECK(buf != NULL);
+    if (buf != NULL) {
+      indx_record_refs(buf, 1024u, 0u, nm, refs, 1u);
+      indx_encode(buf, 1024u);
+      CHECK(blkdev_write(&dev, lcn_dir * fs.sectors_per_cluster,
+                         1024u / SECTOR, buf) == 0);
+      free(buf);
+    }
+    wr = (UINT8 *)malloc(3000u);
+    CHECK(wr != NULL);
+    if (wr != NULL) {
+      memset(wr, 'r', 3000u);
+      fail_next_indx_write = 1u;
+      CHECK(ntfs_data_write(&fs, frec, 0u, wr, 3000u) == -1);
+      CHECK(fail_next_indx_write == 0u);
+      CHECK(ntfs_data_size(&fs, frec, &size) == 0);
+      CHECK(size == 3000u);
+      sz.want = "retry.bin";
+      sz.size = 0u;
+      sz.hits = 0u;
+      CHECK(ntf_index_walk(&fs, d, sz_cb, &sz) == 0);
+      CHECK(sz.hits == 1u);
+      CHECK(sz.size == 0u); /* index copy is still the failed one */
+
+      CHECK(ntfs_data_write(&fs, frec, 0u, wr, 3000u) == 3000);
+      sz.size = 0u;
+      sz.hits = 0u;
+      CHECK(ntf_index_walk(&fs, d, sz_cb, &sz) == 0);
+      CHECK(sz.hits == 1u);
+      CHECK(sz.size == 3000u);
+      free(wr);
     }
   }
 

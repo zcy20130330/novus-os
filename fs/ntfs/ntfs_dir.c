@@ -2002,26 +2002,45 @@ static int ntf_size_store(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real,
   if (off == 0u) {
     return -1;
   }
-  if (alloc == ntf_le64(buf + voff + 0x28) &&
-      real == ntf_le64(buf + voff + 0x30)) {
-    return 0;
+  {
+    int record_dirty = 1;
+
+    if (alloc == ntf_le64(buf + voff + 0x28) &&
+        real == ntf_le64(buf + voff + 0x30)) {
+      /* The record's copy already says this, but the parent index may still
+       * hold the old size from a previous attempt whose index write failed.
+       * Retrying the same write must repair that copy instead of returning
+       * early and leaving the directory listing stale forever. */
+      record_dirty = 0;
+    } else if (shrink == 0 && alloc <= ntf_le64(buf + voff + 0x28) &&
+               real <= ntf_le64(buf + voff + 0x30)) {
+      return 0;
+    }
+    parent = (UINT32)ntf_le64(buf + voff);
+    ntf_name_from_u16(buf + voff + 0x42, buf[voff + 0x40], name,
+                      sizeof(name));
+    if (record_dirty != 0) {
+      if (shrink != 0 || alloc > ntf_le64(buf + voff + 0x28)) {
+        ntf_st64(buf + voff + 0x28, alloc);
+      }
+      if (shrink != 0 || real > ntf_le64(buf + voff + 0x30)) {
+        ntf_st64(buf + voff + 0x30, real);
+      }
+      if (ntfs_record_write(fs, rec, buf) != 0) {
+        return -1;
+      }
+    }
+    {
+      int rc = ntf_index_set_size_x(fs, parent, rec, alloc, real, shrink);
+
+      /* A no-op sync on a synthetic record with no directory entry keeps its
+       * old "nothing to do" answer; real I/O and damage errors still fail. */
+      if (rc == 1 && record_dirty == 0) {
+        return 0;
+      }
+      return rc;
+    }
   }
-  if (shrink == 0 && alloc <= ntf_le64(buf + voff + 0x28) &&
-      real <= ntf_le64(buf + voff + 0x30)) {
-    return 0;
-  }
-  parent = (UINT32)ntf_le64(buf + voff);
-  ntf_name_from_u16(buf + voff + 0x42, buf[voff + 0x40], name, sizeof(name));
-  if (shrink != 0 || alloc > ntf_le64(buf + voff + 0x28)) {
-    ntf_st64(buf + voff + 0x28, alloc);
-  }
-  if (shrink != 0 || real > ntf_le64(buf + voff + 0x30)) {
-    ntf_st64(buf + voff + 0x30, real);
-  }
-  if (ntfs_record_write(fs, rec, buf) != 0) {
-    return -1;
-  }
-  return ntf_index_set_size_x(fs, parent, rec, alloc, real, shrink);
 }
 
 int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
