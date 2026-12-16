@@ -243,9 +243,9 @@ fn main() {
         "头里没有 charset，正文 meta=gb2312 应当生效",
     );
     r.ok(
-        "GB 页：整条响应当头时被正文里的字样带偏（旧行为）",
-        !charset::declared(&whole, &body_gbk),
-        "旧调用把整条响应当 head，正文里的 charset=utf-8 先命中",
+        "GB 页：整条响应当头也不被正文里的字样带偏",
+        charset::declared(&whole, &body_gbk),
+        "Content-Type 判定必须停在响应头的空行，正文里的 charset=utf-8 不参与",
     );
     let mut utf8_body: Vec<u8> = Vec::new();
     utf8_body.extend_from_slice(b"<meta charset=gb2312>");

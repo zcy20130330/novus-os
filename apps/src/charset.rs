@@ -360,6 +360,36 @@ fn meta_charset(tag: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Value of the first `Content-Type` header line in `head`, trimmed.
+///
+/// The header half of the decision must not search the whole response head for
+/// `charset=`: any header field can contain that word. A `Link: <…?charset=gbk>`
+/// or `X-Note: charset=utf-8` above `Content-Type: text/html` used to be read as
+/// the page's encoding, either falsely turning a UTF-8 page into GBK or, worse,
+/// stopping the `<meta>` fallback before a real `<meta charset=gb2312>` was
+/// seen. Only the value of `Content-Type` declares a page encoding.
+fn content_type(head: &[u8]) -> Option<&[u8]> {
+    let mut at = 0usize;
+    while at < head.len() {
+        let rest = &head[at..];
+        let len = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+        let mut line = &rest[..len];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line.is_empty() {
+            break; /* end of the response head */
+        }
+        if let Some(colon) = line.iter().position(|&c| c == b':') {
+            if eq_ci(&line[..colon], b"content-type") {
+                return Some(trim(&line[colon + 1..]));
+            }
+        }
+        at += len + 1;
+    }
+    None
+}
+
 /// Does this response say it is GB2312/GBK?
 ///
 /// The `Content-Type` header wins when it names a charset at all: a server that
@@ -375,8 +405,10 @@ fn meta_charset(tag: &[u8]) -> Option<&[u8]> {
 /// `<!-- … charset=gbk -->` or a `"<meta charset=gbk>"` string in a script was
 /// decoded as GBK, which turns the whole page into mojibake.
 pub fn declared(head: &[u8], body: &[u8]) -> bool {
-    if let Some(v) = charset_value(head) {
-        return is_gb_name(v);
+    if let Some(ct) = content_type(head) {
+        if let Some(v) = charset_value(ct) {
+            return is_gb_name(v);
+        }
     }
 
     let end = body.len().min(4096);

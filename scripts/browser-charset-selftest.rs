@@ -125,6 +125,50 @@ fn main() {
         "<html><head><meta charset=gbk></head></html>",
         true,
     );
+    /* 只有 Content-Type 能声明页面编码：别的响应头里出现 charset= 既不能
+     * 抢在 Content-Type 前面，也不能挡住正文 <meta> 兜底。 */
+    r.declare(
+        "X 头里的 charset=utf-8 不挡 meta 兜底",
+        "HTTP/1.1 200 OK\r\nX-Note: charset=utf-8\r\nContent-Type: text/html\r\n\r\n",
+        "<head><meta charset=gb2312></head>",
+        true,
+    );
+    r.declare(
+        "Set-Cookie 里的 charset=gbk 不算编码",
+        "HTTP/1.1 200 OK\r\nSet-Cookie: fmt=charset=gbk; Path=/\r\nContent-Type: text/html\r\n\r\n",
+        "",
+        false,
+    );
+    r.declare(
+        "Link 头 URL 里的 charset=gbk 不算编码",
+        "HTTP/1.1 200 OK\r\nLink: </style?charset=gbk>; rel=stylesheet\r\nContent-Type: text/html\r\n\r\n",
+        "",
+        false,
+    );
+    r.declare(
+        "X 头 charset=utf-8 压不过真正的 Content-Type gbk",
+        "HTTP/1.1 200 OK\r\nX-Note: charset=utf-8\r\nContent-Type: text/html; charset=gbk\r\n\r\n",
+        "",
+        true,
+    );
+    r.declare(
+        "Content-Type 无空格冒号仍识别",
+        "HTTP/1.1 200 OK\r\nContent-Type:text/html;charset=gb2312\r\n\r\n",
+        "",
+        true,
+    );
+    r.declare(
+        "LF-only 头的 Content-Type gbk",
+        "HTTP/1.1 200 OK\nContent-Type: text/html; charset=gbk\n\n",
+        "",
+        true,
+    );
+    r.declare(
+        "头之后的正文行里的 charset 不算响应头",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nX-Note: charset=gbk\r\n",
+        "<meta charset=gbk>",
+        true,
+    );
     r.declare(
         "meta 引号大写",
         "",
