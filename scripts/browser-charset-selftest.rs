@@ -224,6 +224,56 @@ fn main() {
         "<meta name=\"x > y charset=gbk>",
         false,
     );
+    /* 只有属性名是 charset，或 http-equiv=Content-Type 的 content 才算声明。
+     * 描述文本和 refresh URL 里出现 charset=gbk 不是页面编码。 */
+    r.declare(
+        "description 属性里的 charset 不算",
+        "",
+        "<meta name=\"description\" content=\"charset=gbk 示例页\">",
+        false,
+    );
+    r.declare(
+        "keywords 属性里的 charset 不算",
+        "",
+        "<meta name=\"keywords\" content=\"legacy charset=gb2312\">",
+        false,
+    );
+    r.declare(
+        "refresh URL 里的 charset 不算",
+        "",
+        "<meta http-equiv=\"refresh\" content=\"0;url=/next?charset=gbk\">",
+        false,
+    );
+    r.declare(
+        "attributes 里的伪 charset 不算",
+        "",
+        "<meta name=\"x\" data-note=\"charset=gbk\" data-charset=\"gbk\" content=\"a=b\">",
+        false,
+    );
+    r.declare(
+        "http-equiv 在 content 之后仍认",
+        "",
+        "<meta content=\"text/html; charset=gb2312\" http-equiv=\"Content-Type\">",
+        true,
+    );
+    r.declare(
+        "大小写与等号空白",
+        "",
+        "<META CHARSET = \" GBK \" >",
+        true,
+    );
+    r.declare(
+        "无引号自闭合 meta",
+        "",
+        "<meta charset=gbk/>",
+        true,
+    );
+    r.declare(
+        "refresh 的 http-equiv 不借 content",
+        "",
+        "<meta http-equiv=\"Content-Type\" content=\"1 > 0\">",
+        false,
+    );
     /* 原始文本元素的收尾必须写全名字：`</titlex>` / `</scriptx>` 不是结束，
      * 它们后面的假 meta 仍属于原始文本，不能被当成页面声明。 */
     r.declare(

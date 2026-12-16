@@ -246,6 +246,120 @@ fn raw_text_end(src: &[u8], from: usize, name: &[u8]) -> Option<usize> {
     None
 }
 
+/// Attributes of a `<meta …>` tag that can carry an encoding declaration.
+struct MetaAttrs<'a> {
+    charset: Option<&'a [u8]>,
+    http_equiv: Option<&'a [u8]>,
+    content: Option<&'a [u8]>,
+}
+
+/// Parse the attributes of a start tag (the slice starts at `<` and ends before
+/// `>`), keeping the first of the three attributes relevant to `<meta>`.
+///
+/// Scanning the whole tag for `charset=` is wrong: prose in another attribute
+/// (`<meta name="description" content="charset=gbk 示例">`) or a refresh URL
+/// (`<meta http-equiv="refresh" content="0;url=?charset=gbk">`) is not a page
+/// encoding declaration and used to turn UTF-8 pages into mojibake. Attribute
+/// names, quotes and unquoted values are parsed the way the HTML tokenizer
+/// does; the encoding is then only taken from a real `charset` attribute or
+/// from `content` of an `http-equiv="Content-Type"` pair.
+fn meta_attrs(tag: &[u8]) -> MetaAttrs<'_> {
+    let mut out = MetaAttrs { charset: None, http_equiv: None, content: None };
+    let mut j = 1usize;
+    while j < tag.len()
+        && (tag[j].is_ascii_alphanumeric() || tag[j] == b'-' || tag[j] == b':')
+    {
+        j += 1;
+    }
+    while j < tag.len() {
+        while j < tag.len() && (is_ws(tag[j]) || tag[j] == b'/') {
+            j += 1;
+        }
+        if j >= tag.len() {
+            break;
+        }
+        let name_start = j;
+        while j < tag.len()
+            && !is_ws(tag[j])
+            && tag[j] != b'='
+            && tag[j] != b'/'
+            && tag[j] != b'>'
+        {
+            j += 1;
+        }
+        let name = &tag[name_start..j];
+        if name.is_empty() {
+            j += 1;
+            continue;
+        }
+        while j < tag.len() && is_ws(tag[j]) {
+            j += 1;
+        }
+        let mut value: &[u8] = b"";
+        if j < tag.len() && tag[j] == b'=' {
+            j += 1;
+            while j < tag.len() && is_ws(tag[j]) {
+                j += 1;
+            }
+            if j < tag.len() && (tag[j] == b'"' || tag[j] == b'\'') {
+                let q = tag[j];
+                j += 1;
+                let value_start = j;
+                while j < tag.len() && tag[j] != q {
+                    j += 1;
+                }
+                value = &tag[value_start..j];
+                if j < tag.len() {
+                    j += 1;
+                }
+            } else {
+                let value_start = j;
+                while j < tag.len() && !is_ws(tag[j]) && tag[j] != b'>' {
+                    j += 1;
+                }
+                value = &tag[value_start..j];
+                /* `<meta charset=gbk/>`: the final slash is self-closing
+                 * syntax, not part of the charset name. */
+                if j == tag.len() && value.last() == Some(&b'/') && value.len() > 1 {
+                    value = &value[..value.len() - 1];
+                }
+            }
+        }
+        if eq_ci(name, b"charset") {
+            if out.charset.is_none() {
+                out.charset = Some(value);
+            }
+        } else if eq_ci(name, b"http-equiv") {
+            if out.http_equiv.is_none() {
+                out.http_equiv = Some(value);
+            }
+        } else if eq_ci(name, b"content") {
+            if out.content.is_none() {
+                out.content = Some(value);
+            }
+        }
+    }
+    out
+}
+
+/// Page encoding declared by a real `<meta …>` start tag, if any.
+fn meta_charset(tag: &[u8]) -> Option<&[u8]> {
+    let attrs = meta_attrs(tag);
+    if let Some(v) = attrs.charset {
+        if !trim(v).is_empty() {
+            return Some(v);
+        }
+    }
+    if let Some(h) = attrs.http_equiv {
+        if eq_ci(trim(h), b"content-type") {
+            if let Some(c) = attrs.content {
+                return charset_value(c);
+            }
+        }
+    }
+    None
+}
+
 /// Does this response say it is GB2312/GBK?
 ///
 /// The `Content-Type` header wins when it names a charset at all: a server that
@@ -304,7 +418,7 @@ pub fn declared(head: &[u8], body: &[u8]) -> bool {
             }
         }
         if !close && eq_ci(name, b"meta") {
-            if let Some(v) = charset_value(tag) {
+            if let Some(v) = meta_charset(tag) {
                 return is_gb_name(v);
             }
         }

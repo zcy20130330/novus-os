@@ -26,7 +26,7 @@ typedef uint32_t UINT32;
 typedef int64_t INT64;
 #endif
 
-#include "errno.h"
+#include "svc_errno.h"
 
 /* The canonical user range. Kernel addresses and non-canonical values are
  * refused before any page-table walk is attempted. */

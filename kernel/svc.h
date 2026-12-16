@@ -28,7 +28,7 @@
 #define NOVUS_SVC_H
 
 #include "uefi.h"
-#include "errno.h"
+#include "svc_errno.h"
 #include "svc_validate.h"
 
 /* One dense row per operation number lives in svc.c. The numbers below are

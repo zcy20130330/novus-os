@@ -56,7 +56,7 @@ def main() -> int:
     svc_h = text_of("kernel/svc.h")
     svc_c = text_of("kernel/svc.c")
     trap_c = text_of("kernel/trap.c")
-    errno_h = text_of("kernel/errno.h")
+    errno_h = text_of("kernel/svc_errno.h")
     validate_h = text_of("kernel/svc_validate.h")
     sys_rs = text_of("apps/src/sys.rs")
     selftest = text_of("scripts/svc-abi-selftest.c")
