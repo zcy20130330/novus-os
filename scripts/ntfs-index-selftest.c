@@ -143,6 +143,24 @@ static int ls_has(const ls_ctx_t *c, const char *want) {
 
 static void ls_reset(ls_ctx_t *c) { memset(c, 0, sizeof(*c)); }
 
+typedef struct {
+  const char *want;
+  UINT64      size;
+  UINT32      hits;
+} sz_ctx_t;
+
+static int sz_cb(void *arg, UINT32 ino, const char *name, UINT8 is_dir,
+                 UINT64 size) {
+  sz_ctx_t *c = (sz_ctx_t *)arg;
+  (void)ino;
+  (void)is_dir;
+  if (strcmp(name, c->want) == 0) {
+    c->size = size;
+    c->hits++;
+  }
+  return 0;
+}
+
 /* ---- on-disk pieces --------------------------------------------------- */
 
 /* One index entry: FILE_NAME key with an ASCII name. */
@@ -205,6 +223,35 @@ static void indx_record(UINT8 *b, UINT32 rsize, UINT32 vcn, UINT32 first_entry,
   /* INDEX_HEADER: IndexLength and AllocatedSize, both relative to the first
    * entry. Getting IndexLength wrong here is what the first draft of this
    * test did, and the driver then correctly listed one name per record. */
+  put32(b + 0x1C, at - first_entry);
+  put32(b + 0x20, rsize - first_entry);
+}
+
+/* Same record with caller-chosen MFT references, so an entry can point at
+ * a real file record instead of the synthetic 1000+ records above. */
+static void indx_record_refs(UINT8 *b, UINT32 rsize, UINT32 vcn,
+                             const char *const *names, const UINT32 *refs,
+                             UINT32 n) {
+  UINT32 at = 0x40u;
+  UINT32 first_entry = at;
+  UINT32 i;
+
+  memset(b, 0, rsize);
+  memcpy(b, "INDX", 4);
+  put16(b + 4, 0x28u);
+  put16(b + 6, rsize / SECTOR + 1u);
+  b[0x08] = 0x10u;
+  b[0x10] = (UINT8)vcn;
+  b[0x11] = (UINT8)(vcn >> 8);
+  b[0x12] = (UINT8)(vcn >> 16);
+  b[0x13] = (UINT8)(vcn >> 24);
+  put32(b + 0x18, first_entry - 0x18u);
+  put32(b + 0x1C, 0x38u);
+  b[0x24] = 0u;
+  for (i = 0u; i < n; i++) {
+    at += put_entry(b, at, names[i], refs[i], 0u);
+  }
+  at += put_last(b, at);
   put32(b + 0x1C, at - first_entry);
   put32(b + 0x20, rsize - first_entry);
 }
@@ -753,6 +800,63 @@ int main(void) {
     for (i = 0u; i < 8u; i++) {
       CHECK(ls_has(&ls, names[i]));
     }
+  }
+
+  /* --- 7b. size sync reaches a name in a non-first INDX record -------- */
+  /* A big directory keeps its names across several INDX records. Growing a
+   * file there must patch the record that actually holds its entry, not
+   * give up because the tree is wider than record 0, and must rewrite that
+   * record at its own VCN so the update-sequence fixup lands where the
+   * entry lives. */
+  {
+    static const char *const n0[2] = {"a0", "a1"};
+    static const char *const n1[2] = {"m0", "big.bin"};
+    const UINT32 refs0[2] = {1000u, 1001u};
+    UINT32 refs1[2] = {1002u, 0u};
+    UINT32 d = 0u;
+    UINT32 frec = 0u;
+    UINT64 lcn_file = 0u;
+    UINT8 *buf;
+    UINT8 *wr;
+    sz_ctx_t sz;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 1u, &lcn) == 0);
+    CHECK(build_dir(&fs, d, "treesz", fs.root_record, 1024u, lcn, 1u, 2u, 0,
+                    0x03u, 0u, "a1") == 0);
+    CHECK(ntfs_record_alloc(&fs, &frec) == 0);
+    refs1[1] = frec;
+    CHECK(ntf_cluster_alloc(&fs, 1u, &lcn_file) == 0);
+    CHECK(build_file(&fs, frec, "big.bin", d, lcn_file, 1u, 100u) == 0);
+
+    buf = (UINT8 *)malloc(2048u);
+    CHECK(buf != NULL);
+    indx_record_refs(buf, 1024u, 0u, n0, refs0, 2u);
+    indx_encode(buf, 1024u);
+    indx_record_refs(buf + 1024u, 1024u, 1u, n1, refs1, 2u);
+    indx_encode(buf + 1024u, 1024u);
+    CHECK(blkdev_write(&dev, lcn * fs.sectors_per_cluster, 2048u / SECTOR,
+                       buf) == 0);
+    free(buf);
+
+    wr = (UINT8 *)malloc(3000u);
+    CHECK(wr != NULL);
+    memset(wr, 'w', 3000u);
+    CHECK(ntfs_data_write(&fs, frec, 0u, wr, 3000u) == 3000);
+    free(wr);
+    sz.want = "big.bin";
+    sz.size = 0u;
+    sz.hits = 0u;
+    CHECK(ntf_index_walk(&fs, d, sz_cb, &sz) == 0);
+    CHECK(sz.hits == 1u);
+    CHECK(sz.size == 3000u);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 4u);
+    CHECK(ls_has(&ls, "a0"));
+    CHECK(ls_has(&ls, "a1"));
+    CHECK(ls_has(&ls, "m0"));
+    CHECK(ls_has(&ls, "big.bin"));
   }
 
   /* --- 8. an 8 KiB record directory is refused by the writer too ------ */
