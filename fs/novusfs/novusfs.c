@@ -1133,32 +1133,43 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     }
   }
 
-  if (replace_tail || pos > in.size) {
-    if (pos < in.size) {
-      /* A shorter rewrite ends the file earlier: the blocks past the new end
-       * are about to become unreachable while the bitmap still says they are
-       * taken, so hand them back before the inode records the shorter size.
-       * A staging bank that shrinks on every update would otherwise eat the
-       * volume a block at a time with nothing left to name them. */
-      (void)novusfs_inode_trim(fs, &in,
-                               (pos + NOVUSFS_BLOCK_SIZE - 1u) /
-                                   NOVUSFS_BLOCK_SIZE);
+  /* Stage the post-write inode in a copy. A shorter replace_tail trims the
+   * copy before the inode is logged, but the failure paths below need the
+   * pre-request mapping to roll back to: writing the trimmed copy into
+   * write_rollback() restored the old size together with a mapping whose
+   * dropped blocks read back as zeroes, so a write that reported -1 still
+   * erased the tail of the file. */
+  {
+    novusfs_inode_t staged = in;
+
+    if (replace_tail || pos > in.size) {
+      if (pos < in.size) {
+        /* A shorter rewrite ends the file earlier: the blocks past the new end
+         * are about to become unreachable while the bitmap still says they are
+         * taken, so hand them back before the inode records the shorter size.
+         * A staging bank that shrinks on every update would otherwise eat the
+         * volume a block at a time with nothing left to name them. */
+        (void)novusfs_inode_trim(fs, &staged,
+                                 (pos + NOVUSFS_BLOCK_SIZE - 1u) /
+                                     NOVUSFS_BLOCK_SIZE);
+      }
+      staged.size = (UINT32)pos;
     }
-    in.size = (UINT32)pos;
-  }
-  in.mtime = ++fs->mtime_counter;
-  if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
-    kputs("[NOVS] write: inode_write_tx failed\n");
-    novusfs_wal_abort(fs, txid);
-    undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
-    write_rollback(fs, &in, committed, old_size, pos);
-    return -1;
-  }
-  if (novusfs_wal_commit(fs, txid) != 0) {
-    kputs("[NOVS] write: novusfs_wal_commit failed\n");
-    undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
-    write_rollback(fs, &in, committed, old_size, pos);
-    return -1;
+    staged.mtime = ++fs->mtime_counter;
+    if (novusfs_inode_write_tx(fs, &staged, txid) != 0) {
+      kputs("[NOVS] write: inode_write_tx failed\n");
+      novusfs_wal_abort(fs, txid);
+      undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+      write_rollback(fs, &in, committed, old_size, pos);
+      return -1;
+    }
+    if (novusfs_wal_commit(fs, txid) != 0) {
+      kputs("[NOVS] write: novusfs_wal_commit failed\n");
+      undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+      write_rollback(fs, &in, committed, old_size, pos);
+      return -1;
+    }
+    in = staged;
   }
   return (INT64)done;
 

@@ -390,8 +390,44 @@ int main(void) {
   }
   novusfs_unmount(&fs);
 
+  /* Pass 5: a failed shorter replace_tail must put the old inode back, not
+   * persist the trimmed mapping at the old size. Passing a copy of the inode
+   * to rollback after trimming it drops dblock[1..] while committed still
+   * says 12288, so the file keeps its size but its tail reads as zeroes. */
+  restore_base();
+  memset(&fs, 0, sizeof(fs));
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  ino = novusfs_creat(&fs, fs.sb.root_inode, "f");
+  CHECK(ino != 0u);
+  CHECK(novusfs_write(&fs, ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+  backup_fired = 0u;
+  fail_backup_once = 1u;
+  CHECK(novusfs_replace_tail(&fs, ino, 0, data, 4096u) != 0);
+  fail_backup_once = 0u;
+  CHECK(backup_fired == 1u);
+  {
+    UINT64 size = 0;
+
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+  }
+  novusfs_unmount(&fs);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  {
+    UINT64 size = 0;
+
+    CHECK(novusfs_dir_lookup(&fs, fs.sb.root_inode, "f") == ino);
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+  }
+  novusfs_unmount(&fs);
+
   printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] backup superblock failure: truncate rc=-1, remount size=12288\n");
+  printf("[COMMIT-FAIL] failed replace_tail keeps 12288 bytes intact\n");
   printf("[COMMIT-FAIL] %d failpoints: %u reported success, %u reported "
          "failure\n", (int)writes_for_truncate, success_calls, failed_calls);
   printf("[COMMIT-FAIL-TEST] %u checks, %u failures\n", checks, failures);
