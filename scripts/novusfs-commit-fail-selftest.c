@@ -786,6 +786,123 @@ int main(void) {
             (int)writes_for_creat, violations, committed_fail);
   }
 
+  /* Pass 10: moving a directory across two parents is one rename, but it
+   * touches four pieces of state: the old parent's entry, the new parent's
+   * entry, the moved directory's ".." record and both parents' link counts.
+   * Failing any device write in the middle must leave either the whole
+   * original tree or the whole moved tree - never a directory reachable from
+   * both parents, or one whose ".." and parent nlinks still name the old
+   * parent after its entry moved. */
+  {
+    UINT32 d1_ino, d2_ino, sub_ino, file_ino;
+    UINT64 writes_for_move = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+    UINT32 base_d1_links, base_d2_links;
+    UINT64 base_free;
+
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    d1_ino = novusfs_mkdir(&fs, fs.sb.root_inode, "d1");
+    d2_ino = novusfs_mkdir(&fs, fs.sb.root_inode, "d2");
+    CHECK(d1_ino != 0u && d2_ino != 0u);
+    sub_ino = novusfs_mkdir(&fs, d1_ino, "sub");
+    CHECK(sub_ino != 0u);
+    file_ino = novusfs_creat(&fs, sub_ino, "f");
+    CHECK(file_ino != 0u);
+    CHECK(novusfs_write(&fs, file_ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+    {
+      novusfs_inode_t in;
+
+      CHECK(novusfs_inode_read(&fs, d1_ino, &in) == 0);
+      base_d1_links = in.nlinks;
+      CHECK(novusfs_inode_read(&fs, d2_ino, &in) == 0);
+      base_d2_links = in.nlinks;
+    }
+    base_free = novusfs_balloc_free_count(&fs);
+    novusfs_unmount(&fs);
+    memcpy(scenario, medium, sizeof(scenario));
+
+    memcpy(medium, scenario, sizeof(medium));
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_rename(&fs, d1_ino, "sub", d2_ino, "moved") == 0);
+    writes_for_move = write_no;
+    CHECK(novusfs_dir_lookup(&fs, d1_ino, "sub") == 0u);
+    CHECK(novusfs_dir_lookup(&fs, d2_ino, "moved") == sub_ino);
+    CHECK(novusfs_dir_lookup(&fs, sub_ino, "..") == d2_ino);
+    novusfs_unmount(&fs);
+    CHECK(writes_for_move >= 4u);
+    fprintf(stderr,
+            "[rename-dir] a clean cross-dir directory move issues %d writes\n",
+            (int)writes_for_move);
+
+    for (UINT64 k = 1u; k <= writes_for_move; k++) {
+      int rc;
+      UINT32 old_name, new_name, dotdot;
+      novusfs_inode_t in1, in2;
+      UINT32 s1 = 0u, s2 = 0u;
+      int ok = 1;
+
+      memcpy(medium, scenario, sizeof(medium));
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = novusfs_rename(&fs, d1_ino, "sub", d2_ino, "moved");
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      old_name = novusfs_dir_lookup(&fs, d1_ino, "sub");
+      new_name = novusfs_dir_lookup(&fs, d2_ino, "moved");
+      dotdot = novusfs_dir_lookup(&fs, sub_ino, "..");
+      CHECK(novusfs_inode_read(&fs, d1_ino, &in1) == 0);
+      CHECK(novusfs_inode_read(&fs, d2_ino, &in2) == 0);
+      s1 = in1.nlinks;
+      s2 = in2.nlinks;
+      if (old_name == 0u && new_name == sub_ino) {
+        /* Fully moved: the rename may report failure after its commit. */
+        if (rc == 0) {
+          committed_fail++;
+        }
+        ok = (dotdot == d2_ino && s1 + 1u == base_d1_links &&
+              s2 == base_d2_links + 1u &&
+              novusfs_dir_lookup(&fs, sub_ino, "f") == file_ino &&
+              content_matches(file_ino, 5u) &&
+              novusfs_balloc_free_count(&fs) == base_free);
+      } else {
+        ok = (rc != 0 && old_name == sub_ino && new_name == 0u &&
+              dotdot == d1_ino && s1 == base_d1_links &&
+              s2 == base_d2_links &&
+              novusfs_dir_lookup(&fs, sub_ino, "f") == file_ino &&
+              content_matches(file_ino, 5u) &&
+              novusfs_balloc_free_count(&fs) == base_free);
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr,
+                "[rename-dir-k=%d] rc=%d old=%u new=%u ..=%u links=%u/%u "
+                "(want old %u or new %u; base %u/%u) free=%llu/%llu\n",
+                (int)k, rc, old_name, new_name, dotdot, s1, s2,
+                base_d1_links - 1u, base_d2_links + 1u,
+                base_d1_links, base_d2_links,
+                (unsigned long long)novusfs_balloc_free_count(&fs),
+                (unsigned long long)base_free);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[RENAME-DIR-FAIL] trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_move, violations, committed_fail);
+  }
+
   printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] backup superblock failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] failed replace_tail keeps 12288 bytes intact\n");

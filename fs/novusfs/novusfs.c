@@ -614,7 +614,8 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         return -1;
       }
     } else {
-      novusfs_inode_t batch[2];
+      novusfs_inode_t batch[3];
+      UINTN           n = 0;
 
       if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
         return -1;
@@ -628,11 +629,29 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         novusfs_wal_abort(fs, txid);
         return -1;
       }
-      /* Both directories usually live in one inode-table block, so they are
+      /* Moving a directory across parents also has to follow with its
+       * ".." and both parents' link counts. Staging them in this same
+       * transaction makes the whole move one commit: a failure part way
+       * through leaves the directory in its old parent instead of moved
+       * but pointing ".." at the old one. */
+      if (src.mode == NOVUSFS_IDIR) {
+        if (novusfs_dir_set_parent(fs, &src, new_dir, txid) != 0) {
+          novusfs_wal_abort(fs, txid);
+          return -1;
+        }
+        if (odin.nlinks > 0u) {
+          odin.nlinks--;
+        }
+        ndin.nlinks++;
+      }
+      /* All three inodes usually live in one inode-table block, so they are
        * written as one batch to keep the WAL from logging that block twice. */
-      batch[0] = ndin;
-      batch[1] = odin;
-      if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0) {
+      batch[n++] = ndin;
+      batch[n++] = odin;
+      if (src.mode == NOVUSFS_IDIR) {
+        batch[n++] = src;
+      }
+      if (novusfs_inode_write_batch(fs, batch, n, txid) != 0) {
         novusfs_wal_abort(fs, txid);
         return -1;
       }
@@ -655,85 +674,85 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   }
 
   if (!dest_replaced) {
-    /* Step 2: add the new name. */
-    if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
-      return -1;
-    }
-    txid = novusfs_wal_begin(fs);
-    if (txid == 0u) {
-      return -1;
-    }
-    if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
-        novusfs_inode_write_tx(fs, &ndin, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
-    }
-    if (novusfs_wal_commit(fs, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
-    }
-
-    /* Step 3: remove the old name. */
-    if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
-      return -1;
-    }
-    txid = novusfs_wal_begin(fs);
-    if (txid == 0u) {
-      return -1;
-    }
-    if (novusfs_dir_remove(fs, &odin, old_name, txid) != 0 ||
-        novusfs_inode_write_tx(fs, &odin, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
-    }
-    if (novusfs_wal_commit(fs, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
-    }
-  }
-
-  /* Step 4: a directory that changed parent carries two stale facts. Its own
-   * ".." still names the old parent, so ".." from inside it walks into the
-   * wrong tree; and the two parents' link counts no longer match how many
-   * directories hang below them (mkdir added one to the parent's count, so a
-   * move has to take one off the old parent and give one to the new one).
-   * Leaving them was invisible until someone actually moved a directory. */
-  if (src.mode == NOVUSFS_IDIR && old_dir != new_dir) {
-    if (novusfs_inode_read(fs, ino, &src) != 0 ||
-        novusfs_inode_read(fs, old_dir, &odin) != 0 ||
-        novusfs_inode_read(fs, new_dir, &ndin) != 0) {
-      return -1;
-    }
-    txid = novusfs_wal_begin(fs);
-    if (txid == 0u) {
-      return -1;
-    }
-    if (novusfs_dir_set_parent(fs, &src, new_dir, txid) != 0 ||
-        novusfs_inode_write_tx(fs, &src, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
-    }
-    if (novusfs_wal_commit(fs, txid) != 0) {
-      return -1;
-    }
-    if (odin.nlinks > 0u) {
-      odin.nlinks--;
-    }
-    ndin.nlinks++;
-    /* Both parents usually live in one inode-table block, so they have to be
-     * written as one batch: two records for one block would let the second
-     * overwrite the first at replay time. */
-    {
-      novusfs_inode_t batch[2];
-
-      batch[0] = odin;
-      batch[1] = ndin;
+    if (old_dir == new_dir) {
+      /* Same directory: add and remove can land in the same directory block,
+       * and the WAL records a block at most once per transaction, so keep
+       * the two metadata steps in separate commits. */
+      if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
+        return -1;
+      }
       txid = novusfs_wal_begin(fs);
       if (txid == 0u) {
         return -1;
       }
-      if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0 ||
-          novusfs_wal_commit(fs, txid) != 0) {
+      if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
+          novusfs_inode_write_tx(fs, &ndin, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      if (novusfs_wal_commit(fs, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+
+      if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
+        return -1;
+      }
+      txid = novusfs_wal_begin(fs);
+      if (txid == 0u) {
+        return -1;
+      }
+      if (novusfs_dir_remove(fs, &odin, old_name, txid) != 0 ||
+          novusfs_inode_write_tx(fs, &odin, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      if (novusfs_wal_commit(fs, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+    } else {
+      novusfs_inode_t batch[3];
+      UINTN           n = 0;
+
+      /* Two different parents own different directory blocks, so both entry
+       * changes and, for a directory, its ".." record and the two parent
+       * link counts fit in one transaction. Doing them as separate commits
+       * left a window where the source had two names (or had none) and its
+       * ".." still named the old parent. */
+      if (novusfs_inode_read(fs, new_dir, &ndin) != 0 ||
+          novusfs_inode_read(fs, old_dir, &odin) != 0) {
+        return -1;
+      }
+      txid = novusfs_wal_begin(fs);
+      if (txid == 0u) {
+        return -1;
+      }
+      if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
+          novusfs_dir_remove(fs, &odin, old_name, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      if (src.mode == NOVUSFS_IDIR) {
+        if (novusfs_dir_set_parent(fs, &src, new_dir, txid) != 0) {
+          novusfs_wal_abort(fs, txid);
+          return -1;
+        }
+        if (odin.nlinks > 0u) {
+          odin.nlinks--;
+        }
+        ndin.nlinks++;
+      }
+      batch[n++] = ndin;
+      batch[n++] = odin;
+      if (src.mode == NOVUSFS_IDIR) {
+        batch[n++] = src;
+      }
+      if (novusfs_inode_write_batch(fs, batch, n, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      if (novusfs_wal_commit(fs, txid) != 0) {
         novusfs_wal_abort(fs, txid);
         return -1;
       }
