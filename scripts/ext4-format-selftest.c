@@ -65,6 +65,93 @@ int blkdev_write(blkdev_t *dev, UINT64 sector, UINTN count, const void *buf) {
   return img_write(dev->ctx, sector, count, buf);
 }
 
+static UINT16 rd16(const UINT8 *p) {
+  return (UINT16)((UINT16)p[0] | ((UINT16)p[1] << 8));
+}
+
+static UINT32 rd32(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
+         ((UINT32)p[3] << 24);
+}
+
+static void wr16(UINT8 *p, UINT16 v) {
+  p[0] = (UINT8)(v & 0xFFu);
+  p[1] = (UINT8)(v >> 8);
+}
+
+static void wr32(UINT8 *p, UINT32 v) {
+  p[0] = (UINT8)(v & 0xFFu);
+  p[1] = (UINT8)((v >> 8) & 0xFFu);
+  p[2] = (UINT8)((v >> 16) & 0xFFu);
+  p[3] = (UINT8)(v >> 24);
+}
+
+static void wr64(UINT8 *p, UINT64 v) {
+  wr32(p, (UINT32)v);
+  wr32(p + 4, (UINT32)(v >> 32));
+}
+
+/* The superblock fields the 64-bit and extra-isize features use live at fixed
+ * offsets in struct ext4_super_block. Feed ext4_sb_load() a superblock whose
+ * canonical fields differ from the neighbouring raid/mmp fields, and check
+ * which ones the mount parser actually reads. */
+static int check_sb_offsets(void) {
+  UINT8     *saved_img = g_img;
+  UINT64     saved_sectors = g_sectors;
+  UINT8     *img = (UINT8 *)calloc(1, 8192u);
+  UINT8     *sb;
+  ext4_fs_t  tfs;
+  int        fail = 0;
+
+  if (img == NULL) {
+    return 1;
+  }
+  g_img = img;
+  g_sectors = 16u;
+  sb = img + 1024u;
+  wr16(sb + 0x38, EXT4_SUPER_MAGIC);
+  wr32(sb + 0x00, 1024u);
+  wr32(sb + 0x04, 100u);
+  wr32(sb + 0x0C, 10u);
+  wr32(sb + 0x10, 900u);
+  wr32(sb + 0x14, 0u);
+  wr32(sb + 0x18, 2u);      /* 4096-byte blocks */
+  wr32(sb + 0x20, 32768u);
+  wr32(sb + 0x28, 1024u);
+  wr16(sb + 0x58, 256u);
+  wr32(sb + 0x60, EXT4_INCOMPAT_64BIT);
+  wr32(sb + 0xE0, 8u);      /* s_journal_inum */
+  wr32(sb + 0xF8, 0xDEADBEEFu); /* s_hash_seed[2], not the journal inode */
+  wr32(sb + 0x150, 1u);     /* s_blocks_count_hi */
+  wr32(sb + 0x154, 0u);     /* s_r_blocks_count_hi */
+  wr32(sb + 0x158, 0u);     /* s_free_blocks_count_hi */
+  wr16(sb + 0x15C, 32u);    /* s_min_extra_isize */
+  wr16(sb + 0x15E, 32u);    /* s_want_extra_isize */
+  wr32(sb + 0x164, 7u);     /* s_raid_stride / s_mmp_interval */
+  wr64(sb + 0x168, 0x1122334455667788ULL); /* s_mmp_block */
+  wr32(sb + 0x170, 32u);    /* s_raid_stripe_width */
+  wr16(sb + 0xFE, 64u);     /* s_desc_size */
+
+  memset(&tfs, 0, sizeof(tfs));
+  tfs.dev = &g_dev;
+  if (ext4_sb_load(&tfs) != 0) {
+    fprintf(stderr, "SB LOAD FAILED\n");
+    fail = 1;
+  } else if (tfs.blocks_count != (((UINT64)1u << 32) | 100u)) {
+    fprintf(stderr, "SB BLOCKS_HI WRONG OFFSET: got %llx\n",
+            (unsigned long long)tfs.blocks_count);
+    fail = 1;
+  } else if (tfs.journal_ino != 8u) {
+    fprintf(stderr, "SB JOURNAL_INO WRONG OFFSET: got %u\n",
+            (unsigned)tfs.journal_ino);
+    fail = 1;
+  }
+  g_img = saved_img;
+  g_sectors = saved_sectors;
+  free(img);
+  return fail;
+}
+
 static int arg_is(const char *got, const char *want) {
   UINT32 i = 0u;
 
@@ -121,6 +208,36 @@ int main(int argc, char **argv) {
     static const UINT8 want[16] = {'n', 'o', 'v', 'u', 's'};
     if (memcmp(g_img + 1024u + 0x78, want, 16u) != 0) {
       fprintf(stderr, "VOLUME NAME NOT ZERO PADDED\n");
+      return 1;
+    }
+  }
+  if (check_sb_offsets() != 0) {
+    return 1;
+  }
+  /* Superblock layout: 64-bit counters and extra-isize sizes have their own
+   * fields at 0x150/0x158/0x15C/0x15E; 0x164..0x173 are raid/MMP fields and
+   * have to stay zero when the formatter does not use them. */
+  {
+    const UINT8 *sb = g_img + 1024u;
+    UINT32       off;
+
+    if (rd32(sb + 0x150) != (UINT32)(fs.blocks_count >> 32) ||
+        rd32(sb + 0x158) != 0u) {
+      fprintf(stderr, "SB 64BIT BLOCK COUNTS AT WRONG OFFSET\n");
+      return 1;
+    }
+    if (rd16(sb + 0x15C) != 32u || rd16(sb + 0x15E) != 32u) {
+      fprintf(stderr, "SB EXTRA_ISIZE AT WRONG OFFSET\n");
+      return 1;
+    }
+    for (off = 0x164u; off < 0x174u; off++) {
+      if (sb[off] != 0u) {
+        fprintf(stderr, "SB RAID/MMP FIELD 0x%x CLOBBERED\n", (unsigned)off);
+        return 1;
+      }
+    }
+    if (rd32(sb + 0xE0) != 0u) {
+      fprintf(stderr, "SB JOURNAL_INUM NOT ZERO\n");
       return 1;
     }
   }

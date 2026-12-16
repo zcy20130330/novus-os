@@ -282,10 +282,13 @@ int ext4_format(ext4_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
    * field is the zero padding the memset above left (copying 16 bytes out
    * of the 6-byte literal read ten bytes past it). */
   memcpy(sb + 0x78, "novus", 5);
-  ext4_wr32(sb + 0x164, (UINT32)(fs->blocks_count >> 32));
-  ext4_wr32(sb + 0x168, (UINT32)(fs->blocks_count >> 32));
-  ext4_wr16(sb + 0x170, 32); /* s_min_extra_isize */
-  ext4_wr16(sb + 0x172, 32); /* s_want_extra_isize */
+  ext4_wr32(sb + EXT4_SB_BLOCKS_HI_OFF, (UINT32)(fs->blocks_count >> 32));
+  /* fs->free_blocks is a 32-bit counter, so the 64-bit high word is zero;
+   * still write it at its own field instead of leaving the formatter's old
+   * value or spilling into s_raid_stride. */
+  ext4_wr32(sb + EXT4_SB_FREE_BLOCKS_HI_OFF, 0);
+  ext4_wr16(sb + EXT4_SB_MIN_EXTRA_ISIZE_OFF, 32);
+  ext4_wr16(sb + EXT4_SB_WANT_EXTRA_ISIZE_OFF, 32);
   ext4_wr16(sb + 0xFE, (UINT16)fs->desc_size);
   if (blkdev_write(dev, EXT4_SUPER_OFFSET / BLKDEV_SECTOR_SIZE,
                    EXT4_SUPER_SIZE / BLKDEV_SECTOR_SIZE, sb) != 0) {

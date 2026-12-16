@@ -53,7 +53,7 @@ int ext4_sb_load(ext4_fs_t *fs) {
   fs->inodes_count = ext4_rd32(sb + 0x00);
   fs->blocks_count = ext4_rd32(sb + 0x04);
   if ((fs->feature_incompat & EXT4_INCOMPAT_64BIT) != 0u) {
-    fs->blocks_count |= (UINT64)ext4_rd32(sb + 0x164) << 32;
+    fs->blocks_count |= (UINT64)ext4_rd32(sb + EXT4_SB_BLOCKS_HI_OFF) << 32;
   }
   fs->free_blocks = ext4_rd32(sb + 0x0C);
   fs->free_inodes = ext4_rd32(sb + 0x10);
@@ -85,7 +85,7 @@ int ext4_sb_load(ext4_fs_t *fs) {
   if (fs->desc_size != 32u && fs->desc_size != 64u) {
     return -1;
   }
-  fs->journal_ino = ext4_rd32(sb + 0xF8);
+  fs->journal_ino = ext4_rd32(sb + EXT4_SB_JOURNAL_INUM_OFF);
   fs->root_ino = EXT4_ROOT_INO;
   fs->lost_found_ino = EXT4_LOST_FOUND_INO;
   memcpy(fs->uuid, sb + EXT4_SB_UUID_OFF, 16u);

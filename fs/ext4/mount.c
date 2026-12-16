@@ -8,7 +8,6 @@
 #include "ext4_int.h"
 #include "ext4_le.h"
 
-int ext4_sb_load(ext4_fs_t *fs);
 int ext4_sb_store(ext4_fs_t *fs);
 int ext4_gd_read(ext4_fs_t *fs, UINT32 g, ext4_group_t *out);
 

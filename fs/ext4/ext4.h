@@ -71,7 +71,12 @@
 #define EXT4_RO_COMPAT_METADATA_CSUM    0x00000400u
 #define EXT4_INCOMPAT_CSUM_SEED         0x00002000u
 
-/* Offsets inside the superblock the checksum code needs. */
+/* Offsets inside the superblock shared by the mount and format paths. */
+#define EXT4_SB_JOURNAL_INUM_OFF    0xE0u
+#define EXT4_SB_BLOCKS_HI_OFF       0x150u
+#define EXT4_SB_FREE_BLOCKS_HI_OFF  0x158u
+#define EXT4_SB_MIN_EXTRA_ISIZE_OFF 0x15Cu
+#define EXT4_SB_WANT_EXTRA_ISIZE_OFF 0x15Eu
 #define EXT4_SB_UUID_OFF      0x68u
 #define EXT4_SB_CSUM_SEED_OFF 0x270u
 
