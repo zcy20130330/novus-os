@@ -1731,8 +1731,8 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                         None => break,
                     }
                 }
-                let close = src[i..].iter().position(|c| *c == b'>');
-                let Some(len) = close else { break };
+                let Some(end_gt) = html_tag::tag_end(src, i) else { break };
+                let len = end_gt - i;
                 let mut name_start = i + 1;
                 if name_start < i + len && (src[name_start] == b'/' || src[name_start] == b'!') {
                     name_start += 1;
@@ -3024,8 +3024,8 @@ fn html_fragment(src: &[u8], out: &mut [u8]) -> usize {
     while i < src.len() && n + 1 < out.len() {
         match src[i] {
             b'<' => {
-                let Some(k) = src[i..].iter().position(|c| *c == b'>') else { break };
-                i += k + 1;
+                let Some(end_gt) = html_tag::tag_end(src, i) else { break };
+                i = end_gt + 1;
             }
             b'&' => {
                 let before = n;
@@ -3689,12 +3689,10 @@ fn draw(w: &mut wm::Win, p: &Page) {
     }
 
     let t = text();
-    let table = lines();
     let per = visible();
     let mut y = body_y();
 
     for i in p.scroll..p.nlines.min(p.scroll + per) {
-        let (s, len) = table[i];
         if rules()[i] != 0 {
             /* `<hr>`：行高正中一条 1 px 的横线，从缩进（引用块）处拉到正文
              * 右缘。以前这一行只是空行，两个章节之间什么都没有。 */

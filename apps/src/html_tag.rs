@@ -199,13 +199,9 @@ pub fn title(html: &[u8], out: &mut [u8]) -> usize {
             e += 1;
         }
         let name = &html[ns..e];
-        let mut gt = e;
-        while gt < html.len() && html[gt] != b'>' {
-            gt += 1;
-        }
-        if gt >= html.len() {
+        let Some(gt) = tag_end(html, at) else {
             break;
-        }
+        };
         if !closing && (eq_ci(name, b"script") || eq_ci(name, b"style")) {
             from = match raw_text_end(html, gt + 1, name) {
                 Some((_, next)) => next,
@@ -435,10 +431,9 @@ pub fn base_href(html: &[u8], out: &mut [u8]) -> usize {
             p += 1;
         }
         let name = &html[ns..p];
-        let mut end = p;
-        while end < html.len() && html[end] != b'>' {
-            end += 1;
-        }
+        let Some(end) = tag_end(html, i + k) else {
+            break;
+        };
         if !closing && eq_ci(name, b"base") {
             if let Some(n) = attr(&html[p..end], b"href", out) {
                 return n;
@@ -455,6 +450,36 @@ pub fn base_href(html: &[u8], out: &mut [u8]) -> usize {
         }
     }
     0
+}
+
+/// 一个标签在哪里结束：`at` 指向开始/结束标签的 `<`，返回界定标签的 `'>'`
+/// 下标；文档在标签中间截断时返回 `None`。
+///
+/// 属性值里允许出现 `'>'`（`title="1 > 0"`、`href="/q?x=1>2"` 都是合法 HTML）。
+/// 以前三个调用方都只找最近的 `'>'`：于是这样的标签在属性的引号中间被切断，
+/// 后面的属性整段丢掉（`<a title="a > b" href="/next">` 变成不可点的链接），
+/// 引号里 `'>'` 之后的字节还会被当作正文画到页面上。引号外的 `'>'` 才是
+/// 标签结束；单双引号都算，未加引号的属性值仍按规范在 `'>'` 处结束。
+pub fn tag_end(src: &[u8], at: usize) -> Option<usize> {
+    if src.get(at) != Some(&b'<') {
+        return None;
+    }
+    let mut quote = 0u8;
+    let mut j = at + 1;
+    while j < src.len() {
+        let c = src[j];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// 一段注释在哪里结束：`at` 指向 `<!--`，返回 `-->` 之后第一个字节的下标；

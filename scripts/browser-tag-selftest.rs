@@ -103,6 +103,21 @@ impl Runner {
         }
     }
 
+    fn tag(&mut self, what: &str, src: &[u8], want: Option<&[u8]>) {
+        let end = html_tag::tag_end(src, 0);
+        let got = end.map(|e| &src[..=e]);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!(
+                "FAIL {}: want {:?}, got {:?}",
+                what,
+                want.map(|w| core::str::from_utf8(w).unwrap_or("<bytes>")),
+                got.map(|g| core::str::from_utf8(g).unwrap_or("<bytes>"))
+            );
+        }
+    }
+
     fn base(&mut self, what: &str, html: &[u8], want: Option<&[u8]>) {
         let mut buf = [0u8; 512];
         let n = html_tag::base_href(html, &mut buf);
@@ -228,6 +243,24 @@ fn main() {
     /* 中文标题在 32 字节缓冲里通常切在序列中间：必须退到边界。 */
     r.title("truncate on char boundary", "<title>abcdefghij中文</title>".as_bytes(), b"abcdefghij", 12);
     r.title("out cap respected", b"<title>abcdef</title>", b"abc", 4);
+
+    /* 属性值里的 '>' 不是标签结局：`<p title="1 > 0">` 以前在引号中间被
+     * 切断，后面的属性和正文一起漏到页面上，`<a title="a > b" href="/n">`
+     * 则丢掉 href 变成不可点的链接。 */
+    r.tag("plain tag", b"<p>x</p>", Some(b"<p>"));
+    r.tag("double quote hides gt", b"<p title=\"1 > 0\">x</p>", Some(b"<p title=\"1 > 0\">"));
+    r.tag("single quote hides gt", b"<a title='a > b' href=\"/next\">x</a>",
+          Some(b"<a title='a > b' href=\"/next\">"));
+    r.tag("apostrophe inside double quote", b"<a title=\"it's > ok\" href=\"/n\">x",
+          Some(b"<a title=\"it's > ok\" href=\"/n\">"));
+    r.tag("tag end after quoted attrs", b"<a title=\"x\" href=\"/n\">y", Some(b"<a title=\"x\" href=\"/n\">"));
+    r.tag("unquoted gt ends tag", b"<p data=x>y", Some(b"<p data=x>"));
+    r.tag("unclosed quote has no end", b"<a title=\"x>y", None);
+    r.tag("truncated tag has no end", b"<a title=\"x", None);
+    r.tag("not a tag", b"p>x", None);
+    r.title("title tag attr contains gt", b"<title data-x=\"a > b\">Good</title>", b"Good", 32);
+    r.base("base attr contains gt", b"<base title=\"a > b\" href=\"/ok/\">", Some(b"/ok/"));
+    r.base("base href itself contains gt", b"<base href=\"/q?x=1>2\">", Some(b"/q?x=1>2"));
 
     /* ---- <img> -------------------------------------------------------- */
     r.ph("img with alt", " src=\"/a.png\" alt=\"架构图\"".as_bytes(), b"img", "[图片: 架构图]".as_bytes());
