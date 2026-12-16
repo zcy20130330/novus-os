@@ -513,14 +513,33 @@ static UINT32 drop_pointer_block(novusfs_fs_t *fs, UINT64 blk) {
   return dropped + 1u;
 }
 
-UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
-                          UINT64 keep_lblks) {
+/* Persist one level block changed by trim. Inside a transaction the new
+ * image must ride the WAL like every other metadata block: writing it
+ * straight to the medium before the surrounding transaction commits let a
+ * failed shrink leave the old inode and old size alive while the indirect
+ * block already lost the tail pointers it still names. Outside a
+ * transaction (the direct wrapper and write_rollback's own repair) the
+ * write goes straight through as before. */
+static int trim_write_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
+                            const UINT8 *buf) {
+  if (txid != 0u) {
+    return novusfs_wal_log_block(fs, txid, blk, buf, NOVUSFS_BLOCK_SIZE);
+  }
+  return novusfs_write_block(fs, blk, buf);
+}
+
+int novusfs_inode_trim_tx(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks, UINT64 txid,
+                          UINT32 *dropped_out) {
   const UINT64 base1 = (UINT64)NOVUSFS_NDIR;
   const UINT64 base2 = base1 + (UINT64)NOVUSFS_INDIRECT_CNT;
   const UINT64 limit = base2 + (UINT64)NOVUSFS_INDIRECT_CNT *
                                   (UINT64)NOVUSFS_INDIRECT_CNT;
   UINT32 dropped = 0;
 
+  if (dropped_out != NULL) {
+    *dropped_out = 0u;
+  }
   if (fs == NULL || in == NULL || in->ino == 0u) {
     return 0;
   }
@@ -539,117 +558,218 @@ UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
 
   /* Single indirect. Entries below the new end stay; the block itself only
    * goes once no pointer is left, so a file trimmed inside this range keeps
-   * using it. */
+   * using it. The trimmed image is built in a second buffer first: the
+   * bitmap frees and the inode's live pointer change only after the block
+   * update is safely staged (logged) or written. */
   if (in->iblk != 0u && keep_lblks < base2) {
     UINT64 *ent = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+    UINT64 *out = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
 
-    if (ent != NULL) {
-      if (novusfs_read_block(fs, in->iblk, ent) == 0) {
-        UINT64 keep_in = keep_lblks > base1 ? keep_lblks - base1 : 0u;
-        UINT32 live = 0;
+    if (ent == NULL || out == NULL) {
+      kfree(ent);
+      kfree(out);
+      return -1;
+    }
+    if (novusfs_read_block(fs, in->iblk, ent) != 0) {
+      kfree(ent);
+      kfree(out);
+      return -1;
+    }
+    memcpy(out, ent, NOVUSFS_BLOCK_SIZE);
+    {
+      UINT64 keep_in = keep_lblks > base1 ? keep_lblks - base1 : 0u;
+      UINT32 live = 0;
+      UINT32 nfree = 0;
 
-        for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
-          if ((UINT64)i < keep_in) {
-            if (ent[i] != 0u) {
-              live = 1;
-            }
-            continue;
+      for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+        if ((UINT64)i < keep_in) {
+          if (out[i] != 0u) {
+            live = 1;
           }
+          continue;
+        }
+        if (out[i] != 0u) {
+          out[i] = 0;
+          nfree++;
+        }
+      }
+      if (live != 0u) {
+        if (nfree != 0u) {
+          if (trim_write_block(fs, txid, in->iblk, (const UINT8 *)out) != 0) {
+            kfree(ent);
+            kfree(out);
+            return -1;
+          }
+          for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+            if (ent[i] != 0u && out[i] == 0u) {
+              novusfs_balloc_free(fs, ent[i]);
+              dropped++;
+            }
+          }
+        }
+      } else {
+        for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
           if (ent[i] != 0u) {
             novusfs_balloc_free(fs, ent[i]);
-            ent[i] = 0;
             dropped++;
           }
         }
-        if (live != 0u) {
-          (VOID)novusfs_write_block(fs, in->iblk, ent);
-        } else {
-          novusfs_balloc_free(fs, in->iblk);
-          in->iblk = 0;
-          dropped++;
-        }
+        novusfs_balloc_free(fs, in->iblk);
+        in->iblk = 0;
+        dropped++;
       }
-      kfree(ent);
     }
+    kfree(ent);
+    kfree(out);
   }
 
   /* Double indirect: one L1 block per 512 logical blocks, each holding 512
    * data pointers. Drop the data pointers first so a whole L1 block can be
-   * released when its range is entirely past the new end. */
+   * released when its range is entirely past the new end. Partial L1/L2
+   * images are built separately and staged through trim_write_block()
+   * before any bitmap bit is cleared, so a failed log/write leaves the
+   * mapping and bitmap untouched and aborts the transaction cleanly. */
   if (in->diblk != 0u && keep_lblks < limit) {
     UINT64 *e1 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+    UINT64 *e1out = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
 
-    if (e1 != NULL) {
-      if (novusfs_read_block(fs, in->diblk, e1) == 0) {
-        UINT32 live = 0;
+    if (e1 == NULL || e1out == NULL) {
+      kfree(e1);
+      kfree(e1out);
+      return -1;
+    }
+    if (novusfs_read_block(fs, in->diblk, e1) != 0) {
+      kfree(e1);
+      kfree(e1out);
+      return -1;
+    }
+    memcpy(e1out, e1, NOVUSFS_BLOCK_SIZE);
+    {
+      UINT32 live = 0;
+      UINT32 changed = 0;
 
-        for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
-          UINT64 first = base2 + (UINT64)i * (UINT64)NOVUSFS_INDIRECT_CNT;
-          UINT64 keep_in = 0;
+      for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+        UINT64 first = base2 + (UINT64)i * (UINT64)NOVUSFS_INDIRECT_CNT;
+        UINT64 keep_in = 0;
+        UINT64 *l2;
+        UINT64 *l2out;
 
-          if (e1[i] == 0u) {
-            continue;
+        if (e1out[i] == 0u) {
+          continue;
+        }
+        if (keep_lblks > first) {
+          keep_in = keep_lblks - first;
+          if (keep_in > (UINT64)NOVUSFS_INDIRECT_CNT) {
+            keep_in = (UINT64)NOVUSFS_INDIRECT_CNT;
           }
-          if (keep_lblks > first) {
-            keep_in = keep_lblks - first;
-            if (keep_in > (UINT64)NOVUSFS_INDIRECT_CNT) {
-              keep_in = (UINT64)NOVUSFS_INDIRECT_CNT;
+        }
+        if (keep_in == (UINT64)NOVUSFS_INDIRECT_CNT) {
+          live = 1; /* untouched */
+          continue;
+        }
+        if (keep_in == 0u) {
+          dropped += drop_pointer_block(fs, e1out[i]);
+          e1out[i] = 0;
+          changed = 1;
+          continue;
+        }
+        l2 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+        l2out = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+        if (l2 == NULL || l2out == NULL) {
+          kfree(l2);
+          kfree(l2out);
+          kfree(e1);
+          kfree(e1out);
+          return -1;
+        }
+        if (novusfs_read_block(fs, e1out[i], l2) != 0) {
+          kfree(l2);
+          kfree(l2out);
+          kfree(e1);
+          kfree(e1out);
+          return -1;
+        }
+        memcpy(l2out, l2, NOVUSFS_BLOCK_SIZE);
+        {
+          UINT32 still = 0;
+          UINT32 nfree = 0;
+
+          for (UINT32 j = 0; j < NOVUSFS_INDIRECT_CNT; j++) {
+            if ((UINT64)j < keep_in) {
+              if (l2out[j] != 0u) {
+                still = 1;
+              }
+              continue;
+            }
+            if (l2out[j] != 0u) {
+              l2out[j] = 0;
+              nfree++;
             }
           }
-          if (keep_in == (UINT64)NOVUSFS_INDIRECT_CNT) {
-            live = 1; /* untouched */
-            continue;
-          }
-          if (keep_in == 0u) {
-            dropped += drop_pointer_block(fs, e1[i]);
-            e1[i] = 0;
-            continue;
-          }
-          {
-            UINT64 *l2 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
-
-            if (l2 != NULL && novusfs_read_block(fs, e1[i], l2) == 0) {
-              UINT32 still = 0;
-
+          if (still != 0u) {
+            if (nfree != 0u) {
+              if (trim_write_block(fs, txid, e1out[i], (const UINT8 *)l2out) != 0) {
+                kfree(l2);
+                kfree(l2out);
+                kfree(e1);
+                kfree(e1out);
+                return -1;
+              }
               for (UINT32 j = 0; j < NOVUSFS_INDIRECT_CNT; j++) {
-                if ((UINT64)j < keep_in) {
-                  if (l2[j] != 0u) {
-                    still = 1;
-                  }
-                  continue;
-                }
-                if (l2[j] != 0u) {
+                if (l2[j] != 0u && l2out[j] == 0u) {
                   novusfs_balloc_free(fs, l2[j]);
-                  l2[j] = 0;
                   dropped++;
                 }
               }
-              if (still != 0u) {
-                (VOID)novusfs_write_block(fs, e1[i], l2);
-                live = 1;
-              } else {
-                novusfs_balloc_free(fs, e1[i]);
-                e1[i] = 0;
+            }
+            live = 1;
+          } else {
+            for (UINT32 j = 0; j < NOVUSFS_INDIRECT_CNT; j++) {
+              if (l2[j] != 0u) {
+                novusfs_balloc_free(fs, l2[j]);
                 dropped++;
               }
-            } else {
-              live = 1; /* unreadable: leave the mapping alone */
             }
-            kfree(l2);
+            novusfs_balloc_free(fs, e1out[i]);
+            e1out[i] = 0;
+            changed = 1;
+            dropped++;
           }
         }
-        if (live != 0u) {
-          (VOID)novusfs_write_block(fs, in->diblk, e1);
-        } else {
-          novusfs_balloc_free(fs, in->diblk);
-          in->diblk = 0;
-          dropped++;
-        }
+        kfree(l2);
+        kfree(l2out);
       }
-      kfree(e1);
+      if (live != 0u) {
+        if (changed != 0u) {
+          if (trim_write_block(fs, txid, in->diblk, (const UINT8 *)e1out) != 0) {
+            kfree(e1);
+            kfree(e1out);
+            return -1;
+          }
+        }
+      } else {
+        novusfs_balloc_free(fs, in->diblk);
+        in->diblk = 0;
+        dropped++;
+      }
     }
+    kfree(e1);
+    kfree(e1out);
   }
 
   in->blocks = in->blocks >= dropped ? in->blocks - dropped : 0u;
+  if (dropped_out != NULL) {
+    *dropped_out = dropped;
+  }
+  return 0;
+}
+
+UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks) {
+  UINT32 dropped = 0;
+
+  if (novusfs_inode_trim_tx(fs, in, keep_lblks, 0u, &dropped) != 0) {
+    kputs("[NOVS] trim: block release failed\n");
+  }
   return dropped;
 }

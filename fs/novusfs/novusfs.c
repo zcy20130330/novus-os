@@ -1225,13 +1225,24 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
         mid.size = (UINT32)pos;
       }
       mid.mtime = ++fs->mtime_counter;
-      if (novusfs_inode_write_tx(fs, &mid, txid) != 0 ||
-          novusfs_wal_commit(fs, txid) != 0) {
+      if (novusfs_inode_write_tx(fs, &mid, txid) != 0) {
         kputs("[NOVS] write: segment commit failed\n");
         novusfs_wal_abort(fs, txid);
         undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
         write_rollback(fs, &in, committed, old_size, pos);
         return -1;
+      }
+      if (novusfs_wal_commit(fs, txid) != 0) {
+        if (fs->wal_commit_durable == 0u) {
+          kputs("[NOVS] write: segment commit failed\n");
+          novusfs_wal_abort(fs, txid);
+          undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+          write_rollback(fs, &in, committed, old_size, pos);
+          return -1;
+        }
+        /* Committed before the error: this segment is durable and named by
+         * the inode. Treat it as done rather than rolling it back. */
+        kputs("[NOVS] write: segment committed with checkpoint error\n");
       }
       committed = pos;
       fresh_n = 0; /* everything up to here is durable and named by the inode */
@@ -1262,9 +1273,18 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
          * taken, so hand them back before the inode records the shorter size.
          * A staging bank that shrinks on every update would otherwise eat the
          * volume a block at a time with nothing left to name them. */
-        (void)novusfs_inode_trim(fs, &staged,
-                                 (pos + NOVUSFS_BLOCK_SIZE - 1u) /
-                                     NOVUSFS_BLOCK_SIZE);
+        UINT32 trim_dropped = 0;
+
+        if (novusfs_inode_trim_tx(fs, &staged,
+                                  (pos + NOVUSFS_BLOCK_SIZE - 1u) /
+                                      NOVUSFS_BLOCK_SIZE,
+                                  txid, &trim_dropped) != 0) {
+          kputs("[NOVS] write: trim not staged\n");
+          novusfs_wal_abort(fs, txid);
+          undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+          write_rollback(fs, &in, committed, old_size, pos);
+          return -1;
+        }
       }
       staged.size = (UINT32)pos;
     }
@@ -1277,6 +1297,17 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
       return -1;
     }
     if (novusfs_wal_commit(fs, txid) != 0) {
+      if (fs->wal_commit_durable != 0u) {
+        /* The transaction is committed on the medium; a redo or checkpoint
+         * error after the commit point must not be "repaired" by writing
+         * the old inode back (that resurrected the old size against the
+         * already-trimmed mapping and freed bitmap). */
+        if (fs->wal_redo_pending != 0u) {
+          kputs("[NOVS] write: committed, redo pending replay\n");
+          return -1;
+        }
+        return (INT64)done;
+      }
       kputs("[NOVS] write: novusfs_wal_commit failed\n");
       undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
       write_rollback(fs, &in, committed, old_size, pos);
@@ -1508,7 +1539,15 @@ int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
     kputs("[NOVS] truncate: cleared inode not staged\n");
     return -1;
   }
-  (VOID)novusfs_inode_trim(fs, &drop, 0);
+  {
+    UINT32 trim_dropped = 0;
+
+    if (novusfs_inode_trim_tx(fs, &drop, 0, txid, &trim_dropped) != 0) {
+      novusfs_wal_abort(fs, txid);
+      kputs("[NOVS] truncate: block release not staged\n");
+      return -1;
+    }
+  }
   if (novusfs_wal_commit(fs, txid) != 0) {
     kputs("[NOVS] truncate: commit reported a failure\n");
   }

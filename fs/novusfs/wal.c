@@ -464,6 +464,7 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
       fs->wal_active_txid != txid) {
     return -1;
   }
+  fs->wal_commit_durable = 0u;
   /* Commit marker: payload-less record carrying the transaction id. */
   /* A bitmap block the transaction dirtied has to land in the same commit
    * as the inode that names the block it allocated, otherwise a power cut
@@ -519,6 +520,10 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
     wal_drop_unpublished(fs);
     return -1;
   }
+  /* From here on the marker and the ring pointer that exposes it are both
+   * durable: the transaction is committed even if a later redo write or
+   * the checkpoint superblock flush fails. */
+  fs->wal_commit_durable = 1u;
   /* Ordering is marker (now durable), block redo, then the superblock
    * pointer write. The marker is on the medium, so from here on the group is
    * committed and recovery will finish it.

@@ -34,6 +34,10 @@
 #define SEC (NOVUSFS_BLOCK_SIZE / 512)
 #define NFILE_BLOCKS 3u
 #define FILE_LEN (NFILE_BLOCKS * NOVUSFS_BLOCK_SIZE)
+#define SHORT_BLOCKS 9u
+#define SHORT_NEW_BLOCKS 8u
+#define SHORT_LEN (SHORT_BLOCKS * NOVUSFS_BLOCK_SIZE)
+#define SHORT_NEW_LEN (SHORT_NEW_BLOCKS * NOVUSFS_BLOCK_SIZE)
 
 static UINT8 medium[BLOCKS][NOVUSFS_BLOCK_SIZE];
 static UINT8 base[BLOCKS][NOVUSFS_BLOCK_SIZE];
@@ -1106,6 +1110,125 @@ int main(void) {
     fprintf(stderr,
             "[RENAME-SAME-FAIL] trials=%d violations=%u committed_fail=%u\n",
             (int)writes_for_move, violations, committed_fail);
+  }
+
+  /* Pass 13: a shorter replace_tail on a file that has spilled into the
+   * single-indirect block trims the tail of that level block through
+   * novusfs_inode_trim(), which wrote the block straight to the medium while
+   * the surrounding transaction was still open. If any later write of the
+   * transaction fails (or the inode write itself does), the old inode and
+   * old size survive but the indirect block on disk has already lost its
+   * tail pointers: the tail reads as zeros and its blocks stay marked used
+   * with nothing naming them. Every failpoint must leave either the full
+   * 9-block file intact or a clean 8-block file whose freed block is no
+   * longer mapped and is back in the bitmap. */
+  {
+    const UINT32 NEW_BLOCKS = SHORT_NEW_BLOCKS;
+    const UINT32 BIG_LEN = SHORT_LEN;
+    const UINT32 NEW_LEN = SHORT_NEW_LEN;
+    static UINT8 big[SHORT_LEN];
+    static UINT8 big_back[SHORT_LEN];
+    static UINT8 big_scenario[BLOCKS][NOVUSFS_BLOCK_SIZE];
+    UINT32 shrink_ino;
+    UINT64 writes_for_shrink = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+    UINT64 base_free;
+
+    for (UINT32 i = 0; i < BIG_LEN; i++) {
+      big[i] = (UINT8)((i * 29u + (i >> 5) + 9u) & 0xFFu);
+    }
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    shrink_ino = novusfs_creat(&fs, fs.sb.root_inode, "shrink");
+    CHECK(shrink_ino != 0u);
+    CHECK(novusfs_write(&fs, shrink_ino, 0, big, BIG_LEN) == (INT64)BIG_LEN);
+    CHECK(novusfs_inode_read(&fs, shrink_ino, &in) == 0);
+    CHECK(in.iblk != 0u);
+    base_free = novusfs_balloc_free_count(&fs);
+    novusfs_unmount(&fs);
+    memcpy(big_scenario, medium, sizeof(big_scenario));
+
+    memcpy(medium, big_scenario, sizeof(medium));
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_replace_tail(&fs, shrink_ino, 0, big, NEW_LEN) == (INT64)NEW_LEN);
+    writes_for_shrink = write_no;
+    {
+      UINT64 size = 0;
+      CHECK(novusfs_stat(&fs, shrink_ino, &size, NULL) == 0);
+      CHECK(size == NEW_LEN);
+      CHECK(novusfs_inode_read(&fs, shrink_ino, &in) == 0);
+      CHECK(novusfs_inode_bmap(&fs, &in, NEW_BLOCKS, 0) == 0u);
+      CHECK(novusfs_balloc_free_count(&fs) == base_free + 1u);
+    }
+    memset(big_back, 0, sizeof(big_back));
+    CHECK(novusfs_read(&fs, shrink_ino, 0, big_back, NEW_LEN) == (INT64)NEW_LEN);
+    CHECK(memcmp(big_back, big, NEW_LEN) == 0);
+    novusfs_unmount(&fs);
+    fprintf(stderr,
+            "[shorten-ind] a clean 9->8 block replace_tail issues %d writes\n",
+            (int)writes_for_shrink);
+
+    for (UINT64 k = 1u; k <= writes_for_shrink; k++) {
+      int rc;
+      int ok = 1;
+      UINT64 size = 0;
+
+      memcpy(medium, big_scenario, sizeof(medium));
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = (int)novusfs_replace_tail(&fs, shrink_ino, 0, big, NEW_LEN);
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      CHECK(novusfs_stat(&fs, shrink_ino, &size, NULL) == 0);
+      CHECK(novusfs_inode_read(&fs, shrink_ino, &in) == 0);
+      memset(big_back, 0, sizeof(big_back));
+      if (size == NEW_LEN) {
+        if (rc >= 0 && rc != (int)NEW_LEN) {
+          /* Partial success is not allowed for one transaction. */
+          ok = 0;
+        } else {
+          if (rc < 0) {
+            committed_fail++;
+          }
+          ok = (novusfs_read(&fs, shrink_ino, 0, big_back, NEW_LEN) ==
+                    (INT64)NEW_LEN &&
+                memcmp(big_back, big, NEW_LEN) == 0 &&
+                novusfs_inode_bmap(&fs, &in, NEW_BLOCKS, 0) == 0u &&
+                novusfs_balloc_free_count(&fs) == base_free + 1u);
+        }
+      } else {
+        ok = (rc < 0 && size == BIG_LEN &&
+              novusfs_read(&fs, shrink_ino, 0, big_back, BIG_LEN) ==
+                  (INT64)BIG_LEN &&
+              memcmp(big_back, big, BIG_LEN) == 0 &&
+              novusfs_balloc_free_count(&fs) == base_free);
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr,
+                "[shorten-ind-k=%d] rc=%d size=%llu map8=%llu free=%llu/%llu\n",
+                (int)k, rc, (unsigned long long)size,
+                (unsigned long long)novusfs_inode_bmap(&fs, &in, NEW_BLOCKS, 0),
+                (unsigned long long)novusfs_balloc_free_count(&fs),
+                (unsigned long long)base_free);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[SHORTEN-IND-FAIL] trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_shrink, violations, committed_fail);
   }
 
   printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");

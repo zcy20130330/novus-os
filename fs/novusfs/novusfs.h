@@ -255,6 +255,12 @@ typedef struct novusfs_fs {
    * again. */
   UINTN     wal_redo_pending;
 
+  /* Set once the commit marker and the ring-pointer superblock are
+   * durable, even if the redo or checkpoint flush returns an error after
+   * that point. Callers that would undo a "failed" write must check this:
+   * the transaction is committed on the medium and recovery will apply it. */
+  UINTN     wal_commit_durable;
+
   /* novusfs_dir_lookup() answers 0 both for "no such name" and for "the
    * directory block could not be read". For a query that is only a lie; for
    * a *create* it is the difference between "make a new file" and "there is
@@ -421,6 +427,9 @@ UINT32 novusfs_inode_unmap(novusfs_fs_t *fs, novusfs_inode_t *in,
  * them - the bitmap can never hand them out again. */
 UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 keep_lblks);
+int novusfs_inode_trim_tx(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks, UINT64 txid,
+                          UINT32 *dropped_out);
 
 /* ------------------------------------------------------------------ */
 /* dir.c - directories                                                 */
