@@ -903,6 +903,121 @@ int main(void) {
             (int)writes_for_move, violations, committed_fail);
   }
 
+  /* Pass 11: replacing an existing destination also has to retire the old
+   * inode and give its blocks back in the same commit. The old code freed
+   * them after the directory swap committed; a device failure in that tail
+   * left the victim inode in-use (or pointing at blocks already handed to
+   * the allocator), a leak that a remount cannot repair. */
+  {
+    UINT32 src_ino, dst_ino;
+    UINT64 writes_for_swap = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+    UINT32 base_used;
+    UINT64 base_free;
+    UINT64 victim_blocks;
+
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    src_ino = novusfs_creat(&fs, fs.sb.root_inode, "src");
+    dst_ino = novusfs_creat(&fs, fs.sb.root_inode, "dst");
+    CHECK(src_ino != 0u && dst_ino != 0u);
+    CHECK(novusfs_write(&fs, src_ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+    {
+      UINT8 other[FILE_LEN];
+
+      pattern(other, FILE_LEN, 9u);
+      CHECK(novusfs_write(&fs, dst_ino, 0, other, FILE_LEN) ==
+            (INT64)FILE_LEN);
+    }
+    {
+      novusfs_inode_t vin;
+
+      CHECK(novusfs_inode_read(&fs, dst_ino, &vin) == 0);
+      victim_blocks = (UINT64)vin.blocks;
+    }
+    base_used = medium_used_inodes();
+    base_free = novusfs_balloc_free_count(&fs);
+    novusfs_unmount(&fs);
+    memcpy(scenario, medium, sizeof(scenario));
+
+    memcpy(medium, scenario, sizeof(medium));
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_rename(&fs, fs.sb.root_inode, "src", fs.sb.root_inode,
+                         "dst") == 0);
+    writes_for_swap = write_no;
+    CHECK(novusfs_dir_lookup(&fs, fs.sb.root_inode, "src") == 0u);
+    CHECK(novusfs_dir_lookup(&fs, fs.sb.root_inode, "dst") == src_ino);
+    CHECK(medium_used_inodes() == base_used - 1u);
+    CHECK(novusfs_balloc_free_count(&fs) == base_free + victim_blocks);
+    novusfs_unmount(&fs);
+    CHECK(writes_for_swap >= 4u);
+    fprintf(stderr,
+            "[rename-swap] a clean replacing rename issues %d writes "
+            "(victim blocks %llu)\n", (int)writes_for_swap,
+            (unsigned long long)victim_blocks);
+
+    for (UINT64 k = 1u; k <= writes_for_swap; k++) {
+      int rc;
+      UINT32 src_name, dst_name;
+      UINT32 used;
+      UINT64 free_left;
+      novusfs_inode_t vin;
+      int victim_free;
+      int ok = 1;
+
+      memcpy(medium, scenario, sizeof(medium));
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = novusfs_rename(&fs, fs.sb.root_inode, "src", fs.sb.root_inode,
+                          "dst");
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      src_name = novusfs_dir_lookup(&fs, fs.sb.root_inode, "src");
+      dst_name = novusfs_dir_lookup(&fs, fs.sb.root_inode, "dst");
+      used = medium_used_inodes();
+      free_left = novusfs_balloc_free_count(&fs);
+      victim_free = (novusfs_inode_read(&fs, dst_ino, &vin) == 0 &&
+                     vin.mode == NOVUSFS_IFREE);
+      if (src_name == 0u && dst_name == src_ino) {
+        if (rc == 0) {
+          committed_fail++;
+        }
+        ok = (content_matches(src_ino, 5u) && victim_free &&
+              used == base_used - 1u &&
+              free_left == base_free + victim_blocks &&
+              pointers_all_allocated(&vin) == 1);
+      } else {
+        ok = (rc != 0 && src_name == src_ino && dst_name == dst_ino &&
+              content_matches(src_ino, 5u) && content_matches(dst_ino, 9u) &&
+              !victim_free && used == base_used && free_left == base_free);
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr,
+                "[rename-swap-k=%d] rc=%d old=%u new=%u used=%u/%u free=%llu/%llu victim_free=%d\n",
+                (int)k, rc, src_name, dst_name, used, base_used - 1u,
+                (unsigned long long)free_left,
+                (unsigned long long)(base_free + victim_blocks), victim_free);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[RENAME-SWAP-FAIL] trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_swap, violations, committed_fail);
+  }
+
   printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] backup superblock failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] failed replace_tail keeps 12288 bytes intact\n");

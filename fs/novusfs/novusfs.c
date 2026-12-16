@@ -523,6 +523,25 @@ static int dir_within(novusfs_fs_t *fs, UINT32 ancestor, UINT32 dir) {
   return 0;
 }
 
+/* Prepare the inode record for a destination whose name is being replaced.
+ * A hard-linked victim only loses one link; any other victim gives its data
+ * blocks back through the current transaction and leaves an all-zero record.
+ * Runs while the rename transaction is active so the bitmap frees and the
+ * inode-table update commit or abort together with the directory change. */
+static void novusfs_rename_retire_victim(novusfs_fs_t *fs,
+                                         const novusfs_inode_t *victim,
+                                         UINT32 victim_ino,
+                                         novusfs_inode_t *out) {
+  *out = *victim;
+  if (victim->nlinks > 1u) {
+    out->nlinks--;
+    return;
+  }
+  novusfs_free_inode_blocks(fs, victim);
+  memset(out, 0, sizeof(*out));
+  out->ino = victim_ino;
+}
+
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name) {
   novusfs_inode_t odin;
@@ -596,16 +615,25 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
      * file had already vanished permanently. Handing the destination record
      * to the source in place makes the whole swap one transaction, so a
      * failure before the commit leaves both original names and their files
-     * exactly as they were. The victim's blocks are returned only after the
-     * rename is durable. */
+     * exactly as they were. The victim's inode and blocks are retired in
+     * that same transaction too: freeing them after the commit let a device
+     * error in the tail leave an orphan inode (or a freed block still named
+     * by it) behind a rename that reported success. */
     if (old_dir == new_dir) {
+      novusfs_inode_t batch[2];
+
       txid = novusfs_wal_begin(fs);
       if (txid == 0u) {
         return -1;
       }
       if (novusfs_dir_replace_and_remove(fs, &ndin, old_name, new_name, ino,
-                                         txid) != 0 ||
-          novusfs_inode_write_tx(fs, &ndin, txid) != 0) {
+                                         txid) != 0) {
+        novusfs_wal_abort(fs, txid);
+        return -1;
+      }
+      batch[0] = ndin;
+      novusfs_rename_retire_victim(fs, &victim, done_ino, &batch[1]);
+      if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0) {
         novusfs_wal_abort(fs, txid);
         return -1;
       }
@@ -614,7 +642,7 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         return -1;
       }
     } else {
-      novusfs_inode_t batch[3];
+      novusfs_inode_t batch[5];
       UINTN           n = 0;
 
       if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
@@ -644,13 +672,14 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         }
         ndin.nlinks++;
       }
-      /* All three inodes usually live in one inode-table block, so they are
+      /* All these inodes usually live in one inode-table block, so they are
        * written as one batch to keep the WAL from logging that block twice. */
       batch[n++] = ndin;
       batch[n++] = odin;
       if (src.mode == NOVUSFS_IDIR) {
         batch[n++] = src;
       }
+      novusfs_rename_retire_victim(fs, &victim, done_ino, &batch[n++]);
       if (novusfs_inode_write_batch(fs, batch, n, txid) != 0) {
         novusfs_wal_abort(fs, txid);
         return -1;
@@ -659,16 +688,6 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         novusfs_wal_abort(fs, txid);
         return -1;
       }
-    }
-    /* The rename is committed, so no path reaches the victim any more. Two
-     * names for one inode (a hard link) only lose the link that was
-     * replaced; anything else loses the inode with its blocks. */
-    if (victim.nlinks > 1u) {
-      victim.nlinks--;
-      (void)novusfs_inode_write(fs, &victim);
-    } else {
-      novusfs_free_inode_blocks(fs, &victim);
-      novusfs_inode_free(fs, done_ino);
     }
     dest_replaced = 1;
   }
