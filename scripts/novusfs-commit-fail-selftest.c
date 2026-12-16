@@ -45,6 +45,11 @@ static UINT32 checks, failures;
 static UINT64 write_no;      /* writes since the failpoint was armed */
 static UINT64 fail_at;       /* which of them fails, 0 = none */
 static UINT32 fail_fired;
+static UINT64 flush_no;      /* flushes since the flush failpoint was armed */
+static UINT64 fail_flush_at; /* which of them fails, 0 = none */
+static UINT32 flush_fired;
+static UINT32 fail_backup_once; /* reject one backup superblock write */
+static UINT32 backup_fired;
 
 #define CHECK(c) do { \
   checks++; \
@@ -58,6 +63,17 @@ void kputs(const char *s) { (void)s; }
 void kputs_hex(UINT64 v) { (void)v; }
 void *kmalloc(UINT64 size) { return malloc((size_t)size); }
 void kfree(void *p) { free(p); }
+
+static int flush_stub(void *ctx) {
+  (void)ctx;
+  flush_no++;
+  if (fail_flush_at != 0u && flush_no == fail_flush_at) {
+    fail_flush_at = 0u;
+    flush_fired++;
+    return -1;
+  }
+  return 0;
+}
 
 static int stub_range_ok(UINT64 sector, UINTN count) {
   UINT64 first, span;
@@ -92,6 +108,11 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *bufin) {
   if (fail_at != 0u && write_no == fail_at) {
     fail_at = 0u;      /* exactly one write fails, the disk answers after */
     fail_fired++;
+    return -1;
+  }
+  if (fail_backup_once != 0u && block == NOVUSFS_SB_BACKUP) {
+    fail_backup_once = 0u;
+    backup_fired++;
     return -1;
   }
   memcpy(medium[block], bufin, NOVUSFS_BLOCK_SIZE);
@@ -192,7 +213,7 @@ static void restore_base(void) {
 int main(void) {
   blkdev_t dev = {
     .name = "commitfail", .sector_count = BLOCKS * SEC,
-    .block_size = BLKDEV_SECTOR_SIZE,
+    .block_size = BLKDEV_SECTOR_SIZE, .flush = flush_stub,
   };
   UINT64 writes_for_truncate = 0;
   UINT32 ino;
@@ -298,6 +319,79 @@ int main(void) {
     novusfs_unmount(&fs);
   }
 
+  /* Pass 3: the first write barrier of the transaction fails. The volume
+   * must keep the file, and a later successful mount must not replay the
+   * failed truncate now that another superblock has advanced the ring. */
+  restore_base();
+  memset(&fs, 0, sizeof(fs));
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  ino = novusfs_creat(&fs, fs.sb.root_inode, "f");
+  CHECK(ino != 0u);
+  CHECK(novusfs_write(&fs, ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+  flush_no = 0u;
+  flush_fired = 0u;
+  fail_flush_at = 1u;
+  CHECK(novusfs_truncate(&fs, ino) != 0);
+  fail_flush_at = 0u;
+  CHECK(flush_fired == 1u);
+  {
+    UINT64 size = 0;
+
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+    CHECK(novusfs_creat(&fs, fs.sb.root_inode, "g") != 0u);
+  }
+  novusfs_unmount(&fs);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  {
+    UINT64 size = 0;
+
+    CHECK(novusfs_dir_lookup(&fs, fs.sb.root_inode, "f") == ino);
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+    CHECK(novusfs_dir_lookup(&fs, fs.sb.root_inode, "g") != 0u);
+  }
+  novusfs_unmount(&fs);
+
+  /* Pass 4: the backup superblock copy is rejected after the primary was
+   * already written with the new version/pointers. The failed call must not
+   * leave that primary copy selectable by the next mount. */
+  restore_base();
+  memset(&fs, 0, sizeof(fs));
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  ino = novusfs_creat(&fs, fs.sb.root_inode, "f");
+  CHECK(ino != 0u);
+  CHECK(novusfs_write(&fs, ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+  backup_fired = 0u;
+  fail_backup_once = 1u;
+  CHECK(novusfs_truncate(&fs, ino) != 0);
+  fail_backup_once = 0u;
+  CHECK(backup_fired == 1u);
+  {
+    UINT64 size = 0;
+
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+  }
+  novusfs_unmount(&fs);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  {
+    UINT64 size = 0;
+
+    CHECK(novusfs_dir_lookup(&fs, fs.sb.root_inode, "f") == ino);
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+  }
+  novusfs_unmount(&fs);
+
+  printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");
+  printf("[COMMIT-FAIL] backup superblock failure: truncate rc=-1, remount size=12288\n");
   printf("[COMMIT-FAIL] %d failpoints: %u reported success, %u reported "
          "failure\n", (int)writes_for_truncate, success_calls, failed_calls);
   printf("[COMMIT-FAIL-TEST] %u checks, %u failures\n", checks, failures);
