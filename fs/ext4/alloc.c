@@ -4,6 +4,12 @@
  * The free space of a block group is described by two bitmaps: one bit
  * per block and one bit per inode. The driver keeps the free counters in
  * the group descriptors and the superblock in step with them.
+ *
+ * FLEX_BG only changes where a flex group's bitmaps and inode tables may
+ * live; each block group still owns its own block bitmap and its own inode
+ * bitmap (a 4 KiB bitmap has exactly blocks_per_group bits, enough for one
+ * group, not eight). The allocator therefore always indexes fs->groups[g]
+ * and treats bit i of that group's bitmap as block/inode i of group g.
  */
 
 #include "kernel.h"
@@ -15,44 +21,39 @@
 int ext4_sb_store(ext4_fs_t *fs);
 UINT8 *ext4_bitmap_buffer(void);
 
-/* A flex group shares one pair of bitmaps between eight groups, and the
- * shared bitmaps live in the first group of the flex group. */
-static UINT32 flex_first_group(const ext4_fs_t *fs, UINT32 g) {
-  if ((fs->feature_incompat & EXT4_INCOMPAT_FLEX_BG) != 0u) {
-    return (g / 8u) * 8u;
-  }
-  return g;
+/* First physical block and number of bitmap bits that belong to group g.
+ * The last group may be short; the bitmap also cannot describe more than
+ * block_size * 8 bits. */
+static UINT64 group_first_block(const ext4_fs_t *fs, UINT32 g) {
+  return (UINT64)fs->first_data_block +
+         (UINT64)g * (UINT64)fs->blocks_per_group;
 }
 
-static UINT64 flex_first_block(const ext4_fs_t *fs, UINT32 g) {
-  UINT32 flex = flex_first_group(fs, g);
+static UINT32 group_block_bits(const ext4_fs_t *fs, UINT32 g) {
+  UINT64 base = group_first_block(fs, g);
+  UINT64 left;
+  UINT64 max_bits = (UINT64)fs->block_size * 8u;
 
-  return (UINT64)flex * fs->blocks_per_group + fs->first_data_block;
-}
-
-/* Blocks one bitmap of a flex group can describe: the block is 8 bits per
- * byte, and a flex group never spans more than eight groups. */
-static UINT32 flex_block_bits(const ext4_fs_t *fs, UINT32 flex, UINT32 *span) {
-  UINT32 groups = fs->group_count - flex;
-  UINT64 bits = (UINT64)fs->block_size * 8u;
-
-  if (groups > 8u) {
-    groups = 8u;
+  if (base >= fs->blocks_count) {
+    return 0;
   }
-  if (bits > (UINT64)groups * fs->blocks_per_group) {
-    bits = (UINT64)groups * fs->blocks_per_group;
+  left = fs->blocks_count - base;
+  if (left > (UINT64)fs->blocks_per_group) {
+    left = (UINT64)fs->blocks_per_group;
   }
-  *span = groups;
-  return (UINT32)bits;
+  if (left > max_bits) {
+    left = max_bits;
+  }
+  return (UINT32)left;
 }
 
 /* One line naming the bitmap the caller refused, so a serial log says which
  * half of which group disagreed with its descriptor. */
-static void bitmap_refused(UINT32 leader, int inode_bitmap, const char *verb) {
+static void bitmap_refused(UINT32 group, int inode_bitmap, const char *verb) {
   kputs("[EXT4] ");
   kputs((inode_bitmap != 0) ? "inode" : "block");
   kputs(" bitmap checksum mismatch in group ");
-  kputs_dec(leader);
+  kputs_dec(group);
   kputs("; ");
   kputs(verb);
   kputs("\n");
@@ -67,12 +68,11 @@ static void bitmap_refused(UINT32 leader, int inode_bitmap, const char *verb) {
  * every later alloc or free in the group refuses it as a torn bitmap, so one
  * lost descriptor write turned the whole group unusable. The old counters and
  * the old descriptor checksum only exist in memory, so put the bit back to
- * `old_bit`, restore the copied group descriptors and write the old version of
+ * `old_bit`, restore the copied group descriptor and write the old version of
  * both back. If one of these writes fails too the medium is beyond saving, but
  * the first fault is answered with the state the volume had before it. */
-static void undo_bitmap_edit(ext4_fs_t *fs, int inode, UINT32 owner,
-                             UINT32 flex, const ext4_group_t *old_owner,
-                             const ext4_group_t *old_flex, UINT32 old_free,
+static void undo_bitmap_edit(ext4_fs_t *fs, int inode, UINT32 g,
+                             const ext4_group_t *old_group, UINT32 old_free,
                              UINT64 bitmap_blk, UINT8 *bitmap, UINT32 i,
                              int old_bit) {
   if (old_bit != 0) {
@@ -85,15 +85,9 @@ static void undo_bitmap_edit(ext4_fs_t *fs, int inode, UINT32 owner,
   } else {
     fs->free_blocks = old_free;
   }
-  fs->groups[owner] = *old_owner;
-  if (flex != owner) {
-    fs->groups[flex] = *old_flex;
-  }
+  fs->groups[g] = *old_group;
   (void)ext4_blk_write(fs, bitmap_blk, bitmap);
-  (void)ext4_group_update(fs, owner);
-  if (flex != owner) {
-    (void)ext4_group_update(fs, flex);
-  }
+  (void)ext4_group_update(fs, g);
 }
 
 int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
@@ -104,76 +98,54 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
     return -1;
   }
   for (g = 0; g < fs->group_count; g++) {
-    UINT32 flex = flex_first_group(fs, g);
-    UINT32 span;
-    UINT32 bits;
+    UINT32 bits = group_block_bits(fs, g);
     UINT64 base;
     UINT64 bitmap_blk;
     UINT32 i;
 
-    /* The bitmap is shared, so scanning it once per group would walk the
-     * same bits (and charge the same block) eight times. */
-    if (g != flex) {
+    if (bits == 0u) {
       continue;
     }
-    bits = flex_block_bits(fs, flex, &span);
-    base = flex_first_block(fs, g);
-    bitmap_blk = fs->groups[flex].block_bitmap;
+    base = group_first_block(fs, g);
+    bitmap_blk = fs->groups[g].block_bitmap;
     if (ext4_blk_read(fs, bitmap_blk, bitmap) != 0) {
       continue;
     }
     /* The bits are about to be trusted: a torn bitmap reads as an ordinary
      * one and the first clear bit it shows may already belong to a file. Skip
-     * this flex group instead of refusing the volume - the next group's
-     * bitmap is a different block with its own checksum. */
-    if (ext4_csum_bitmap_ok(fs, flex, 0, bitmap) == 0) {
-      bitmap_refused(flex, 0, "refusing to allocate");
+     * this group instead of refusing the volume - the next group's bitmap is a
+     * different block with its own checksum. */
+    if (ext4_csum_bitmap_ok(fs, g, 0, bitmap) == 0) {
+      bitmap_refused(g, 0, "refusing to allocate");
       continue;
     }
     for (i = 0; i < bits; i++) {
       UINT64 blk;
-      UINT32 owner;
-      ext4_group_t old_owner;
-      ext4_group_t old_flex;
+      ext4_group_t old_group;
       UINT32 old_free;
 
       if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) != 0u) {
         continue; /* already used */
       }
+      if (fs->groups[g].free_blocks == 0u) {
+        break; /* that group is full even though its bitmap has a clear bit */
+      }
       blk = base + i;
-      if (blk >= fs->blocks_count) {
-        break;
-      }
-      /* In a flex group the bit is shared, but the free counter it has to
-       * come off belongs to the group the block actually lives in. */
-      owner = flex + (UINT32)(i / fs->blocks_per_group);
-      if (owner >= flex + span) {
-        break;
-      }
-      if (fs->groups[owner].free_blocks == 0u) {
-        continue; /* that group is full even though the flex is not */
-      }
-      old_owner = fs->groups[owner];
-      old_flex = fs->groups[flex];
+      old_group = fs->groups[g];
       old_free = fs->free_blocks;
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
         bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
         return -1;
       }
-      /* The bitmap belongs to the flex leader's descriptor, so its crc32c
-       * travels with that descriptor, not with the group that lost the
-       * block. */
-      ext4_csum_bitmap_store(fs, flex, 0, bitmap);
-      fs->groups[owner].free_blocks--;
+      ext4_csum_bitmap_store(fs, g, 0, bitmap);
+      fs->groups[g].free_blocks--;
       if (fs->free_blocks > 0u) {
         fs->free_blocks--;
       }
-      if (ext4_group_update(fs, owner) != 0 ||
-          (flex != owner && ext4_group_update(fs, flex) != 0) ||
-          ext4_sb_store(fs) != 0) {
-        undo_bitmap_edit(fs, 0, owner, flex, &old_owner, &old_flex, old_free,
-                         bitmap_blk, bitmap, i, 0);
+      if (ext4_group_update(fs, g) != 0 || ext4_sb_store(fs) != 0) {
+        undo_bitmap_edit(fs, 0, g, &old_group, old_free, bitmap_blk, bitmap,
+                         i, 0);
         return -1;
       }
       *out = blk;
@@ -186,14 +158,14 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
 int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   UINT8 *bitmap = ext4_bitmap_buffer();
   UINT32 g;
-  UINT32 flex;
   UINT64 base;
+  UINT64 bitmap_blk;
   UINT32 i;
 
   if (fs == NULL) {
     return -1;
   }
-  if (blk < fs->first_data_block) {
+  if (blk < fs->first_data_block || blk >= fs->blocks_count) {
     return -1;
   }
   if (fs->read_only != 0u) {
@@ -203,23 +175,23 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   if (g >= fs->group_count) {
     return -1;
   }
-  flex = flex_first_group(fs, g);
-  base = flex_first_block(fs, g);
+  base = group_first_block(fs, g);
   if (blk < base) {
     return -1;
   }
   i = (UINT32)(blk - base);
-  if (i >= fs->block_size * 8u) {
+  if (i >= fs->blocks_per_group || i >= fs->block_size * 8u) {
     return -1;
   }
-  if (ext4_blk_read(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+  bitmap_blk = fs->groups[g].block_bitmap;
+  if (ext4_blk_read(fs, bitmap_blk, bitmap) != 0) {
     return -1;
   }
   /* Clearing a bit in a rectangle of two versions, and then stamping a
    * checksum over the result, makes the mixture permanent: the "freed" block
    * is still referenced by whatever held the newer version of that byte. */
-  if (ext4_csum_bitmap_ok(fs, flex, 0, bitmap) == 0) {
-    bitmap_refused(flex, 0, "freeing refused");
+  if (ext4_csum_bitmap_ok(fs, g, 0, bitmap) == 0) {
+    bitmap_refused(g, 0, "freeing refused");
     return -1;
   }
   /* A block that is already free is not this caller's to release: paying the
@@ -230,23 +202,20 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
     return -1;
   }
   {
-    ext4_group_t old_owner = fs->groups[g];
-    ext4_group_t old_flex = fs->groups[flex];
+    ext4_group_t old_group = fs->groups[g];
     UINT32       old_free = fs->free_blocks;
 
     bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
-    if (ext4_blk_write(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+    if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       return -1;
     }
-    ext4_csum_bitmap_store(fs, flex, 0, bitmap);
+    ext4_csum_bitmap_store(fs, g, 0, bitmap);
     fs->groups[g].free_blocks++;
     fs->free_blocks++;
-    if (ext4_group_update(fs, g) != 0 ||
-        (flex != g && ext4_group_update(fs, flex) != 0) ||
-        ext4_sb_store(fs) != 0) {
-      undo_bitmap_edit(fs, 0, g, flex, &old_owner, &old_flex, old_free,
-                       fs->groups[flex].block_bitmap, bitmap, i, 1);
+    if (ext4_group_update(fs, g) != 0 || ext4_sb_store(fs) != 0) {
+      undo_bitmap_edit(fs, 0, g, &old_group, old_free, bitmap_blk, bitmap, i,
+                       1);
       return -1;
     }
   }
@@ -272,62 +241,31 @@ int ext4_recount_free(ext4_fs_t *fs) {
     return -1;
   }
   for (g = 0; g < fs->group_count; g++) {
-    UINT32 flex = flex_first_group(fs, g);
-    UINT32 span;
-    UINT32 bits;
-    UINT64 base;
+    UINT32 bits = group_block_bits(fs, g);
     UINT32 j;
+    UINT32 free_here = 0;
 
-    if (g != flex) {
-      continue; /* the bitmap is shared inside a flex group */
-    }
-    bits = flex_block_bits(fs, flex, &span);
-    base = flex_first_block(fs, flex);
-    if (base >= fs->blocks_count) {
-      /* The whole flex group is past the end of the medium: no block it could
-       * describe exists any more. */
-      for (j = 0; j < span; j++) {
-        fs->groups[flex + j].free_blocks = 0;
-      }
+    if (bits == 0u) {
+      fs->groups[g].free_blocks = 0;
       continue;
     }
-    if ((UINT64)bits > fs->blocks_count - base) {
-      bits = (UINT32)(fs->blocks_count - base);
-    }
-    if (ext4_blk_read(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+    if (ext4_blk_read(fs, fs->groups[g].block_bitmap, bitmap) != 0) {
       return -1;
     }
     /* The recount answers "how many blocks are free" out of these bits, and
      * the mount path uses the answer to decide how much room the volume has.
      * A torn bitmap would produce a count that is neither version's. */
-    if (ext4_csum_bitmap_ok(fs, flex, 0, bitmap) == 0) {
-      bitmap_refused(flex, 0, "recount refused");
+    if (ext4_csum_bitmap_ok(fs, g, 0, bitmap) == 0) {
+      bitmap_refused(g, 0, "recount refused");
       return -1;
     }
-    for (j = 0; j < span; j++) {
-      UINT32 owner = flex + j;
-      UINT64 from = (UINT64)j * fs->blocks_per_group;
-      UINT64 to = from + fs->blocks_per_group;
-      UINT64 k;
-      UINT32 free_here = 0;
-
-      if (from >= (UINT64)bits) {
-        /* This group starts past the end; the tail of the flex group that is
-         * still inside is covered by the groups before it. */
-        fs->groups[owner].free_blocks = 0;
-        continue;
+    for (j = 0; j < bits; j++) {
+      if ((bitmap[j / 8u] & (UINT8)(1u << (j % 8u))) == 0u) {
+        free_here++;
       }
-      if (to > (UINT64)bits) {
-        to = (UINT64)bits;
-      }
-      for (k = from; k < to; k++) {
-        if ((bitmap[k / 8u] & (UINT8)(1u << (k % 8u))) == 0u) {
-          free_here++;
-        }
-      }
-      fs->groups[owner].free_blocks = free_here;
-      total += free_here;
     }
+    fs->groups[g].free_blocks = free_here;
+    total += free_here;
   }
   /* s_free_blocks_count is a 32-bit field in the superblock; a recount that
    * does not fit is reported as "as many as the field can hold" rather than
@@ -347,41 +285,39 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
     return -1;
   }
   for (g = 0; g < fs->group_count; g++) {
-    UINT32 flex = flex_first_group(fs, g);
     UINT64 bitmap_blk;
     UINT64 first_ino;
-    UINT32 groups;
     UINT64 bits;
     UINT32 i;
 
-    if (g != flex) {
-      continue; /* the bitmap is shared inside a flex group */
+    first_ino = (UINT64)g * (UINT64)fs->inodes_per_group + 1u;
+    if (first_ino > fs->inodes_count) {
+      continue;
     }
-    bitmap_blk = fs->groups[flex].inode_bitmap;
-    first_ino = (UINT64)flex * fs->inodes_per_group + 1u;
-    groups = fs->group_count - flex;
-    if (groups > 8u) {
-      groups = 8u;
+    bits = fs->inodes_count - (UINT64)g * (UINT64)fs->inodes_per_group;
+    if (bits > (UINT64)fs->inodes_per_group) {
+      bits = fs->inodes_per_group;
     }
-    bits = (UINT64)fs->block_size * 8u;
-    if (bits > (UINT64)groups * fs->inodes_per_group) {
-      bits = (UINT64)groups * fs->inodes_per_group;
+    if (bits > (UINT64)fs->block_size * 8u) {
+      bits = (UINT64)fs->block_size * 8u;
     }
+    if (bits == 0u) {
+      continue;
+    }
+    bitmap_blk = fs->groups[g].inode_bitmap;
     if (ext4_blk_read(fs, bitmap_blk, bitmap) != 0) {
       continue;
     }
     /* Same rule as the block bitmap: a mixture of two versions reads as an
      * ordinary bitmap and the first clear bit may name an inode that is in
      * use - handing it to a new file overwrites that file's record. */
-    if (ext4_csum_bitmap_ok(fs, flex, 1, bitmap) == 0) {
-      bitmap_refused(flex, 1, "refusing to allocate");
+    if (ext4_csum_bitmap_ok(fs, g, 1, bitmap) == 0) {
+      bitmap_refused(g, 1, "refusing to allocate");
       continue;
     }
     for (i = 0; i < (UINT32)bits; i++) {
       UINT32 ino;
-      UINT32 owner;
-      ext4_group_t old_owner;
-      ext4_group_t old_flex;
+      ext4_group_t old_group;
       UINT32 old_free;
 
       if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) != 0u) {
@@ -391,39 +327,32 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
       if (ino == 0u || ino > fs->inodes_count) {
         break;
       }
-      owner = flex + (UINT32)(i / fs->inodes_per_group);
-      if (owner >= flex + groups) {
-        break;
+      if (fs->groups[g].free_inodes == 0u) {
+        break; /* descriptor says the group is full */
       }
-      if (fs->groups[owner].free_inodes == 0u) {
-        continue;
-      }
-      old_owner = fs->groups[owner];
-      old_flex = fs->groups[flex];
+      old_group = fs->groups[g];
       old_free = fs->free_inodes;
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
         bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
         return -1;
       }
-      ext4_csum_bitmap_store(fs, flex, 1, bitmap);
+      ext4_csum_bitmap_store(fs, g, 1, bitmap);
       {
         UINT32 idx = i % fs->inodes_per_group;
         UINT32 unused = fs->inodes_per_group - 1u - idx;
 
-        if (fs->groups[owner].itable_unused > unused) {
-          fs->groups[owner].itable_unused = unused;
+        if (fs->groups[g].itable_unused > unused) {
+          fs->groups[g].itable_unused = unused;
         }
       }
-      fs->groups[owner].free_inodes--;
+      fs->groups[g].free_inodes--;
       if (fs->free_inodes > 0u) {
         fs->free_inodes--;
       }
-      if (ext4_group_update(fs, owner) != 0 ||
-          (flex != owner && ext4_group_update(fs, flex) != 0) ||
-          ext4_sb_store(fs) != 0) {
-        undo_bitmap_edit(fs, 1, owner, flex, &old_owner, &old_flex, old_free,
-                         bitmap_blk, bitmap, i, 0);
+      if (ext4_group_update(fs, g) != 0 || ext4_sb_store(fs) != 0) {
+        undo_bitmap_edit(fs, 1, g, &old_group, old_free, bitmap_blk, bitmap,
+                         i, 0);
         return -1;
       }
       *out = ino;
@@ -436,7 +365,6 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
 int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   UINT8 *bitmap = ext4_bitmap_buffer();
   UINT32 g;
-  UINT32 flex;
   UINT64 first_ino;
   UINT32 i;
 
@@ -449,24 +377,26 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   if (fs->read_only != 0u) {
     return -1; /* journal needs replay: see ext4_mount() */
   }
+  if (ino > fs->inodes_count) {
+    return -1;
+  }
   g = (ino - 1u) / fs->inodes_per_group;
   if (g >= fs->group_count) {
     return -1;
   }
-  flex = flex_first_group(fs, g);
-  first_ino = (UINT64)flex * fs->inodes_per_group + 1u;
+  first_ino = (UINT64)g * (UINT64)fs->inodes_per_group + 1u;
   if (ino < first_ino) {
     return -1;
   }
-  i = ino - (UINT32)first_ino;
-  if (i >= fs->block_size * 8u) {
+  i = (UINT32)(ino - first_ino);
+  if (i >= fs->inodes_per_group || i >= fs->block_size * 8u) {
     return -1;
   }
-  if (ext4_blk_read(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
+  if (ext4_blk_read(fs, fs->groups[g].inode_bitmap, bitmap) != 0) {
     return -1;
   }
-  if (ext4_csum_bitmap_ok(fs, flex, 1, bitmap) == 0) {
-    bitmap_refused(flex, 1, "freeing refused");
+  if (ext4_csum_bitmap_ok(fs, g, 1, bitmap) == 0) {
+    bitmap_refused(g, 1, "freeing refused");
     return -1;
   }
   /* Same rule as ext4_free_block(): an inode bit that is already clear is not
@@ -475,23 +405,20 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
     return -1;
   }
   {
-    ext4_group_t old_owner = fs->groups[g];
-    ext4_group_t old_flex = fs->groups[flex];
+    ext4_group_t old_group = fs->groups[g];
     UINT32       old_free = fs->free_inodes;
 
     bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
-    if (ext4_blk_write(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
+    if (ext4_blk_write(fs, fs->groups[g].inode_bitmap, bitmap) != 0) {
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       return -1;
     }
-    ext4_csum_bitmap_store(fs, flex, 1, bitmap);
+    ext4_csum_bitmap_store(fs, g, 1, bitmap);
     fs->groups[g].free_inodes++;
     fs->free_inodes++;
-    if (ext4_group_update(fs, g) != 0 ||
-        (flex != g && ext4_group_update(fs, flex) != 0) ||
-        ext4_sb_store(fs) != 0) {
-      undo_bitmap_edit(fs, 1, g, flex, &old_owner, &old_flex, old_free,
-                       fs->groups[flex].inode_bitmap, bitmap, i, 1);
+    if (ext4_group_update(fs, g) != 0 || ext4_sb_store(fs) != 0) {
+      undo_bitmap_edit(fs, 1, g, &old_group, old_free,
+                       fs->groups[g].inode_bitmap, bitmap, i, 1);
       return -1;
     }
   }
