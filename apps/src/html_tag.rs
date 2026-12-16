@@ -27,10 +27,6 @@ fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| lower(*x) == lower(*y))
 }
 
-fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
-    hay.len() >= needle.len() && eq_ci(&hay[..needle.len()], needle)
-}
-
 fn is_space(c: u8) -> bool {
     c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
 }
@@ -172,29 +168,67 @@ fn decode_value(value: &[u8], out: &mut [u8]) -> Option<usize> {
 /// 解码，最后退到字符边界（中文标题三个字节一个字，32 字节的缓冲通常切在
 /// 序列中间）。
 pub fn title(html: &[u8], out: &mut [u8]) -> usize {
-    /* `<titlex>` 不是 title：名字后面要么是空白、要么直接是 '>'。遇到这种
-     * 前缀要接着往后找，而不是当作「这页没有标题」——页面里先出现一个
-     * 名字长得像 title 的别的标签是合法的。 */
+    /* `<titlex>` 不是 title，注释和 `<script>`/`<style>` 里的文字也不是标签。
+     * 旧实现只在字节流里找 `<title` 前缀，于是 `<!-- <title>旧</title> -->`
+     * 里的旧标题、脚本里拼出来的 "<title>" 都会先被当成页面标题，真正的
+     * `<title>` 反而被略过。这里按标签走：跳过注释和原始文本元素，只认
+     * 元素名恰好是 title 的开始标签。 */
     let mut from = 0usize;
-    let mut at;
-    loop {
-        let Some(rel) = find_ci(&html[from..], b"<title") else { return 0 };
-        at = from + rel;
-        from = at + 6;
-        if from >= html.len() || is_space(html[from]) || html[from] == b'>' {
+    let mut body = 0usize;
+    let mut body_end = 0usize;
+    let mut found = false;
+
+    while from < html.len() {
+        let Some(rel) = html[from..].iter().position(|c| *c == b'<') else { break };
+        let at = from + rel;
+        from = at + 1;
+        if html[from..].starts_with(b"!--") {
+            match comment_end(html, at) {
+                Some(next) => {
+                    from = next;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let closing = html.get(from) == Some(&b'/');
+        let p = if closing { from + 1 } else { from };
+        let ns = p;
+        let mut e = p;
+        while e < html.len() && (html[e].is_ascii_alphanumeric() || html[e] == b'-') {
+            e += 1;
+        }
+        let name = &html[ns..e];
+        let mut gt = e;
+        while gt < html.len() && html[gt] != b'>' {
+            gt += 1;
+        }
+        if gt >= html.len() {
             break;
         }
+        if !closing && (eq_ci(name, b"script") || eq_ci(name, b"style")) {
+            from = match raw_text_end(html, gt + 1, name) {
+                Some((_, next)) => next,
+                None => break,
+            };
+            continue;
+        }
+        if !closing && eq_ci(name, b"title") {
+            body = gt + 1;
+            /* 收尾必须是同一个元素名，`</titlex>` 不是标题的结束。 */
+            body_end = match raw_text_end(html, body, b"title") {
+                Some((end, _)) => end,
+                None => html.len(),
+            };
+            found = true;
+            break;
+        }
+        from = gt + 1;
     }
-    let mut i = at + 6;
-    while i < html.len() && html[i] != b'>' {
-        i += 1;
-    }
-    if i >= html.len() {
+    if !found {
         return 0;
     }
-    i += 1;
-    let end = find_ci(&html[i..], b"</title").map(|e| i + e).unwrap_or(html.len());
-    let src = &html[i..end];
+    let src = &html[body..body_end];
     let mut n = 0usize;
     let mut in_tag = false;
     let mut j = 0usize;
@@ -245,18 +279,6 @@ pub fn title(html: &[u8], out: &mut [u8]) -> usize {
         }
     }
     0
-}
-
-fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    for i in 0..=hay.len() - needle.len() {
-        if starts_ci(&hay[i..], needle) {
-            return Some(i);
-        }
-    }
-    None
 }
 
 /* 文案是 UTF-8：Rust 的 b"…" 只收 ASCII，中文标签得走 str::as_bytes。 */

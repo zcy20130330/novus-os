@@ -219,6 +219,12 @@ fn main() {
     r.title("missing title", b"<p>none</p>", b"", 32);
     r.title("whitespace only", b"<title>   </title>", b"", 32);
     r.title("no close tag", b"<title>open", b"open", 32);
+    /* 被注释掉的旧标题、脚本/样式里的 "<title>" 都不是页面标题。 */
+    r.title("comment is not title", b"<!-- <title>old</title> --><title>real</title>", b"real", 32);
+    r.title("only commented title", b"<!-- <title>old</title> --><title>", b"", 32);
+    r.title("script is not title", b"<script>var s=\"<title>fake</title>\";</script><title>real</title>", b"real", 32);
+    r.title("style is not title", b"<style>/* <title>fake</title> */</style><title>real</title>", b"real", 32);
+    r.title("titlex close is not close", b"<title>a</titlex>b</title>", b"ab", 32);
     /* 中文标题在 32 字节缓冲里通常切在序列中间：必须退到边界。 */
     r.title("truncate on char boundary", "<title>abcdefghij中文</title>".as_bytes(), b"abcdefghij", 12);
     r.title("out cap respected", b"<title>abcdef</title>", b"abc", 4);
