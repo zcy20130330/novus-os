@@ -353,6 +353,65 @@ int novusfs_dir_replace_and_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
   return 0;
 }
 
+int novusfs_dir_rename(novusfs_fs_t *fs, novusfs_inode_t *din,
+                       const char *old_name, const char *new_name,
+                       UINT32 ino, UINT64 txid) {
+  UINT64 old_blk = 0, old_off = 0;
+  UINT64 nlen;
+  novusfs_dirent_t de;
+
+  if (fs == NULL || din == NULL || old_name == NULL || new_name == NULL ||
+      ino == 0u) {
+    return -1;
+  }
+  if (din->mode != NOVUSFS_IDIR || old_name[0] == '\0' ||
+      new_name[0] == '\0') {
+    return -1;
+  }
+  /* "." and ".." are structure, not movable names. */
+  if ((old_name[0] == '.' &&
+       (old_name[1] == '\0' ||
+        (old_name[1] == '.' && old_name[2] == '\0'))) ||
+      (new_name[0] == '.' &&
+       (new_name[1] == '\0' ||
+        (new_name[1] == '.' && new_name[2] == '\0')))) {
+    return -1;
+  }
+  nlen = dir_strlen(new_name);
+  if (nlen == 0u || nlen > NOVUSFS_NAME_MAX) {
+    return -1;
+  }
+  /* Refuse a destination that already exists (or whose scan could not
+   * finish): overwriting a live entry is rename's replacement path, not
+   * this in-place name swap. */
+  fs->lookup_err = 0u;
+  if (novusfs_dir_lookup(fs, din->ino, new_name) != 0u ||
+      fs->lookup_err != 0u) {
+    return -1;
+  }
+  if (dir_find_entry(fs, din, old_name, &old_blk, &old_off) != 1) {
+    return -1;
+  }
+  if (novusfs_read_block(fs, old_blk, fs->blkbuf) != 0) {
+    return -1;
+  }
+  memcpy(&de, fs->blkbuf + old_off, sizeof(de));
+  if (de.ino != ino) {
+    return -1; /* the slot no longer names the inode rename looked up */
+  }
+  memset(&de, 0, sizeof(de));
+  de.ino = ino;
+  de.rec_len = (UINT16)NOVUSFS_DIRENT_SIZE;
+  de.name_len = (UINT16)nlen;
+  memcpy(de.name, new_name, nlen);
+  memcpy(fs->blkbuf + old_off, &de, sizeof(de));
+  if (dir_write_block(fs, txid, old_blk, fs->blkbuf) != 0) {
+    return -1;
+  }
+  din->mtime = ++fs->mtime_counter;
+  return 0;
+}
+
 int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
                        const char *name, UINT64 txid) {
   UINT64 slots;

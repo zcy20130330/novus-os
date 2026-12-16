@@ -694,9 +694,10 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
 
   if (!dest_replaced) {
     if (old_dir == new_dir) {
-      /* Same directory: add and remove can land in the same directory block,
-       * and the WAL records a block at most once per transaction, so keep
-       * the two metadata steps in separate commits. */
+      /* Same directory: rewrite the live record's name in place. One block
+       * image, one transaction - adding the new name and removing the old
+       * one in two commits left the inode linked under both names whenever
+       * the second commit failed. */
       if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
         return -1;
       }
@@ -704,25 +705,8 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
       if (txid == 0u) {
         return -1;
       }
-      if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
+      if (novusfs_dir_rename(fs, &ndin, old_name, new_name, ino, txid) != 0 ||
           novusfs_inode_write_tx(fs, &ndin, txid) != 0) {
-        novusfs_wal_abort(fs, txid);
-        return -1;
-      }
-      if (novusfs_wal_commit(fs, txid) != 0) {
-        novusfs_wal_abort(fs, txid);
-        return -1;
-      }
-
-      if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
-        return -1;
-      }
-      txid = novusfs_wal_begin(fs);
-      if (txid == 0u) {
-        return -1;
-      }
-      if (novusfs_dir_remove(fs, &odin, old_name, txid) != 0 ||
-          novusfs_inode_write_tx(fs, &odin, txid) != 0) {
         novusfs_wal_abort(fs, txid);
         return -1;
       }

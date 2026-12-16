@@ -462,6 +462,13 @@ int novusfs_dir_replace_and_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
                                    const char *old_name, const char *new_name,
                                    UINT32 ino, UINT64 txid);
 
+/* Rename one live entry onto a free name in the same directory by rewriting
+ * its record in place. One block image and one WAL record for the whole
+ * swap, so a failure cannot leave the inode reachable under both names. */
+int novusfs_dir_rename(novusfs_fs_t *fs, novusfs_inode_t *din,
+                       const char *old_name, const char *new_name,
+                       UINT32 ino, UINT64 txid);
+
 /* Initialise a freshly allocated directory inode with "." and "..". */
 int novusfs_dir_init(novusfs_fs_t *fs, novusfs_inode_t *din,
                      UINT32 parent_ino, UINT64 txid);
