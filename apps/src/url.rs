@@ -272,6 +272,28 @@ pub fn search_url(q: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
     Some(o)
 }
 
+/* Length of a host-name label separator at s[i]: ASCII '.', or the three
+ * full-width/ideographic dots a Chinese keyboard produces (U+3002, U+FF0E,
+ * U+FF61). ascii_host() already maps all four to '.', so the address-bar
+ * decision has to see the same labels; otherwise "中文。example" (no ASCII
+ * dot) looked like a single bare word and went to the search engine. */
+fn host_dot_len(s: &[u8], i: usize) -> usize {
+    if i >= s.len() {
+        return 0;
+    }
+    if s[i] == b'.' {
+        return 1;
+    }
+    if i + 2 < s.len() {
+        let b = &s[i..i + 3];
+        if b == [0xE3, 0x80, 0x82] || b == [0xEF, 0xBC, 0x8E] || b == [0xEF, 0xBD, 0xA1]
+        {
+            return 3;
+        }
+    }
+    0
+}
+
 /// Does address-bar input name a resource to fetch, or a phrase to search for?
 ///
 /// Before this existed every string got "http://" in front, so typing `bing` or
@@ -326,11 +348,20 @@ pub fn looks_like_address(s: &[u8]) -> bool {
     if auth.contains(&b':') || auth.contains(&b'@') {
         return true;
     }
-    let mut host = auth;
-
-    while host.len() > 1 && host[host.len() - 1] == b'.' {
-        host = &host[..host.len() - 1];
+    /* Strip trailing root dots (ASCII or full-width) before looking at
+     * labels. Walk down by the separator's byte length so a 3-byte dot is
+     * removed whole and the slice stays on a UTF-8 boundary. */
+    let mut hend = auth.len();
+    loop {
+        if hend > 0 && auth[hend - 1] == b'.' {
+            hend -= 1;
+        } else if hend >= 3 && host_dot_len(auth, hend - 3) == 3 {
+            hend -= 3;
+        } else {
+            break;
+        }
     }
+    let host = &auth[..hend];
     if host.eq_ignore_ascii_case(b"localhost") {
         return true;
     }
@@ -339,32 +370,41 @@ pub fn looks_like_address(s: &[u8]) -> bool {
      * and "10.0.2.2" is the one address every QEMU test types. */
     let mut quad = true;
     let mut labels = 0;
-
-    for lab in host.split(|&c| c == b'.') {
-        labels += 1;
-        if lab.is_empty() || lab.len() > 3 || !lab.iter().all(|c| c.is_ascii_digit()) {
-            quad = false;
-            break;
-        }
-        let v: u32 = lab.iter().fold(0, |a, &c| a * 10 + (c - b'0') as u32);
-        if v > 255 {
-            quad = false;
-            break;
-        }
-    }
-    if quad && labels == 4 {
-        return true;
-    }
     let mut last: &[u8] = b"";
     let mut nlab = 0usize;
     let mut empty = false;
+    let mut lab_start = 0usize;
+    let mut pos = 0usize;
 
-    for lab in host.split(|&c| c == b'.') {
-        nlab += 1;
-        if lab.is_empty() {
-            empty = true;
+    while pos <= host.len() {
+        let d = if pos == host.len() { 0 } else { host_dot_len(host, pos) };
+        if d != 0 || pos == host.len() {
+            let lab = &host[lab_start..pos];
+            labels += 1;
+            nlab += 1;
+            if lab.is_empty() {
+                empty = true;
+                quad = false;
+            } else if lab.len() > 3 || !lab.iter().all(|c| c.is_ascii_digit()) {
+                quad = false;
+            } else {
+                let v: u32 = lab.iter().fold(0, |a, &c| a * 10 + (c - b'0') as u32);
+                if v > 255 {
+                    quad = false;
+                }
+            }
+            last = lab;
+            if pos == host.len() {
+                break;
+            }
+            pos += d;
+            lab_start = pos;
+            continue;
         }
-        last = lab;
+        pos += 1;
+    }
+    if quad && labels == 4 {
+        return true;
     }
     if empty || nlab < 2 {
         return false;
@@ -1034,7 +1074,7 @@ fn attr_ref(raw: &[u8], at: usize) -> Option<(u32, usize)> {
         /* A number outside Unicode (0, a surrogate half, past 10FFFF) is a
          * parse error in HTML and becomes U+FFFD; it never makes the rest of
          * the address disappear. */
-        if v == 0 || v > 0x10FFFF {
+        if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
             return Some((0xFFFD, i + 1));
         }
         return Some((v, i + 1));

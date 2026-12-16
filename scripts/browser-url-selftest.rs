@@ -512,6 +512,13 @@ fn main() {
     r.addr("localhost port upper", "LOCALHOST:1234", true);
     r.addr("two letter tld", "example.co.uk/x", true);
     r.addr("trailing root dot", "example.com.", true);
+    /* 中文输入法打出的句号/全角点是主机名分隔符（ascii_host 一直认），
+     * 地址判定也必须认，否则 "中文。example" 被送去搜索而不是打开站点。 */
+    r.addr("ideographic full stop", "中文。example", true);
+    r.addr("fullwidth full stop", "example．com", true);
+    r.addr("halfwidth ideographic full stop", "example｡com", true);
+    r.addr("fullwidth trailing root dot", "example.com。", true);
+    r.addr("fullwidth dot numeric tld", "中文。123", false);
     r.addr("scheme relative", "//host/x", true);
     /* WHATWG special scheme 把 '\' 当 '/'。上面的 r.scheme 已经钉住
      * ensure_scheme("\\\\host\\x.html") 与 "bing.com\\search?q=x" 能规范成
@@ -611,6 +618,11 @@ fn main() {
     r.href("empty", "", Some(""));
     r.href("only space", "   ", Some(""));
     r.href("nul ref replaced", "/a&#0;b", Some("/a\u{FFFD}b"));
+    /* 代理区码点不是合法 Unicode 标量：按 HTML 解析规则变成 U+FFFD，
+     * 不能让整个链接从链接表里消失。 */
+    r.href("surrogate hex ref", "/a&#xD800;b", Some("/a\u{FFFD}b"));
+    r.href("surrogate dec ref", "/a&#55296;b", Some("/a\u{FFFD}b"));
+    r.href("surrogate upper bound", "/a&#57343;b", Some("/a\u{FFFD}b"));
 
     /* 端到端：属性 → 解析出的完整地址。 */
     {
