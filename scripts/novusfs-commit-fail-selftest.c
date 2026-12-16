@@ -223,6 +223,29 @@ static void restore_base(void) {
   memcpy(medium, base, sizeof(medium));
 }
 
+static UINT32 medium_used_inodes(void) {
+  UINT64 b;
+  UINTN  i;
+  UINT32 used = 0;
+
+  for (b = 0; b < fs.sb.inode_tbl_blocks; b++) {
+    for (i = 0; i < NOVUSFS_INODES_PER_BLOCK; i++) {
+      UINT32 ino = (UINT32)(b * NOVUSFS_INODES_PER_BLOCK + i + 1u);
+      novusfs_inode_t in;
+
+      if (ino >= fs.sb.inode_count) {
+        break;
+      }
+      memcpy(&in, medium[fs.sb.inode_tbl_start + b] + i * NOVUSFS_INODE_SIZE,
+             sizeof(in));
+      if (in.mode != NOVUSFS_IFREE) {
+        used++;
+      }
+    }
+  }
+  return used;
+}
+
 int main(void) {
   blkdev_t dev = {
     .name = "commitfail", .sector_count = BLOCKS * SEC,
@@ -609,6 +632,158 @@ int main(void) {
     fprintf(stderr,
             "[RENAME-FAIL] cross-dir trials=%d violations=%u committed_fail=%u\n",
             (int)writes_for_rename, violations, committed_fail);
+  }
+
+  /* Pass 8: mkdir() over the existing root, failing each device write.
+   * A rejected mkdir must burn neither the inode nor the directory block it
+   * allocated, and a committed one must leave one complete directory with
+   * its parent's link count raised by exactly one. */
+  {
+    UINT64 writes_for_mkdir = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+    UINT32 base_used;
+    UINT64 base_free;
+    UINT32 base_parent_links;
+
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    base_used = medium_used_inodes();
+    base_free = novusfs_balloc_free_count(&fs);
+    {
+      novusfs_inode_t root;
+
+      CHECK(novusfs_inode_read(&fs, fs.sb.root_inode, &root) == 0);
+      base_parent_links = root.nlinks;
+    }
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_mkdir(&fs, fs.sb.root_inode, "d") != 0u);
+    writes_for_mkdir = write_no;
+    novusfs_unmount(&fs);
+    CHECK(writes_for_mkdir >= 4u);
+    fprintf(stderr, "[mkdir] a clean mkdir issues %d writes\n",
+            (int)writes_for_mkdir);
+
+    for (UINT64 k = 1u; k <= writes_for_mkdir; k++) {
+      UINT32 rc, d_ino;
+      int ok = 1;
+
+      restore_base();
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = novusfs_mkdir(&fs, fs.sb.root_inode, "d");
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      d_ino = novusfs_dir_lookup(&fs, fs.sb.root_inode, "d");
+      if (d_ino != 0u) {
+        novusfs_inode_t in, root;
+
+        if (rc == 0u) {
+          committed_fail++;
+        }
+        ok = (novusfs_inode_read(&fs, d_ino, &in) == 0 &&
+              in.mode == NOVUSFS_IDIR && in.nlinks == 2u &&
+              in.blocks == 1u &&
+              novusfs_inode_read(&fs, fs.sb.root_inode, &root) == 0 &&
+              root.nlinks == base_parent_links + 1u &&
+              medium_used_inodes() == base_used + 1u &&
+              novusfs_balloc_free_count(&fs) == base_free - in.blocks);
+      } else {
+        novusfs_inode_t root;
+
+        ok = (rc == 0u &&
+              medium_used_inodes() == base_used &&
+              novusfs_balloc_free_count(&fs) == base_free &&
+              novusfs_inode_read(&fs, fs.sb.root_inode, &root) == 0 &&
+              root.nlinks == base_parent_links);
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr,
+                "[mkdir-k=%d] rc=%u name=%u used=%u/%u free=%llu/%llu\n",
+                (int)k, rc, d_ino, medium_used_inodes(), base_used,
+                (unsigned long long)novusfs_balloc_free_count(&fs),
+                (unsigned long long)base_free);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[MKDIR-FAIL] trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_mkdir, violations, committed_fail);
+  }
+
+  /* Pass 9: creat() over the same failpoints. The inode is written in-use
+   * before its name is committed, so every rejected create must hand that
+   * slot back instead of leaking one per failed create. */
+  {
+    UINT64 writes_for_creat = 0;
+    UINT32 violations = 0;
+    UINT32 committed_fail = 0;
+    UINT32 base_used;
+
+    restore_base();
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    base_used = medium_used_inodes();
+    write_no = 0;
+    fail_at = 0;
+    CHECK(novusfs_creat(&fs, fs.sb.root_inode, "f") != 0u);
+    writes_for_creat = write_no;
+    novusfs_unmount(&fs);
+    CHECK(writes_for_creat >= 3u);
+    fprintf(stderr, "[creat] a clean creat issues %d writes\n",
+            (int)writes_for_creat);
+
+    for (UINT64 k = 1u; k <= writes_for_creat; k++) {
+      UINT32 rc, f_ino;
+      int ok = 1;
+
+      restore_base();
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      write_no = 0;
+      fail_fired = 0u;
+      fail_at = k;
+      rc = novusfs_creat(&fs, fs.sb.root_inode, "f");
+      fail_at = 0u;
+      CHECK(fail_fired == 1u);
+      novusfs_unmount(&fs);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      f_ino = novusfs_dir_lookup(&fs, fs.sb.root_inode, "f");
+      if (f_ino != 0u) {
+        novusfs_inode_t in;
+
+        if (rc == 0u) {
+          committed_fail++;
+        }
+        ok = (novusfs_inode_read(&fs, f_ino, &in) == 0 &&
+              in.mode == NOVUSFS_IFILE && in.nlinks == 1u &&
+              in.size == 0u && in.blocks == 0u &&
+              medium_used_inodes() == base_used + 1u);
+      } else {
+        ok = (rc == 0u && medium_used_inodes() == base_used);
+      }
+      if (!ok) {
+        violations++;
+        fprintf(stderr, "[creat-k=%d] rc=%u name=%u used=%u/%u\n",
+                (int)k, rc, f_ino, medium_used_inodes(), base_used);
+      }
+      CHECK(ok);
+      novusfs_unmount(&fs);
+    }
+    fprintf(stderr,
+            "[CREAT-FAIL] trials=%d violations=%u committed_fail=%u\n",
+            (int)writes_for_creat, violations, committed_fail);
   }
 
   printf("[COMMIT-FAIL] barrier flush failure: truncate rc=-1, remount size=12288\n");

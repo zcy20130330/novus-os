@@ -242,6 +242,15 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
     return 0;
   }
   if (novusfs_wal_commit(fs, txid) != 0) {
+    /* Same rule as mkdir(): reclaim the slot only when the transaction
+     * never became durable. With wal_redo_pending set the marker is
+     * already on the medium and recovery will replay the create; freeing
+     * the inode would let it be handed to another file while the replay
+     * still names it. */
+    if (fs->wal_redo_pending == 0u &&
+        novusfs_dir_lookup(fs, dir_ino, name) == 0u) {
+      novusfs_inode_free(fs, ino);
+    }
     kputs("[NOVS] creat: novusfs_wal_commit failed\n");
     return 0;
   }
@@ -776,9 +785,28 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   batch[1] = pdin;
   if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0) {
     novusfs_wal_abort(fs, txid);
+    /* The abort only drops staged block images. The inode was already
+     * written in-use by inode_alloc, and the directory block was taken in
+     * the staged bitmap; neither is reachable from the parent. Reclaim them
+     * here as the dir_add failure path does, or every rejected inode-table
+     * or WAL write burns one inode (pointing at a block the discarded
+     * bitmap never reserved) until the volume runs out. */
+    novusfs_free_inode_blocks(fs, &ndin);
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   if (novusfs_wal_commit(fs, txid) != 0) {
+    /* A failure before the commit marker was published left the
+     * transaction invisible to recovery: the inode_alloc write and the
+     * staged directory block are unreachable from the parent and must be
+     * handed back. Once wal_redo_pending is set the marker IS durable and
+     * the ring owns the whole transaction; freeing anything here would let
+     * the next mount replay it over a reallocated inode/block. */
+    if (fs->wal_redo_pending == 0u &&
+        novusfs_dir_lookup(fs, dir_ino, name) == 0u) {
+      novusfs_free_inode_blocks(fs, &ndin);
+      novusfs_inode_free(fs, ino);
+    }
     kputs("[NOVS] mkdir: novusfs_wal_commit failed\n");
     return 0;
   }
