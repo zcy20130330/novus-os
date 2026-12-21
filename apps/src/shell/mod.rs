@@ -52,6 +52,11 @@ pub const SHELL_AEXP_MAX: usize = 8;
 /// fixed table like everything else: `$1`..`$8`, each up to 64 bytes.
 pub const POS_MAX: usize = 8;
 pub const POS_LEN: usize = 64;
+/// Cap for the pending xtrace text (see [`Shell::flush_trace`]). One trace
+/// line is at most a few hundred bytes; a whole substitution nest shares the
+/// buffer, and anything past the cap is dropped rather than corrupting the
+/// terminal output.
+pub const TRACE_MAX: usize = 2048;
 
 /// Anything the shell can write to: the terminal window, or a capture buffer
 /// used for `$(...)` and pipes.
@@ -280,6 +285,10 @@ pub struct Cmd<'a> {
     /// single sink in nsh, so writing only stderr somewhere cannot be honoured;
     /// the statement is refused rather than silently sending stdout along.
     pub bad_fd: bool,
+    /// Status of the last `$(...)` expanded while parsing this command, or 0
+    /// when there was none. A command that is only assignments reports it, so
+    /// `x=$(false)` fails like bash (and `set -e` acts on it).
+    pub subst_status: i32,
 }
 
 impl<'a> Cmd<'a> {
@@ -292,6 +301,7 @@ impl<'a> Cmd<'a> {
             append: false,
             too_long: false,
             bad_fd: false,
+            subst_status: 0,
         }
     }
 }
@@ -377,6 +387,31 @@ pub struct Shell {
     /// Nesting depth of `eval` (see `cmd_eval`): `eval 'eval ...'` would
     /// otherwise recurse through `run_line` until the kernel stack runs out.
     pub eval_depth: usize,
+    /// `set -e`: a failing command that is the final command of an AND-OR
+    /// list ends the shell with that status (see `run_line_with`).
+    pub opt_e: bool,
+    /// `set -x`: print every command as `+ args` before running it.
+    pub opt_x: bool,
+    /// `set -o pipefail`: a pipeline reports its rightmost non-zero stage
+    /// instead of the last stage's status.
+    pub opt_pipefail: bool,
+    /// True while running a statement whose failure is exempt from `-e`
+    /// (anything followed by `&&` or `||`). `eval` inherits it so `-e` stays
+    /// quiet inside an exempt compound command.
+    e_suppress: bool,
+    /// Extra `+` characters for the xtrace prefix: one level per `$(...)`
+    /// and per `eval`.
+    pub trace_depth: usize,
+    /// Pending xtrace text. Expansions inside `$(...)` parse while the only
+    /// sink in hand is the capture buffer, and xtrace must not end up in the
+    /// captured value; lines are queued here and written to the real output
+    /// by the outermost `run_stages`.
+    trace_buf: [u8; TRACE_MAX],
+    trace_len: usize,
+    /// Result of the most recent `$(...)` in the command being parsed; moved
+    /// into `Cmd::subst_status` once parsing finishes and reset before the
+    /// next stage.
+    pub last_subst: i32,
 }
 
 impl Shell {
@@ -422,6 +457,14 @@ impl Shell {
             xerr_mlen: 0,
             abort_line: false,
             eval_depth: 0,
+            opt_e: false,
+            opt_x: false,
+            opt_pipefail: false,
+            e_suppress: false,
+            trace_depth: 0,
+            trace_buf: [0u8; TRACE_MAX],
+            trace_len: 0,
+            last_subst: 0,
         };
         s.cwd[0] = b'/';
         /* A home directory that exists. The standard tree gives every user
@@ -802,6 +845,217 @@ impl Shell {
         n
     }
 
+    /// Length of a UTF-8 sequence starting with `b`, or 0 when `b` cannot
+    /// start one. Used by xtrace quoting to pass well-formed UTF-8 through
+    /// unchanged while escaping stray high bytes the way bash's `$'...'`
+    /// form does.
+    fn trace_utf8_len(b: u8) -> usize {
+        if b < 0x80 {
+            1
+        } else if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn trace_push(&mut self, b: u8) {
+        if self.trace_len < TRACE_MAX {
+            self.trace_buf[self.trace_len] = b;
+            self.trace_len += 1;
+        }
+    }
+
+    fn trace_puts(&mut self, s: &[u8]) {
+        for &b in s {
+            self.trace_push(b);
+        }
+    }
+
+    /// `+`, `++`, ... followed by one space (see `trace_depth`).
+    fn trace_prefix(&mut self) {
+        for _ in 0..=self.trace_depth {
+            self.trace_push(b'+');
+        }
+        self.trace_push(b' ');
+    }
+
+    /// Quote one word for xtrace following bash's rules: empty -> `''`;
+    /// printable words with no shell metacharacter stay bare (with `#`/`~`
+    /// quoted only at the first byte); anything with a metacharacter or a
+    /// space is single-quoted, with an embedded `'` written `'\''`; a word
+    /// holding a control byte or malformed UTF-8 uses `$'...'` with the named
+    /// `\a\b\t\n\v\f\r\E` escapes, `\\` / `\'`, and three-digit octal for
+    /// the rest.
+    fn trace_quote(&mut self, word: &[u8]) {
+        if word.is_empty() {
+            self.trace_puts(b"''");
+            return;
+        }
+        let mut ansic = false;
+        let mut i = 0usize;
+        while i < word.len() {
+            let b = word[i];
+            if b < 0x20 || b == 0x7f {
+                ansic = true;
+                break;
+            }
+            if b < 0x80 {
+                i += 1;
+                continue;
+            }
+            let n = Self::trace_utf8_len(b);
+            if n == 0 || i + n > word.len() || word[i + 1..i + n].iter().any(|&c| c & 0xC0 != 0x80) {
+                ansic = true;
+                break;
+            }
+            i += n;
+        }
+        if ansic {
+            self.trace_puts(b"$'");
+            let mut i = 0usize;
+            while i < word.len() {
+                let b = word[i];
+                if b >= 0x80 {
+                    let n = Self::trace_utf8_len(b);
+                    if n > 1 && i + n <= word.len() && word[i + 1..i + n].iter().all(|&c| c & 0xC0 == 0x80) {
+                        for k in 0..n {
+                            self.trace_push(word[i + k]);
+                        }
+                        i += n;
+                        continue;
+                    }
+                    self.trace_push(b'\\');
+                    self.trace_push(b'0' + ((b >> 6) & 7));
+                    self.trace_push(b'0' + ((b >> 3) & 7));
+                    self.trace_push(b'0' + (b & 7));
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    7 => self.trace_puts(b"\\a"),
+                    8 => self.trace_puts(b"\\b"),
+                    9 => self.trace_puts(b"\\t"),
+                    10 => self.trace_puts(b"\\n"),
+                    11 => self.trace_puts(b"\\v"),
+                    12 => self.trace_puts(b"\\f"),
+                    13 => self.trace_puts(b"\\r"),
+                    27 => self.trace_puts(b"\\E"),
+                    b'\\' => self.trace_puts(b"\\\\"),
+                    b'\'' => self.trace_puts(b"\\'"),
+                    0x20..=0x7e => self.trace_push(b),
+                    _ => {
+                        self.trace_push(b'\\');
+                        self.trace_push(b'0' + ((b >> 6) & 7));
+                        self.trace_push(b'0' + ((b >> 3) & 7));
+                        self.trace_push(b'0' + (b & 7));
+                    }
+                }
+                i += 1;
+            }
+            self.trace_push(b'\'');
+            return;
+        }
+        let mut need = false;
+        for (idx, &b) in word.iter().enumerate() {
+            if b == b' '
+                || matches!(
+                    b,
+                    b'!' | b'"' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b';' | b'<' | b'>' | b'?'
+                        | b'[' | b'\\' | b']' | b'^' | b'`' | b'{' | b'|' | b'}'
+                )
+                || (idx == 0 && (b == b'#' || b == b'~'))
+            {
+                need = true;
+                break;
+            }
+        }
+        if !need {
+            for &b in word {
+                self.trace_push(b);
+            }
+            return;
+        }
+        self.trace_push(b'\'');
+        for &b in word {
+            if b == b'\'' {
+                self.trace_puts(b"'\\''");
+            } else {
+                self.trace_push(b);
+            }
+        }
+        self.trace_push(b'\'');
+    }
+
+    fn trace_assignment(&mut self, name: &[u8], value: &[u8]) {
+        self.trace_prefix();
+        self.trace_puts(name);
+        self.trace_push(b'=');
+        if !value.is_empty() {
+            self.trace_quote(value);
+        }
+        self.trace_push(b'\n');
+    }
+
+    /// Queue the xtrace line(s) for one parsed command. Leading `NAME=value`
+    /// words get a line each, then the command itself; `export a=1 b=2` is an
+    /// assignment builtin in bash, so its assignments are traced again after
+    /// the command line. An alias is not traced itself: its expansion runs as
+    /// a new line and gets traced there.
+    fn trace_command(&mut self, cmd: &Cmd<'_>) {
+        let mut k = 0usize;
+        while k < cmd.argc {
+            match cmds::split_assignment(cmd.argv[k]) {
+                Some((name, value)) => {
+                    self.trace_assignment(name, value);
+                    k += 1;
+                }
+                None => break,
+            }
+        }
+        if k >= cmd.argc {
+            return;
+        }
+        let name = cmd.argv[k];
+        let aliased = match self.get_alias(name) {
+            Some(v) => !v.is_empty() && !self.alias_in_flight(name),
+            None => false,
+        };
+        if aliased {
+            return;
+        }
+        self.trace_prefix();
+        for i in k..cmd.argc {
+            if i > k {
+                self.trace_push(b' ');
+            }
+            self.trace_quote(cmd.argv[i]);
+        }
+        self.trace_push(b'\n');
+        if name == b"export" {
+            for i in k + 1..cmd.argc {
+                if let Some((n, v)) = cmds::split_assignment(cmd.argv[i]) {
+                    self.trace_assignment(n, v);
+                }
+            }
+        }
+    }
+
+    /// Write queued xtrace text to `out`. Inside `$(...)` the sink is the
+    /// capture buffer, so the text stays queued for the outermost statement
+    /// to print instead.
+    pub fn flush_trace(&mut self, out: &mut dyn Sink) {
+        if self.sdepth == 0 && self.trace_len > 0 {
+            let n = self.trace_len;
+            out.write(&self.trace_buf[..n]);
+            self.trace_len = 0;
+        }
+    }
+
     /// Run a whole command line (one logical input line). Returns the exit
     /// status of the last command.
     pub fn run_line(&mut self, line: &[u8], out: &mut dyn Sink) -> i32 {
@@ -858,6 +1112,13 @@ impl Shell {
         while pos <= len {
             let (sep, next) = scan_sep(line, pos);
             let stmt = trim(&line[pos..sep]);
+            let kind = sep_kind(line, sep);
+            /* A statement followed by `&&` or `||` is not the final command
+             * of its AND-OR list, so `set -e` does not act on its failure
+             * (`false || echo rec` continues, `true && false; echo after`
+             * ends the shell at `false`). `e_suppress` carries the same
+             * exemption into a compound `eval` running as an exempt command. */
+            let exempt = kind == 2 || kind == 3;
             if !stmt.is_empty() && !skip {
                 if has_bg_amp(stmt) {
                     /* `cmd &` asks for a background job. There are none, and
@@ -875,7 +1136,10 @@ impl Shell {
                      * value has several commands) reads `b` from where `a`
                      * stopped because run_statement puts the unread tail back
                      * when the statement ends. */
+                    let outer_supp = self.e_suppress;
+                    self.e_suppress = outer_supp || exempt;
                     self.last = self.run_statement(stmt, out, inh.as_deref_mut());
+                    self.e_suppress = outer_supp;
                 }
                 if let Some(c) = self.exit_code {
                     self.last = c;
@@ -885,13 +1149,17 @@ impl Shell {
                     self.abort_line = false;
                     break;
                 }
+                if self.opt_e && !self.e_suppress && !exempt && self.last != 0 {
+                    self.exit_code = Some(self.last);
+                    break;
+                }
             }
             /* Classify the separator the scan just stopped at. Passing `pos`
              * (the start of the statement that was just run) instead of `sep`
              * made every kind look like "plain `;`", so `&&` and `||` never
              * gated anything: `grep missing /nope && echo hit` printed `hit`
              * and `false || echo no` printed `no`, both sides always ran. */
-            match sep_kind(line, sep) {
+            match kind {
                 2 => skip = self.last != 0, // &&
                 3 => skip = self.last == 0, // ||
                 _ => skip = false,
@@ -916,11 +1184,25 @@ impl Shell {
          * expanding it: keep the status as this substitution's result and put
          * the outer shell's own exit state back afterwards. */
         let outer_exit = self.exit_code.take();
+        /* A command substitution gets its own option state: xtrace and
+         * pipefail are inherited, `set -e` is not (bash's default with
+         * `inherit_errexit` off: `x=$(false; echo in)` still runs), and
+         * changes made inside (`set +x`, `set -e`) end with the substitution.
+         * The trace prefix grows by one `+` for every enclosing $(...). */
+        let saved_e = self.opt_e;
+        let saved_x = self.opt_x;
+        let saved_pf = self.opt_pipefail;
+        self.opt_e = false;
+        self.trace_depth += 1;
         let mut r = self.run_line(line, out);
         if let Some(c) = self.exit_code.take() {
             r = c;
         }
         self.exit_code = outer_exit;
+        self.opt_e = saved_e;
+        self.opt_x = saved_x;
+        self.opt_pipefail = saved_pf;
+        self.trace_depth -= 1;
         self.sdepth -= 1;
         r
     }
@@ -996,11 +1278,20 @@ impl Shell {
         let n = ranges.len();
         let mut scratch = [0u8; SCRATCH];
         let mut status = 0i32;
+        /* Rightmost failing stage so far, for `set -o pipefail`. */
+        let mut pipefail_status = 0i32;
 
         for i in 0..n {
             let seg = &stmt[ranges[i].0..ranges[i].1];
-            let cmd = parse::parse_command(self, seg, &mut scratch);
+            self.last_subst = 0;
+            let mut cmd = parse::parse_command(self, seg, &mut scratch);
+            cmd.subst_status = self.last_subst;
             let is_last = i + 1 == n;
+
+            /* Trace lines produced while expanding this stage's `$(...)`
+             * come first (they were queued while the capture sink was in
+             * hand); the stage's own line is queued below. */
+            self.flush_trace(out);
 
             /* `$((expr))` that failed to evaluate: refuse the statement with
              * status 1 and a reason instead of running the command with a
@@ -1070,6 +1361,15 @@ impl Shell {
                 out.write(b"nsh: stderr redirection is not supported (stderr shares stdout)\n");
                 self.last = 2;
                 return 2;
+            }
+
+            /* `set -x`: one line per leading assignment, then the command,
+             * printed before redirections are opened and before the command
+             * runs (a failed redirect still shows the trace line, and a
+             * command that is not found is traced before its error). */
+            if self.opt_x {
+                self.trace_command(&cmd);
+                self.flush_trace(out);
             }
 
             if i == 0 {
@@ -1170,8 +1470,15 @@ impl Shell {
                     *stdin = Stdin::from_bytes(sink.bytes());
                 }
             }
+            if status != 0 {
+                pipefail_status = status;
+            }
         }
-        status
+        if self.opt_pipefail && n > 1 && pipefail_status != 0 {
+            pipefail_status
+        } else {
+            status
+        }
     }
 
     /// True when `path` names the null device (`/dev/null`, or `~`-relative to

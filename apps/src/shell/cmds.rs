@@ -3406,10 +3406,16 @@ fn cmd_false(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn 
 /// 2, and extra operands are refused without exiting, as bash does.
 /// `set [--] [arg...]`: with no arguments list every shell variable as
 /// `NAME=value`, sorted the way they are stored; with arguments replace the
-/// positional parameters (`set -- a b c` sets `$1`..`$3`, `$#` to 3). An
-/// option other than `--` is refused with status 2 instead of being treated
-/// as a positional value, because nsh has no `-e`/`-x` option state to turn
-/// on and silently ignoring `set -e` would promise behaviour it lacks.
+/// positional parameters (`set -- a b c` sets `$1`..`$3`, `$#` to 3).
+///
+/// Options follow bash's letter, cluster and `-o` rules for the subset nsh
+/// implements: `-e`/`+e` (errexit, see `run_line_with`), `-x`/`+x` (xtrace,
+/// see `Shell::trace_command`) and `-o pipefail`/`+o pipefail` (see
+/// `run_stages`). `-o` without an argument prints the option table and `+o`
+/// prints the equivalent `set` command per option; `-o NAME` with an unknown
+/// name is status 2. A bare `-` turns xtrace off and leaves the positional
+/// parameters alone. The first word that is not an option (or `--`) starts
+/// the positional parameters, so `set a b -e` sets `$1=a $2=b $3=-e`.
 fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
         for k in 0..shell.var_count() {
@@ -3424,26 +3430,132 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
     }
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut n = 0usize;
-    let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let mut saw_positional = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
-        if !opts_done && a == b"--" {
-            opts_done = true;
+        if a == b"--" {
+            saw_positional = true;
+            k += 1;
+            while k < cmd.argc {
+                if n < MAX_ARGS {
+                    args[n] = cmd.argv[k];
+                    n += 1;
+                }
+                k += 1;
+            }
+            break;
+        }
+        if a == b"-" {
+            shell.opt_x = false;
+            k += 1;
             continue;
         }
-        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
-            puts(out, "set: invalid option -- '");
-            putc(out, a[1]);
-            puts(out, "'\n");
-            return 2;
+        if a.len() > 1 && (a[0] == b'-' || a[0] == b'+') {
+            let on = a[0] == b'-';
+            let mut j = 1usize;
+            while j < a.len() {
+                let c = a[j];
+                j += 1;
+                match c {
+                    b'e' => shell.opt_e = on,
+                    b'x' => shell.opt_x = on,
+                    b'o' => {
+                        /* `o` takes an option name: attached (`-opipefail`),
+                         * the next word (`-o pipefail`), or none at all, in
+                         * which case the current options are printed. */
+                        let name: Option<&[u8]> = if j < a.len() {
+                            let rest = &a[j..];
+                            j = a.len();
+                            Some(rest)
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            Some(cmd.argv[k])
+                        } else {
+                            None
+                        };
+                        match name {
+                            None => {
+                                const NAMES: [&[u8]; 3] = [b"errexit", b"pipefail", b"xtrace"];
+                                if on {
+                                    /* `set -o`: name padded to 15 columns, a
+                                     * tab, then `on`/`off`. */
+                                    for nm in NAMES {
+                                        let val = if nm == b"errexit" {
+                                            shell.opt_e
+                                        } else if nm == b"pipefail" {
+                                            shell.opt_pipefail
+                                        } else {
+                                            shell.opt_x
+                                        };
+                                        putb(out, nm);
+                                        let pad = if nm.len() < 15 { 15 - nm.len() } else { 1 };
+                                        for _ in 0..pad {
+                                            putc(out, b' ');
+                                        }
+                                        putc(out, b'\t');
+                                        puts(out, if val { "on" } else { "off" });
+                                        putc(out, b'\n');
+                                    }
+                                } else {
+                                    /* `set +o`: one `set -o`/`set +o name`
+                                     * line per option, on/off respectively. */
+                                    for nm in NAMES {
+                                        let val = if nm == b"errexit" {
+                                            shell.opt_e
+                                        } else if nm == b"pipefail" {
+                                            shell.opt_pipefail
+                                        } else {
+                                            shell.opt_x
+                                        };
+                                        puts(out, if val { "set -o " } else { "set +o " });
+                                        putb(out, nm);
+                                        putc(out, b'\n');
+                                    }
+                                }
+                                return 0;
+                            }
+                            Some(nm) => {
+                                if nm == b"errexit" {
+                                    shell.opt_e = on;
+                                } else if nm == b"pipefail" {
+                                    shell.opt_pipefail = on;
+                                } else if nm == b"xtrace" {
+                                    shell.opt_x = on;
+                                } else {
+                                    puts(out, "set: ");
+                                    putb(out, nm);
+                                    puts(out, ": invalid option name\n");
+                                    return 2;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        puts(out, "set: invalid option -- '");
+                        putc(out, c);
+                        puts(out, "'\n");
+                        return 2;
+                    }
+                }
+            }
+            k += 1;
+            continue;
         }
-        opts_done = true;
-        if n < MAX_ARGS {
-            args[n] = a;
-            n += 1;
+        /* First non-option word: it and everything after are positional. */
+        saw_positional = true;
+        while k < cmd.argc {
+            if n < MAX_ARGS {
+                args[n] = cmd.argv[k];
+                n += 1;
+            }
+            k += 1;
         }
+        break;
     }
-    shell.set_positional(&args[..n]);
+    if saw_positional {
+        shell.set_positional(&args[..n]);
+    }
     0
 }
 
@@ -5802,7 +5914,7 @@ fn run_alias_value(
 /// when there is no `=`, the name is empty, longer than the 16-byte variable
 /// slot, or holds a byte a POSIX name cannot (`LC_ALL` and `_x1` pass,
 /// `1A=x` and `a-b=x` do not).
-fn split_assignment(word: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn split_assignment(word: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut eq = None;
     for (i, &b) in word.iter().enumerate() {
         if b == b'=' {
@@ -5850,7 +5962,9 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                     shell.set_var(n, v);
                 }
             }
-            return 0;
+            /* A bare assignment reports the status of its last `$(...)`,
+             * like bash: `x=$(false)` is status 1. */
+            return cmd.subst_status;
         }
         #[derive(Clone, Copy)]
         struct Save {
@@ -5888,6 +6002,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
         sub.append = cmd.append;
         sub.too_long = cmd.too_long;
         sub.bad_fd = cmd.bad_fd;
+        sub.subst_status = cmd.subst_status;
         let rc = run(shell, &sub, stdin, out);
         /* Restore newest first so `A=1 A=2 cmd` puts back what was true
          * before the first assignment, not the intermediate `A=1`. */
@@ -6400,7 +6515,9 @@ fn cmd_eval(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         return 1;
     }
     shell.eval_depth += 1;
+    shell.trace_depth += 1;
     let rc = shell.run_line_inherit(&line[..n], out, stdin);
+    shell.trace_depth -= 1;
     shell.eval_depth -= 1;
     rc
 }

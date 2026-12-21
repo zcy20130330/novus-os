@@ -798,7 +798,8 @@ fn finish_subst(
     if let Some(j) = scan::skip_subst(seg, start) {
         let inner = &seg[start + 2..j];
         let mut cap = Capture::new();
-        shell.run_subst(inner, &mut cap);
+        let r = shell.run_subst(inner, &mut cap);
+        shell.last_subst = r;
         let mut dlen = cap.len;
         if dlen > 0 && cap.buf[dlen - 1] == b'\n' {
             dlen -= 1;

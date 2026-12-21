@@ -1159,6 +1159,7 @@ fn main() {
     test_shell_posix_459(&mut h);
     test_shell_posix_460(&mut h);
     test_shell_posix_461(&mut h);
+    test_shell_posix_462(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1228,7 +1229,7 @@ fn test_shell_posix_453(h: &mut Harness) {
     h.expect("pos.shift.many", "set -- a b; shift 1 2", 1, "shift: too many arguments\n");
     h.expect("pos.set.clear", "set -- a b; set --; echo $#", 0, "0\n");
     h.expect("pos.set.no.dash", "set a b; echo $# $1", 0, "2 a\n");
-    h.expect("pos.set.badopt", "set -x", 2, "set: invalid option -- 'x'\n");
+    h.expect("pos.set.badopt", "set -q", 2, "set: invalid option -- 'q'\n");
     h.expect("pos.set.list", "set", 0, "HOME=/Users/alice\nPWD=/\nUSER=user\nSHELL=nsh\n");
     h.expect("pos.len.var", "echo ${#HOME} ${#NOPE}", 0, "12 0\n");
     h.expect("pos.max", "set -- 1 2 3 4 5 6 7 8 9; echo $# $8", 0, "8 8\n");
@@ -2701,4 +2702,411 @@ fn test_shell_posix_461(h: &mut Harness) {
     h.expect("read.err.cluster", "read -rnd : 2 x; echo rc=$?", 0, "read: d: invalid number\nrc=1\n");
     h.expect("read.err.optcluster", "read -rq x; echo rc=$?", 0, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
     h.expect("read.err.recover", "echo ok", 0, "ok\n");
+}
+
+/// Round 462: `set` options nsh can honour. `-e` (errexit: a failing command
+/// that is the final one of an AND-OR list ends the shell with that status;
+/// `&&`/`||` exempt the commands before them, `eval` inherits the exemption,
+/// `$(...)` does not inherit `-e`), `-x` (xtrace: `+ args` before each
+/// command with bash quoting, assignment/export lines, `++` inside `$(...)`
+/// and `eval`, suppressed for aliases themselves), `-o pipefail` (rightmost
+/// non-zero pipeline stage) and the `-o`/`+o` listings, letter clusters,
+/// `-o NAME`, `--`, bare `-` and positional words.
+fn test_shell_posix_462(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- set: -o / +o listings, clusters, errors, positional rules ---- */
+    h.expect(
+        "seto.list.off",
+        "set -o",
+        0,
+        "errexit        \toff\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect(
+        "seto.list.e",
+        "set -o errexit; set -o",
+        0,
+        "errexit        \ton\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect("seto.liste.reset", "set +o errexit", 0, "");
+    h.expect(
+        "seto.list.pf",
+        "set -eo pipefail; set +o; set +eo pipefail",
+        0,
+        "set -o errexit\nset -o pipefail\nset +o xtrace\n",
+    );
+    h.expect(
+        "seto.list.after",
+        "set -o",
+        0,
+        "errexit        \toff\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect(
+        "seto.cmds.off",
+        "set +o",
+        0,
+        "set +o errexit\nset +o pipefail\nset +o xtrace\n",
+    );
+    h.expect(
+        "seto.cmds.e",
+        "set -e; set +o",
+        0,
+        "set -o errexit\nset +o pipefail\nset +o xtrace\n",
+    );
+    h.expect("seto.cmds.reset", "set +e", 0, "");
+    h.expect(
+        "seto.cluster.x",
+        "set -exo pipefail; echo hi; set +exo pipefail",
+        0,
+        "+ echo hi\nhi\n+ set +exo pipefail\n",
+    );
+    h.expect(
+        "seto.xtrace.on",
+        "set -x; set -o xtrace; echo a; set +o xtrace; echo b",
+        0,
+        "+ set -o xtrace\n+ echo a\na\n+ set +o xtrace\nb\n",
+    );
+    h.expect("seto.bad", "set -o badopt", 2, "set: badopt: invalid option name\n");
+    h.expect("seto.bad.recover", "echo ok", 0, "ok\n");
+    h.expect("seto.bad.short", "set -q", 2, "set: invalid option -- 'q'\n");
+    h.expect("seto.bad.short2", "set -eq", 2, "set: invalid option -- 'q'\n");
+    h.sh = Shell::new(0);
+    h.expect("seto.nodash", "set - b c; echo \"$# [$1] [$2]\"", 0, "2 [b] [c]\n");
+    h.expect("seto.nodash.keep", "set -- a b; set -; echo \"$# [$1]\"", 0, "2 [a]\n");
+    h.expect("seto.nodash.clearx", "set -x; set -; echo z", 0, "+ set -\nz\n");
+    h.expect(
+        "seto.nodash.off",
+        "set -o",
+        0,
+        "errexit        \toff\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect("seto.pos.e", "set -e x y; echo \"$# $1 $2\"; set +e", 0, "2 x y\n");
+    h.expect(
+        "seto.pos.dd",
+        "set -- a b; set -e -- c d; echo \"$# $1 $2\"; set +e",
+        0,
+        "2 c d\n",
+    );
+    h.expect(
+        "seto.pos.first",
+        "set -- a b; set a b -e; echo \"$# $1 $2 $3\"",
+        0,
+        "3 a b -e\n",
+    );
+    h.expect("seto.pos.keep.e", "set -- a b; set -e; echo \"$# $1\"; set +e", 0, "2 a\n");
+    h.expect("seto.pos.dd.empty", "set -- 1 2; set -e --; echo \"$#\"; set +e", 0, "0\n");
+    h.expect("seto.pos.keep.list", "set -- a b; set -o > /dev/null; echo $# $1", 0, "2 a\n");
+
+    /* ---- xtrace: basic lines, quoting, on/off, special builtins ---- */
+    h.sh = Shell::new(0);
+    h.expect("setx.basic", "set -x; echo hi; set +x", 0, "+ echo hi\nhi\n+ set +x\n");
+    h.expect("setx.args", "set -x; echo a b c; set +x", 0, "+ echo a b c\na b c\n+ set +x\n");
+    h.expect(
+        "setx.quote",
+        "set -x; echo \"a b\" \"c'd\" 'e\"f' \"\"; set +x",
+        0,
+        "+ echo 'a b' 'c'\\''d' 'e\"f' ''\na b c'd e\"f \n+ set +x\n",
+    );
+    h.expect(
+        "setx.safe",
+        "set -x; echo a=b a:b a,b a.b a/b a-b a_b a+b a@b a%b =a -n --; set +x",
+        0,
+        "+ echo a=b a:b a,b a.b a/b a-b a_b a+b a@b a%b =a -n --\na=b a:b a,b a.b a/b a-b a_b a+b a@b a%b =a -n --\n+ set +x\n",
+    );
+    h.expect(
+        "setx.hash.tilde",
+        "set -x; echo a#b a~b '#a' '~a'; set +x",
+        0,
+        "+ echo a#b a~b '#a' '~a'\na#b a~b #a ~a\n+ set +x\n",
+    );
+    h.expect(
+        "setx.metas",
+        "set -x; echo 'a!b' 'a$b' 'a&b' 'a|b' 'a<b' 'a>b' 'a*b' 'a?b' 'a[b' 'a]b' 'a{b' 'a}b' 'a(b' 'a)b' 'a^b' 'a;b' 'a`b'; set +x",
+        0,
+        "+ echo 'a!b' 'a$b' 'a&b' 'a|b' 'a<b' 'a>b' 'a*b' 'a?b' 'a[b' 'a]b' 'a{b' 'a}b' 'a(b' 'a)b' 'a^b' 'a;b' 'a`b'\na!b a$b a&b a|b a<b a>b a*b a?b a[b a]b a{b a}b a(b a)b a^b a;b a`b\n+ set +x\n",
+    );
+    h.expect(
+        "setx.backslash",
+        "set -x; echo 'a\\b'; set +x",
+        0,
+        "+ echo 'a\\b'\na\\b\n+ set +x\n",
+    );
+    h.expect(
+        "setx.utf8",
+        "set -x; echo 中文 a中b; set +x",
+        0,
+        "+ echo 中文 a中b\n中文 a中b\n+ set +x\n",
+    );
+    h.expect(
+        "setx.ansic.tab",
+        "set -x; echo $'a\\tb'; set +x",
+        0,
+        "+ echo $'a\\tb'\na\tb\n+ set +x\n",
+    );
+    h.expect(
+        "setx.ansic.nl",
+        "set -x; echo $'a\\nb'; set +x",
+        0,
+        "+ echo $'a\\nb'\na\nb\n+ set +x\n",
+    );
+    h.expect(
+        "setx.ansic.oct",
+        "set -x; echo $'a\\001b'; set +x",
+        0,
+        "+ echo $'a\\001b'\na\x01b\n+ set +x\n",
+    );
+    h.expect(
+        "setx.ansic.del",
+        "set -x; echo $'a\\177b'; set +x",
+        0,
+        "+ echo $'a\\177b'\na\x7fb\n+ set +x\n",
+    );
+    h.expect(
+        "setx.ansic.named",
+        "set -x; echo $'\\a\\b\\f\\n\\r\\t\\v'; set +x",
+        0,
+        "+ echo $'\\a\\b\\f\\n\\r\\t\\v'\n\x07\x08\x0c\n\r\t\x0b\n+ set +x\n",
+    );
+    h.expect(
+        "setx.ansic.utf8",
+        "set -x; echo $'中\\tx'; set +x",
+        0,
+        "+ echo $'中\\tx'\n中\tx\n+ set +x\n",
+    );
+    h.expect("setx.empty", "set -x; echo \"\"; set +x", 0, "+ echo ''\n\n+ set +x\n");
+    h.expect("setx.off", "set -x; echo a; set +x; echo b", 0, "+ echo a\na\n+ set +x\nb\n");
+    h.expect(
+        "setx.twice",
+        "set -x; set -x; echo a; set +x",
+        0,
+        "+ set -x\n+ echo a\na\n+ set +x\n",
+    );
+    h.expect(
+        "setx.set.dashdash",
+        "set -x; set -- 1 2; echo done; set +x",
+        0,
+        "+ set -- 1 2\n+ echo done\ndone\n+ set +x\n",
+    );
+    h.expect(
+        "setx.set.list",
+        "set -x; set; set +x",
+        0,
+        "+ set\nHOME=/Users/alice\nPWD=/\nUSER=user\nSHELL=nsh\n+ set +x\n",
+    );
+    h.expect(
+        "setx.notfound",
+        "set -x; nosuchcmd_462 foo; echo rc=$?; set +x",
+        0,
+        "+ nosuchcmd_462 foo\nnosuchcmd_462: command not found\n+ echo rc=127\nrc=127\n+ set +x\n",
+    );
+    h.expect(
+        "setx.redir.fail",
+        "set -x; echo hi > /no/such/f; set +x",
+        0,
+        "+ echo hi\nnsh: redirect: cannot open /no/such/f\n+ set +x\n",
+    );
+    h.expect("setx.redir.only", "set -x; cat < /dev/null; set +x", 0, "+ cat\n+ set +x\n");
+
+    /* ---- xtrace: assignments, export, alias ---- */
+    h.expect("setx.assign", "set -x; x=1 y=\"a b\"; set +x", 0, "+ x=1\n+ y='a b'\n+ set +x\n");
+    h.expect(
+        "setx.assign.quote",
+        "set -x; x=\"a'b\" y='a\"b' z=\"a\\$b\" w=$'a\\tb' e=; set +x",
+        0,
+        "+ x='a'\\''b'\n+ y='a\"b'\n+ z='a$b'\n+ w=$'a\\tb'\n+ e=\n+ set +x\n",
+    );
+    h.expect(
+        "setx.assign.prefix",
+        "set -x; g=1 h=\"a b\" echo z; echo \"[$g][$h]\"; set +x",
+        0,
+        "+ g=1\n+ h='a b'\n+ echo z\nz\n+ echo '[][]'\n[][]\n+ set +x\n",
+    );
+    h.expect(
+        "setx.export",
+        "set -x; export a=1 b=2; set +x",
+        0,
+        "+ export a=1 b=2\n+ a=1\n+ b=2\n+ set +x\n",
+    );
+    h.expect(
+        "setx.export.space",
+        "set -x; export w=\"a b\"; set +x",
+        0,
+        "+ export 'w=a b'\n+ w='a b'\n+ set +x\n",
+    );
+    h.expect("setx.export.plain", "set -x; export c; set +x", 0, "+ export c\n+ set +x\n");
+    h.expect(
+        "setx.export.empty",
+        "set -x; export d=; echo \"[$d]\"; set +x",
+        0,
+        "+ export d=\n+ d=\n+ echo '[]'\n[]\n+ set +x\n",
+    );
+    h.expect(
+        "setx.export.prefix",
+        "set -x; FOO=bar export x=1; set +x",
+        0,
+        "+ FOO=bar\n+ export x=1\n+ x=1\n+ set +x\n",
+    );
+    h.expect(
+        "setx.alias",
+        "set -x; alias ll='echo x'; ll a; set +x",
+        0,
+        "+ alias 'll=echo x'\n+ echo x a\nx a\n+ set +x\n",
+    );
+    h.expect(
+        "setx.alias.assign",
+        "set -x; alias dd='FOO=bar echo d'; dd; set +x",
+        0,
+        "+ alias 'dd=FOO=bar echo d'\n+ FOO=bar\n+ echo d\nd\n+ set +x\n",
+    );
+    h.expect(
+        "setx.alias.argq",
+        "set -x; alias e2='echo'; e2 \"p q\"; set +x",
+        0,
+        "+ alias e2=echo\n+ echo 'p q'\np q\n+ set +x\n",
+    );
+
+    /* ---- xtrace: pipelines, $(...), eval, option save/restore ---- */
+    h.expect("setx.pipe", "set -x; echo hi | cat; set +x", 0, "+ echo hi\n+ cat\nhi\n+ set +x\n");
+    h.expect(
+        "setx.pipe3",
+        "set -x; echo a | cat | cat; set +x",
+        0,
+        "+ echo a\n+ cat\n+ cat\na\n+ set +x\n",
+    );
+    h.expect(
+        "setx.subst",
+        "set -x; echo $(echo sub); set +x",
+        0,
+        "++ echo sub\n+ echo sub\nsub\n+ set +x\n",
+    );
+    h.expect(
+        "setx.subst.assign",
+        "set -x; v=$(echo inner); echo \"[$v]\"; set +x",
+        0,
+        "++ echo inner\n+ v=inner\n+ echo '[inner]'\n[inner]\n+ set +x\n",
+    );
+    h.expect(
+        "setx.subst.assignq",
+        "set -x; v=$(echo \"a b\"); echo \"[$v]\"; set +x",
+        0,
+        "++ echo 'a b'\n+ v='a b'\n+ echo '[a b]'\n[a b]\n+ set +x\n",
+    );
+    h.expect(
+        "setx.eval",
+        "set -x; eval 'echo ev'; set +x",
+        0,
+        "+ eval 'echo ev'\n++ echo ev\nev\n+ set +x\n",
+    );
+    h.expect(
+        "setx.eval.subst",
+        "set -x; echo \"$(eval 'echo deep')\"; set +x",
+        0,
+        "++ eval 'echo deep'\n+++ echo deep\n+ echo deep\ndeep\n+ set +x\n",
+    );
+    h.expect(
+        "setx.subst.nested",
+        "set -x; echo $(echo $(echo x)); set +x",
+        0,
+        "+++ echo x\n++ echo x\n+ echo x\nx\n+ set +x\n",
+    );
+    h.expect(
+        "setx.subst.optsave",
+        "set -x; echo \"$(set +x; echo in)\"; echo out; set +x",
+        0,
+        "++ set +x\n+ echo in\nin\n+ echo out\nout\n+ set +x\n",
+    );
+    h.expect(
+        "setx.subst.multi",
+        "set -x; echo \"$(echo a; echo b)\"; set +x",
+        0,
+        "++ echo a\n++ echo b\n+ echo $'a\\nb'\na\nb\n+ set +x\n",
+    );
+
+    /* ---- errexit: exemption rules, status, exit builtin, eval ---- */
+    h.sh = Shell::new(0);
+    h.expect("sete.basic", "set -e; false; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.mid", "set -e; echo a; false; echo b", 1, "a\n");
+    h.sh = Shell::new(0);
+    h.expect("sete.or", "set -e; false || true; echo after", 0, "after\n");
+    h.expect("sete.or.false", "set -e; true || false; echo after", 0, "after\n");
+    h.expect("sete.and", "set -e; true && false; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.and.left", "set -e; false && echo yes; echo after", 0, "after\n");
+    h.expect("sete.and.mid", "set -e; true && false && echo x; echo after", 0, "after\n");
+    h.expect("sete.recover.or", "set -e; true && false || echo rec; echo after", 0, "rec\nafter\n");
+    h.expect("sete.or.fail", "set -e; false || false; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.or.and", "set -e; false && true || echo rec; echo after", 0, "rec\nafter\n");
+    h.expect("sete.pipe", "set -e; false | true; echo after", 0, "after\n");
+    h.expect("sete.pipe.fail", "set -e; true | false; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.pipefail", "set -o pipefail; set -e; false | true; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.eval", "set -e; eval 'false; echo in'; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.eval.mid", "set -e; eval 'echo in; false'; echo after", 1, "in\n");
+    h.sh = Shell::new(0);
+    h.expect("sete.eval.exempt", "set -e; eval 'false; echo in' || echo rec; echo after", 0, "in\nafter\n");
+    h.expect(
+        "sete.eval.exempt.e",
+        "set -e; eval 'set -e; false; echo in' || echo rec; echo after",
+        0,
+        "in\nafter\n",
+    );
+    h.expect("sete.eval.ok", "set -e; eval 'true; echo in'; echo after", 0, "in\nafter\n");
+    h.expect("sete.trace", "set -e; set -x; false; echo after", 1, "+ false\n");
+    h.sh = Shell::new(0);
+    h.expect(
+        "sete.trace.ok",
+        "set -e; set -x; echo ok; set +e; set +x",
+        0,
+        "+ echo ok\nok\n+ set +e\n+ set +x\n",
+    );
+    h.expect("sete.exit5", "set -e; exit 5; echo after", 5, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.exit.mid", "set -e; echo start; exit 5; echo after", 5, "start\n");
+    h.sh = Shell::new(0);
+    h.expect("sete.exit0", "set -e; exit 0; echo after", 0, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.or.exit", "set -e; false && exit 5; echo after", 0, "after\n");
+    h.expect("sete.redir.in", "set -e; read x < /nonexistent462; echo after", 1, "nsh: cannot open: /nonexistent462\n");
+    h.sh = Shell::new(0);
+    h.expect("sete.redir.out", "set -e; echo x > /nodir462/f; echo after", 1, "nsh: redirect: cannot open /nodir462/f\n");
+    h.sh = Shell::new(0);
+    h.expect("sete.read.eof", "set -e; read x < /dev/null; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.read.exempt", "set -e; read x < /dev/null || true; echo after", 0, "after\n");
+    h.expect("sete.toggle.off", "set -e; set +e; false; echo after", 0, "after\n");
+    h.expect("sete.command.false", "set -e; command false; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.persist", "set -e; echo hi", 0, "hi\n");
+    h.expect("sete.persist2", "echo ok", 0, "ok\n");
+    h.expect("sete.persist3", "set +e", 0, "");
+    h.expect("sete.persist4", "false; echo after", 0, "after\n");
+    h.expect("sete.true", "set -e; true; echo ok", 0, "ok\n");
+
+    /* ---- errexit: $(...) does not inherit -e, pipefail status reporting ---- */
+    h.sh = Shell::new(0);
+    h.expect("sete.subst.assign", "set -e; x=$(false; echo in); echo \"x=[$x]\"", 0, "x=[in]\n");
+    h.expect("sete.subst.echo", "set -e; echo \"$(false; echo in)\"; echo after", 0, "in\nafter\n");
+    h.expect("sete.subst.inner.e", "set -e; v=$(set -e; false; echo in); echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("sete.subst.inner.e2", "set -e; echo \"[$(set -e; false; echo in)]\"; echo after", 0, "[]\nafter\n");
+    h.sh = Shell::new(0);
+    h.expect("pf.status", "set -o pipefail; false | true; echo rc=$?", 0, "rc=1\n");
+    h.expect("pf.right", "set -o pipefail; echo a | false; echo rc=$?", 0, "rc=1\n");
+    h.expect("pf.mid", "set -o pipefail; true | false | true; echo rc=$?", 0, "rc=1\n");
+    h.expect("pf.two", "set -o pipefail; false | cat | false; echo rc=$?", 0, "rc=1\n");
+    h.expect("pf.ok", "set -o pipefail; echo a | true; echo rc=$?", 0, "rc=0\n");
+    h.expect("pf.single", "set -o pipefail; false; echo rc=$?", 0, "rc=1\n");
+    h.expect(
+        "pf.off",
+        "set -o pipefail; false | true; set +o pipefail; false | true; echo rc=$?",
+        0,
+        "rc=0\n",
+    );
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
 }
