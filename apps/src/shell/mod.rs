@@ -57,6 +57,9 @@ pub const POS_LEN: usize = 64;
 /// buffer, and anything past the cap is dropped rather than corrupting the
 /// terminal output.
 pub const TRACE_MAX: usize = 2048;
+/// Pending error text queued while a command substitution is capturing its
+/// output (`set -u` inside `$(...)` must not end up in the captured value).
+pub const PEND_ERR_MAX: usize = 512;
 
 /// Anything the shell can write to: the terminal window, or a capture buffer
 /// used for `$(...)` and pipes.
@@ -372,8 +375,9 @@ pub struct Shell {
     /// Arithmetic-expansion failure from the last parse (`$((1/0))`): the
     /// statement runner refuses the command with status 1 before it runs.
     arith_err: Option<&'static str>,
-    /// `${NAME:?word}` error state (see `raise_xerr`): the message is written
-    /// and the statement refused by the runner.
+    /// Parameter-expansion error state (`${NAME:?word}`, or `set -u` on an
+/// unset parameter; see `raise_xerr`): the message is written and the
+    /// statement refused by the runner.
     xerr: bool,
     xerr_name: [u8; 32],
     xerr_nlen: usize,
@@ -395,6 +399,9 @@ pub struct Shell {
     /// `set -o pipefail`: a pipeline reports its rightmost non-zero stage
     /// instead of the last stage's status.
     pub opt_pipefail: bool,
+    /// `set -u`: expanding an unset parameter (or reading one in arithmetic)
+    /// refuses the current statement with `nsh: NAME: unbound variable`.
+    pub opt_u: bool,
     /// True while running a statement whose failure is exempt from `-e`
     /// (anything followed by `&&` or `||`). `eval` inherits it so `-e` stays
     /// quiet inside an exempt compound command.
@@ -408,6 +415,11 @@ pub struct Shell {
     /// by the outermost `run_stages`.
     trace_buf: [u8; TRACE_MAX],
     trace_len: usize,
+    /// Error messages produced inside a `$(...)` capture. The capture sink
+    /// must only receive the command output, so the message is queued here
+    /// and written to the outer sink by the outermost `run_stages`.
+    pend_err: [u8; PEND_ERR_MAX],
+    pend_len: usize,
     /// Result of the most recent `$(...)` in the command being parsed; moved
     /// into `Cmd::subst_status` once parsing finishes and reset before the
     /// next stage.
@@ -460,10 +472,13 @@ impl Shell {
             opt_e: false,
             opt_x: false,
             opt_pipefail: false,
+            opt_u: false,
             e_suppress: false,
             trace_depth: 0,
             trace_buf: [0u8; TRACE_MAX],
             trace_len: 0,
+            pend_err: [0u8; PEND_ERR_MAX],
+            pend_len: 0,
             last_subst: 0,
         };
         s.cwd[0] = b'/';
@@ -654,7 +669,7 @@ impl Shell {
         self.xerr
     }
 
-    /// Write the pending `${NAME:?...}` error to `out` and clear it.
+    /// Write the pending parameter error to `out` and clear it.
     pub fn write_xerr(&mut self, out: &mut dyn Sink) {
         if !self.xerr {
             return;
@@ -665,6 +680,48 @@ impl Shell {
         out.write(b": ");
         out.write(&self.xerr_msg[..self.xerr_mlen]);
         out.write(b"\n");
+    }
+
+    /// Queue the pending parameter error for the outermost statement runner
+    /// instead of writing it to the current sink, so `$(echo $x)` captures
+    /// an empty string while the message still reaches the real output.
+    pub fn defer_xerr(&mut self) {
+        if !self.xerr {
+            return;
+        }
+        self.xerr = false;
+        let mut msg = [0u8; 200];
+        let mut n = 0usize;
+        for &b in b"nsh: " {
+            msg[n] = b;
+            n += 1;
+        }
+        for &b in &self.xerr_name[..self.xerr_nlen] {
+            msg[n] = b;
+            n += 1;
+        }
+        msg[n] = b':';
+        n += 1;
+        msg[n] = b' ';
+        n += 1;
+        for &b in &self.xerr_msg[..self.xerr_mlen] {
+            msg[n] = b;
+            n += 1;
+        }
+        msg[n] = b'\n';
+        n += 1;
+        let room = PEND_ERR_MAX - self.pend_len;
+        let take = n.min(room);
+        self.pend_err[self.pend_len..self.pend_len + take].copy_from_slice(&msg[..take]);
+        self.pend_len += take;
+    }
+
+    /// Write queued parameter errors to the outer sink and clear the queue.
+    pub fn flush_pend_err(&mut self, out: &mut dyn Sink) {
+        if self.pend_len > 0 {
+            out.write(&self.pend_err[..self.pend_len]);
+            self.pend_len = 0;
+        }
     }
 
     pub fn del_var(&mut self, name: &[u8]) {
@@ -1192,6 +1249,7 @@ impl Shell {
         let saved_e = self.opt_e;
         let saved_x = self.opt_x;
         let saved_pf = self.opt_pipefail;
+        let saved_u = self.opt_u;
         self.opt_e = false;
         self.trace_depth += 1;
         let mut r = self.run_line(line, out);
@@ -1202,6 +1260,7 @@ impl Shell {
         self.opt_e = saved_e;
         self.opt_x = saved_x;
         self.opt_pipefail = saved_pf;
+        self.opt_u = saved_u;
         self.trace_depth -= 1;
         self.sdepth -= 1;
         r
@@ -1292,6 +1351,12 @@ impl Shell {
              * come first (they were queued while the capture sink was in
              * hand); the stage's own line is queued below. */
             self.flush_trace(out);
+            /* Errors raised inside `$(...)` were queued while the capture
+             * sink was in hand; show them once the outermost command is
+             * about to run, before its own output. */
+            if self.sdepth == 0 {
+                self.flush_pend_err(out);
+            }
 
             /* `$((expr))` that failed to evaluate: refuse the statement with
              * status 1 and a reason instead of running the command with a
@@ -1313,7 +1378,12 @@ impl Shell {
                     fs::close(f);
                 }
                 self.clear_spill();
-                self.write_xerr(out);
+                if self.sdepth > 0 {
+                    self.defer_xerr();
+                } else {
+                    self.flush_pend_err(out);
+                    self.write_xerr(out);
+                }
                 self.last = 1;
                 self.abort_line = true;
                 return 1;

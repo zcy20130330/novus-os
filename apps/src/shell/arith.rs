@@ -124,9 +124,15 @@ fn eval_text(shell: &mut Shell, text: &[u8], depth: usize) -> Result<i64, &'stat
 fn var_value(shell: &mut Shell, name: &[u8], depth: usize) -> Result<i64, &'static str> {
     let mut buf = [0u8; 64];
     let mut n = 0usize;
+    let mut found = false;
     if let Some(v) = shell.get_var(name) {
         n = v.len().min(64);
         buf[..n].copy_from_slice(&v[..n]);
+        found = true;
+    }
+    if !found && shell.opt_u {
+        shell.raise_xerr(name, b"unbound variable");
+        return Err("unbound variable");
     }
     eval_text(shell, &buf[..n], depth)
 }
@@ -804,9 +810,20 @@ fn parse_dollar(
         }
         let mut buf = [0u8; 64];
         let mut n = 0usize;
+        let mut found = false;
         if let Some(v) = sh.positional(idx) {
             n = v.len().min(64);
             buf[..n].copy_from_slice(&v[..n]);
+            found = true;
+        }
+        if !found && sh.opt_u {
+            let mut name = [0u8; 17];
+            name[0] = b'$';
+            let digits = &s[start + 1..q];
+            let dn = digits.len().min(16);
+            name[1..1 + dn].copy_from_slice(&digits[..dn]);
+            sh.raise_xerr(&name[..1 + dn], b"unbound variable");
+            return Err("unbound variable");
         }
         return eval_text(sh, &buf[..n], depth + 1);
     }

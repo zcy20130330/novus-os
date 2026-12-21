@@ -1160,6 +1160,7 @@ fn main() {
     test_shell_posix_460(&mut h);
     test_shell_posix_461(&mut h);
     test_shell_posix_462(&mut h);
+    test_shell_posix_463(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2720,38 +2721,38 @@ fn test_shell_posix_462(h: &mut Harness) {
         "seto.list.off",
         "set -o",
         0,
-        "errexit        \toff\npipefail       \toff\nxtrace         \toff\n",
+        "errexit        \toff\nnounset        \toff\npipefail       \toff\nxtrace         \toff\n",
     );
     h.expect(
         "seto.list.e",
         "set -o errexit; set -o",
         0,
-        "errexit        \ton\npipefail       \toff\nxtrace         \toff\n",
+        "errexit        \ton\nnounset        \toff\npipefail       \toff\nxtrace         \toff\n",
     );
     h.expect("seto.liste.reset", "set +o errexit", 0, "");
     h.expect(
         "seto.list.pf",
         "set -eo pipefail; set +o; set +eo pipefail",
         0,
-        "set -o errexit\nset -o pipefail\nset +o xtrace\n",
+        "set -o errexit\nset +o nounset\nset -o pipefail\nset +o xtrace\n",
     );
     h.expect(
         "seto.list.after",
         "set -o",
         0,
-        "errexit        \toff\npipefail       \toff\nxtrace         \toff\n",
+        "errexit        \toff\nnounset        \toff\npipefail       \toff\nxtrace         \toff\n",
     );
     h.expect(
         "seto.cmds.off",
         "set +o",
         0,
-        "set +o errexit\nset +o pipefail\nset +o xtrace\n",
+        "set +o errexit\nset +o nounset\nset +o pipefail\nset +o xtrace\n",
     );
     h.expect(
         "seto.cmds.e",
         "set -e; set +o",
         0,
-        "set -o errexit\nset +o pipefail\nset +o xtrace\n",
+        "set -o errexit\nset +o nounset\nset +o pipefail\nset +o xtrace\n",
     );
     h.expect("seto.cmds.reset", "set +e", 0, "");
     h.expect(
@@ -2778,7 +2779,7 @@ fn test_shell_posix_462(h: &mut Harness) {
         "seto.nodash.off",
         "set -o",
         0,
-        "errexit        \toff\npipefail       \toff\nxtrace         \toff\n",
+        "errexit        \toff\nnounset        \toff\npipefail       \toff\nxtrace         \toff\n",
     );
     h.expect("seto.pos.e", "set -e x y; echo \"$# $1 $2\"; set +e", 0, "2 x y\n");
     h.expect(
@@ -3106,6 +3107,238 @@ fn test_shell_posix_462(h: &mut Harness) {
         0,
         "rc=0\n",
     );
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 463: `set -u` / `set -o nounset`. Expanding an unset parameter or
+/// reading one in arithmetic refuses the current line with
+/// `nsh: NAME: unbound variable` and status 1; the operators that supply a
+/// default (`:-`, `-`, `+`, `:=`, `=`, `:?`) still work; errors inside
+/// `$(...)` are queued and printed by the outermost statement without
+/// leaking into the captured value; the option is inherited by and restored
+/// around a command substitution.
+fn test_shell_posix_463(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- set -u / -o nounset: toggling, listing, persistence ---- */
+    h.expect("setu.off.unset", "unset su_x; echo \"[$su_x]\"", 0, "[]\n");
+    h.expect(
+        "setu.list.on",
+        "set -u; set -o; set +u",
+        0,
+        "errexit        \toff\nnounset        \ton\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect(
+        "setu.list.cmds.on",
+        "set -u; set +o; set +u",
+        0,
+        "set +o errexit\nset -o nounset\nset +o pipefail\nset +o xtrace\n",
+    );
+    h.expect(
+        "setu.list.nounset.name",
+        "set -o nounset; set -o; set +o nounset",
+        0,
+        "errexit        \toff\nnounset        \ton\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect(
+        "setu.list.off.after",
+        "set +o nounset; set -o",
+        0,
+        "errexit        \toff\nnounset        \toff\npipefail       \toff\nxtrace         \toff\n",
+    );
+    h.expect(
+        "setu.cluster.eu",
+        "set -eu; set +o; set +e; set +u",
+        0,
+        "set -o errexit\nset -o nounset\nset +o pipefail\nset +o xtrace\n",
+    );
+    h.expect("setu.persist.set", "set -u; echo hi", 0, "hi\n");
+    h.expect("setu.persist.err", "echo $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.persist.work", "echo ok", 0, "ok\n");
+    h.expect("setu.toggle.mid", "set +u; echo \"[$su_x]\"", 0, "[]\n");
+    h.expect("setu.toggle.on.mid", "set -u; echo before; set +u; echo \"[$su_x]\"", 0, "before\n[]\n");
+    h.expect("setu.off.final", "set +o nounset; echo \"[$su_x]\"", 0, "[]\n");
+
+    /* ---- unset parameters refused in every expansion form ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.err.dollar", "set -u; echo $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.dq", "set -u; echo \"$su_x\"; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.braced", "set -u; echo ${su_x}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.len", "set -u; echo ${#su_x}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.trim", "set -u; echo ${su_x#a}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.suffix", "set -u; echo ${su_x%a}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.repl", "set -u; echo ${su_x/a/b}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.repl.all", "set -u; echo ${su_x//a/b}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.case.up", "set -u; echo ${su_x^^}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.case.low", "set -u; echo ${su_x,}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.atq", "set -u; echo ${su_x@Q}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.ata", "set -u; echo ${su_x@a}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.ate", "set -u; echo ${su_x@E}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.substr", "set -u; echo ${su_x:1}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.substr.range", "set -u; echo ${su_x:0:2}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.pos.dollar", "set --; set -u; echo $1; echo after", 1, "nsh: $1: unbound variable\n");
+    h.expect("setu.err.pos.braced", "set --; set -u; echo ${1}; echo after", 1, "nsh: 1: unbound variable\n");
+    h.expect("setu.err.pos.multi", "set --; set -u; echo ${10}; echo after", 1, "nsh: 10: unbound variable\n");
+    h.expect("setu.err.pos.len", "set --; set -u; echo ${#1}; echo after", 1, "nsh: 1: unbound variable\n");
+    h.expect("setu.err.pos.atq", "set --; set -u; echo ${1@Q}; echo after", 1, "nsh: 1: unbound variable\n");
+    h.expect("setu.err.assign", "set -u; su_a=$su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.export", "set -u; export su_e=$su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.redir", "set -u; echo hi > $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.first", "set -u; echo $su_x $su_y; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.err.mid", "set -u; echo before; echo $su_x; echo after", 1, "before\nnsh: su_x: unbound variable\n");
+    h.expect("setu.err.empty.ok", "su_empty=; set -u; echo \"[$su_empty]\"", 0, "[]\n");
+    h.expect("setu.err.set.ok", "su_sv=value; set -u; echo \"$su_sv\"", 0, "value\n");
+
+    /* ---- default/alternate operators still allow unset ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.allow.dcolon", "set -u; echo ${su_x:-def}", 0, "def\n");
+    h.expect("setu.allow.dash", "set -u; echo ${su_x-def}", 0, "def\n");
+    h.expect("setu.allow.dcolon.empty", "set -u; echo ${su_x:-}", 0, "\n");
+    h.expect("setu.allow.dcolon.word", "set -u; echo ${su_x:-$su_y}; echo after", 1, "nsh: su_y: unbound variable\n");
+    h.expect("setu.allow.dash.word", "set -u; echo ${su_x-$su_y}; echo after", 1, "nsh: su_y: unbound variable\n");
+    h.expect("setu.allow.plus.unset", "set -u; echo ${su_x+set}", 0, "\n");
+    h.expect("setu.allow.cplus.unset", "set -u; echo ${su_x:+set}", 0, "\n");
+    h.expect("setu.allow.plus.word.unset", "set -u; echo ${su_x+$su_y}", 0, "\n");
+    h.expect("setu.allow.cplus.word.unset", "set -u; echo ${su_x:+$su_y}", 0, "\n");
+    h.expect("setu.allow.cplus.word.set", "su_p=1; set -u; echo ${su_p:+$su_y}; echo after", 1, "nsh: su_y: unbound variable\n");
+    h.expect("setu.allow.cplus.word.empty", "su_p=; set -u; echo \"[${su_p:+$su_y}]\"", 0, "[]\n");
+    h.expect("setu.allow.plus.word.empty", "su_p=; set -u; echo \"[${su_p+$su_y}]\"; echo after", 1, "nsh: su_y: unbound variable\n");
+    h.expect("setu.allow.set.skip.dcolon", "su_k=1; set -u; echo ${su_k:-$su_y}", 0, "1\n");
+    h.expect("setu.allow.set.skip.dash", "su_k=1; set -u; echo ${su_k-$su_y}", 0, "1\n");
+    h.expect("setu.allow.set.skip.eq", "su_k=1; set -u; echo ${su_k=$su_y}", 0, "1\n");
+    h.expect("setu.allow.qword", "set -u; echo ${su_x:?$su_y}; echo after", 1, "nsh: su_y: unbound variable\n");
+    h.expect("setu.allow.xerr.null", "set -u; echo ${su_x:?}; echo after", 1, "nsh: su_x: parameter null or not set\n");
+    h.expect("setu.allow.xerr.unset", "set -u; echo ${su_x?}; echo after", 1, "nsh: su_x: parameter not set\n");
+    h.expect("setu.allow.xerr.word", "set -u; echo ${su_x:?boom}; echo after", 1, "nsh: su_x: boom\n");
+    h.expect("setu.allow.xerr.nocolon.empty", "su_e=; set -u; echo \"[${su_e?boom}]\"", 0, "[]\n");
+
+    /* ---- = / := assignment under -u ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.assign.dash", "set -u; echo ${su_x=def}; echo $su_x", 0, "def\ndef\n");
+    h.expect("setu.assign.dash.empty", "set -u; echo ${su_a=}; echo \"[$su_a]\"", 0, "\n[]\n");
+    h.expect("setu.assign.colon", "set -u; echo ${su_b:=def}; echo $su_b", 0, "def\ndef\n");
+    h.expect("setu.assign.colon.mid", "set -u; : ${su_c:=v}; echo $su_c", 0, "v\n");
+    h.expect("setu.assign.word.unset", "set -u; echo ${su_d=$su_y}; echo after", 1, "nsh: su_y: unbound variable\n");
+
+    /* ---- special parameters and indirect expansion under -u ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.special.star", "set -u; echo \"x$*y\"", 0, "xy\n");
+    h.expect("setu.special.at", "set -u; echo \"x$@y\"", 0, "xy\n");
+    h.expect("setu.special.count", "set -u; echo $#", 0, "0\n");
+    h.expect("setu.special.status", "set -u; false; echo $?", 0, "1\n");
+    h.expect("setu.special.zero", "set -u; echo $0", 0, "nsh\n");
+    h.expect("setu.special.zero.braced", "set -u; echo ${0}", 0, "nsh\n");
+    h.expect("setu.special.zero.len", "set -u; echo ${#0}", 0, "3\n");
+    h.expect("setu.special.braced.count", "set -u; echo ${#}", 0, "0\n");
+    h.expect("setu.special.atslice", "set -u; echo \"${@:2}\"", 0, "\n");
+    h.expect("setu.special.pos.set", "set -- a b; set -u; echo \"$1 $2 $# $*\"", 0, "a b 2 a b\n");
+    h.expect("setu.special.pos.braced", "set -- a b; set -u; echo \"${1}\" \"${@:2}\"", 0, "a b\n");
+    h.expect("setu.special.pos.ops", "set -- abc; set -u; echo ${#1} ${1#a} ${1%c}", 0, "3 bc ab\n");
+    h.expect("setu.special.pos.zero", "set -- a; set -u; echo $0 ${0} ${#0}", 0, "nsh nsh 3\n");
+    h.expect("setu.ind.unset.ref", "unset su_ref; set -u; echo ${!su_ref}; echo after", 1, "nsh: su_ref: invalid indirect expansion\n");
+    h.expect("setu.ind.set", "su_t=ok; su_ref=su_t; set -u; echo ${!su_ref}", 0, "ok\n");
+    h.expect("setu.ind.target.unset", "su_ref=su_missing; set -u; echo ${!su_ref}; echo after", 1, "nsh: !su_ref: unbound variable\n");
+    h.expect("setu.ind.pos.unset", "set --; set -u; echo ${!1}; echo after", 1, "nsh: !1: unbound variable\n");
+    h.expect("setu.ind.pos.target", "set -- zz; set -u; echo ${!1}; echo after", 1, "nsh: !1: unbound variable\n");
+    h.expect("setu.ind.r.pos.missing", "set --; su_ref=1; set -u; echo ${!su_ref}; echo after", 1, "nsh: !su_ref: unbound variable\n");
+    h.expect("setu.ind.prefix.empty", "set -u; echo \"[${!su_prefix*}]\"", 0, "[]\n");
+    h.expect("setu.ind.prefix.list", "su_pfx_a=1; su_pfx_b=2; set -u; echo ${!su_pfx_*}", 0, "su_pfx_a su_pfx_b\n");
+
+    /* ---- arithmetic expansion under -u ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.arith.bare", "set -u; echo $((su_x + 1)); echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.dollar", "set -u; echo $(( $su_x + 1)); echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.braced", "set -u; echo $(( ${su_x} + 1)); echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.bracket", "set -u; echo $[su_x + 1]; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.pos", "set --; set -u; echo $(( $1 + 1)); echo after", 1, "nsh: $1: unbound variable\n");
+    h.expect("setu.arith.recursive", "set -u; su_r=zz; echo $((su_r + 1)); echo after", 1, "nsh: zz: unbound variable\n");
+    h.expect("setu.arith.empty", "su_z=; set -u; echo $((su_z + 1))", 0, "1\n");
+    h.expect("setu.arith.set", "su_z=5; set -u; echo $((su_z + 1))", 0, "6\n");
+    h.expect("setu.arith.pos.set", "set -- 4; set -u; echo $(( $1 + 1))", 0, "5\n");
+    h.expect("setu.arith.short.and", "set -u; echo $((0 && su_x)); echo after", 0, "0\nafter\n");
+    h.expect("setu.arith.short.or", "set -u; echo $((1 || su_x)); echo after", 0, "1\nafter\n");
+    h.expect("setu.arith.short.tern", "set -u; echo $((0 ? su_x : 1)); echo after", 0, "1\nafter\n");
+    h.expect("setu.arith.short.tern2", "set -u; echo $((1 ? 1 : su_x)); echo after", 0, "1\nafter\n");
+    h.expect("setu.arith.eager.and", "set -u; echo $((1 && su_x)); echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.eager.or", "set -u; echo $((0 || su_x)); echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.eager.tern", "set -u; echo $((1 ? su_x : 1)); echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.arith.assign", "set -u; echo $((su_w=1)); echo $su_w", 0, "1\n1\n");
+    h.expect("setu.arith.assign.inc", "set -u; echo $((su_w+=1)); echo $su_w", 0, "2\n2\n");
+    h.expect("setu.arith.assign.unset", "set -u; echo $((su_w2+=1)); echo after", 1, "nsh: su_w2: unbound variable\n");
+    h.expect("setu.arith.div0", "echo $((1/0))", 1, "nsh: arithmetic error: division by 0\n");
+
+    /* ---- pattern/offset ordering and set values ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.op.trim.order", "set -u; echo ${su_x#$su_y}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.op.repl.order", "set -u; echo ${su_x/$su_y/z}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.op.repl.order2", "set -u; echo ${su_x/$su_y/$su_z}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.op.case.order", "set -u; echo ${su_x^^$su_y}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.op.substr.xfirst", "set -u; echo ${su_x:su_y}; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.op.substr.set", "su_s=abc; set -u; echo ${su_s:1}", 0, "bc\n");
+    h.expect("setu.op.substr.range", "su_s=abc; set -u; echo ${su_s:1:1}", 0, "b\n");
+    h.expect("setu.op.substr.offset.err", "su_s=abc; set -u; echo ${su_s:su_y}; echo after", 1, "nsh: su_y: unbound variable\n");
+    h.expect("setu.op.set.ops", "su_s=abc; set -u; echo ${su_s#a} ${su_s%c} ${su_s/a/X} ${su_s^^}", 0, "bc ab Xbc ABC\n");
+
+    /* ---- $(...) queues the error outside the captured value ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.subst.echo", "set -u; echo \"$(echo $su_x)\"; echo after", 0, "nsh: su_x: unbound variable\n\nafter\n");
+    h.expect("setu.subst.bracket", "set -u; echo \"[$(echo $su_x)]\"; echo after", 0, "nsh: su_x: unbound variable\n[]\nafter\n");
+    h.expect(
+        "setu.subst.assign",
+        "set -u; su_v=$(echo $su_x); echo \"v=[$su_v] rc=$?\"; echo after",
+        0,
+        "nsh: su_x: unbound variable\nv=[] rc=1\nafter\n",
+    );
+    h.expect(
+        "setu.subst.mid",
+        "set -u; echo \"$(echo a; echo $su_x; echo b)\"; echo rc=$?; echo after",
+        0,
+        "nsh: su_x: unbound variable\na\nrc=0\nafter\n",
+    );
+    h.expect(
+        "setu.subst.two",
+        "set -u; echo \"$(echo $su_x)$(echo $su_y)\"; echo after",
+        0,
+        "nsh: su_x: unbound variable\nnsh: su_y: unbound variable\n\nafter\n",
+    );
+    h.expect(
+        "setu.subst.nested",
+        "set -u; echo \"$(echo \"$(echo $su_x)\")\"; echo after",
+        0,
+        "nsh: su_x: unbound variable\n\nafter\n",
+    );
+    h.expect("setu.subst.allowed", "set -u; echo \"$(echo ${su_x:-def})\"; echo after", 0, "def\nafter\n");
+    h.expect("setu.subst.ok", "set -u; echo \"$(echo ok)\"; echo after", 0, "ok\nafter\n");
+    h.sh = Shell::new(0);
+    h.expect("setu.subst.scope.off", "set -u; echo \"$(set +u; echo $su_x)\"; echo after", 0, "\nafter\n");
+    h.expect("setu.subst.scope.keep", "echo $su_x; echo end", 1, "nsh: su_x: unbound variable\n");
+    h.sh = Shell::new(0);
+    h.expect(
+        "setu.subst.scope.inner",
+        "echo \"$(set -u; echo $su_x)\"; echo $su_x; echo after",
+        0,
+        "nsh: su_x: unbound variable\n\n\nafter\n",
+    );
+    h.expect("setu.subst.scope.restore", "set -u; echo \"$(set +u; echo ok)\"; echo $su_x; echo after", 1, "ok\nnsh: su_x: unbound variable\n");
+    h.sh = Shell::new(0);
+    h.expect(
+        "setu.subst.inner.status",
+        "su_v=$(set -u; echo $su_x); echo \"rc=$? v=[$su_v]\"",
+        0,
+        "nsh: su_x: unbound variable\nrc=1 v=[]\n",
+    );
+    h.expect("setu.subst.two.ok", "set -u; echo \"$(echo a)$(echo b)\"", 0, "ab\n");
+
+    /* ---- control flow with -u ---- */
+    h.sh = Shell::new(0);
+    h.expect("setu.ctrl.and.skip", "set -u; false && echo $su_x; echo after", 0, "after\n");
+    h.expect("setu.ctrl.or.eval", "set -u; false || echo $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.ctrl.or.skip", "set -u; true || echo $su_x; echo after", 0, "after\n");
+    h.expect("setu.ctrl.and.eval", "set -u; true && echo $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.ctrl.pipe", "set -u; echo $su_x | cat; echo after", 1, "nsh: su_x: unbound variable\n");
+    h.expect("setu.ctrl.pipe2", "set -u; echo hi | grep $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

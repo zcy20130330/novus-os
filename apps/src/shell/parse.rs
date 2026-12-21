@@ -788,7 +788,11 @@ fn finish_subst(
                 let inner = &seg[start + 3..j - 1];
                 match super::arith::eval(shell, inner) {
                     Ok(v) => push_i64(w, q, wlen, v, quoted),
-                    Err(e) => shell.set_arith_err(e),
+                    Err(e) => {
+                        if !shell.has_xerr() {
+                            shell.set_arith_err(e);
+                        }
+                    }
                 }
                 *i = j + 1;
                 return;
@@ -892,7 +896,11 @@ fn expand_var(
         if e < len {
             match super::arith::eval(shell, &seg[j + 1..e]) {
                 Ok(v) => push_i64(w, q, wlen, v, quoted),
-                Err(err) => shell.set_arith_err(err),
+                Err(err) => {
+                    if !shell.has_xerr() {
+                        shell.set_arith_err(err);
+                    }
+                }
             }
             return e + 1;
         }
@@ -924,6 +932,9 @@ fn expand_var(
                     for &b in v.iter() {
                         push_char(w, q, wlen, b, quoted);
                     }
+                } else if shell.opt_u {
+                    let name = [b'$', seg[j]];
+                    shell.raise_xerr(&name, b"unbound variable");
                 }
                 return j + 1;
             }
@@ -953,8 +964,13 @@ fn expand_var(
                 k += 1;
             }
             if k > ns + 1 && k < len && seg[k] == b'}' {
-                let n = shell.get_var(&seg[ns + 1..k]).map(|v| v.len()).unwrap_or(0);
-                push_int(w, q, wlen, n as i32, quoted);
+                let name = &seg[ns + 1..k];
+                let mut tmp = [0u8; 64];
+                let (vlen, exists) = param_value(shell, name, &mut tmp);
+                if !exists && shell.opt_u {
+                    shell.raise_xerr(name, b"unbound variable");
+                }
+                push_int(w, q, wlen, vlen as i32, quoted);
                 return k + 1;
             }
         }
@@ -986,6 +1002,8 @@ fn expand_var(
                     for &b in v.iter() {
                         push_char(w, q, wlen, b, quoted);
                     }
+                } else if shell.opt_u {
+                    shell.raise_xerr(&seg[ns..d], b"unbound variable");
                 }
                 return d + 1;
             }
@@ -1106,12 +1124,16 @@ fn expand_var(
                     wstart += 1;
                 }
                 if let Some(close) = find_brace_close(seg, wstart) {
+                    let mut cur = [0u8; 64];
+                    let (cur_len, exists) = param_value(shell, name, &mut cur);
+                    if !exists && shell.opt_u {
+                        shell.raise_xerr(name, b"unbound variable");
+                        return close + 1;
+                    }
                     let word = &seg[wstart..close];
                     let mut pat = [0u8; PATH_MAX];
                     let mut lit = [false; PATH_MAX];
                     let plen = pat_expand(shell, word, &mut pat, &mut lit);
-                    let mut cur = [0u8; 64];
-                    let (cur_len, _exists) = param_value(shell, name, &mut cur);
                     let val = &cur[..cur_len];
                     let mut outv = [0u8; 64];
                     let mut on = 0usize;
@@ -1162,6 +1184,13 @@ fn expand_var(
                     p += 1;
                 }
                 if let Some(close) = find_brace_close(seg, p) {
+                    let name = &seg[ns..k];
+                    let mut cur = [0u8; 64];
+                    let (cur_len, exists) = param_value(shell, name, &mut cur);
+                    if !exists && shell.opt_u {
+                        shell.raise_xerr(name, b"unbound variable");
+                        return close + 1;
+                    }
                     let body = &seg[p..close];
                     let (pat_word, rep_word) = match find_body_slash(body) {
                         Some(sp) => (&body[..sp], &body[sp + 1..]),
@@ -1177,9 +1206,6 @@ fn expand_var(
                      * is seen as unquoted (it stands for the matched text);
                      * `\&` keeps its quote mark and stays a literal `&`. */
                     expand_word(shell, rep_word, &mut rw, &mut rq, &mut rlen, false);
-                    let name = &seg[ns..k];
-                    let mut cur = [0u8; 64];
-                    let (cur_len, _exists) = param_value(shell, name, &mut cur);
                     let val = &cur[..cur_len];
                     let mut outv = [0u8; PATH_MAX];
                     let mut on = 0usize;
@@ -1308,6 +1334,15 @@ fn expand_var(
             if k > ns && k < len && seg[k] == b':' {
                 let body_start = k + 1;
                 if let Some(close) = find_brace_close(seg, body_start) {
+                    if !is_at {
+                        let name = &seg[ns..k];
+                        let mut tmp = [0u8; 64];
+                        let (_, exists) = param_value(shell, name, &mut tmp);
+                        if !exists && shell.opt_u {
+                            shell.raise_xerr(name, b"unbound variable");
+                            return close + 1;
+                        }
+                    }
                     let body = &seg[body_start..close];
                     let (off_s, len_s) = match find_top_colon(body) {
                         Some(c) => (&body[..c], Some(&body[c + 1..])),
@@ -1316,7 +1351,9 @@ fn expand_var(
                     let off = match eval_int(shell, off_s) {
                         Ok(v) => v,
                         Err(e) => {
-                            shell.set_arith_err(e);
+                            if !shell.has_xerr() {
+                                shell.set_arith_err(e);
+                            }
                             return close + 1;
                         }
                     };
@@ -1324,7 +1361,9 @@ fn expand_var(
                         Some(ls) => match eval_int(shell, ls) {
                             Ok(v) => Some(v),
                             Err(e) => {
-                                shell.set_arith_err(e);
+                                if !shell.has_xerr() {
+                                    shell.set_arith_err(e);
+                                }
                                 return close + 1;
                             }
                         },
@@ -1413,6 +1452,12 @@ fn expand_var(
                     wstart += 1;
                 }
                 if let Some(close) = find_brace_close(seg, wstart) {
+                    let mut cur = [0u8; 64];
+                    let (cur_len, exists) = param_value(shell, name, &mut cur);
+                    if !exists && shell.opt_u {
+                        shell.raise_xerr(name, b"unbound variable");
+                        return close + 1;
+                    }
                     let word = &seg[wstart..close];
                     let mut pat = [0u8; PATH_MAX];
                     let mut lit = [false; PATH_MAX];
@@ -1422,8 +1467,6 @@ fn expand_var(
                         lit[0] = false;
                         plen = 1;
                     }
-                    let mut cur = [0u8; 64];
-                    let (cur_len, _exists) = param_value(shell, name, &mut cur);
                     let mut outv = [0u8; 64];
                     outv[..cur_len].copy_from_slice(&cur[..cur_len]);
                     let upper = op == b'^';
@@ -1486,7 +1529,15 @@ fn expand_var(
                 let mut target = [0u8; 64];
                 let (tlen, exists) = param_value(shell, refname, &mut target);
                 if !exists {
-                    shell.raise_xerr(refname, b"invalid indirect expansion");
+                    if shell.opt_u && !refname.is_empty() && refname.iter().all(|b| b.is_ascii_digit()) {
+                        let mut disp = [0u8; 33];
+                        disp[0] = b'!';
+                        let rn = refname.len().min(32);
+                        disp[1..1 + rn].copy_from_slice(&refname[..rn]);
+                        shell.raise_xerr(&disp[..1 + rn], b"unbound variable");
+                    } else {
+                        shell.raise_xerr(refname, b"invalid indirect expansion");
+                    }
                     return k + 1;
                 }
                 let tname = &target[..tlen];
@@ -1499,7 +1550,14 @@ fn expand_var(
                     return k + 1;
                 }
                 let mut cur = [0u8; 64];
-                let (clen, _) = param_value(shell, tname, &mut cur);
+                let (clen, found) = param_value(shell, tname, &mut cur);
+                if !found && shell.opt_u {
+                    let mut disp = [0u8; 33];
+                    disp[0] = b'!';
+                    let rn = refname.len().min(32);
+                    disp[1..1 + rn].copy_from_slice(&refname[..rn]);
+                    shell.raise_xerr(&disp[..1 + rn], b"unbound variable");
+                }
                 for &b in &cur[..clen] {
                     push_char(w, q, wlen, b, quoted);
                 }
@@ -1564,6 +1622,8 @@ fn expand_var(
                         let (clen, exists) = param_value(shell, name, &mut cur);
                         if exists {
                             push_at_op(op, name, &cur[..clen], w, q, wlen);
+                        } else if shell.opt_u {
+                            shell.raise_xerr(name, b"unbound variable");
                         }
                     }
                     return k + 3;
@@ -1597,6 +1657,8 @@ fn expand_var(
                 for &b in val.iter() {
                     push_char(w, q, wlen, b, quoted);
                 }
+            } else if shell.opt_u {
+                shell.raise_xerr(name, b"unbound variable");
             }
             return k + 1;
         }
@@ -1614,6 +1676,8 @@ fn expand_var(
             for &b in val.iter() {
                 push_char(w, q, wlen, b, quoted);
             }
+        } else if shell.opt_u {
+            shell.raise_xerr(name, b"unbound variable");
         }
         j
     } else {

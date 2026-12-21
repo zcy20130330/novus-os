@@ -3409,13 +3409,14 @@ fn cmd_false(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn 
 /// positional parameters (`set -- a b c` sets `$1`..`$3`, `$#` to 3).
 ///
 /// Options follow bash's letter, cluster and `-o` rules for the subset nsh
-/// implements: `-e`/`+e` (errexit, see `run_line_with`), `-x`/`+x` (xtrace,
-/// see `Shell::trace_command`) and `-o pipefail`/`+o pipefail` (see
-/// `run_stages`). `-o` without an argument prints the option table and `+o`
-/// prints the equivalent `set` command per option; `-o NAME` with an unknown
-/// name is status 2. A bare `-` turns xtrace off and leaves the positional
-/// parameters alone. The first word that is not an option (or `--`) starts
-/// the positional parameters, so `set a b -e` sets `$1=a $2=b $3=-e`.
+/// implements: `-e`/`+e` (errexit, see `run_line_with`), `-u`/`+u` (nounset,
+/// see `Shell::opt_u`), `-x`/`+x` (xtrace, see `Shell::trace_command`) and
+/// `-o pipefail`/`+o pipefail` (see `run_stages`). `-o` without an argument
+/// prints the option table and `+o` prints the equivalent `set` command per
+/// option; `-o NAME` with an unknown name is status 2. A bare `-` turns
+/// xtrace off and leaves the positional parameters alone. The first word
+/// that is not an option (or `--`) starts the positional parameters, so
+/// `set a b -e` sets `$1=a $2=b $3=-e`.
 fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
         for k in 0..shell.var_count() {
@@ -3459,6 +3460,7 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                 j += 1;
                 match c {
                     b'e' => shell.opt_e = on,
+                    b'u' => shell.opt_u = on,
                     b'x' => shell.opt_x = on,
                     b'o' => {
                         /* `o` takes an option name: attached (`-opipefail`),
@@ -3476,13 +3478,15 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                         };
                         match name {
                             None => {
-                                const NAMES: [&[u8]; 3] = [b"errexit", b"pipefail", b"xtrace"];
+                                const NAMES: [&[u8]; 4] = [b"errexit", b"nounset", b"pipefail", b"xtrace"];
                                 if on {
                                     /* `set -o`: name padded to 15 columns, a
                                      * tab, then `on`/`off`. */
                                     for nm in NAMES {
                                         let val = if nm == b"errexit" {
                                             shell.opt_e
+                                        } else if nm == b"nounset" {
+                                            shell.opt_u
                                         } else if nm == b"pipefail" {
                                             shell.opt_pipefail
                                         } else {
@@ -3503,6 +3507,8 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                                     for nm in NAMES {
                                         let val = if nm == b"errexit" {
                                             shell.opt_e
+                                        } else if nm == b"nounset" {
+                                            shell.opt_u
                                         } else if nm == b"pipefail" {
                                             shell.opt_pipefail
                                         } else {
@@ -3518,6 +3524,8 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                             Some(nm) => {
                                 if nm == b"errexit" {
                                     shell.opt_e = on;
+                                } else if nm == b"nounset" {
+                                    shell.opt_u = on;
                                 } else if nm == b"pipefail" {
                                     shell.opt_pipefail = on;
                                 } else if nm == b"xtrace" {
