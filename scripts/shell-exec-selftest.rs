@@ -1162,6 +1162,7 @@ fn main() {
     test_shell_posix_462(&mut h);
     test_shell_posix_463(&mut h);
     test_shell_posix_464(&mut h);
+    test_shell_posix_465(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -3442,6 +3443,92 @@ fn test_shell_posix_464(h: &mut Harness) {
     h.expect("special464.bang.empty.setu", "set -u; echo \"[${!}][${!*}][${!@}]\"", 0, "[][][]\n");
     h.expect("special464.bang.prefix", "fmt464_a=1; fmt464_b=2; echo ${!fmt464_*}", 0, "fmt464_a fmt464_b\n");
     h.expect("special464.bang.indirect", "p464_v=p464_x; p464_x=hi; echo ${!p464_v}", 0, "hi\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 465: `test -o NAME` reflects `set -o` state (errexit/nounset/
+/// pipefail/xtrace; unknown names false) and `test -v NAME` tests whether a
+/// variable or positional parameter is set (empty values count, `$0` always
+/// exists, invalid identifiers/subscripts false). Expected results were
+/// checked against msys bash 5.3 in probe465.sh.
+fn test_shell_posix_465(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- test -o NAME ---- */
+    h.expect("t465.o.def.e", "test -o errexit; echo $?", 0, "1\n");
+    h.expect("t465.o.def.u", "test -o nounset; echo $?", 0, "1\n");
+    h.expect("t465.o.def.p", "test -o pipefail; echo $?", 0, "1\n");
+    h.expect("t465.o.def.x", "test -o xtrace; echo $?", 0, "1\n");
+    h.expect("t465.o.bogus", "test -o bogus; echo $?", 0, "1\n");
+    h.expect("t465.o.upper", "test -o ERREXIT; echo $?", 0, "1\n");
+    h.expect("t465.o.empty", "test -o ''; echo $?", 0, "1\n");
+    h.expect("t465.o.e.on", "set -e; test -o errexit; echo $?", 0, "0\n");
+    h.sh = Shell::new(0);
+    h.expect("t465.o.e.off", "test -o errexit; echo $?", 0, "1\n");
+    h.expect("t465.o.u.on", "set -u; test -o nounset; echo $?", 0, "0\n");
+    h.sh = Shell::new(0);
+    h.expect("t465.o.p.on", "set -o pipefail; test -o pipefail; echo $?", 0, "0\n");
+    h.expect("t465.o.p.off", "set +o pipefail; test -o pipefail; echo $?", 0, "1\n");
+    h.sh = Shell::new(0);
+    h.expect(
+        "t465.o.x.on",
+        "set -o xtrace; test -o xtrace; echo x.on=$?; set +o xtrace",
+        0,
+        "+ test -o xtrace\n+ echo x.on=0\nx.on=0\n+ set +o xtrace\n",
+    );
+    h.expect("t465.o.x.off", "test -o xtrace; echo $?", 0, "1\n");
+    h.sh = Shell::new(0);
+    h.expect("t465.o.eu.e", "set -e; test -o errexit; echo $?", 0, "0\n");
+    h.expect("t465.o.eu.u", "set -u; test -o nounset; echo $?", 0, "0\n");
+    h.sh = Shell::new(0);
+    h.expect(
+        "t465.o.all",
+        "set -o pipefail; set -e; set -u; test -o errexit; echo $?; test -o nounset; echo $?; test -o pipefail; echo $?; set +e; set +u; set +o pipefail",
+        0,
+        "0\n0\n0\n",
+    );
+    h.expect("t465.o.bracket.off", "[ -o nounset ]; echo $?", 0, "1\n");
+    h.expect("t465.o.bracket.on", "set -u; [ -o nounset ]; echo $?", 0, "0\n");
+    h.sh = Shell::new(0);
+    h.expect("t465.o.subst.e", "set -e; echo \"e=$(test -o errexit; echo $?)\"; set +e", 0, "e=1\n");
+    h.expect("t465.o.subst.p", "set -o pipefail; echo \"p=$(test -o pipefail; echo $?)\"; set +o pipefail", 0, "p=0\n");
+
+    /* ---- test -v NAME ---- */
+    h.sh = Shell::new(0);
+    h.expect("t465.v.unset", "unset v465; test -v v465; echo $?", 0, "1\n");
+    h.expect("t465.v.empty", "v465=; test -v v465; echo $?", 0, "0\n");
+    h.expect("t465.v.set", "v465=hi; test -v v465; echo $?", 0, "0\n");
+    h.expect("t465.v.again", "unset v465; test -v v465; echo $?", 0, "1\n");
+    h.expect("t465.v.home", "test -v HOME; echo $?", 0, "0\n");
+    h.expect("t465.v.pwd", "test -v PWD; echo $?", 0, "0\n");
+    h.expect("t465.v.emptyarg", "test -v ''; echo $?", 0, "1\n");
+    h.expect("t465.v.dash", "test -v foo-bar; echo $?", 0, "1\n");
+    h.expect("t465.v.dot", "test -v a.b; echo $?", 0, "1\n");
+    h.expect("t465.v.sub", "test -v 'a[0]'; echo $?", 0, "1\n");
+    h.expect("t465.v.zero", "test -v 0; echo $?", 0, "0\n");
+    h.expect("t465.v.negzero", "test -v -0; echo $?", 0, "0\n");
+    h.expect("t465.v.p1.unset", "set --; test -v 1; echo $?", 0, "1\n");
+    h.expect("t465.v.p1", "set -- alpha beta; test -v 1; echo $?", 0, "0\n");
+    h.expect("t465.v.p2", "set -- alpha beta; test -v 2; echo $?", 0, "0\n");
+    h.expect("t465.v.p3", "set -- alpha beta; test -v 3; echo $?", 0, "1\n");
+    h.expect("t465.v.p01", "set -- alpha beta; test -v 01; echo $?", 0, "0\n");
+    h.expect("t465.v.plus1", "set -- alpha beta; test -v +1; echo $?", 0, "0\n");
+    h.expect("t465.v.neg1", "set -- alpha beta; test -v -1; echo $?", 0, "1\n");
+    h.expect("t465.v.p1.empty", "set --; test -v 1; echo $?", 0, "1\n");
+    h.expect("t465.v.bracket1", "set -- alpha beta; [ -v 1 ]; echo $?", 0, "0\n");
+    h.expect("t465.v.bracket9", "set -- alpha beta; [ -v 9 ]; echo $?", 0, "1\n");
+    h.expect("t465.v.not", "unset v465; test ! -v v465; echo $?", 0, "0\n");
+    h.expect("t465.v.not2", "v465=; test ! -v v465; echo $?", 0, "1\n");
+    h.expect("t465.o.not", "test ! -o errexit; echo $?", 0, "0\n");
+    h.expect("t465.v.and0", "unset v465; test -v v465 -a -v HOME; echo $?", 0, "1\n");
+    h.expect("t465.v.and1", "v465=x; test -v v465 -a -v HOME; echo $?", 0, "0\n");
+    h.expect("t465.v.or", "v465=x; test -v v465 -o -v nope; echo $?", 0, "0\n");
+    h.expect("t465.v.combo", "v465=; test -n \"$v465\" -a -v v465; echo $?", 0, "1\n");
+    h.expect("t465.v.ifs", "IFS=:; test -v IFS; echo $?", 0, "0\n");
+    h.expect("t465.v.ifs.unset", "unset IFS; test -v IFS; echo $?", 0, "1\n");
+    h.expect("t465.v.under.u", "v465=; set -u; test -v v465; echo $?", 0, "0\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

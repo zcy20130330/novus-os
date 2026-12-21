@@ -3742,20 +3742,11 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                         };
                         match name {
                             None => {
-                                const NAMES: [&[u8]; 4] = [b"errexit", b"nounset", b"pipefail", b"xtrace"];
                                 if on {
                                     /* `set -o`: name padded to 15 columns, a
                                      * tab, then `on`/`off`. */
-                                    for nm in NAMES {
-                                        let val = if nm == b"errexit" {
-                                            shell.opt_e
-                                        } else if nm == b"nounset" {
-                                            shell.opt_u
-                                        } else if nm == b"pipefail" {
-                                            shell.opt_pipefail
-                                        } else {
-                                            shell.opt_x
-                                        };
+                                    for nm in SHELL_OPT_NAMES {
+                                        let val = shell_opt_get(shell, nm).unwrap_or(false);
                                         putb(out, nm);
                                         let pad = if nm.len() < 15 { 15 - nm.len() } else { 1 };
                                         for _ in 0..pad {
@@ -3768,16 +3759,8 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                                 } else {
                                     /* `set +o`: one `set -o`/`set +o name`
                                      * line per option, on/off respectively. */
-                                    for nm in NAMES {
-                                        let val = if nm == b"errexit" {
-                                            shell.opt_e
-                                        } else if nm == b"nounset" {
-                                            shell.opt_u
-                                        } else if nm == b"pipefail" {
-                                            shell.opt_pipefail
-                                        } else {
-                                            shell.opt_x
-                                        };
+                                    for nm in SHELL_OPT_NAMES {
+                                        let val = shell_opt_get(shell, nm).unwrap_or(false);
                                         puts(out, if val { "set -o " } else { "set +o " });
                                         putb(out, nm);
                                         putc(out, b'\n');
@@ -3786,15 +3769,7 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                                 return 0;
                             }
                             Some(nm) => {
-                                if nm == b"errexit" {
-                                    shell.opt_e = on;
-                                } else if nm == b"nounset" {
-                                    shell.opt_u = on;
-                                } else if nm == b"pipefail" {
-                                    shell.opt_pipefail = on;
-                                } else if nm == b"xtrace" {
-                                    shell.opt_x = on;
-                                } else {
+                                if !shell_opt_set(shell, nm, on) {
                                     puts(out, "set: ");
                                     putb(out, nm);
                                     puts(out, ": invalid option name\n");
@@ -6427,13 +6402,46 @@ fn cmd_version(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn
 
 /* ---- test / [ ---------------------------------------------------------- */
 
+/// The `set -o` option names nsh implements, shared by `set -o`/`set +o`
+/// listing, `set -o NAME` and `test -o NAME` so the three can never drift
+/// apart (they used to: `test -o` answered false for every name even after
+/// `set -e`/`-u`/`-o pipefail`/`-x` existed).
+const SHELL_OPT_NAMES: [&[u8]; 4] = [b"errexit", b"nounset", b"pipefail", b"xtrace"];
+
+/// Current value of a `set -o` option, `None` for a name nsh does not know.
+fn shell_opt_get(shell: &Shell, name: &[u8]) -> Option<bool> {
+    match name {
+        b"errexit" => Some(shell.opt_e),
+        b"nounset" => Some(shell.opt_u),
+        b"pipefail" => Some(shell.opt_pipefail),
+        b"xtrace" => Some(shell.opt_x),
+        _ => None,
+    }
+}
+
+/// Set a `set -o` option; false when the name is unknown (nothing changes).
+fn shell_opt_set(shell: &mut Shell, name: &[u8], on: bool) -> bool {
+    match name {
+        b"errexit" => shell.opt_e = on,
+        b"nounset" => shell.opt_u = on,
+        b"pipefail" => shell.opt_pipefail = on,
+        b"xtrace" => shell.opt_x = on,
+        _ => return false,
+    }
+    true
+}
+
 /// Unary operators `test` understands. nsh has no permission bits, symlinks
 /// or timestamps of its own (`fs::Stat` carries only size + MODE_FILE/DIR),
 /// so only the questions that map onto real state are accepted here; `-r`,
 /// `-w`, `-x`, `-L`, `-b`, `-c`, `-p`, `-S`... fall through to
 /// "unary operator expected" instead of inventing an answer.
+/// `-o NAME` asks whether a `set -o` option is on (bash's `[ -o errexit ]`,
+/// unknown names are just false); `-v NAME` tests whether a variable is set
+/// (an empty value still counts) and accepts `$1`-style positional indexes
+/// (`0` is always set, a `+` sign and leading zeroes are accepted).
 fn test_is_unary(op: &[u8]) -> bool {
-    matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o")
+    matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o" | b"-v")
 }
 
 /// Binary operators (`=`/`==`/`!=`/`<`/`>` are byte-wise string compares;
@@ -6479,12 +6487,39 @@ fn test_int(s: &[u8]) -> Option<i64> {
     }
 }
 
+/// `test -v NAME`: a valid variable name is set when nsh has it at all
+/// (empty value included); an all-digit argument (optional `+`/`-`) names
+/// positional parameter `$N`, where `$0` always exists and a negative or
+/// out-of-range index is unset. Anything else (subscripts, punctuation) is
+/// not a legal identifier in nsh and answers false.
+fn test_var_is_set(shell: &Shell, arg: &[u8]) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    let (sign, digits) = if arg[0] == b'+' || arg[0] == b'-' {
+        (arg[0], &arg[1..])
+    } else {
+        (0, arg)
+    };
+    if !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit()) {
+        let mut idx = 0usize;
+        for &b in digits {
+            idx = idx.saturating_mul(10).saturating_add((b - b'0') as usize);
+        }
+        if idx == 0 {
+            return true;
+        }
+        return sign != b'-' && shell.positional(idx).is_some();
+    }
+    read_is_ident(arg) && shell.get_var(arg).is_some()
+}
+
 fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
     match op {
         b"-n" => !arg.is_empty(),
         b"-z" => arg.is_empty(),
-        /* No shell options exist, so every `-o name` question is false. */
-        b"-o" => false,
+        b"-o" => shell_opt_get(shell, arg).unwrap_or(false),
+        b"-v" => test_var_is_set(shell, arg),
         b"-e" | b"-a" | b"-f" | b"-d" | b"-s" => {
             let mut abs = [0u8; PATH_MAX];
             let n = shell.abs_path(arg, &mut abs);
