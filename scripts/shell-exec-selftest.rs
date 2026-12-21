@@ -1161,6 +1161,7 @@ fn main() {
     test_shell_posix_461(&mut h);
     test_shell_posix_462(&mut h);
     test_shell_posix_463(&mut h);
+    test_shell_posix_464(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -3339,6 +3340,108 @@ fn test_shell_posix_463(h: &mut Harness) {
     h.expect("setu.ctrl.and.eval", "set -u; true && echo $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
     h.expect("setu.ctrl.pipe", "set -u; echo $su_x | cat; echo after", 1, "nsh: su_x: unbound variable\n");
     h.expect("setu.ctrl.pipe2", "set -u; echo hi | grep $su_x; echo after", 1, "nsh: su_x: unbound variable\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 464: printf `%e`/`%E`/`%g`/`%G` (integer-only decimal rounding,
+/// half-to-even, two-digit exponents, `#` keeping zeros/point), `$$`/`${$}`
+/// expanding to the shell pid, and the empty-prefix indirect forms
+/// `${!}` / `${!*}` / `${!@}` expanding to nothing.
+fn test_shell_posix_464(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- printf %e / %E ---- */
+    h.expect("pf464.e.basic", "printf '<%e>\\n' 123.456", 0, "<1.234560e+02>\n");
+    h.expect("pf464.e.zero", "printf '<%e>\\n' 0", 0, "<0.000000e+00>\n");
+    h.expect("pf464.e.negzero", "printf '<%e>\\n' -0", 0, "<-0.000000e+00>\n");
+    h.expect("pf464.e.upper", "printf '<%E>\\n' 123.456", 0, "<1.234560E+02>\n");
+    h.expect("pf464.e.prec0", "printf '<%.0e>\\n' 123.456", 0, "<1e+02>\n");
+    h.expect("pf464.e.prec2", "printf '<%.2e>\\n' 123.456", 0, "<1.23e+02>\n");
+    h.expect("pf464.e.round.even", "printf '<%.0e %.0e %.0e>\\n' 1.5 2.5 3.5", 0, "<2e+00 2e+00 4e+00>\n");
+    h.expect("pf464.e.carry", "printf '<%.2e>\\n' 9.999", 0, "<1.00e+01>\n");
+    h.expect("pf464.e.prec1.carry", "printf '<%.1e>\\n' 9.99", 0, "<1.0e+01>\n");
+    h.expect("pf464.e.small", "printf '<%.2e>\\n' 0.000123456", 0, "<1.23e-04>\n");
+    h.expect("pf464.e.negative", "printf '<%.2e>\\n' -0.000123", 0, "<-1.23e-04>\n");
+    h.expect("pf464.e.pad", "printf '<%.3e>\\n' 1.5", 0, "<1.500e+00>\n");
+    h.expect("pf464.e.tiny", "printf '<%.3e>\\n' 1.23456e-10", 0, "<1.235e-10>\n");
+    h.expect("pf464.e.huge", "printf '<%e>\\n' 1e100", 0, "<1.000000e+100>\n");
+    h.expect("pf464.e.hugesmall", "printf '<%e>\\n' 1e-100", 0, "<1.000000e-100>\n");
+    h.expect("pf464.e.alt0", "printf '<%#.0e>\\n' 123", 0, "<1.e+02>\n");
+    h.expect("pf464.e.width", "printf '<%10.2e>\\n' 123.456", 0, "<  1.23e+02>\n");
+    h.expect("pf464.e.left", "printf '<%-10.2e>\\n' 123.456", 0, "<1.23e+02  >\n");
+    h.expect("pf464.e.zero", "printf '<%010.2e>\\n' 123.456", 0, "<001.23e+02>\n");
+    h.expect("pf464.e.plus", "printf '<%+e>\\n' 1", 0, "<+1.000000e+00>\n");
+    h.expect("pf464.e.space", "printf '<% e>\\n' 1", 0, "< 1.000000e+00>\n");
+    h.expect("pf464.e.neg.width", "printf '<%12.3e>\\n' -1.5", 0, "<  -1.500e+00>\n");
+    h.expect("pf464.e.neg.zeropad", "printf '<%012.3e>\\n' -1.5", 0, "<-001.500e+00>\n");
+    h.expect("pf464.e.star", "printf '<%*.*e>\\n' 12 2 123.456", 0, "<    1.23e+02>\n");
+    h.expect("pf464.e.missing", "printf '<%e %e>\\n' 1.5", 0, "<1.500000e+00 0.000000e+00>\n");
+    h.expect("pf464.e.bad", "printf '%e\\n' abc", 1, "printf: abc: invalid number\n0.000000e+00\n");
+
+    /* ---- printf %g / %G ---- */
+    h.expect("pf464.g.100000", "printf '<%g>\\n' 100000", 0, "<100000>\n");
+    h.expect("pf464.g.1000000", "printf '<%g>\\n' 1000000", 0, "<1e+06>\n");
+    h.expect("pf464.g.00001", "printf '<%g>\\n' 0.00001", 0, "<1e-05>\n");
+    h.expect("pf464.g.0001", "printf '<%g>\\n' 0.0001", 0, "<0.0001>\n");
+    h.expect("pf464.g.123", "printf '<%g>\\n' 123.456", 0, "<123.456>\n");
+    h.expect("pf464.g.small", "printf '<%g>\\n' 0.000123456", 0, "<0.000123456>\n");
+    h.expect("pf464.g.small.round", "printf '<%g>\\n' 0.0000999999", 0, "<9.99999e-05>\n");
+    h.expect("pf464.g.carry", "printf '<%g>\\n' 999999.5", 0, "<1e+06>\n");
+    h.expect("pf464.g.999999", "printf '<%g>\\n' 999999", 0, "<999999>\n");
+    h.expect("pf464.g.one", "printf '<%g>\\n' 1", 0, "<1>\n");
+    h.expect("pf464.g.zero", "printf '<%g>\\n' 0", 0, "<0>\n");
+    h.expect("pf464.g.negzero", "printf '<%g>\\n' -0", 0, "<-0>\n");
+    h.expect("pf464.g.trailing", "printf '<%g>\\n' 1.500", 0, "<1.5>\n");
+    h.expect("pf464.g.upper", "printf '<%G>\\n' 1e-5", 0, "<1E-05>\n");
+    h.expect("pf464.g.upper.prec", "printf '<%.2G>\\n' 123.456", 0, "<1.2E+02>\n");
+    h.expect("pf464.g.prec1", "printf '<%.1g>\\n' 123", 0, "<1e+02>\n");
+    h.expect("pf464.g.prec3", "printf '<%.3g>\\n' 123.456", 0, "<123>\n");
+    h.expect("pf464.g.prec0", "printf '<%.0g>\\n' 123.456", 0, "<1e+02>\n");
+    h.expect("pf464.g.prec3.small", "printf '<%.3g>\\n' 0.000123456", 0, "<0.000123>\n");
+    h.expect("pf464.g.prec3.round", "printf '<%.3g>\\n' 999999", 0, "<1e+06>\n");
+    h.expect("pf464.g.prec3.carry", "printf '<%.3g>\\n' 9.999", 0, "<10>\n");
+    h.expect("pf464.g.prec1.copy", "printf '<%.2g>\\n' 100", 0, "<1e+02>\n");
+    h.expect("pf464.g.round.even", "printf '<%.1g %.1g %.1g>\\n' 1.5 2.5 3.5", 0, "<2 2 4>\n");
+    h.expect("pf464.g.strip.after.round", "printf '<%.3g>\\n' 1.0000004", 0, "<1>\n");
+    h.expect("pf464.g.alt.one", "printf '<%#g>\\n' 1", 0, "<1.00000>\n");
+    h.expect("pf464.g.alt.12", "printf '<%#g>\\n' 1.2", 0, "<1.20000>\n");
+    h.expect("pf464.g.alt.e6", "printf '<%#g>\\n' 1000000", 0, "<1.00000e+06>\n");
+    h.expect("pf464.g.alt.prec3", "printf '<%#.3g>\\n' 123.456", 0, "<123.>\n");
+    h.expect("pf464.g.alt.prec1", "printf '<%#.1g>\\n' 1", 0, "<1.>\n");
+    h.expect("pf464.g.alt.zero", "printf '<%#g>\\n' 0", 0, "<0.00000>\n");
+    h.expect("pf464.g.alt.negzero", "printf '<%#g>\\n' -0", 0, "<-0.00000>\n");
+    h.expect("pf464.g.width", "printf '<%10.2g>\\n' 123.456", 0, "<   1.2e+02>\n");
+    h.expect("pf464.g.zeropad", "printf '<%010.2g>\\n' 123.456", 0, "<0001.2e+02>\n");
+    h.expect("pf464.g.left", "printf '<%-10.2g>\\n' 123.456", 0, "<1.2e+02   >\n");
+    h.expect("pf464.g.plus", "printf '<%+.2g>\\n' 123.456", 0, "<+1.2e+02>\n");
+    h.expect("pf464.g.space", "printf '<% .2g>\\n' 123.456", 0, "< 1.2e+02>\n");
+    h.expect("pf464.g.star", "printf '<%*.*g>\\n' 10 3 123.456", 0, "<       123>\n");
+    h.expect("pf464.g.missing", "printf '<%g %g>\\n' 1.5", 0, "<1.5 0>\n");
+    h.expect("pf464.g.bad", "printf '%g\\n' abc", 1, "printf: abc: invalid number\n0\n");
+    h.expect("pf464.f.alt0", "printf '<%#.0f>\\n' 1.2", 0, "<1.>\n");
+    h.expect("pf464.f.normal0", "printf '<%.0f>\\n' 1.2", 0, "<1>\n");
+
+    /* ---- $$ / ${$}: shell pid ---- */
+    h.sh = Shell::new(0);
+    h.expect("special464.pid.dollar", "echo $$", 0, "1\n");
+    h.expect("special464.pid.braced", "echo ${$}", 0, "1\n");
+    h.expect("special464.pid.quoted", "echo \"$$ ${$}\"", 0, "1 1\n");
+    h.expect("special464.pid.adjacent", "echo x$$y", 0, "x1y\n");
+    h.expect("special464.pid.twice", "echo $$ $$", 0, "1 1\n");
+    h.expect("special464.pid.subst", "echo \"$(echo $$)\"", 0, "1\n");
+    h.expect("special464.pid.setu", "set -u; echo $$", 0, "1\n");
+    h.expect("special464.pid.after.unset", "unset p464_no; echo $$", 0, "1\n");
+    h.expect("special464.pid.arith", "echo $(( $$ + 1 )) $(( ${$} + 2 ))", 0, "2 3\n");
+    h.expect("special464.pid.arith.short", "echo $(( 0 && $$ )) $(( 1 || $$ ))", 0, "0 1\n");
+
+    /* ---- empty-prefix indirect forms ---- */
+    h.sh = Shell::new(0);
+    h.expect("special464.bang.empty", "p464_x=1; p464_y=2; echo \"[${!}][${!*}][${!@}]\"", 0, "[][][]\n");
+    h.expect("special464.bang.empty.setu", "set -u; echo \"[${!}][${!*}][${!@}]\"", 0, "[][][]\n");
+    h.expect("special464.bang.prefix", "fmt464_a=1; fmt464_b=2; echo ${!fmt464_*}", 0, "fmt464_a fmt464_b\n");
+    h.expect("special464.bang.indirect", "p464_v=p464_x; p464_x=hi; echo ${!p464_v}", 0, "hi\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

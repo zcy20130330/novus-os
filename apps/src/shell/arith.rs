@@ -837,10 +837,19 @@ fn parse_dollar(
         *p = start + 2;
         return Ok(if live { sh.positional_count() as i64 } else { 0 });
     }
+    if c == b'$' {
+        /* `$$`: the shell's process id, also inside `$((...))`. */
+        *p = start + 2;
+        return Ok(if live { crate::sys::getpid() as i64 } else { 0 });
+    }
     if c == b'{' {
         if start + 3 < len && s[start + 2] == b'#' && s[start + 3] == b'}' {
             *p = start + 4;
             return Ok(if live { sh.positional_count() as i64 } else { 0 });
+        }
+        if start + 3 < len && s[start + 2] == b'$' && s[start + 3] == b'}' {
+            *p = start + 4;
+            return Ok(if live { crate::sys::getpid() as i64 } else { 0 });
         }
         let mut q = start + 2;
         while q < len && is_name_char(s[q]) {

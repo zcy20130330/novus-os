@@ -1190,29 +1190,16 @@ fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32)> {
     Some((neg, mant, exp10 - frac))
 }
 
-/// `%f`: fixed-point decimal with `prec` digits after the point (default 6),
-/// done entirely in integer arithmetic - the operand is read as an exact
-/// decimal `mantissa * 10^exp10`, scaled by 10^prec and rounded half-to-even,
-/// so `%.0f` of 2.5 is 2 and `%.2f` of 3.14159 is 3.14 without touching
-/// floating point (the kernel target builds without an FPU runtime).
-#[allow(clippy::too_many_arguments)]
-fn pf_fixed(
+/// Parse a floating conversion operand (`%f`/`%e`/`%g`): a missing argument
+/// is zero, anything `pf_decimal` rejects reports `invalid number` and is
+/// formatted as zero with status 1, matching bash's C printf.
+fn pf_float_arg(
     out: &mut dyn Sink,
     arg: Option<&[u8]>,
-    plus: bool,
-    space: bool,
-    width: usize,
-    left: bool,
-    zero: bool,
-    prec: Option<usize>,
     status: &mut i32,
-) {
-    let mut prec = prec.unwrap_or(6);
-    if prec > 18 {
-        prec = 18;
-    }
-    let (neg, mant, exp10) = match arg {
-        /* Missing argument: 0.000000 with no error (`printf '%f %f' 1.5`). */
+) -> (bool, u128, i32) {
+    match arg {
+        /* Missing argument: zero with no error (`printf '%f %f' 1.5`). */
         None => (false, 0u128, 0i32),
         Some(a) => match pf_decimal(Some(a)) {
             Some(v) => v,
@@ -1224,7 +1211,277 @@ fn pf_fixed(
                 (false, 0u128, 0i32)
             }
         },
-    };
+    }
+}
+
+/// Round `mant * 10^exp10` to `keep` significant decimal digits and return
+/// the digits in normalised scientific order (digit 0 is the 10^exp place)
+/// plus that exponent. Ties round to even, like glibc's printf. The mantissa
+/// and exponent stay integer arithmetic, so no FPU support is needed.
+fn pf_sci_round(mant: u128, exp10: i32, keep: usize) -> ([u8; 40], i32) {
+    let mut d = [b'0'; 40];
+    if mant == 0 {
+        return (d, 0);
+    }
+    let mut rev = [0u8; 40];
+    let mut n = 0usize;
+    let mut v = mant;
+    while v > 0 && n < rev.len() {
+        rev[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    if n == 0 {
+        return (d, 0);
+    }
+    for k in 0..n {
+        d[k] = rev[n - 1 - k];
+    }
+    let mut exp = exp10 + (n as i32 - 1);
+    let nsig = n;
+    let keep = keep.clamp(1, 38);
+    let mut round_up = false;
+    if keep < nsig {
+        let next = d[keep];
+        if next > b'5' {
+            round_up = true;
+        } else if next == b'5' {
+            let mut tail = false;
+            for k in (keep + 1)..nsig {
+                if d[k] != b'0' {
+                    tail = true;
+                    break;
+                }
+            }
+            if tail || ((d[keep - 1] - b'0') & 1) == 1 {
+                round_up = true;
+            }
+        }
+    }
+    if round_up {
+        let mut i = keep;
+        loop {
+            if i == 0 {
+                /* 999.. rounded up to 1000..: exponent steps up. */
+                for b in d[1..keep].iter_mut() {
+                    *b = b'0';
+                }
+                d[0] = b'1';
+                exp += 1;
+                break;
+            }
+            i -= 1;
+            if d[i] == b'9' {
+                d[i] = b'0';
+            } else {
+                d[i] += 1;
+                break;
+            }
+        }
+    }
+    (d, exp)
+}
+
+/// Append `e+NN` / `E-NNN` (at least two exponent digits) to `body`.
+fn pf_push_exp(body: &mut [u8], bl: &mut usize, exp: i32, ch: u8) {
+    if *bl < body.len() {
+        body[*bl] = ch;
+        *bl += 1;
+    }
+    if *bl < body.len() {
+        body[*bl] = if exp < 0 { b'-' } else { b'+' };
+        *bl += 1;
+    }
+    let mut au: u64 = if exp < 0 { -(exp as i64) as u64 } else { exp as u64 };
+    let mut tmp = [0u8; 12];
+    let mut n = 0usize;
+    if au == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while au > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (au % 10) as u8;
+            au /= 10;
+            n += 1;
+        }
+    }
+    if n < 2 && *bl < body.len() {
+        body[*bl] = b'0';
+        *bl += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        if *bl < body.len() {
+            body[*bl] = tmp[n];
+            *bl += 1;
+        }
+    }
+}
+
+fn pf_sign_prefix(neg: bool, plus: bool, space: bool) -> ([u8; 1], usize) {
+    let mut prefix = [0u8; 1];
+    let mut plen = 0usize;
+    if neg {
+        prefix[plen] = b'-';
+        plen += 1;
+    } else if plus {
+        prefix[plen] = b'+';
+        plen += 1;
+    } else if space {
+        prefix[plen] = b' ';
+        plen += 1;
+    }
+    (prefix, plen)
+}
+
+/// `%e` / `%E`: scientific notation with `prec` digits after the point
+/// (default 6). The mantissa is rounded first so `9.999` with `%.2e`
+/// promotes to `1.00e+01`, and `#` keeps the point at precision 0.
+#[allow(clippy::too_many_arguments)]
+fn pf_scientific(
+    out: &mut dyn Sink,
+    arg: Option<&[u8]>,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+    upper: bool,
+    status: &mut i32,
+) {
+    let prec = prec.unwrap_or(6).min(18);
+    let (neg, mant, exp10) = pf_float_arg(out, arg, status);
+    let (digits, exp) = pf_sci_round(mant, exp10, prec + 1);
+    let mut body = [0u8; 128];
+    let mut bl = 0usize;
+    body[bl] = digits[0];
+    bl += 1;
+    if prec > 0 || alt {
+        body[bl] = b'.';
+        bl += 1;
+    }
+    for k in 1..=prec {
+        body[bl] = digits[k];
+        bl += 1;
+    }
+    pf_push_exp(&mut body, &mut bl, exp, if upper { b'E' } else { b'e' });
+    let (prefix, plen) = pf_sign_prefix(neg, plus, space);
+    put_padded(out, &prefix[..plen], &body[..bl], width, left, zero);
+}
+
+/// `%g` / `%G`: choose fixed or scientific style from the exponent after
+/// rounding to `prec` significant digits (default 6, 0 treated as 1), then
+/// strip trailing zeros unless `#`. Scientific style is used for exponents
+/// below -4 or at least `prec`, exactly as C printf does.
+#[allow(clippy::too_many_arguments)]
+fn pf_general(
+    out: &mut dyn Sink,
+    arg: Option<&[u8]>,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+    upper: bool,
+    status: &mut i32,
+) {
+    let mut prec = prec.unwrap_or(6).min(18);
+    if prec == 0 {
+        prec = 1;
+    }
+    let (neg, mant, exp10) = pf_float_arg(out, arg, status);
+    let (digits, exp) = pf_sci_round(mant, exp10, prec);
+    let mut body = [0u8; 128];
+    let mut bl = 0usize;
+    let ec = if upper { b'E' } else { b'e' };
+    if exp < -4 || exp >= prec as i32 {
+        body[bl] = digits[0];
+        bl += 1;
+        if prec > 1 {
+            body[bl] = b'.';
+            bl += 1;
+            for k in 1..prec {
+                body[bl] = digits[k];
+                bl += 1;
+            }
+            if !alt {
+                while bl > 2 && body[bl - 1] == b'0' {
+                    bl -= 1;
+                }
+                if bl > 1 && body[bl - 1] == b'.' {
+                    bl -= 1;
+                }
+            }
+        } else if alt {
+            body[bl] = b'.';
+            bl += 1;
+        }
+        pf_push_exp(&mut body, &mut bl, exp, ec);
+    } else {
+        let frac = (prec as i32 - 1 - exp) as usize;
+        if exp < 0 {
+            body[bl] = b'0';
+            bl += 1;
+        } else {
+            for k in 0..=exp as usize {
+                body[bl] = if k < prec { digits[k] } else { b'0' };
+                bl += 1;
+            }
+        }
+        let dotpos = bl;
+        if frac > 0 || alt {
+            body[bl] = b'.';
+            bl += 1;
+            for j in 0..frac {
+                let k = exp + j as i32 + 1;
+                body[bl] = if k >= 0 && (k as usize) < prec {
+                    digits[k as usize]
+                } else {
+                    b'0'
+                };
+                bl += 1;
+            }
+        }
+        if !alt && frac > 0 {
+            while bl > dotpos + 1 && body[bl - 1] == b'0' {
+                bl -= 1;
+            }
+            if bl == dotpos + 1 && body[dotpos] == b'.' {
+                bl = dotpos;
+            }
+        }
+    }
+    let (prefix, plen) = pf_sign_prefix(neg, plus, space);
+    put_padded(out, &prefix[..plen], &body[..bl], width, left, zero);
+}
+
+/// `%f`: fixed-point decimal with `prec` digits after the point (default 6),
+/// done entirely in integer arithmetic - the operand is read as an exact
+/// decimal `mantissa * 10^exp10`, scaled by 10^prec and rounded half-to-even,
+/// so `%.0f` of 2.5 is 2 and `%.2f` of 3.14159 is 3.14 without touching
+/// floating point (the kernel target builds without an FPU runtime).
+#[allow(clippy::too_many_arguments)]
+fn pf_fixed(
+    out: &mut dyn Sink,
+    arg: Option<&[u8]>,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+    status: &mut i32,
+) {
+    let mut prec = prec.unwrap_or(6);
+    if prec > 18 {
+        prec = 18;
+    }
+    let (neg, mant, exp10) = pf_float_arg(out, arg, status);
     let e = exp10 + prec as i32;
     let scaled: u128;
     if e >= 0 {
@@ -1289,7 +1546,7 @@ fn pf_fixed(
             blen += 1;
         }
     }
-    if prec > 0 {
+    if prec > 0 || alt {
         if blen < body.len() {
             body[blen] = b'.';
             blen += 1;
@@ -1444,13 +1701,12 @@ fn next_arg<'a>(args: &[&'a [u8]], ai: &mut usize) -> Option<&'a [u8]> {
 ///
 /// Supported: backslash escapes in the format (`\n \t \r \a \b \e \f \v \\ \"
 /// \' \nnn` octal, `\xHH`, `\uHHHH`, `\UHHHHHHHH`); `%%` and the conversions
-/// `%s %b %c %d %i %u %o %x %X %f %F`; flags `- + space # 0`; field width and
-/// precision (literal or `*`); length modifiers are accepted and ignored
-/// (every integer is 64-bit). The format is reused until the arguments run
-/// out; `%b` interprets escapes in its argument and `\c` stops all output. A
-/// missing argument is empty / zero. `%e`/`%E`/`%g`/`%G` are not implemented
-/// and are reported as an invalid format character, as is any unknown
-/// conversion.
+/// `%s %b %c %d %i %u %o %x %X %f %F %e %E %g %G`; flags `- + space # 0`;
+/// field width and precision (literal or `*`); length modifiers are accepted
+/// and ignored (every integer is 64-bit). The format is reused until the
+/// arguments run out; `%b` interprets escapes in its argument and `\c` stops
+/// all output. A missing argument is empty / zero; an unknown conversion is
+/// reported as an invalid format character.
 fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut fi = 1usize;
     if fi < cmd.argc && cmd.argv[fi] == b"--" {
@@ -1605,7 +1861,15 @@ fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
                 }
                 b'f' | b'F' => {
                     let a = next_arg(args, &mut ai);
-                    pf_fixed(out, a, plus, space, width, left, zero, prec, &mut status);
+                    pf_fixed(out, a, plus, space, alt, width, left, zero, prec, &mut status);
+                }
+                b'e' | b'E' => {
+                    let a = next_arg(args, &mut ai);
+                    pf_scientific(out, a, plus, space, alt, width, left, zero, prec, conv == b'E', &mut status);
+                }
+                b'g' | b'G' => {
+                    let a = next_arg(args, &mut ai);
+                    pf_general(out, a, plus, space, alt, width, left, zero, prec, conv == b'G', &mut status);
                 }
                 _ => {
                     puts(out, "printf: %");

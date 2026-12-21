@@ -926,6 +926,13 @@ fn expand_var(
                 }
                 return j + 1;
             }
+            b'$' => {
+                /* `$$` is the shell's own process id (not the subshell's,
+                 * matching bash, where `$$` inside `$(...)` is still the
+                 * parent shell's pid). */
+                push_i64(w, q, wlen, crate::sys::getpid() as i64, quoted);
+                return j + 1;
+            }
             b'1'..=b'9' => {
                 let idx = (seg[j] - b'0') as usize;
                 if let Some(v) = shell.positional(idx) {
@@ -954,6 +961,10 @@ fn expand_var(
         }
         if ns + 1 < len && seg[ns] == b'#' && seg[ns + 1] == b'}' {
             push_int(w, q, wlen, shell.positional_count() as i32, quoted);
+            return ns + 2;
+        }
+        if ns + 1 < len && seg[ns] == b'$' && seg[ns + 1] == b'}' {
+            push_i64(w, q, wlen, crate::sys::getpid() as i64, quoted);
             return ns + 2;
         }
         /* `${#NAME}`: the length in bytes of a variable. Only the length of
@@ -1512,6 +1523,17 @@ fn expand_var(
          * with `prefix`, joined by spaces (nsh stores variables in
          * assignment order, bash lists them sorted). */
         if ns < len && seg[ns] == b'!' {
+            /* An empty prefix has no variable names to match: bash's
+             * `${!}`, `${!*}` and `${!@}` all expand to nothing. */
+            if ns + 1 < len && seg[ns + 1] == b'}' {
+                return ns + 2;
+            }
+            if ns + 2 < len
+                && (seg[ns + 1] == b'*' || seg[ns + 1] == b'@')
+                && seg[ns + 2] == b'}'
+            {
+                return ns + 3;
+            }
             let mut k = ns + 1;
             while k < len && is_var_char(seg[k]) {
                 k += 1;
