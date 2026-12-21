@@ -482,6 +482,33 @@ fn expand_var(
         push_int(w, q, wlen, shell.last, quoted);
         return j + 1;
     }
+    /* `${NAME}` and `${?}`: the braced form is the only way to put a
+     * variable next to a name byte (`${HOME}x` is not `$HOMEx`) and the
+     * usual spelling in scripts. Before this the braces were printed
+     * literally: `echo ${HOME}/x` printed `${HOME}/x`. A `${` that is not
+     * closed by a `}` after a valid name stays literal, byte for byte. */
+    if j < len && seg[j] == b'{' {
+        let ns = j + 1;
+        if ns + 1 < len && seg[ns] == b'?' && seg[ns + 1] == b'}' {
+            push_int(w, q, wlen, shell.last, quoted);
+            return ns + 2;
+        }
+        let mut k = ns;
+        while k < len && is_var_char(seg[k]) {
+            k += 1;
+        }
+        if k > ns && k < len && seg[k] == b'}' {
+            let name = &seg[ns..k];
+            if let Some(val) = shell.get_var(name) {
+                for &b in val.iter() {
+                    push_char(w, q, wlen, b, quoted);
+                }
+            }
+            return k + 1;
+        }
+        push_char(w, q, wlen, b'$', quoted);
+        return i + 1;
+    }
     while j < len && is_var_char(seg[j]) {
         j += 1;
     }

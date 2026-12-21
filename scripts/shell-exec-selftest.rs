@@ -1148,6 +1148,7 @@ fn main() {
     test_file_tools(&mut h);
     test_text_tools(&mut h);
     test_misc(&mut h);
+    test_shell_syntax(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1460,4 +1461,101 @@ fn test_misc(h: &mut Harness) {
     h.expect_out("echo.n", "echo -n hi", "hi");
     h.expect_out("drives", "drives", "MOUNT POINT          DEVICE       FSTYPE      MODE\n/                    novusfs      novusfs     rw\n");
     h.expect_out("whoami", "whoami", "user\n");
+}
+
+/// Round 451: what a POSIX shell does that `nsh` used to refuse.
+///
+/// * `#` comments - `echo a # note` printed the note, and a line starting
+///   with `#` ran `#` as a command and exited 127.
+/// * `${NAME}` / `${?}` - printed literally, braces and all.
+/// * `NAME=value` - bare assignment and the per-command prefix both went to
+///   the command lookup ("FOO=bar: command not found", status 127).
+/// * `echo -E` / `echo -e '\xHH'` / `\v` / `\f` - `-E` printed as text and the
+///   hex escape came out as the four characters `\x41`.
+/// * `unalias` - existed only for `alias`, so no way to remove a name.
+/// * `head` / `tail` on a directory said "no such file".
+fn test_shell_syntax(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- `#` comments ---- */
+    h.expect("comment.trailing", "echo a # note", 0, "a\n");
+    h.expect_out("comment.mid.word", "echo a#b", "a#b\n");
+    h.expect_out("comment.quoted", "echo '#x'", "#x\n");
+    h.expect_out("comment.escaped", "echo \\#x", "#x\n");
+    h.expect_out("comment.dollar.hash", "echo x$#y", "x$#y\n");
+    h.expect_out("comment.quoted.spaces", "echo \"a # b\"", "a # b\n");
+    h.expect("comment.after.and", "echo a && echo yes # done", 0, "a\nyes\n");
+    h.expect("comment.after.semi", "echo a; # note", 0, "a\n");
+    h.expect("comment.only", "# only a note", 0, "");
+    h.expect("comment.false.semi", "false; # note", 1, "");
+    h.expect("comment.pipe", "echo a | # note", 0, "a\n");
+    h.expect("comment.arg", "echo #notcomment", 0, "\n");
+
+    /* ---- `${NAME}` expansion ---- */
+    h.expect_out("brace.home", "echo ${HOME}", "/Users/alice\n");
+    h.expect_out("brace.suffix", "echo ${HOME}/x", "/Users/alice/x\n");
+    h.expect_out("brace.undef", "echo ${NOPE}.", ".\n");
+    h.expect_out("brace.quoted", "echo \"${USER}!\"", "user!\n");
+    h.expect_out("brace.adjacent", "export BX=1; echo ${BX}2 $BX2", "12\n");
+    h.expect_out("brace.status", "false; echo ${?}", "1\n");
+    h.expect_out("brace.unclosed", "echo ${NOPE", "${NOPE\n");
+
+    /* ---- `NAME=value` assignments ---- */
+    h.expect_out("assign.bare", "FOO=bar; echo $FOO", "bar\n");
+    h.expect_out("assign.multi", "A=1 B=2; echo $A$B", "12\n");
+    h.expect_out("assign.bare.env", "Z9=v env | grep Z9=", "Z9=v\n");
+    h.expect_out("assign.prefix.temp", "P=temp echo hi; echo [$P]", "hi\n[]\n");
+    h.expect_out("assign.prefix.visible", "P=temp env | grep P=", "P=temp\n");
+    h.expect_out("assign.prefix.restore", "HOME=/tmp env | grep HOME; echo $HOME", "HOME=/tmp\n/Users/alice\n");
+    h.expect_out("assign.prefix.expand.before", "P=old; P=new echo $P; echo $P", "old\nold\n");
+    h.expect_out("assign.prefix.dup", "P=1 P=2 env | grep P=; echo [$P]", "P=2\n[old]\n");
+    h.expect_out("assign.prefix.gone", "Q=t env | grep Q=; echo [$Q]", "Q=t\n[]\n");
+    h.expect_out("assign.prefix.status", "P=1 false; echo $?", "1\n");
+    h.expect_out("assign.prefix.status0", "P=1 true; echo $?", "0\n");
+    h.expect_out("assign.prefix.alias", "alias sh_hi='echo hello'; P=1 sh_hi there", "hello there\n");
+    h.expect_out("assign.prefix.not.expanded", "X2=v X=1 echo [$X]", "[]\n");
+    h.expect("assign.invalid", "1A=x", 127, "1A=x: command not found\n");
+    h.expect_out("assign.not.arg", "echo a=b", "a=b\n");
+
+    /* ---- `echo -E` and the missing escapes ---- */
+    h.sh = Shell::new(0);
+    h.expect("echo.cap.E", "echo -E 'a\\tb'", 0, "a\\tb\n");
+    h.expect("echo.e.tab", "echo -e 'a\\tb'", 0, "a\tb\n");
+    h.expect("echo.nE", "echo -nE 'a\\tb'", 0, "a\\tb");
+    h.expect("echo.eE.order", "echo -e -E 'a\\tb'", 0, "a\\tb\n");
+    h.expect("echo.Ee.order", "echo -Ee 'a\\tb'", 0, "a\tb\n");
+    h.expect("echo.hex", "echo -e '\\x41\\x42'", 0, "AB\n");
+    h.expect("echo.hex.one.digit", "echo -e '\\x4g'", 0, "\u{4}g\n");
+    h.expect("echo.hex.esc", "echo -e '\\x1b[1m'", 0, "\u{1b}[1m\n");
+    h.expect("echo.hex.bare", "echo -e '\\x'", 0, "\\x\n");
+    h.expect("echo.esc.vt", "echo -e 'a\\vb'", 0, "a\u{0b}b\n");
+    h.expect("echo.esc.ff", "echo -e 'a\\fb'", 0, "a\u{0c}b\n");
+    h.expect("echo.octal.zero", "echo -e '\\061\\062'", 0, "12\n");
+
+    /* ---- `unalias` ---- */
+    h.sh = Shell::new(0);
+    h.expect_out("unalias.missing", "unalias nope", "unalias: nope: not found\n");
+    h.expect_rc("unalias.missing.rc", "unalias nope", 1);
+    h.expect("unalias.usage", "unalias", 2, "unalias: usage: unalias [-a] name...\n");
+    h.expect("unalias.badopt", "unalias -z x", 2, "unalias: invalid option -- 'z'\n");
+    h.expect_out(
+        "unalias.order",
+        "alias a1='echo 1'; alias a2='echo 2'; alias a3='echo 3'; unalias a2; alias",
+        "a1='echo 1'\na3='echo 3'\n",
+    );
+    h.expect("unalias.stops.expansion", "alias hz='echo hello'; unalias hz; hz", 127, "hz: command not found\n");
+    h.expect_out("unalias.query", "alias w='ls -l'; unalias w; alias w", "alias: w: not found\n");
+    h.expect_out(
+        "unalias.multi",
+        "unalias -a; alias m1='echo 1'; alias m2='echo 2'; alias m3='echo 3'; unalias m1 m3; alias",
+        "m2='echo 2'\n",
+    );
+    h.expect("unalias.all", "alias b1='echo 1'; alias b2='echo 2'; unalias -a; alias", 0, "");
+    h.expect_out("unalias.redefine", "alias q='echo q'; unalias -a; alias q='echo q2'; q", "q2\n");
+
+    /* ---- head/tail on a directory ---- */
+    h.expect("head.dir", "head -n 1 /dir", 1, "head: /dir: is a directory\n");
+    h.expect("tail.dir", "tail -n 1 /dir", 1, "tail: /dir: is a directory\n");
+    h.expect("tailc.dir", "tail -c 1 /dir", 1, "tail: /dir: is a directory\n");
+    h.expect("head.missing", "head /nope", 1, "head: /nope: no such file\n");
 }

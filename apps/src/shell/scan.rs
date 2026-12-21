@@ -162,6 +162,58 @@ pub fn has_bg_amp(stmt: &[u8]) -> bool {
     false
 }
 
+/// Where a `#` comment starts on `line`, or `line.len()` when there is none.
+///
+/// A `#` opens a comment only at the start of a word - the first byte of the
+/// line or the first byte after blank or an unquoted operator - exactly as in
+/// POSIX (2.3): `echo a#b` keeps `a#b`, `echo $#` keeps `#` (it is part of
+/// the same word), `echo '#x'` and `echo \#x` are literals. Quoted runs,
+/// backslash escapes and `$( ... )` are skipped as opaque units, so a `#`
+/// inside a substitution is left to the substitution's own line scan.
+///
+/// Before this, nsh had no comments at all: `echo a # note` printed the note
+/// as arguments, and a script line that began with `#` ran `#` as a command
+/// and exited 127 ("#: command not found") - so any commented script stopped
+/// at its first comment.
+pub fn comment_start(line: &[u8]) -> usize {
+    let len = line.len();
+    let mut pos = 0usize;
+    let mut in_word = false;
+    while pos < len {
+        let c = line[pos];
+        if c == b'\''
+            || c == b'"'
+            || c == b'\\'
+            || (c == b'$' && pos + 1 < len && line[pos + 1] == b'(')
+        {
+            pos = skip_unit(line, pos);
+            in_word = true;
+            continue;
+        }
+        if c == b'#' && !in_word {
+            return pos;
+        }
+        if c == b' '
+            || c == b'\t'
+            || c == b'\r'
+            || c == b'\n'
+            || c == b';'
+            || c == b'|'
+            || c == b'&'
+            || c == b'<'
+            || c == b'>'
+            || c == b'('
+            || c == b')'
+        {
+            in_word = false;
+        } else {
+            in_word = true;
+        }
+        pos += 1;
+    }
+    len
+}
+
 /// Find the next statement separator (`;`, `&&`, `||`) at the top level
 /// (outside quotes, escapes and substitutions). Returns `(sep_index, next_pos)`;
 /// `sep_index == len` means end of line.

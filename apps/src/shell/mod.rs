@@ -27,7 +27,7 @@ pub mod crypto;
 /* Statement/pipeline cutting lives in `scan.rs` so the host selftest can
  * compile it on its own; `trim` keeps its old `shell::trim` name. */
 pub use scan::trim;
-use scan::{has_bg_amp, scan_pipe, scan_sep, sep_kind};
+use scan::{comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind};
 
 use crate::fs;
 
@@ -494,6 +494,43 @@ impl Shell {
         None
     }
 
+    /// Remove one alias (`unalias name`), keeping the others in the order
+    /// they were defined so `alias` still lists them that way. Returns false
+    /// when the name was not defined.
+    pub fn del_alias(&mut self, name: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i < self.acount {
+            if self.aliases[i].nlen == name.len() && &self.aliases[i].name[..self.aliases[i].nlen] == name {
+                for k in i + 1..self.acount {
+                    self.aliases[k - 1] = self.aliases[k];
+                }
+                self.acount -= 1;
+                self.aliases[self.acount] = Alias {
+                    name: [0u8; 16],
+                    val: [0u8; 64],
+                    nlen: 0,
+                    vlen: 0,
+                };
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Drop every alias (`unalias -a`).
+    pub fn clear_aliases(&mut self) {
+        for a in self.aliases.iter_mut() {
+            *a = Alias {
+                name: [0u8; 16],
+                val: [0u8; 64],
+                nlen: 0,
+                vlen: 0,
+            };
+        }
+        self.acount = 0;
+    }
+
     /// True when `name` is already being expanded further up the stack: the
     /// command it expanded to starts with the same word, and expanding it
     /// again would never finish.
@@ -619,6 +656,12 @@ impl Shell {
         out: &mut dyn Sink,
         mut inh: Option<&mut Stdin>,
     ) -> i32 {
+        /* A `#` at the start of a word begins a comment that runs to the end
+         * of the line (see `scan::comment_start`). Cutting here means the
+         * statement splitter, pipes and the tokeniser never see it: `echo a
+         * # note` prints `a`, and a line that is only a comment runs nothing
+         * instead of failing with "#: command not found". */
+        let line = &line[..comment_start(line)];
         let mut pos = 0usize;
         let len = line.len();
         let mut skip = false;

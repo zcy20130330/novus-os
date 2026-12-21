@@ -18,7 +18,7 @@
 #[allow(dead_code)]
 mod scan;
 
-use scan::{has_bg_amp, scan_pipe, scan_sep, sep_kind, skip_subst, trim};
+use scan::{comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind, skip_subst, trim};
 
 fn split_stmts(line: &[u8]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -178,6 +178,42 @@ fn main() {
         if got != want {
             fails += 1;
             println!("FAIL skip_subst input={:?} got={} want={}", input, got, want);
+        }
+    }
+
+    /* ---- 5. 注释起点（comment_start）---- */
+    /* 只有位于「词首」的未引用 `#` 才是注释（POSIX 2.3）：行首、空白后、
+       未引用的运算符之后；`a#b`、引号内、反斜杠转义、`$#` 都保持字面。
+       `$( ... )` 在这一层视作不可拆单元，里面的 `#` 交给替换自己的行扫描。 */
+    let cmt_cases: &[(&str, i32)] = &[
+        ("", -1),
+        ("echo a # note", 7),
+        ("  # indented", 2),
+        ("# only", 0),
+        ("echo a#b", -1),
+        ("echo '#x'", -1),
+        ("echo \"a # b\"", -1),
+        ("echo \\#x", -1),
+        ("echo x$#y", -1),
+        ("echo $(echo # x)", -1),
+        ("echo a; # c", 8),
+        ("echo a;#x", 7),
+        ("echo a &&#c", 9),
+        ("echo a || #c", 10),
+        ("echo a | # c", 9),
+        ("echo a #", 7),
+        ("echo a >#f", 8),
+        ("echo \"x\" # c", 9),
+    ];
+    for &(input, want) in cmt_cases {
+        checks += 1;
+        let got = match comment_start(input.as_bytes()) {
+            n if n == input.len() => -1,
+            n => n as i32,
+        };
+        if got != want {
+            fails += 1;
+            println!("FAIL comment_start input={:?} got={} want={}", input, got, want);
         }
     }
 

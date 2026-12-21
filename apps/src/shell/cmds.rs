@@ -592,8 +592,36 @@ fn echo_escaped(out: &mut dyn Sink, a: &[u8]) -> bool {
             b'a' => putc(out, 0x07),
             b'b' => putc(out, 0x08),
             b'e' => putc(out, 0x1b),
+            b'f' => putc(out, 0x0c),
+            b'v' => putc(out, 0x0b),
             b'\\' => putc(out, b'\\'),
             b'c' => return true,
+            /* `\xHH`: one or two hex digits, as in bash. `\x41` is `A` and a
+             * `\x` with no hex digit after it stays the two literal bytes.
+             * Before this `\x41` came out as `\x41`, so scripts that built a
+             * character or an ANSI sequence with `echo -e "\x1b[1m"` printed
+             * the escape text instead of the sequence. */
+            b'x' => {
+                let mut val: u32 = 0;
+                let mut digits = 0;
+                while digits < 2 && i < a.len() {
+                    let d = match a[i] {
+                        b'0'..=b'9' => (a[i] - b'0') as u32,
+                        b'a'..=b'f' => (a[i] - b'a') as u32 + 10,
+                        b'A'..=b'F' => (a[i] - b'A') as u32 + 10,
+                        _ => break,
+                    };
+                    val = val * 16 + d;
+                    i += 1;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    putc(out, b'\\');
+                    putc(out, b'x');
+                } else {
+                    putc(out, (val & 0xff) as u8);
+                }
+            }
             /* `\0NNN`: up to three octal digits after the zero, as in bash.
              * No digits at all still emits the NUL byte. */
             b'0' => {
@@ -628,7 +656,13 @@ fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
      * `echo -e 'a\tb'` printed the two characters backslash-t and every script
      * that used a tab or a newline in a message got the raw escape instead.
      * An unknown letter after the dash is still ordinary text, not a silent
-     * flag, so `echo -x` keeps printing "-x". */
+     * flag, so `echo -x` keeps printing "-x".
+     *
+     * `-E` is the switch that turns escapes back off (GNU echo and the bash
+     * builtin both take it, and scripts write `echo -E` precisely to print a
+     * backslash as-is); it was rejected as an unknown letter and printed
+     * literally, so `echo -E 'a\tb'` came out as `-E a\tb`. Flags apply left
+     * to right, so `-eE` is off and `-Ee` is on. */
     let mut start = 1;
     let mut nflag = false;
     let mut eflag = false;
@@ -643,6 +677,7 @@ fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             match f {
                 b'n' => nflag = true,
                 b'e' => eflag = true,
+                b'E' => eflag = false,
                 _ => {
                     ok = false;
                     break;
@@ -2955,6 +2990,15 @@ fn tail_file_bytes(shell: &Shell, path: &[u8], from: ByteFrom, out: &mut dyn Sin
         puts(out, "tail: bad path\n");
         return 1;
     }
+    /* A directory is not "no such file": see `head_file`. */
+    if let Some(st) = fs::stat(to_str(&abs[..n])) {
+        if st.mode == fs::MODE_DIR {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": is a directory\n");
+            return 1;
+        }
+    }
     let fd = match fs::open(to_str(&abs[..n]), false) {
         Some(f) => f,
         None => {
@@ -3314,6 +3358,17 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, out: &mut dyn Sink) -> 
         return 1;
     }
     let ap = to_str(&abs[..n]);
+    /* A directory opens on this VFS and only the reads fail, so `head /dir`
+     * fell into the open-error branch and called a directory "no such
+     * file". Ask stat first, like `cat` does, and name what it is. */
+    if let Some(st) = fs::stat(ap) {
+        if st.mode == fs::MODE_DIR {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": is a directory\n");
+            return 1;
+        }
+    }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
@@ -3386,6 +3441,15 @@ fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, out: &mut dyn Sink) -> 
         return 1;
     }
     let ap = to_str(&abs[..n]);
+    /* A directory is not "no such file": see `head_file`. */
+    if let Some(st) = fs::stat(ap) {
+        if st.mode == fs::MODE_DIR {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": is a directory\n");
+            return 1;
+        }
+    }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
@@ -3811,6 +3875,40 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
         }
     }
     0
+}
+
+/// `unalias [-a] name...`. `alias` could define new names but nothing could
+/// take one away again: a typo'd alias stayed in the table for the whole
+/// session and there was no way to get the builtin back, because alias
+/// expansion runs before the builtin lookup. `unalias name` removes one
+/// entry (status 1, message on an unknown name, as in bash) and `-a` clears
+/// the whole table.
+fn cmd_unalias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc < 2 {
+        puts(out, "unalias: usage: unalias [-a] name...\n");
+        return 2;
+    }
+    let mut status = 0;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"-a" {
+            shell.clear_aliases();
+            continue;
+        }
+        if a.len() > 1 && a[0] == b'-' {
+            puts(out, "unalias: invalid option -- '");
+            putc(out, a[1]);
+            puts(out, "'\n");
+            return 2;
+        }
+        if !shell.del_alias(a) {
+            puts(out, "unalias: ");
+            putb(out, a);
+            puts(out, ": not found\n");
+            status = 1;
+        }
+    }
+    status
 }
 
 /// Run a Nuomi (糯米) script. The interpreter lives in [`crate::nuomi`]; this
@@ -4339,10 +4437,110 @@ fn run_alias_value(
     shell.run_line_inherit(&line[..n], out, stdin)
 }
 
+/// Split a `NAME=value` word into the variable name and its value. `None`
+/// when there is no `=`, the name is empty, longer than the 16-byte variable
+/// slot, or holds a byte a POSIX name cannot (`LC_ALL` and `_x1` pass,
+/// `1A=x` and `a-b=x` do not).
+fn split_assignment(word: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut eq = None;
+    for (i, &b) in word.iter().enumerate() {
+        if b == b'=' {
+            eq = Some(i);
+            break;
+        }
+    }
+    let p = eq?;
+    if p == 0 || p > 16 {
+        return None;
+    }
+    let first = word[0];
+    if !(first == b'_' || first.is_ascii_alphabetic()) {
+        return None;
+    }
+    for &b in &word[1..p] {
+        if !(b == b'_' || b.is_ascii_alphanumeric()) {
+            return None;
+        }
+    }
+    Some((&word[..p], &word[p + 1..]))
+}
+
 /// Resolve and run a command. Returns the exit status (127 = not found).
 pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 0 {
         return 0;
+    }
+    /* Leading `NAME=value` words. A bare one (`HOME=/x`) stores the variable
+     * in the shell, as every POSIX shell does; in front of a command
+     * (`LC_ALL=C grep x f`, `TMPDIR=/temp cp a b`) it applies to that one
+     * command and the previous value - or the fact that there was none -
+     * comes back afterwards. Before this the whole `NAME=value` went to the
+     * command lookup as a name: `HOME=/x` printed "HOME=/x: command not
+     * found" and left HOME untouched, and every `FOO=bar cmd` line in a
+     * script failed with status 127 without running cmd at all. */
+    let mut assign_end = 0usize;
+    while assign_end < cmd.argc && split_assignment(cmd.argv[assign_end]).is_some() {
+        assign_end += 1;
+    }
+    if assign_end > 0 {
+        if assign_end == cmd.argc {
+            for k in 0..assign_end {
+                if let Some((n, v)) = split_assignment(cmd.argv[k]) {
+                    shell.set_var(n, v);
+                }
+            }
+            return 0;
+        }
+        #[derive(Clone, Copy)]
+        struct Save {
+            name: [u8; 16],
+            val: [u8; 64],
+            nlen: usize,
+            vlen: usize,
+            existed: bool,
+        }
+        let blank = Save { name: [0u8; 16], val: [0u8; 64], nlen: 0, vlen: 0, existed: false };
+        let mut saves = [blank; MAX_ARGS];
+        let count = assign_end;
+        for k in 0..count {
+            let (n, v) = match split_assignment(cmd.argv[k]) {
+                Some(pair) => pair,
+                None => break,
+            };
+            saves[k].nlen = n.len();
+            saves[k].name[..n.len()].copy_from_slice(n);
+            if let Some(old) = shell.get_var(n) {
+                let m = old.len().min(64);
+                saves[k].val[..m].copy_from_slice(&old[..m]);
+                saves[k].vlen = m;
+                saves[k].existed = true;
+            }
+            shell.set_var(n, v);
+        }
+        let mut sub = Cmd::new();
+        sub.argc = cmd.argc - count;
+        for k in 0..sub.argc {
+            sub.argv[k] = cmd.argv[k + count];
+        }
+        sub.redir_in = cmd.redir_in;
+        sub.redir_out = cmd.redir_out;
+        sub.append = cmd.append;
+        sub.too_long = cmd.too_long;
+        let rc = run(shell, &sub, stdin, out);
+        /* Restore newest first so `A=1 A=2 cmd` puts back what was true
+         * before the first assignment, not the intermediate `A=1`. */
+        let mut k = count;
+        while k > 0 {
+            k -= 1;
+            let name = &saves[k].name[..saves[k].nlen];
+            if saves[k].existed {
+                let val = &saves[k].val[..saves[k].vlen];
+                shell.set_var(name, val);
+            } else {
+                shell.del_var(name);
+            }
+        }
+        return rc;
     }
     let name = cmd.argv[0];
 
@@ -4509,6 +4707,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("tail", cmd_tail),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
+    ("unalias", cmd_unalias),
     ("drives", cmd_drives),
     ("df", cmd_df),
     ("mount", cmd_mount),
