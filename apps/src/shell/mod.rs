@@ -270,6 +270,11 @@ pub struct Cmd<'a> {
     /// different file than the one the user typed, so the statement is
     /// refused instead of being run on the shorter name.
     pub too_long: bool,
+    /// A redirection asked for a descriptor other than stdin (0) or the one
+    /// merged output stream (1), e.g. `2>err.log`. stdout and stderr share a
+    /// single sink in nsh, so writing only stderr somewhere cannot be honoured;
+    /// the statement is refused rather than silently sending stdout along.
+    pub bad_fd: bool,
 }
 
 impl<'a> Cmd<'a> {
@@ -281,8 +286,19 @@ impl<'a> Cmd<'a> {
             redir_out: None,
             append: false,
             too_long: false,
+            bad_fd: false,
         }
     }
+}
+
+/// The `/dev/null` sink: output redirected there is dropped, input redirected
+/// from it is an empty stream. The VFS has no /dev tree, so the shell treats
+/// the conventional path specially - `cmd >/dev/null` and `< /dev/null` used
+/// to fail with "cannot open /dev/null".
+pub struct NullSink;
+
+impl Sink for NullSink {
+    fn write(&mut self, _data: &[u8]) {}
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +343,12 @@ pub struct Shell {
     /// one whose file is still open for the next stage to read.
     spill_seq: u32,
     spill_live: u32,
+    /// Set by the `exit` builtin: the status the shell wants to end with.
+    /// `run_line` stops at the statement that set it and refuses to run further
+    /// lines; the terminal process reads it after `run_line` and exits. A
+    /// command substitution saves and restores it, so `$(exit 3)` only ends the
+    /// substitution.
+    pub exit_code: Option<i32>,
 }
 
 impl Shell {
@@ -360,6 +382,7 @@ impl Shell {
             sdepth: 0,
             spill_seq: 0,
             spill_live: 0,
+            exit_code: None,
         };
         s.cwd[0] = b'/';
         /* A home directory that exists. The standard tree gives every user
@@ -662,6 +685,13 @@ impl Shell {
          * # note` prints `a`, and a line that is only a comment runs nothing
          * instead of failing with "#: command not found". */
         let line = &line[..comment_start(line)];
+        /* After `exit` nothing else runs: the rest of that line and every
+         * later line are refused with the same status, the way a shell that
+         * has exited does not come back for more input. */
+        if let Some(c) = self.exit_code {
+            self.last = c;
+            return c;
+        }
         let mut pos = 0usize;
         let len = line.len();
         let mut skip = false;
@@ -681,6 +711,10 @@ impl Shell {
                     self.last = 2;
                 } else {
                     self.last = self.run_statement(stmt, out, inh.take());
+                }
+                if let Some(c) = self.exit_code {
+                    self.last = c;
+                    break;
                 }
             }
             /* Classify the separator the scan just stopped at. Passing `pos`
@@ -709,7 +743,15 @@ impl Shell {
             return -1;
         }
         self.sdepth += 1;
-        let r = self.run_line(line, out);
+        /* `exit` inside $(...) ends the substitution, not the shell that is
+         * expanding it: keep the status as this substitution's result and put
+         * the outer shell's own exit state back afterwards. */
+        let outer_exit = self.exit_code.take();
+        let mut r = self.run_line(line, out);
+        if let Some(c) = self.exit_code.take() {
+            r = c;
+        }
+        self.exit_code = outer_exit;
         self.sdepth -= 1;
         r
     }
@@ -774,21 +816,44 @@ impl Shell {
                 return 1;
             }
 
+            if cmd.bad_fd {
+                /* `2>err.log`: stdout and stderr leave nsh through the same
+                 * sink, so "only stderr to this file" cannot be done without
+                 * sending stdout there too (or dropping stderr on the floor).
+                 * Refuse with a reason instead of letting the descriptor
+                 * number through as an operand ("echo a 2>f" used to print
+                 * "a 2" and create f). */
+                if let Some(f) = stdin_fd.take() {
+                    fs::close(f);
+                }
+                self.clear_spill();
+                out.write(b"nsh: stderr redirection is not supported (stderr shares stdout)\n");
+                self.last = 2;
+                return 2;
+            }
+
             if i == 0 {
                 if let Some(path) = cmd.redir_in {
-                    match self.open_input(path) {
-                        Some(fd) => {
-                            stdin = Stdin::from_fd(fd);
-                            stdin_fd = Some(fd);
-                        }
-                        None => {
-                            /* A missing `< file` used to read as an empty
-                             * stream, so `wc -l < typo.txt` printed 0 without
-                             * a word instead of failing. */
-                            out.write(b"nsh: cannot open: ");
-                            out.write(path);
-                            out.write(b"\n");
-                            return 1;
+                    if self.is_dev_null(path) {
+                        /* `< /dev/null` is an empty stream; the VFS has no
+                         * /dev tree, so the conventional name is honoured
+                         * here instead of failing to open. */
+                        stdin = Stdin::new();
+                    } else {
+                        match self.open_input(path) {
+                            Some(fd) => {
+                                stdin = Stdin::from_fd(fd);
+                                stdin_fd = Some(fd);
+                            }
+                            None => {
+                                /* A missing `< file` used to read as an empty
+                                 * stream, so `wc -l < typo.txt` printed 0 without
+                                 * a word instead of failing. */
+                                out.write(b"nsh: cannot open: ");
+                                out.write(path);
+                                out.write(b"\n");
+                                return 1;
+                            }
                         }
                     }
                 }
@@ -804,6 +869,11 @@ impl Shell {
                     return 1;
                 }
                 let ap = to_str(&abs[..an]);
+                if ap == "/dev/null" {
+                    /* `>/dev/null` discards the output (see NullSink). */
+                    let mut null = NullSink;
+                    status = cmds::run(self, &cmd, &mut stdin, &mut null);
+                } else {
                 /* `>` empties the target through O_TRUNC inside open(). It
                  * used to unlink first and create afterwards, so a full disk
                  * (or a failure in between) left the user with no file at all
@@ -826,6 +896,7 @@ impl Shell {
                             status = 1;
                         }
                     }
+                }
                 }
             } else if is_last {
                 status = cmds::run(self, &cmd, &mut stdin, out);
@@ -865,6 +936,14 @@ impl Shell {
         }
         self.clear_spill();
         status
+    }
+
+    /// True when `path` names the null device (`/dev/null`, or `~`-relative to
+    /// it). The shell answers it itself because the VFS has no /dev tree.
+    fn is_dev_null(&self, path: &[u8]) -> bool {
+        let mut abs = [0u8; PATH_MAX];
+        let n = self.abs_path(path, &mut abs);
+        n == b"/dev/null".len() && &abs[..n] == b"/dev/null"
     }
 
     /// Open `path` (relative to cwd) for reading.

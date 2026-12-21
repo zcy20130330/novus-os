@@ -136,6 +136,12 @@ fn main() {
         ("echo \"$(echo '&')\"", false),
         ("echo $(echo a)", false),
         ("ls /", false),
+        /* `>&` / `<&` duplicate a descriptor, they are not a background job. */
+        ("echo a >/f 2>&1", false),
+        ("echo a 2>&1", false),
+        ("cat <&0", false),
+        ("echo a &>/f", true),
+        ("echo a & echo b", true),
     ];
     for &(input, want) in amp_cases {
         checks += 1;

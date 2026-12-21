@@ -176,7 +176,7 @@ fn add_arg_with_glob(
 fn finish_word(
     w: &mut [u8; PATH_MAX],
     wlen: &mut usize,
-    q: &[bool; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
     saw_quote: &mut bool,
     redir_mode: &mut u8,
     shell: &mut Shell,
@@ -200,6 +200,46 @@ fn finish_word(
             *wlen = e.valid_up_to();
         }
         if *redir_mode == 0 {
+            /* `~` and `~/...` at the head of an unquoted word expand to
+             * $HOME, as in every POSIX shell: `echo ~` used to print a literal
+             * tilde and `echo ~/notes` the literal path. `~name` names another
+             * user's home and there is no user table to ask, so it stays
+             * literal (same rule as `Shell::abs_path`). Redirection targets are
+             * left alone: `abs_path` expands the tilde on them when opening.
+             * The bytes coming from HOME are unquoted so `~/x*` still globs. */
+            if *wlen > 0
+                && w[0] == b'~'
+                && !q[0]
+                && (*wlen == 1 || (w[1] == b'/' && !q[1]))
+            {
+                if let Some(home) = shell.get_var(b"HOME") {
+                    let mut nw = [0u8; PATH_MAX];
+                    let mut nq = [false; PATH_MAX];
+                    let mut n = 0usize;
+                    let mut home_slash = false;
+                    for &b in home.iter() {
+                        if n < PATH_MAX {
+                            nw[n] = b;
+                            nq[n] = false;
+                            n += 1;
+                            home_slash = b == b'/';
+                        }
+                    }
+                    /* `~/x` with HOME=/ must not come out as `//x`. */
+                    let mut k = if home_slash { 2 } else { 1 };
+                    while k < *wlen && n < PATH_MAX {
+                        nw[n] = w[k];
+                        nq[n] = q[k];
+                        n += 1;
+                        k += 1;
+                    }
+                    for k in 0..n {
+                        w[k] = nw[k];
+                        q[k] = nq[k];
+                    }
+                    *wlen = n;
+                }
+            }
             /* Expand only when a wildcard survived unquoted. */
             let mut glob = false;
             let mut k = 0;
@@ -254,6 +294,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
     let mut spos = 0usize;
     let mut redir_mode = 0u8;
     let mut too_long = false;
+    let mut bad_fd = false;
 
     let mut offs: [(usize, usize); MAX_ARGS] = [(0, 0); MAX_ARGS];
     let mut argc = 0usize;
@@ -316,7 +357,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
             if in_word {
                 finish_word(
-                    &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
+                    &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode, shell, scratch,
                     &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
                 );
             }
@@ -359,9 +400,24 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             continue;
         }
         if c == b'<' {
-            if in_word {
+            /* `0<file`: a lone unquoted digit directly in front of the
+             * operator is an fd prefix, not an operand. Before this
+             * `wc -l 0</c.txt` tried to open a file named "0" and
+             * `echo hi 1>/o` wrote "hi 1" into /o. nsh has stdin (0) and one
+             * merged output stream (1); any other fd is flagged and refused
+             * by the caller instead of being passed on as an argument. */
+            if in_word && !saw_quote && wlen == 1 && w[0].is_ascii_digit() {
+                if w[0] != b'0' {
+                    bad_fd = true;
+                }
+                for b in w.iter_mut() {
+                    *b = 0;
+                }
+                wlen = 0;
+                in_word = false;
+            } else if in_word {
                 finish_word(
-                    &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
+                    &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode, shell, scratch,
                     &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
                 );
                 /* finish_word emptied the word buffer, so the next
@@ -375,9 +431,17 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             continue;
         }
         if c == b'>' {
-            if in_word {
+            let mut fd = 1u8;
+            if in_word && !saw_quote && wlen == 1 && w[0].is_ascii_digit() {
+                fd = w[0] - b'0';
+                for b in w.iter_mut() {
+                    *b = 0;
+                }
+                wlen = 0;
+                in_word = false;
+            } else if in_word {
                 finish_word(
-                    &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
+                    &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode, shell, scratch,
                     &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
                 );
             }
@@ -385,6 +449,32 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
              * re-enter finish_word with an empty buffer and wipe the
              * pending redirect ("echo hi > /a" used to print "hi /a"). */
             in_word = false;
+            if i + 1 < len && seg[i + 1] == b'&' {
+                /* `N>&M` and `>&-` duplicate or close a descriptor. stdout and
+                 * stderr already share one sink in nsh, so the copy is a no-op
+                 * - but it has to be consumed here, otherwise the `&` reached
+                 * the background-job check and `cmd >f 2>&1` failed with
+                 * "background jobs ('&') are not supported". `>&file` with no
+                 * descriptor number is "both streams to file", which for one
+                 * merged stream is an ordinary output redirect. */
+                let j = i + 2;
+                if j < len && (seg[j] == b'-' || seg[j].is_ascii_digit()) {
+                    i = j;
+                    while i < len && (seg[i] == b'-' || seg[i].is_ascii_digit()) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if fd != 1 {
+                    bad_fd = true;
+                }
+                redir_mode = 2;
+                i += 2;
+                continue;
+            }
+            if fd != 1 {
+                bad_fd = true;
+            }
             if i + 1 < len && seg[i + 1] == b'>' {
                 redir_mode = 3;
                 i += 2;
@@ -400,7 +490,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
     }
     if in_word {
         finish_word(
-            &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch, &mut spos,
+            &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode, shell, scratch, &mut spos,
             &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
         );
     }
@@ -409,6 +499,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         cmd.argv[k] = &scratch[offs[k].0..offs[k].1];
     }
     cmd.too_long = too_long;
+    cmd.bad_fd = bad_fd;
     cmd.argc = argc;
     if let Some(o) = in_off {
         cmd.redir_in = Some(&scratch[o.0..o.1]);

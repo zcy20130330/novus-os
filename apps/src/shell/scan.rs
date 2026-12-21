@@ -155,6 +155,14 @@ pub fn has_bg_amp(stmt: &[u8]) -> bool {
             continue;
         }
         if c == b'&' {
+            /* `>&` and `<&` are descriptor duplications (`2>&1`): the `&` is
+             * part of the redirection operator, not a background marker. The
+             * whole-line check used to flag `cmd >out 2>&1` and refuse the
+             * statement with "background jobs are not supported". */
+            if pos > 0 && (stmt[pos - 1] == b'>' || stmt[pos - 1] == b'<') {
+                pos += 1;
+                continue;
+            }
             return true;
         }
         pos += 1;

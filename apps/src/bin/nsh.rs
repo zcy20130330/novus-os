@@ -1145,6 +1145,9 @@ fn console_mode() -> ! {
                             let mut sink = SerialSink { line: [0u8; 1024], n: 0 };
                             shell.run_line(&input[..ilen], &mut sink);
                         }
+                        if let Some(c) = shell.exit_code {
+                            sys::exit(c.max(0) as u64);
+                        }
                         if ilen > 0 {
                             shell.push_history(&input[..ilen]);
                         }
@@ -1361,6 +1364,9 @@ fn menu_command(shell: &mut shell::Shell, scroll: &mut Scroll, cmd: &str) {
         shell.run_line(cmd.as_bytes(), &mut sink);
     }
     scroll.flush_pending();
+    if let Some(c) = shell.exit_code {
+        sys::exit(c.max(0) as u64);
+    }
 }
 
 /// Graphical terminal: a window on the Novus desktop.
@@ -1442,6 +1448,12 @@ fn window_mode() -> ! {
                         let mut sink = TermSink { scroll: &mut scroll };
                         shell.run_line(&input[..ilen], &mut sink);
                         scroll.flush_pending();
+                    }
+                    /* `exit` closes the terminal app, the way a process exit
+                     * closes its terminal; the rest of the screen stays until
+                     * the window goes away. */
+                    if let Some(c) = shell.exit_code {
+                        sys::exit(c.max(0) as u64);
                     }
                     if ilen > 0 {
                         shell.push_history(&input[..ilen]);

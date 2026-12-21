@@ -1149,6 +1149,7 @@ fn main() {
     test_text_tools(&mut h);
     test_misc(&mut h);
     test_shell_syntax(&mut h);
+    test_shell_posix_452(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1371,16 +1372,16 @@ fn test_env(h: &mut Harness) {
 fn test_file_tools(h: &mut Harness) {
     sys::vfs::put_file("/dir/sub/x.txt", b"xx\n");
     sys::vfs::put_file("/dir/y.md", b"yy\n");
-    h.expect_out("mkdir.p", "mkdir -p /a/b/c; ls -R /a", "/a:\nb \n\n/a/b:\nc \n\n/a/b/c:\n\n");
+    h.expect_out("mkdir.p", "mkdir -p /a/b/c; ls -R /a", "/a:\nb\n\n/a/b:\nc\n\n/a/b/c:\n");
     h.expect_out("rm.r", "rm -r /a; ls /a", "ls: /a: no such file or directory\n");
     h.check("rm.r.gone", !sys::vfs::exists("/a/b/c") && !sys::vfs::exists("/a"), "rm -r left tree");
-    h.expect_out("cp.r", "cp -r /dir /dir2; ls -R /dir2", "/dir2:\nsub y.md \n\n/dir2/sub:\nx.txt \n");
+    h.expect_out("cp.r", "cp -r /dir /dir2; ls -R /dir2", "/dir2:\nsub  y.md\n\n/dir2/sub:\nx.txt\n");
     h.check(
         "cp.r.content",
         sys::vfs::get_file("/dir2/sub/x.txt").as_deref() == Some(&b"xx\n"[..]),
         "cp -r content",
     );
-    h.expect_out("mv.tree", "mv /dir2 /dir3; ls -R /dir3", "/dir3:\nsub y.md \n\n/dir3/sub:\nx.txt \n");
+    h.expect_out("mv.tree", "mv /dir2 /dir3; ls -R /dir3", "/dir3:\nsub  y.md\n\n/dir3/sub:\nx.txt\n");
     h.check("mv.tree.src.gone", !sys::vfs::exists("/dir2"), "mv left source");
     h.expect_rc("rm.rf.missing", "rm -rf /nope", 0);
     h.expect_rc("rm.missing", "rm /nope", 1);
@@ -1425,12 +1426,14 @@ fn test_misc(h: &mut Harness) {
     let (_, ls_root) = h.run("ls /");
     h.check(
         "ls.root",
-        ls_root.contains("dir ") && ls_root.contains("g.txt ") && ls_root.ends_with('\n') && !ls_root.contains(". "),
+        ls_root.contains("dir") && ls_root.contains("g.txt") && ls_root.ends_with('\n')
+            && !ls_root.contains(" \n") && !ls_root.contains("\n\n") && !ls_root.starts_with(' ')
+            && !ls_root.contains(". "),
         &format!("ls / -> {:?}", ls_root),
     );
     h.expect_out("ls.missing", "ls /nope", "ls: /nope: no such file or directory\n");
     h.expect_out("ls.long", "ls -l /dir", "d 0 sub\n- 3 y.md\n");
-    h.expect_out("ls.recursive", "ls -R /dir", "/dir:\nsub y.md \n\n/dir/sub:\nx.txt \n");
+    h.expect_out("ls.recursive", "ls -R /dir", "/dir:\nsub  y.md\n\n/dir/sub:\nx.txt\n");
     h.expect_out("which.builtin", "which ls", "ls is a shell builtin\n");
     h.expect_out("which.missing", "which nope", "nope: not found\n");
     h.expect_out("alias.set", "alias ll='ls -l'; alias", "ll='ls -l'\n");
@@ -1558,4 +1561,111 @@ fn test_shell_syntax(h: &mut Harness) {
     h.expect("tail.dir", "tail -n 1 /dir", 1, "tail: /dir: is a directory\n");
     h.expect("tailc.dir", "tail -c 1 /dir", 1, "tail: /dir: is a directory\n");
     h.expect("head.missing", "head /nope", 1, "head: /nope: no such file\n");
+}
+
+/// Round 452: what `ls`, `which`, `wc`, `~`, fd-prefixed redirection, `alias`
+/// and `exit` got wrong on a real command line.
+///
+/// * `ls` put a space after every entry (`a b `) and printed a blank line for
+///   an empty directory.
+/// * `which nope` exited 0, so `which foo && run` ran anyway; `wc /dir` said
+///   "no such file" instead of "is a directory".
+/// * `~` was only expanded inside path lookups, so `echo ~` printed a literal
+///   tilde and `echo ~/x` a literal path.
+/// * `1>file` and `0<file` passed the digit on as an operand (`echo a 1>/f`
+///   wrote "a 1"), `2>&1` tripped the background-`&` refusal, and `/dev/null`
+///   could not be opened at all.
+/// * `exit` was not a builtin: `exit 3; echo after` printed "command not
+///   found" and ran the rest of the line. `alias -p` was looked up as a name
+///   and `alias nope` exited 0.
+fn test_shell_posix_452(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::put_file("/c.txt", b"line1\nline2\nline3\nline4\n");
+
+    /* ---- ls: no trailing space, nothing at all for an empty dir ---- */
+    h.expect_rc("ls2.mk", "mkdir /lsd", 0);
+    h.expect_rc("ls2.touch", "touch /lsd/a /lsd/b /lsd/c", 0);
+    h.expect_out("ls2.columns", "ls /lsd", "a  b  c\n");
+    h.expect_out("ls2.single", "ls /lsd/b", "/lsd/b\n");
+    h.expect_rc("ls2.empty.mk", "mkdir /emptyd", 0);
+    h.expect("ls2.empty", "ls /emptyd", 0, "");
+    h.expect_out("ls2.long", "ls -l /lsd", "- 0 a\n- 0 b\n- 0 c\n");
+
+    /* ---- which exit status ---- */
+    h.expect_rc("which2.found", "which ls", 0);
+    h.expect_rc("which2.missing", "which nope", 1);
+    h.expect("which2.mixed", "which ls nope", 1, "ls is a shell builtin\nnope: not found\n");
+    h.expect_out("which2.exit", "which exit", "exit is a shell builtin\n");
+
+    /* ---- wc on a directory ---- */
+    h.expect("wc2.dir", "wc /lsd", 1, "wc: /lsd: is a directory\n");
+    h.expect("wc2.missing", "wc /nope", 1, "wc: /nope: no such file\n");
+    h.expect("wc2.dir.and.file", "wc -l /lsd /c.txt", 1, "wc: /lsd: is a directory\n4 /c.txt\n");
+    h.expect_out("wc2.file", "wc -l /c.txt", "4 /c.txt\n");
+
+    /* ---- tilde expansion in ordinary words ---- */
+    h.sh = Shell::new(0);
+    h.expect_out("tilde.alone", "echo ~", "/Users/alice\n");
+    h.expect_out("tilde.slash", "echo ~/x", "/Users/alice/x\n");
+    h.expect_out("tilde.middle", "echo a ~ b", "a /Users/alice b\n");
+    h.expect_out("tilde.user", "echo ~root", "~root\n");
+    h.expect_out("tilde.quoted", "echo \"~\" '~'", "~ ~\n");
+    h.expect_out("tilde.escaped", "echo \\~", "~\n");
+    h.expect_out("tilde.mid.word", "echo a~/b", "a~/b\n");
+    h.expect_out("tilde.custom", "HOME=/tmp; echo ~/y", "/tmp/y\n");
+    h.expect_out("tilde.restore", "HOME=/Users/alice; echo ~/z", "/Users/alice/z\n");
+    h.expect_out("tilde.redir", "echo hi > ~/t.txt; cat /Users/alice/t.txt", "hi\n");
+
+    /* ---- fd prefixes and descriptor duplication ---- */
+    h.expect_out("fd1.out", "echo a 1>/f1; cat /f1", "a\n");
+    h.expect_out("fd1.append", "echo b 1>>/f1; cat /f1", "a\nb\n");
+    h.expect_out("fd0.in", "wc -l 0</c.txt", "4\n");
+    h.expect("fd2.dup", "echo a >/f2 2>&1; cat /f2", 0, "a\n");
+    h.expect("fd2.dup.leading", "echo b 2>&1 >/f2; cat /f2", 0, "b\n");
+    h.expect_out("fd2.fd.only", "echo c 2>&1", "c\n");
+    h.expect("fd2.to.file", "echo a 2>/f3", 2, "nsh: stderr redirection is not supported (stderr shares stdout)\n");
+    h.check("fd2.no.file", !sys::vfs::exists("/f3"), "2>/f3 created the file anyway");
+    h.expect("fd2.both", "echo a >/f2 2>/f9", 2, "nsh: stderr redirection is not supported (stderr shares stdout)\n");
+    h.expect("fd.amp.file", "echo d >&/f4; cat /f4", 0, "d\n");
+    h.expect_out("fd.digit.arg", "echo 2 > /f5; cat /f5", "2\n");
+    h.expect_out("fd.plain", "echo e > /f6; cat /f6", "e\n");
+    h.expect("devnull.out", "echo a >/dev/null", 0, "");
+    h.expect("devnull.redirect", "cat /nope >/dev/null 2>&1", 1, "");
+    h.expect("devnull.in", "wc -c </dev/null", 0, "0\n");
+    h.expect("devnull.in.space", "cat < /dev/null", 0, "");
+    h.expect_out("devnull.keep.stdout", "echo ok >/f7 2>&1; cat /f7", "ok\n");
+
+    /* ---- alias -p and status ---- */
+    h.expect("alias2.p", "unalias -a; alias p1='echo 1'; alias -p", 0, "p1='echo 1'\n");
+    h.expect("alias2.p.operand", "alias -p p1", 0, "p1='echo 1'\n");
+    h.expect("alias2.missing", "alias nope", 1, "alias: nope: not found\n");
+    h.expect("alias2.badopt", "alias -z x", 2, "alias: invalid option -- 'z'\n");
+    h.expect_out("alias2.set", "alias p2='echo 2'; p2", "2\n");
+
+    /* ---- exit ---- */
+    h.sh = Shell::new(0);
+    h.expect("exit2.code", "exit 3; echo after", 3, "");
+    h.expect("exit2.sticky", "echo nope", 3, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.mid", "echo before; exit 7; echo after", 7, "before\n");
+    h.sh = Shell::new(0);
+    h.expect("exit2.default", "false; exit; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.neg", "exit -1", 255, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.wrap", "exit 256", 0, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.nonnum", "exit abc", 2, "exit: abc: numeric argument required\n");
+    h.expect("exit2.nonnum.sticky", "echo x", 2, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.toomany", "exit 1 2; echo alive", 0, "exit: too many arguments\nalive\n");
+    h.expect_out("exit2.subst", "echo a $(exit 5) b; echo alive", "a b\nalive\n");
+    h.expect_out("exit2.and.short", "false && exit 3 || echo alt", "alt\n");
+    h.expect("exit2.and.run", "true && exit 4; echo no", 4, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.alias", "alias q='exit 6'; q; echo no", 6, "");
+    h.sh = Shell::new(0);
+    h.expect("exit2.prefix", "V=1 exit 9; echo no", 9, "");
+    h.sh = Shell::new(0);
+    h.expect_out("exit2.after.reset", "echo ok", "ok\n");
 }

@@ -154,6 +154,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             return;
         }
     };
+    let mut any = false;
     while let Some(Some(e)) = fs::readdir(fd) {
         let nm = e.name();
         if !all && nm.as_bytes().first() == Some(&b'.') {
@@ -172,12 +173,19 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             putb(out, nm.as_bytes());
             putc(out, b'\n');
         } else {
+            /* Columns are separated by two spaces and nothing trails the last
+             * name, as GNU ls does. Every entry used to carry a trailing space
+             * (`a b \n`), and an empty directory printed a lone blank line. */
+            if any {
+                putc(out, b' ');
+                putc(out, b' ');
+            }
             putb(out, nm.as_bytes());
-            putc(out, b' ');
         }
+        any = true;
     }
     fs::close(fd);
-    if !long {
+    if any && !long {
         putc(out, b'\n');
     }
 }
@@ -2486,12 +2494,52 @@ fn cmd_false(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn 
     1
 }
 
+/// `exit [n]`: end the shell (or the `$(...)` currently being expanded) with
+/// status `n` (default: the last command's status). nsh had no `exit` at all:
+/// `exit 3; echo after` printed "exit: command not found" and then ran the
+/// rest of the line, so a script that failed its own check carried straight
+/// on with the next statement. A non-numeric operand is refused with status
+/// 2, and extra operands are refused without exiting, as bash does.
+fn cmd_exit(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc > 2 {
+        puts(out, "exit: too many arguments\n");
+        return 1;
+    }
+    if cmd.argc == 1 {
+        let c = shell.last & 0xff;
+        shell.exit_code = Some(c);
+        return c;
+    }
+    let a = cmd.argv[1];
+    let (neg, digits) = if a.first() == Some(&b'-') { (true, &a[1..]) } else { (false, a) };
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        puts(out, "exit: ");
+        putb(out, a);
+        puts(out, ": numeric argument required\n");
+        shell.exit_code = Some(2);
+        return 2;
+    }
+    /* Values wrap modulo 256 like a process exit status; saturate the
+     * accumulation so a huge literal cannot overflow. */
+    let mut v: u32 = 0;
+    for &b in digits {
+        v = (v.wrapping_mul(10).wrapping_add((b - b'0') as u32)) & 0xffff_ffff;
+    }
+    let code = if neg { (0u32.wrapping_sub(v) & 0xff) as i32 } else { (v & 0xff) as i32 };
+    shell.exit_code = Some(code);
+    code
+}
+
 fn cmd_whoami(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     puts(out, "user\n");
     0
 }
 
 fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Exit 1 when anything asked for was not found, as `which` does: a
+     * script testing `which foo && run` used to take the "not found" line as
+     * success because the status was always 0. */
+    let mut status = 0;
     for k in 1..cmd.argc {
         let name = cmd.argv[k];
         if is_builtin(name) {
@@ -2512,9 +2560,10 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         } else {
             putb(out, name);
             puts(out, ": not found\n");
+            status = 1;
         }
     }
-    0
+    status
 }
 
 fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -2794,6 +2843,26 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
+        /* A directory is not a zero-byte file: `wc /tmp` answered "no such
+         * file", the same wrong diagnosis `cat`, `head` and `tail` used to
+         * give. Ask stat first and name what the operand really is. */
+        match fs::stat(ap) {
+            Some(st) if st.mode == fs::MODE_DIR => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": is a directory\n");
+                status = 1;
+                continue;
+            }
+            None => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": no such file\n");
+                status = 1;
+                continue;
+            }
+            Some(_) => {}
+        }
         /* `wc` used to hand every file to a single 4 KiB buffer: a 20 KiB log
          * was reported as 4096 bytes with the line/word counts of its first
          * block, and a missing file came out as an empty one with exit 0. */
@@ -3835,20 +3904,32 @@ fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
 }
 
 fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc <= 1 {
-        for a in shell.aliases.iter() {
-            if a.nlen == 0 {
-                continue;
-            }
-            putb(out, &a.name[..a.nlen]);
-            puts(out, "='");
-            putb(out, &a.val[..a.vlen]);
-            puts(out, "'\n");
-        }
-        return 0;
-    }
+    /* `alias -p` is the portable spelling for "list every alias" (POSIX
+     * reserves the option); it used to be looked up as an alias named "-p"
+     * and reported "not found". And an unknown name now exits 1 like bash
+     * does, so `alias foo || ...` can tell the difference between found and
+     * not. */
+    let mut has_operand = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
+        if a == b"-p" {
+            continue;
+        } else if !a.is_empty() && a[0] == b'-' && a != b"-" && !a.contains(&b'=') {
+            puts(out, "alias: invalid option -- '");
+            putc(out, a[1]);
+            puts(out, "'\n");
+            return 2;
+        } else {
+            has_operand = true;
+        }
+    }
+    let list_all = !has_operand;
+    let mut status = 0;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"-p" {
+            continue;
+        }
         let mut eq = None;
         for (i, &b) in a.iter().enumerate() {
             if b == b'=' {
@@ -3870,11 +3951,23 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                     puts(out, "alias: ");
                     putb(out, a);
                     puts(out, ": not found\n");
+                    status = 1;
                 }
             },
         }
     }
-    0
+    if list_all {
+        for a in shell.aliases.iter() {
+            if a.nlen == 0 {
+                continue;
+            }
+            putb(out, &a.name[..a.nlen]);
+            puts(out, "='");
+            putb(out, &a.val[..a.vlen]);
+            puts(out, "'\n");
+        }
+    }
+    status
 }
 
 /// `unalias [-a] name...`. `alias` could define new names but nothing could
@@ -4526,6 +4619,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
         sub.redir_out = cmd.redir_out;
         sub.append = cmd.append;
         sub.too_long = cmd.too_long;
+        sub.bad_fd = cmd.bad_fd;
         let rc = run(shell, &sub, stdin, out);
         /* Restore newest first so `A=1 A=2 cmd` puts back what was true
          * before the first assignment, not the intermediate `A=1`. */
@@ -4699,6 +4793,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),
+    ("exit", cmd_exit),
     ("whoami", cmd_whoami),
     ("which", cmd_which),
     ("touch", cmd_touch),
