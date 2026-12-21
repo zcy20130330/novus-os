@@ -1150,10 +1150,116 @@ fn main() {
     test_misc(&mut h);
     test_shell_syntax(&mut h);
     test_shell_posix_452(&mut h);
+    test_shell_posix_453(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
     }
+}
+
+/// Round 453: the line is syntax-checked before anything runs (unclosed
+/// quotes / `$(`, stray or missing operators), positional parameters exist
+/// (`set --`, `shift`, `$#`, `$1`, `$@`, `$*`, `${#}`, `${n}`, `${#NAME}`),
+/// `echo -e` understands `\uHHHH` and `\UHHHHHHHH`, `alias` accepts `--` and
+/// prints the bash form `alias name='value'`, and `ls` / `ls -R` list entries
+/// in sorted order.
+fn test_shell_posix_453(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- syntax errors: the whole line is refused with status 2 ---- */
+    h.expect("syn.sq", "echo 'abc", 2, "nsh: syntax error: unterminated single quote\n");
+    h.expect("syn.dq", "echo \"abc", 2, "nsh: syntax error: unterminated double quote\n");
+    h.expect("syn.subst", "echo $(echo a", 2, "nsh: syntax error: unterminated $(\n");
+    h.expect("syn.dq.subst", "echo \"a $(b", 2, "nsh: syntax error: unterminated $(\n");
+    h.expect("syn.dbl.semi", "echo before; echo a;; echo b", 2, "nsh: syntax error: unexpected token ';;'\n");
+    h.expect("syn.empty.mid", "echo a; ; echo b", 2, "nsh: syntax error: unexpected token ';'\n");
+    h.expect("syn.lead.semi", "; echo a", 2, "nsh: syntax error: unexpected token ';'\n");
+    h.expect("syn.lead.pipe", "| echo a", 2, "nsh: syntax error: unexpected token '|'\n");
+    h.expect("syn.lead.and", "&& echo a", 2, "nsh: syntax error: unexpected token '&&'\n");
+    h.expect("syn.lead.or", "|| echo a", 2, "nsh: syntax error: unexpected token '||'\n");
+    h.expect("syn.and.semi", "echo a && ; echo b", 2, "nsh: syntax error: unexpected token ';'\n");
+    h.expect("syn.end.pipe", "echo a |", 2, "nsh: syntax error: unexpected end of file\n");
+    h.expect("syn.end.and", "echo a &&", 2, "nsh: syntax error: unexpected end of file\n");
+    h.expect("syn.end.or", "echo a ||", 2, "nsh: syntax error: unexpected end of file\n");
+    /* the whole line is refused: nothing before the bad token runs */
+    h.expect("syn.nothing.ran", "echo ran > /syn.txt; echo a &&", 2, "nsh: syntax error: unexpected end of file\n");
+    h.expect_rc("syn.no.file", "cat /syn.txt", 1);
+    /* the shell keeps working, valid forms are untouched */
+    h.expect("syn.recover", "echo ok", 0, "ok\n");
+    h.expect("syn.trailing.semi", "echo a;", 0, "a\n");
+    h.expect("syn.semi.quoted", "echo 'a;b'", 0, "a;b\n");
+    h.expect("syn.pipe.quoted", "echo \"a|b\"", 0, "a|b\n");
+    h.expect("syn.paren.quoted", "echo '$(x)'", 0, "$(x)\n");
+    h.expect("syn.subst.ok", "echo $(echo sub)", 0, "sub\n");
+    h.expect("syn.escaped.quote", "echo it\\'s", 0, "it's\n");
+    h.expect("syn.fd.dup", "echo a 2>&1 | wc -l", 0, "1\n");
+    h.expect("syn.and.chain", "echo a && echo b || echo c", 0, "a\nb\n");
+    h.expect("syn.empty.line", "", 0, "");
+    h.expect("syn.ws.line", "   ", 0, "");
+
+    /* ---- positional parameters: set / shift / $# $1 $@ $* ---- */
+    h.sh = Shell::new(0);
+    h.expect("pos.count0", "echo $#", 0, "0\n");
+    h.expect_out("pos.at0", "echo [$@]", "[]\n");
+    h.expect_out("pos.one0", "echo [$1]", "[]\n");
+    h.expect("pos.set.count", "set -- a b c; echo $#", 0, "3\n");
+    h.expect("pos.set.args", "set -- a b c; echo $1 $2 $3", 0, "a b c\n");
+    h.expect("pos.set.at", "set -- a b c; echo $@", 0, "a b c\n");
+    h.expect("pos.set.star", "set -- a b c; echo $*", 0, "a b c\n");
+    h.expect("pos.set.at.q", "set -- a b c; echo \"$@\"", 0, "a b c\n");
+    h.expect("pos.braced", "set -- a b c; echo ${#} ${1} ${2}", 0, "3 a b\n");
+    h.expect("pos.braced.suffix", "set -- one; echo ${1}0", 0, "one0\n");
+    h.expect("pos.arg0", "set -- a; echo $0 ${0}", 0, "nsh nsh\n");
+    h.expect("pos.quoted.count", "set -- a b; echo \"$#\"", 0, "2\n");
+    h.expect("pos.shift", "set -- a b c; shift; echo $# $1", 0, "2 b\n");
+    h.expect("pos.shift2", "set -- a b c; shift 2; echo $# $1", 0, "1 c\n");
+    h.expect("pos.shift0", "set -- a; shift 0; echo $# $1", 0, "1 a\n");
+    h.expect("pos.shift.oor", "set -- a b; shift 3; echo $? $#", 0, "shift: shift count out of range\n1 2\n");
+    h.expect("pos.shift.bad", "set -- a b; shift x", 2, "shift: x: numeric argument required\n");
+    h.expect("pos.shift.still", "echo $# $1", 0, "2 a\n");
+    h.expect("pos.shift.many", "set -- a b; shift 1 2", 1, "shift: too many arguments\n");
+    h.expect("pos.set.clear", "set -- a b; set --; echo $#", 0, "0\n");
+    h.expect("pos.set.no.dash", "set a b; echo $# $1", 0, "2 a\n");
+    h.expect("pos.set.badopt", "set -x", 2, "set: invalid option -- 'x'\n");
+    h.expect("pos.set.list", "set", 0, "HOME=/Users/alice\nPWD=/\nUSER=user\nSHELL=nsh\n");
+    h.expect("pos.len.var", "echo ${#HOME} ${#NOPE}", 0, "12 0\n");
+    h.expect("pos.max", "set -- 1 2 3 4 5 6 7 8 9; echo $# $8", 0, "8 8\n");
+    h.expect("pos.undef", "set -- a; echo [$2]", 0, "[]\n");
+
+    /* ---- echo -e: \uHHHH and \UHHHHHHHH ---- */
+    h.expect("esc.u.bmp", "echo -e '\\u0041'", 0, "A\n");
+    h.expect("esc.u.cjk", "echo -e '\\u4e2d\\u6587'", 0, "中文\n");
+    h.expect("esc.u.3digit", "echo -e 'a\\u12b'", 0, "aī\n");
+    h.expect("esc.u.mid", "echo -e 'x\\u00e9y'", 0, "xéy\n");
+    h.expect("esc.U.4byte", "echo -e '\\U0001F600'", 0, "\u{1F600}\n");
+    h.expect("esc.U.ascii", "echo -e '\\U00000041'", 0, "A\n");
+    h.expect("esc.u.box", "echo -e '\\u2500'", 0, "─\n");
+    h.expect("esc.u.surrogate", "echo -e '\\uD800'", 0, "\u{FFFD}\n");
+    h.expect("esc.U.range", "echo -e '\\U00110000'", 0, "\u{FFFD}\n");
+    h.expect("esc.u.bare", "echo -e '\\u'", 0, "\\u\n");
+    h.expect("esc.u.nodigit", "echo -e '\\uZZ'", 0, "\\uZZ\n");
+    h.expect("esc.U.off", "echo -E '\\u0041'", 0, "\\u0041\n");
+
+    /* ---- alias: `--` and bash output form ---- */
+    h.sh = Shell::new(0);
+    h.expect("alias3.dashdash", "alias -- p='echo 1'; alias p", 0, "alias p='echo 1'\n");
+    h.expect("alias3.dashdash.list", "alias --", 0, "alias p='echo 1'\n");
+    h.expect("alias3.use", "p there", 0, "1 there\n");
+    h.expect("alias3.badopt", "alias -q x", 2, "alias: invalid option -- 'q'\n");
+    h.expect("alias3.missing", "alias nope", 1, "alias: nope: not found\n");
+    h.expect("alias3.multiple", "alias b='echo 2'; alias c='echo 3'; alias p b", 0,
+             "alias p='echo 1'\nalias b='echo 2'\n");
+
+    /* ---- ls: entries sorted, -l and -R too ---- */
+    h.expect("ls3.sort", "mkdir -p /lsx; touch /lsx/c /lsx/a /lsx/b; ls /lsx", 0, "a  b  c\n");
+    h.expect("ls3.sort.l", "ls -l /lsx", 0, "- 0 a\n- 0 b\n- 0 c\n");
+    h.expect("ls3.sort.mixed", "mkdir -p /lsx2/b /lsx2/a; touch /lsx2/z /lsx2/m; ls /lsx2", 0, "a  b  m  z\n");
+    h.expect("ls3.single", "ls /lsx/b", 0, "/lsx/b\n");
+    h.expect("ls3.empty", "mkdir -p /lsx3; ls /lsx3", 0, "");
+    h.expect_rc("ls3.empty.rc", "ls /lsx3", 0);
+    h.expect("ls3.R.mk", "mkdir -p /lsxr/b /lsxr/a; touch /lsxr/a/f2 /lsxr/a/f1", 0, "");
+    h.expect("ls3.R.sort", "ls -R /lsxr", 0,
+             "/lsxr:\na  b\n\n/lsxr/a:\nf1  f2\n\n/lsxr/b:\n");
 }
 
 /// The VFS itself: make sure the harness speaks the same syscall ABI `fs.rs`
@@ -1436,8 +1542,8 @@ fn test_misc(h: &mut Harness) {
     h.expect_out("ls.recursive", "ls -R /dir", "/dir:\nsub  y.md\n\n/dir/sub:\nx.txt\n");
     h.expect_out("which.builtin", "which ls", "ls is a shell builtin\n");
     h.expect_out("which.missing", "which nope", "nope: not found\n");
-    h.expect_out("alias.set", "alias ll='ls -l'; alias", "ll='ls -l'\n");
-    h.expect_out("alias.query", "alias ll", "ll='ls -l'\n");
+    h.expect_out("alias.set", "alias ll='ls -l'; alias", "alias ll='ls -l'\n");
+    h.expect_out("alias.query", "alias ll", "alias ll='ls -l'\n");
     h.expect_out("alias.expand", "alias hi='echo hello'; hi there", "hello there\n");
     h.expect_rc("alias.loop", "alias re='re -x'; re", 127);
     h.expect_rc("bg.refused", "echo hi &", 2);
@@ -1485,13 +1591,17 @@ fn test_shell_syntax(h: &mut Harness) {
     h.expect_out("comment.mid.word", "echo a#b", "a#b\n");
     h.expect_out("comment.quoted", "echo '#x'", "#x\n");
     h.expect_out("comment.escaped", "echo \\#x", "#x\n");
-    h.expect_out("comment.dollar.hash", "echo x$#y", "x$#y\n");
+    /* `$#` is the positional parameter count (0 here), so `x$#y` is `x0y`;
+     * the `#` is still not a comment because it is inside the word. */
+    h.expect_out("comment.dollar.hash", "echo x$#y", "x0y\n");
     h.expect_out("comment.quoted.spaces", "echo \"a # b\"", "a # b\n");
     h.expect("comment.after.and", "echo a && echo yes # done", 0, "a\nyes\n");
     h.expect("comment.after.semi", "echo a; # note", 0, "a\n");
     h.expect("comment.only", "# only a note", 0, "");
     h.expect("comment.false.semi", "false; # note", 1, "");
-    h.expect("comment.pipe", "echo a | # note", 0, "a\n");
+    /* The comment eats the rest of the line, leaving a pipe with nothing
+     * after it: a syntax error (status 2), as in bash. */
+    h.expect("comment.pipe", "echo a | # note", 2, "nsh: syntax error: unexpected end of file\n");
     h.expect("comment.arg", "echo #notcomment", 0, "\n");
 
     /* ---- `${NAME}` expansion ---- */
@@ -1544,14 +1654,14 @@ fn test_shell_syntax(h: &mut Harness) {
     h.expect_out(
         "unalias.order",
         "alias a1='echo 1'; alias a2='echo 2'; alias a3='echo 3'; unalias a2; alias",
-        "a1='echo 1'\na3='echo 3'\n",
+        "alias a1='echo 1'\nalias a3='echo 3'\n",
     );
     h.expect("unalias.stops.expansion", "alias hz='echo hello'; unalias hz; hz", 127, "hz: command not found\n");
     h.expect_out("unalias.query", "alias w='ls -l'; unalias w; alias w", "alias: w: not found\n");
     h.expect_out(
         "unalias.multi",
         "unalias -a; alias m1='echo 1'; alias m2='echo 2'; alias m3='echo 3'; unalias m1 m3; alias",
-        "m2='echo 2'\n",
+        "alias m2='echo 2'\n",
     );
     h.expect("unalias.all", "alias b1='echo 1'; alias b2='echo 2'; unalias -a; alias", 0, "");
     h.expect_out("unalias.redefine", "alias q='echo q'; unalias -a; alias q='echo q2'; q", "q2\n");
@@ -1636,8 +1746,8 @@ fn test_shell_posix_452(h: &mut Harness) {
     h.expect_out("devnull.keep.stdout", "echo ok >/f7 2>&1; cat /f7", "ok\n");
 
     /* ---- alias -p and status ---- */
-    h.expect("alias2.p", "unalias -a; alias p1='echo 1'; alias -p", 0, "p1='echo 1'\n");
-    h.expect("alias2.p.operand", "alias -p p1", 0, "p1='echo 1'\n");
+    h.expect("alias2.p", "unalias -a; alias p1='echo 1'; alias -p", 0, "alias p1='echo 1'\n");
+    h.expect("alias2.p.operand", "alias -p p1", 0, "alias p1='echo 1'\n");
     h.expect("alias2.missing", "alias nope", 1, "alias: nope: not found\n");
     h.expect("alias2.badopt", "alias -z x", 2, "alias: invalid option -- 'z'\n");
     h.expect_out("alias2.set", "alias p2='echo 2'; p2", "2\n");

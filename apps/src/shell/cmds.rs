@@ -144,33 +144,67 @@ fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
  * each level with the whole fd table free. */
 fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
            human: bool, status: &mut i32) {
-    let fd = match fs::opendir(shown) {
-        Some(fd) => fd,
-        None => {
-            puts(out, "ls: ");
-            putb(out, abs);
-            puts(out, ": cannot open\n");
-            *status = 1;
-            return;
-        }
-    };
+    /* Entries used to come out in whatever order the directory handed them
+     * back (creation order on NovusFS), so `ls` of the same directory showed
+     * different orders depending on how files had been written. Pick the
+     * lexicographically next name on every pass instead: one entry per pass,
+     * each pass opens the directory, scans it and closes it again, so no
+     * fixed table caps the directory size and at most one descriptor is open
+     * at a time. Names are at most 57 bytes (fs::DirEntry), 64 holds one. */
+    let mut prev = [0u8; 64];
+    let mut prev_len = 0usize;
+    let mut have_prev = false;
     let mut any = false;
-    while let Some(Some(e)) = fs::readdir(fd) {
-        let nm = e.name();
-        if !all && nm.as_bytes().first() == Some(&b'.') {
-            continue;
+    loop {
+        let fd = match fs::opendir(shown) {
+            Some(fd) => fd,
+            None => {
+                puts(out, "ls: ");
+                putb(out, abs);
+                puts(out, ": cannot open\n");
+                *status = 1;
+                return;
+            }
+        };
+        let mut best = [0u8; 64];
+        let mut best_len = 0usize;
+        let mut best_mode = 0u16;
+        let mut found = false;
+        while let Some(Some(e)) = fs::readdir(fd) {
+            let nm = e.name();
+            let nb = nm.as_bytes();
+            if nb.is_empty() || nb.len() > 64 {
+                continue;
+            }
+            if !all && nb[0] == b'.' {
+                continue;
+            }
+            if have_prev && nb <= &prev[..prev_len] {
+                continue;
+            }
+            if !found || nb < &best[..best_len] {
+                best[..nb.len()].copy_from_slice(nb);
+                best_len = nb.len();
+                best_mode = e.mode;
+                found = true;
+            }
         }
+        fs::close(fd);
+        if !found {
+            break;
+        }
+        let nb = &best[..best_len];
         if long {
-            putc(out, if e.mode == fs::MODE_DIR { b'd' } else { b'-' });
+            putc(out, if best_mode == fs::MODE_DIR { b'd' } else { b'-' });
             putc(out, b' ');
             let mut full = [0u8; PATH_MAX];
-            let fl = join_path(abs, nm.as_bytes(), &mut full);
+            let fl = join_path(abs, nb, &mut full);
             let sz = fs::stat(to_str(&full[..fl]))
                 .map(|s| s.size as u64)
                 .unwrap_or(0);
             put_size(out, sz, human);
             putc(out, b' ');
-            putb(out, nm.as_bytes());
+            putb(out, nb);
             putc(out, b'\n');
         } else {
             /* Columns are separated by two spaces and nothing trails the last
@@ -180,11 +214,13 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
                 putc(out, b' ');
                 putc(out, b' ');
             }
-            putb(out, nm.as_bytes());
+            putb(out, nb);
         }
         any = true;
+        prev[..best_len].copy_from_slice(nb);
+        prev_len = best_len;
+        have_prev = true;
     }
-    fs::close(fd);
     if any && !long {
         putc(out, b'\n');
     }
@@ -210,26 +246,58 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         *status = 1;
         return;
     }
-    let fd = match fs::opendir(shown) {
-        Some(fd) => fd,
-        None => {
-            puts(out, "ls: ");
-            putb(out, disp);
-            puts(out, ": cannot open\n");
-            *status = 1;
-            return;
-        }
-    };
+    /* Visit child directories in sorted order, like ls_list does for names:
+     * each pass opens the directory, picks the smallest child name after the
+     * previous one, closes the directory and then lists and descends. The
+     * parent descriptor is not held open during the descent, so recursion
+     * still uses at most one descriptor per active level. */
+    let mut prev = [0u8; 64];
+    let mut prev_len = 0usize;
+    let mut have_prev = false;
     loop {
-        let e = match fs::readdir(fd) {
-            Some(Some(e)) => e,
-            _ => break,
+        let fd = match fs::opendir(shown) {
+            Some(fd) => fd,
+            None => {
+                puts(out, "ls: ");
+                putb(out, disp);
+                puts(out, ": cannot open\n");
+                *status = 1;
+                return;
+            }
         };
-        let nm = e.name();
-        let nb = nm.as_bytes();
-        if e.mode != fs::MODE_DIR || nb == b"." || nb == b".." {
-            continue;
+        let mut best = [0u8; 64];
+        let mut best_len = 0usize;
+        let mut found = false;
+        loop {
+            let e = match fs::readdir(fd) {
+                Some(Some(e)) => e,
+                _ => break,
+            };
+            let nm = e.name();
+            let nb = nm.as_bytes();
+            if e.mode != fs::MODE_DIR || nb == b"." || nb == b".." {
+                continue;
+            }
+            if nb.is_empty() || nb.len() > 64 {
+                continue;
+            }
+            if have_prev && nb <= &prev[..prev_len] {
+                continue;
+            }
+            if !found || nb < &best[..best_len] {
+                best[..nb.len()].copy_from_slice(nb);
+                best_len = nb.len();
+                found = true;
+            }
         }
+        fs::close(fd);
+        if !found {
+            break;
+        }
+        let nb = &best[..best_len];
+        prev[..best_len].copy_from_slice(nb);
+        prev_len = best_len;
+        have_prev = true;
         let mut full = [0u8; PATH_MAX];
         let fl = join_path(abs, nb, &mut full);
         if fl == 0 || fl >= PATH_MAX {
@@ -273,7 +341,6 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human,
                 depth + 1, status);
     }
-    fs::close(fd);
 }
 
 fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -583,6 +650,26 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
  * Unknown escapes are copied through with their backslash (`\q` stays `\q`),
  * because a path or a regular expression on the command line must survive
  * `echo -e` unchanged - bash does the same and scripts rely on it. */
+/// Emit one Unicode scalar value as UTF-8 (`\uHHHH` / `\UHHHHHHHH` in
+/// `echo -e`). The caller has already checked the range.
+fn put_utf8(out: &mut dyn Sink, cp: u32) {
+    if cp < 0x80 {
+        putc(out, cp as u8);
+    } else if cp < 0x800 {
+        putc(out, 0xC0 | (cp >> 6) as u8);
+        putc(out, 0x80 | (cp & 0x3F) as u8);
+    } else if cp < 0x10000 {
+        putc(out, 0xE0 | (cp >> 12) as u8);
+        putc(out, 0x80 | ((cp >> 6) & 0x3F) as u8);
+        putc(out, 0x80 | (cp & 0x3F) as u8);
+    } else {
+        putc(out, 0xF0 | (cp >> 18) as u8);
+        putc(out, 0x80 | ((cp >> 12) & 0x3F) as u8);
+        putc(out, 0x80 | ((cp >> 6) & 0x3F) as u8);
+        putc(out, 0x80 | (cp & 0x3F) as u8);
+    }
+}
+
 fn echo_escaped(out: &mut dyn Sink, a: &[u8]) -> bool {
     let mut i = 0usize;
     while i < a.len() {
@@ -628,6 +715,37 @@ fn echo_escaped(out: &mut dyn Sink, a: &[u8]) -> bool {
                     putc(out, b'x');
                 } else {
                     putc(out, (val & 0xff) as u8);
+                }
+            }
+            /* `\uHHHH` and `\UHHHHHHHH`: one to four / one to eight hex
+             * digits naming a Unicode code point, written as UTF-8. bash and
+             * GNU echo both take these, and scripts use `\u4e2d` for CJK text
+             * or `\u2500` for box drawing; nsh printed the escape text. A
+             * code point above U+10FFFF or in the surrogate range becomes
+             * U+FFFD instead of an invalid UTF-8 byte sequence, and no hex
+             * digit at all leaves the two bytes `\u` / `\U` literal. */
+            b'u' | b'U' => {
+                let maxd = if c == b'u' { 4 } else { 8 };
+                let mut val: u32 = 0;
+                let mut digits = 0;
+                while digits < maxd && i < a.len() {
+                    let d = match a[i] {
+                        b'0'..=b'9' => (a[i] - b'0') as u32,
+                        b'a'..=b'f' => (a[i] - b'a') as u32 + 10,
+                        b'A'..=b'F' => (a[i] - b'A') as u32 + 10,
+                        _ => break,
+                    };
+                    val = (val << 4) | d;
+                    i += 1;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    putc(out, b'\\');
+                    putc(out, c);
+                } else if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+                    put_utf8(out, 0xFFFD);
+                } else {
+                    put_utf8(out, val);
                 }
             }
             /* `\0NNN`: up to three octal digits after the zero, as in bash.
@@ -2500,6 +2618,85 @@ fn cmd_false(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn 
 /// rest of the line, so a script that failed its own check carried straight
 /// on with the next statement. A non-numeric operand is refused with status
 /// 2, and extra operands are refused without exiting, as bash does.
+/// `set [--] [arg...]`: with no arguments list every shell variable as
+/// `NAME=value`, sorted the way they are stored; with arguments replace the
+/// positional parameters (`set -- a b c` sets `$1`..`$3`, `$#` to 3). An
+/// option other than `--` is refused with status 2 instead of being treated
+/// as a positional value, because nsh has no `-e`/`-x` option state to turn
+/// on and silently ignoring `set -e` would promise behaviour it lacks.
+fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc < 2 {
+        for k in 0..shell.var_count() {
+            if let Some((n, v)) = shell.var_at(k) {
+                putb(out, n);
+                putc(out, b'=');
+                putb(out, v);
+                putc(out, b'\n');
+            }
+        }
+        return 0;
+    }
+    let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut n = 0usize;
+    let mut opts_done = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            puts(out, "set: invalid option -- '");
+            putc(out, a[1]);
+            puts(out, "'\n");
+            return 2;
+        }
+        opts_done = true;
+        if n < MAX_ARGS {
+            args[n] = a;
+            n += 1;
+        }
+    }
+    shell.set_positional(&args[..n]);
+    0
+}
+
+/// `shift [n]`: drop the first `n` (default 1) positional parameters.
+/// Nothing moves when `n` is greater than `$#` (status 1, "out of range");
+/// a non-numeric count is status 2, the way bash reports it.
+fn cmd_shift(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc > 2 {
+        puts(out, "shift: too many arguments\n");
+        return 1;
+    }
+    let mut n = 1usize;
+    if cmd.argc == 2 {
+        let a = cmd.argv[1];
+        let mut v = 0usize;
+        let mut ok = !a.is_empty();
+        for &b in a {
+            if b.is_ascii_digit() {
+                v = v.saturating_mul(10).saturating_add((b - b'0') as usize);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            puts(out, "shift: ");
+            putb(out, a);
+            puts(out, ": numeric argument required\n");
+            return 2;
+        }
+        n = v;
+    }
+    if !shell.shift_positional(n) {
+        puts(out, "shift: shift count out of range\n");
+        return 1;
+    }
+    0
+}
+
 fn cmd_exit(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc > 2 {
         puts(out, "exit: too many arguments\n");
@@ -3910,11 +4107,16 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
      * does, so `alias foo || ...` can tell the difference between found and
      * not. */
     let mut has_operand = false;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-p" {
+        if !opts_done && a == b"--" {
+            opts_done = true;
             continue;
-        } else if !a.is_empty() && a[0] == b'-' && a != b"-" && !a.contains(&b'=') {
+        }
+        if !opts_done && a == b"-p" {
+            continue;
+        } else if !opts_done && !a.is_empty() && a[0] == b'-' && a != b"-" && !a.contains(&b'=') {
             puts(out, "alias: invalid option -- '");
             putc(out, a[1]);
             puts(out, "'\n");
@@ -3925,11 +4127,17 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     }
     let list_all = !has_operand;
     let mut status = 0;
+    let mut skip_opts = true;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-p" {
+        if skip_opts && a == b"--" {
+            skip_opts = false;
             continue;
         }
+        if skip_opts && a == b"-p" {
+            continue;
+        }
+        skip_opts = false;
         let mut eq = None;
         for (i, &b) in a.iter().enumerate() {
             if b == b'=' {
@@ -3942,6 +4150,11 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             Some(_) => {}
             None => match shell.get_alias(a) {
                 Some(val) => {
+                    /* bash/POSIX re-inputtable form: `alias name='value'`.
+                     * The bare `name='value'` used to be printed, which is an
+                     * assignment rather than an alias command and would set a
+                     * variable if pasted back into the shell. */
+                    puts(out, "alias ");
                     putb(out, a);
                     puts(out, "='");
                     putb(out, val);
@@ -3961,6 +4174,7 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             if a.nlen == 0 {
                 continue;
             }
+            puts(out, "alias ");
             putb(out, &a.name[..a.nlen]);
             puts(out, "='");
             putb(out, &a.val[..a.vlen]);
@@ -4794,6 +5008,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("true", cmd_true),
     ("false", cmd_false),
     ("exit", cmd_exit),
+    ("set", cmd_set),
+    ("shift", cmd_shift),
     ("whoami", cmd_whoami),
     ("which", cmd_which),
     ("touch", cmd_touch),

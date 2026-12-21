@@ -264,6 +264,193 @@ pub fn sep_kind(line: &[u8], pos: usize) -> u8 {
     }
 }
 
+/// Check a line for syntax problems that must be refused before any part of
+/// it runs. Returns a short description of the first problem, or `None`.
+///
+/// Before this, the line was cut into statements and each piece was simply
+/// run, so text that every POSIX shell rejects came out as a silent partial
+/// run:
+///
+/// * `echo 'abc` and `echo "abc` ran `echo` with the unfinished word instead
+///   of reporting the missing closing quote;
+/// * `echo $(echo a` printed the text `$(echo a` literally;
+/// * `echo a; ; echo b`, `; echo a`, `echo a |`, `| echo a`, `echo a &&` and
+///   `echo a ||` dropped the empty piece and ran whatever was left, so a
+///   typo or a pasted line with a missing operand looked accepted.
+///
+/// The rules are the ones the rest of the module already uses: quotes,
+/// backslash escapes and `$( ... )` are opaque units (so a `;` or `|` inside
+/// them is not an operator), a binary separator (`;`, `&&`, `||`, `|`) must
+/// have a command before and after it, a trailing `;` or `&` is fine, and a
+/// trailing `&&`/`||`/`|` is "unexpected end of file". Redirection operators
+/// are skipped as operators, including `>&`/`<&` descriptor words, so
+/// `echo a 2>&1 | wc -c` is valid syntax here (the fd restriction is a
+/// separate, later check).
+pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
+    let len = line.len();
+    let mut i = 0usize;
+    /* `empty` is true while the current simple command has no word yet (start
+     * of line, or just after a separator/pipe). `after_op` is true right after
+     * a separator or pipe; `missing` is true when the separator that was last
+     * seen still needs a command after it (`&&`, `||`, `|`). */
+    let mut empty = true;
+    let mut after_op = false;
+    let mut missing = false;
+    while i < len {
+        let c = line[i];
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            i += 1;
+            continue;
+        }
+        if c == b'\'' {
+            let mut p = i + 1;
+            while p < len && line[p] != b'\'' {
+                p += 1;
+            }
+            if p >= len {
+                return Some("unterminated single quote");
+            }
+            i = p + 1;
+            empty = false;
+            after_op = false;
+            missing = false;
+            continue;
+        }
+        if c == b'"' {
+            let mut p = i + 1;
+            let mut closed = false;
+            while p < len {
+                if line[p] == b'\\' && p + 1 < len {
+                    p += 2;
+                    continue;
+                }
+                if line[p] == b'$' && p + 1 < len && line[p + 1] == b'(' {
+                    match skip_subst(line, p) {
+                        Some(close) => {
+                            p = close + 1;
+                            continue;
+                        }
+                        None => return Some("unterminated $("),
+                    }
+                }
+                if line[p] == b'"' {
+                    closed = true;
+                    p += 1;
+                    break;
+                }
+                p += 1;
+            }
+            if !closed {
+                return Some("unterminated double quote");
+            }
+            i = p;
+            empty = false;
+            after_op = false;
+            missing = false;
+            continue;
+        }
+        if c == b'\\' {
+            i += if i + 1 < len { 2 } else { 1 };
+            empty = false;
+            after_op = false;
+            missing = false;
+            continue;
+        }
+        if c == b'$' && i + 1 < len && line[i + 1] == b'(' {
+            match skip_subst(line, i) {
+                Some(close) => {
+                    i = close + 1;
+                    empty = false;
+                    after_op = false;
+                    missing = false;
+                    continue;
+                }
+                None => return Some("unterminated $("),
+            }
+        }
+        if c == b';' {
+            if i + 1 < len && line[i + 1] == b';' {
+                return Some("unexpected token ';;'");
+            }
+            if empty || after_op {
+                return Some("unexpected token ';'");
+            }
+            i += 1;
+            empty = true;
+            after_op = true;
+            missing = false;
+            continue;
+        }
+        if c == b'|' {
+            if i + 1 < len && line[i + 1] == b'|' {
+                if empty || after_op {
+                    return Some("unexpected token '||'");
+                }
+                i += 2;
+                empty = true;
+                after_op = true;
+                missing = true;
+                continue;
+            }
+            if empty || after_op {
+                return Some("unexpected token '|'");
+            }
+            i += 1;
+            empty = true;
+            after_op = true;
+            missing = true;
+            continue;
+        }
+        if c == b'&' {
+            if i + 1 < len && line[i + 1] == b'&' {
+                if empty || after_op {
+                    return Some("unexpected token '&&'");
+                }
+                i += 2;
+                empty = true;
+                after_op = true;
+                missing = true;
+                continue;
+            }
+            if empty || after_op {
+                return Some("unexpected token '&'");
+            }
+            i += 1;
+            empty = true;
+            after_op = true;
+            missing = false;
+            continue;
+        }
+        if c == b'<' || c == b'>' {
+            /* Redirection operator: `>`, `>>`, `>&1`, `>&-`, `<`, `<<`,
+             * `<&0`. It neither starts nor finishes a command word, so `empty`
+             * and `after_op` stay as they are. */
+            i += 1;
+            if i < len && line[i] == c {
+                i += 1;
+            } else if i < len && line[i] == b'&' {
+                i += 1;
+                if i < len && line[i] == b'-' {
+                    i += 1;
+                } else {
+                    while i < len && line[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        empty = false;
+        after_op = false;
+        missing = false;
+        i += 1;
+    }
+    if missing {
+        return Some("unexpected end of file");
+    }
+    None
+}
+
 /// Split a statement into pipeline stages on top-level `|`. Fills `ranges`
 /// (up to 8) and returns the count.
 ///

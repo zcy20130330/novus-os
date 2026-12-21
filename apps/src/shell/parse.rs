@@ -553,6 +553,28 @@ fn finish_subst(
     }
 }
 
+/// Append every positional parameter, separated by one space (`$@`, `$*`,
+/// `$@`). With no parameters nothing is appended.
+fn push_positional_all(
+    shell: &Shell,
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    quoted: bool,
+) {
+    let n = shell.positional_count();
+    for idx in 1..=n {
+        if idx > 1 {
+            push_char(w, q, wlen, b' ', quoted);
+        }
+        if let Some(v) = shell.positional(idx) {
+            for &b in v.iter() {
+                push_char(w, q, wlen, b, quoted);
+            }
+        }
+    }
+}
+
 /// Expand `$NAME` starting at a `$`; advances `i` past the name.
 #[allow(clippy::too_many_arguments)]
 fn expand_var(
@@ -573,6 +595,39 @@ fn expand_var(
         push_int(w, q, wlen, shell.last, quoted);
         return j + 1;
     }
+    /* Special and positional parameters. Before this `$#`, `$@` and `$*`
+     * came out literally and `$1`..`$9` looked up a variable whose name was a
+     * digit, so `set -- a b` / `echo $#` could not work at all. `$@` and `$*`
+     * are joined with single spaces: nsh does not field-split the result of
+     * an expansion, so for `echo` the text is the same as bash's. */
+    if j < len {
+        match seg[j] {
+            b'#' => {
+                push_int(w, q, wlen, shell.positional_count() as i32, quoted);
+                return j + 1;
+            }
+            b'@' | b'*' => {
+                push_positional_all(shell, w, q, wlen, quoted);
+                return j + 1;
+            }
+            b'0' => {
+                for &b in b"nsh" {
+                    push_char(w, q, wlen, b, quoted);
+                }
+                return j + 1;
+            }
+            b'1'..=b'9' => {
+                let idx = (seg[j] - b'0') as usize;
+                if let Some(v) = shell.positional(idx) {
+                    for &b in v.iter() {
+                        push_char(w, q, wlen, b, quoted);
+                    }
+                }
+                return j + 1;
+            }
+            _ => {}
+        }
+    }
     /* `${NAME}` and `${?}`: the braced form is the only way to put a
      * variable next to a name byte (`${HOME}x` is not `$HOMEx`) and the
      * usual spelling in scripts. Before this the braces were printed
@@ -583,6 +638,55 @@ fn expand_var(
         if ns + 1 < len && seg[ns] == b'?' && seg[ns + 1] == b'}' {
             push_int(w, q, wlen, shell.last, quoted);
             return ns + 2;
+        }
+        if ns + 1 < len && seg[ns] == b'#' && seg[ns + 1] == b'}' {
+            push_int(w, q, wlen, shell.positional_count() as i32, quoted);
+            return ns + 2;
+        }
+        /* `${#NAME}`: the length in bytes of a variable. Only the length of
+         * the substituted text is ever used, so the unit is bytes. */
+        if ns < len && seg[ns] == b'#' {
+            let mut k = ns + 1;
+            while k < len && is_var_char(seg[k]) {
+                k += 1;
+            }
+            if k > ns + 1 && k < len && seg[k] == b'}' {
+                let n = shell.get_var(&seg[ns + 1..k]).map(|v| v.len()).unwrap_or(0);
+                push_int(w, q, wlen, n as i32, quoted);
+                return k + 1;
+            }
+        }
+        if ns + 1 < len && (seg[ns] == b'@' || seg[ns] == b'*') && seg[ns + 1] == b'}' {
+            push_positional_all(shell, w, q, wlen, quoted);
+            return ns + 2;
+        }
+        /* `${1}` .. `${9}` (and multi-digit forms, which simply read as
+         * "not set" past POS_MAX): a braced all-digit name is a positional
+         * parameter, not a variable. `${0}` is the shell name. */
+        {
+            let mut d = ns;
+            while d < len && seg[d].is_ascii_digit() {
+                d += 1;
+            }
+            if d > ns && d < len && seg[d] == b'}' {
+                let mut idx = 0usize;
+                for &b in &seg[ns..d] {
+                    idx = idx.saturating_mul(10).saturating_add((b - b'0') as usize);
+                    if idx > 100000 {
+                        break;
+                    }
+                }
+                if idx == 0 {
+                    for &b in b"nsh" {
+                        push_char(w, q, wlen, b, quoted);
+                    }
+                } else if let Some(v) = shell.positional(idx) {
+                    for &b in v.iter() {
+                        push_char(w, q, wlen, b, quoted);
+                    }
+                }
+                return d + 1;
+            }
         }
         let mut k = ns;
         while k < len && is_var_char(seg[k]) {

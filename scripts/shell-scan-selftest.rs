@@ -18,7 +18,7 @@
 #[allow(dead_code)]
 mod scan;
 
-use scan::{comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind, skip_subst, trim};
+use scan::{check_syntax, comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind, skip_subst, trim};
 
 fn split_stmts(line: &[u8]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -220,6 +220,60 @@ fn main() {
         if got != want {
             fails += 1;
             println!("FAIL comment_start input={:?} got={} want={}", input, got, want);
+        }
+    }
+
+    /* ---- 6. 语法检查（check_syntax）---- */
+    /* 引号 / `$(` 未闭合、开头或连续运算符、结尾悬空的 `&&` / `||` / `|`
+       都要在跑任何语句之前拒绝；引号内、转义、`$( )` 里的运算符不算，
+       重定向运算符（含 `>&`/`<&`）不算，行尾的 `;` 和 `&` 是合法的。 */
+    let syn_cases: &[(&str, Option<&str>)] = &[
+        ("", None),
+        ("   ", None),
+        ("echo a", None),
+        ("echo a; echo b", None),
+        ("echo a && echo b || echo c", None),
+        ("echo a;", None),
+        ("echo 'a;b|c&&d'", None),
+        ("echo \"a;b|c&&d\"", None),
+        ("echo a\\;b", None),
+        ("echo $(echo a; echo b)", None),
+        ("echo \"$(echo a | cat)\"", None),
+        ("echo $((1+2))", None),
+        ("echo a 2>&1", None),
+        ("echo a 2>&1 | wc -l", None),
+        ("cat <&0", None),
+        ("echo a &>/f", None),
+        ("echo a &", None),
+        ("echo a >/f; echo b", None),
+        ("echo >/f", None),
+        (">/f", None),
+        ("echo 'abc", Some("unterminated single quote")),
+        ("echo \"abc", Some("unterminated double quote")),
+        ("echo $(echo a", Some("unterminated $(")),
+        ("echo \"a $(b\"", Some("unterminated $(")),
+        ("echo $(echo 'a)", Some("unterminated $(")),
+        ("echo a; ; echo b", Some("unexpected token ';'")),
+        ("; echo a", Some("unexpected token ';'")),
+        ("echo a;; echo b", Some("unexpected token ';;'")),
+        ("echo a && ; echo b", Some("unexpected token ';'")),
+        ("| echo a", Some("unexpected token '|'")),
+        ("echo a | | cat", Some("unexpected token '|'")),
+        ("&& echo a", Some("unexpected token '&&'")),
+        ("echo a && && echo b", Some("unexpected token '&&'")),
+        ("|| echo a", Some("unexpected token '||'")),
+        ("echo a || || echo b", Some("unexpected token '||'")),
+        ("echo a |", Some("unexpected end of file")),
+        ("echo a &&", Some("unexpected end of file")),
+        ("echo a ||", Some("unexpected end of file")),
+        ("echo a && echo b |", Some("unexpected end of file")),
+    ];
+    for &(input, want) in syn_cases {
+        checks += 1;
+        let got = check_syntax(input.as_bytes());
+        if got != want {
+            fails += 1;
+            println!("FAIL check_syntax input={:?} got={:?} want={:?}", input, got, want);
         }
     }
 

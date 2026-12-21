@@ -27,7 +27,7 @@ pub mod crypto;
 /* Statement/pipeline cutting lives in `scan.rs` so the host selftest can
  * compile it on its own; `trim` keeps its old `shell::trim` name. */
 pub use scan::trim;
-use scan::{comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind};
+use scan::{check_syntax, comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind};
 
 use crate::fs;
 
@@ -47,6 +47,10 @@ pub const HIST_LINE_MAX: usize = 192;
 /// than any real chain and still bounded, so a ring of aliases reports itself
 /// instead of running until the stack is gone.
 pub const SHELL_AEXP_MAX: usize = 8;
+/// Positional parameters (`set -- a b`, `$1`, `$#`, `$@`) are kept in a
+/// fixed table like everything else: `$1`..`$8`, each up to 64 bytes.
+pub const POS_MAX: usize = 8;
+pub const POS_LEN: usize = 64;
 
 /// Anything the shell can write to: the terminal window, or a capture buffer
 /// used for `$(...)` and pipes.
@@ -349,6 +353,11 @@ pub struct Shell {
     /// command substitution saves and restores it, so `$(exit 3)` only ends the
     /// substitution.
     pub exit_code: Option<i32>,
+    /// Positional parameters: `set -- a b c` fills these, `shift` drops the
+    /// front ones, and `$#` / `$1`..`$9` / `$@` / `$*` read them.
+    pos: [[u8; POS_LEN]; POS_MAX],
+    pos_len: [usize; POS_MAX],
+    pcount: usize,
 }
 
 impl Shell {
@@ -383,6 +392,9 @@ impl Shell {
             spill_seq: 0,
             spill_live: 0,
             exit_code: None,
+            pos: [[0u8; POS_LEN]; POS_MAX],
+            pos_len: [0usize; POS_MAX],
+            pcount: 0,
         };
         s.cwd[0] = b'/';
         /* A home directory that exists. The standard tree gives every user
@@ -473,6 +485,73 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// Number of variables currently set (`env`, `set` listing).
+    pub fn var_count(&self) -> usize {
+        self.vcount
+    }
+
+    /// The `idx`-th variable as `(name, value)`; `None` past the end.
+    pub fn var_at(&self, idx: usize) -> Option<(&[u8], &[u8])> {
+        if idx < self.vcount {
+            let v = &self.vars[idx];
+            Some((&v.name[..v.nlen], &v.val[..v.vlen]))
+        } else {
+            None
+        }
+    }
+
+    /// Replace the positional parameters with `args` (`set -- ...`). The
+    /// pieces are copied: callers pass slices of the parse scratch buffer,
+    /// which is gone when the next statement is parsed.
+    pub fn set_positional(&mut self, args: &[&[u8]]) {
+        self.pcount = 0;
+        for (k, a) in args.iter().enumerate() {
+            if k >= POS_MAX {
+                break;
+            }
+            let n = fit_bytes(a, POS_LEN);
+            self.pos[k][..n].copy_from_slice(&a[..n]);
+            self.pos_len[k] = n;
+            self.pcount = k + 1;
+        }
+        for k in self.pcount..POS_MAX {
+            self.pos_len[k] = 0;
+        }
+    }
+
+    pub fn positional_count(&self) -> usize {
+        self.pcount
+    }
+
+    /// The 1-based positional parameter `idx` (`$1` is `idx == 1`).
+    pub fn positional(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= 1 && idx <= self.pcount {
+            Some(&self.pos[idx - 1][..self.pos_len[idx - 1]])
+        } else {
+            None
+        }
+    }
+
+    /// Drop the first `n` positional parameters. Returns false (and changes
+    /// nothing) when `n` is larger than the current count, as POSIX `shift`
+    /// must fail without shifting.
+    pub fn shift_positional(&mut self, n: usize) -> bool {
+        if n > self.pcount {
+            return false;
+        }
+        let left = self.pcount - n;
+        for k in 0..left {
+            self.pos[k] = self.pos[k + n];
+            self.pos_len[k] = self.pos_len[k + n];
+        }
+        for k in left..self.pcount {
+            self.pos[k] = [0u8; POS_LEN];
+            self.pos_len[k] = 0;
+        }
+        self.pcount = left;
+        true
     }
 
     pub fn del_var(&mut self, name: &[u8]) {
@@ -691,6 +770,17 @@ impl Shell {
         if let Some(c) = self.exit_code {
             self.last = c;
             return c;
+        }
+        /* Refuse malformed lines before any statement runs (see
+         * scan::check_syntax): an unclosed quote, an unclosed `$(`, a leading
+         * or doubled `;`, or a trailing `&&`/`||`/`|`. A shell exits 2 for a
+         * syntax error and runs nothing from the line. */
+        if let Some(what) = check_syntax(line) {
+            out.write(b"nsh: syntax error: ");
+            out.write(what.as_bytes());
+            out.write(b"\n");
+            self.last = 2;
+            return 2;
         }
         let mut pos = 0usize;
         let len = line.len();
