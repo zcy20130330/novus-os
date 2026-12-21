@@ -1156,6 +1156,7 @@ fn main() {
     test_shell_posix_456(&mut h);
     test_shell_posix_457(&mut h);
     test_shell_posix_458(&mut h);
+    test_shell_posix_459(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2384,4 +2385,96 @@ fn test_shell_posix_458(h: &mut Harness) {
     h.expect("ans.unterm.esc", "echo $'a\\'", 2, "nsh: syntax error: unterminated single quote\n");
     h.expect("ans.unterm.semi", "echo first; echo $'a; echo b", 2, "nsh: syntax error: unterminated single quote\n");
     h.expect("ans.recover", "echo ok", 0, "ok\n");
+}
+
+/// Round 459: the remaining bash `${name@op}` transforms: `@E` decodes
+/// ANSI-C escapes in the value, `@A` spells the variable back as
+/// `NAME='value'` / `NAME=$'...'`, `@K` is the quoted scalar key form and
+/// `@a` (no attributes in nsh) is empty. `/tmp` reference outputs from msys
+/// bash 5.3 C.utf8 (probe459a..f.sh).
+fn test_shell_posix_459(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- ${name@E}: decode ANSI-C escapes ---- */
+    h.expect("atE.plain", "v=abc; echo \"${v@E}\"", 0, "abc\n");
+    h.expect("atE.tab", "v='a\\tb'; echo \"${v@E}\"", 0, "a\tb\n");
+    h.expect("atE.nl", "v='a\\nb'; echo \"${v@E}\" | wc -l", 0, "2\n");
+    h.expect("atE.simple", "v='\\a\\b\\e\\E\\f\\r\\v'; printf '%s' \"${v@E}\"", 0, "\x07\x08\x1b\x1b\x0c\r\x0b");
+    h.expect("atE.backslash", "v='a\\\\b'; printf '%s' \"${v@E}\"", 0, "a\\b");
+    h.expect("atE.quotes", "v='a\\\"b\\?c'; printf '%s' \"${v@E}\"", 0, "a\"b?c");
+    h.expect("atE.squote", "v=\"a\\'b\"; printf '%s' \"${v@E}\"", 0, "a'b");
+    h.expect("atE.octal", "v='\\101\\102\\7'; printf '%s' \"${v@E}\"", 0, "AB\x07");
+    h.expect("atE.octal.3", "v='\\0101'; printf '%s' \"${v@E}\"", 0, "\x081");
+    h.expect("atE.hex", "v='\\x41\\x4a\\x1Z'; printf '%s' \"${v@E}\"", 0, "AJ\x01Z");
+    h.expect("atE.hex2", "v='\\x123'; printf '%s' \"${v@E}\"", 0, "\x123");
+    h.expect("atE.u", "v='\\u4e2d\\u6587'; printf '%s' \"${v@E}\"", 0, "中文");
+    h.expect("atE.U", "v='\\U0001F600'; printf '%s' \"${v@E}\"", 0, "\u{1F600}");
+    h.expect("atE.u.bad", "echo A${v_unset}${x@E}B; x='\\uD800'; echo A${x@E}B", 0, "AB\nA\u{FFFD}B\n");
+    h.expect("atE.mixed", "v='\\x41\\u4e2d\\0101'; echo \"${v@E}\"", 0, "A中\x081\n");
+    h.expect("atE.unknown", "v='\\q\\z\\X41'; printf '%s' \"${v@E}\"", 0, "\\q\\z\\X41");
+    h.expect("atE.nodigit", "v='\\x\\u\\U'; printf '%s' \"${v@E}\"", 0, "\\x\\u\\U");
+    h.expect("atE.trailing", "v='a\\'; printf '%s' \"${v@E}\"", 0, "a\\");
+    h.expect("atE.onlybs", "v='\\'; printf '%s' \"${v@E}\"", 0, "\\");
+    h.expect("atE.bs.space", "v='a\\ b'; printf '[%s]' \"${v@E}\"", 0, "[a\\ b]");
+    h.expect("atE.ctrl", "v='\\cA'; printf '%s' \"${v@E}\"", 0, "\x01");
+    h.expect("atE.ctrl.del", "v='\\c?'; printf '%s' \"${v@E}\"", 0, "\x7f");
+    h.expect("atE.ctrl.esc", "v='\\c\\\\'; printf '%s' \"${v@E}\"", 0, "\x1c");
+    h.expect("atE.ctrl.end", "v='a\\c'; printf '%s' \"${v@E}\"", 0, "a\\c");
+    /* No closing quote in a value: `\c'` is the control escape for `'`. */
+    h.expect("atE.ctrl.quote", "v=\"a\\c'\"; printf '%s' \"${v@E}\"", 0, "a\x07");
+    h.expect("atE.nul", "v='a\\0b'; echo \"${v@E}\"", 0, "a\n");
+    h.expect("atE.nul.hex", "v='a\\x0zb'; echo \"[${v@E}]\"", 0, "[a]\n");
+    h.expect("atE.nul.after", "v='a\\0b'; echo \"x${v@E}y\"", 0, "xay\n");
+    h.expect("atE.unset", "echo \"[${nope@E}]\"", 0, "[]\n");
+    h.expect("atE.empty", "e=; echo \"[${e@E}]\"", 0, "[]\n");
+    h.expect("atE.in.word", "v='\\t'; echo \"x${v@E}y\"", 0, "x\ty\n");
+    h.expect("atE.pos", "set -- 'a\\tb' c; printf '%s' \"${1@E}\"", 0, "a\tb");
+    h.expect("atE.at", "set -- 'a\\tb' c; echo ${@@E}", 0, "a\tb c\n");
+    h.expect("atE.glob", "v='*'; echo ${v@E}", 0, "*\n");
+
+    /* ---- ${name@A}: assignment statement form ---- */
+    h.expect("atA.space", "v='a b'; echo \"${v@A}\"", 0, "v='a b'\n");
+    h.expect("atA.quote", "v=\"a'b\"; echo \"${v@A}\"", 0, "v='a'\\''b'\n");
+    h.expect("atA.plain", "v=hello; echo \"${v@A}\"", 0, "v='hello'\n");
+    h.expect("atA.empty", "e=; echo \"${e@A}\"", 0, "e=''\n");
+    h.expect("atA.unset", "unset nope; echo \"[${nope@A}]\"", 0, "[]\n");
+    h.expect("atA.dollar", "v='a$b'; echo \"${v@A}\"", 0, "v='a$b'\n");
+    h.expect("atA.backslash", "v='a\\b'; echo \"${v@A}\"", 0, "v='a\\b'\n");
+    h.expect("atA.trailing.bs", "v='a\\'; echo \"${v@A}\"", 0, "v='a\\'\n");
+    h.expect("atA.utf8", "v='中文 a'; echo \"${v@A}\"", 0, "v='中文 a'\n");
+    h.expect("atA.nl", "v=$'a\\nb'; echo \"${v@A}\"", 0, "v=$'a\\nb'\n");
+    h.expect("atA.tab", "v=$'a\\tb'; echo \"${v@A}\"", 0, "v=$'a\\tb'\n");
+    h.expect("atA.ctl", "v=$'a\\x01b'; echo \"${v@A}\"", 0, "v=$'a\\001b'\n");
+    h.expect("atA.del", "v=$'a\\x7fb'; echo \"${v@A}\"", 0, "v=$'a\\177b'\n");
+    h.expect("atA.esc", "v=$'a\\x1bb'; echo \"${v@A}\"", 0, "v=$'a\\Eb'\n");
+    h.expect("atA.bel", "v=$'a\\x07b'; echo \"${v@A}\"", 0, "v=$'a\\ab'\n");
+    h.expect("atA.mix", "v=$'a\\nb\\'c\\\\d\"e'; echo \"${v@A}\"", 0, "v=$'a\\nb\\'c\\\\d\"e'\n");
+    h.expect("atA.glob", "v='*'; echo ${v@A}", 0, "v='*'\n");
+    h.expect("atA.pos1", "set -- p1; echo \"[${1@A}]\"", 0, "[]\n");
+    h.expect("atA.pos0", "echo \"[${0@A}]\"", 0, "[]\n");
+    h.expect("atA.at", "set -- p1 'p 2'; echo ${@@A}", 0, "set -- 'p1' 'p 2'\n");
+    h.expect("atA.star", "set -- p1 'p 2'; echo ${*@A}", 0, "set -- 'p1' 'p 2'\n");
+    h.expect("atA.at.one", "set -- p1; echo ${@@A}", 0, "set -- 'p1'\n");
+    h.expect("atA.at.empty", "set --; echo \"[${@@A}]\"", 0, "[]\n");
+
+    /* ---- ${name@K}: quoted scalar form, same text as @Q ---- */
+    h.expect("atK.plain", "v=hello; echo \"${v@K}\"", 0, "'hello'\n");
+    h.expect("atK.space", "v='a b'; echo \"${v@K}\"", 0, "'a b'\n");
+    h.expect("atK.quote", "v=\"a'b\"; echo \"${v@K}\"", 0, "'a'\\''b'\n");
+    h.expect("atK.empty", "e=; echo \"[${e@K}]\"", 0, "['']\n");
+    h.expect("atK.unset", "echo \"[${nope@K}]\"", 0, "[]\n");
+    h.expect("atK.glob", "v='*'; echo ${v@K}", 0, "'*'\n");
+    h.expect("atK.at", "set -- p1 'p 2'; echo ${@@K}", 0, "'p1' 'p 2'\n");
+
+    /* ---- ${name@a}: no attribute flags on nsh variables ---- */
+    h.expect("ata.var", "x=1; echo \"[${x@a}]\"", 0, "[]\n");
+    h.expect("ata.unset", "echo \"[${nope@a}]\"", 0, "[]\n");
+    h.expect("ata.empty", "e=; echo \"[${e@a}]\"", 0, "[]\n");
+    h.expect("ata.at", "set -- p1 p2; echo \"[${@@a}]\"", 0, "[ ]\n");
+    h.expect("ata.at.empty", "set --; echo \"[${@@a}]\"", 0, "[]\n");
+    h.expect("ata.pos1", "set -- p1; echo \"[${1@a}]\"", 0, "[]\n");
+
+    /* ---- operators that remain unsupported still refuse the statement ---- */
+    h.expect("at459.bad.P", "v=x; echo ${v@P}", 1, "nsh: ${v@P}: bad substitution\n");
+    h.expect("at459.recover", "echo ok", 0, "ok\n");
 }

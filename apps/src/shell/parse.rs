@@ -154,11 +154,32 @@ fn push_ansi_c(
     q: &mut [bool; PATH_MAX],
     wlen: &mut usize,
 ) -> usize {
+    decode_ansi_c(seg, i + 2, true, w, q, wlen)
+}
+
+/// Escape decoder shared by `$'...'` and `${name@E}`.
+///
+/// `stop_at_quote = true` is the `$'...'` unit: a `'` ends the run (returns
+/// the index just past it), `\c` followed by the closing `'` stays literal
+/// (that quote is the terminator, not a control target), and a NUL byte
+/// stops output for the rest of the unit by skipping ahead to that quote.
+///
+/// `stop_at_quote = false` is the whole value of `${name@E}`: there is no
+/// closing quote, so `'` is plain data (and `\c'` is a control escape,
+/// 0x07), the run ends at `seg.len()`, and a NUL simply ends the output.
+fn decode_ansi_c(
+    seg: &[u8],
+    start: usize,
+    stop_at_quote: bool,
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) -> usize {
     let len = seg.len();
-    let mut k = i + 2;
+    let mut k = start;
     while k < len {
         let c = seg[k];
-        if c == b'\'' {
+        if c == b'\'' && stop_at_quote {
             return k + 1;
         }
         if c != b'\\' || k + 1 >= len {
@@ -199,7 +220,7 @@ fn push_ansi_c(
             let b = (v & 0xff) as u8;
             k += 1 + d;
             if b == 0 {
-                return skip_to_ansi_c_end(seg, k);
+                return if stop_at_quote { skip_to_ansi_c_end(seg, k) } else { len };
             }
             push_char(w, q, wlen, b, true);
             continue;
@@ -230,23 +251,25 @@ fn push_ansi_c(
             if e == b'x' {
                 let b = (v & 0xff) as u8;
                 if b == 0 {
-                    return skip_to_ansi_c_end(seg, k);
+                    return if stop_at_quote { skip_to_ansi_c_end(seg, k) } else { len };
                 }
                 push_char(w, q, wlen, b, true);
             } else {
                 if v == 0 {
-                    return skip_to_ansi_c_end(seg, k);
+                    return if stop_at_quote { skip_to_ansi_c_end(seg, k) } else { len };
                 }
                 push_utf8_cp(w, q, wlen, v, true);
             }
             continue;
         }
         if e == b'c' {
-            if k + 2 >= len || seg[k + 2] == b'\'' {
+            if k + 2 >= len || (stop_at_quote && seg[k + 2] == b'\'') {
                 /* `\c` at the end of the string is literal (the `'` that
                  * follows is the closing quote, not a control target: using
                  * it as `'` & 0x1f ate the quote and swallowed the rest of
-                 * the line, so `$'\c'` printed BEL instead of `\c`). */
+                 * the line, so `$'\c'` printed BEL instead of `\c`). In a
+                 * `${name@E}` value there is no closing quote, so `\c'`
+                 * there really is the control escape for `'` (0x07). */
                 push_char(w, q, wlen, b'\\', true);
                 push_char(w, q, wlen, b'c', true);
                 k += 2;
@@ -260,7 +283,7 @@ fn push_ansi_c(
             let r = if x == b'?' { 0x7fu8 } else { x & 0x1f };
             k += if esc_pair { 4 } else { 3 };
             if r == 0 {
-                return skip_to_ansi_c_end(seg, k);
+                return if stop_at_quote { skip_to_ansi_c_end(seg, k) } else { len };
             }
             push_char(w, q, wlen, r, true);
             continue;
@@ -1462,15 +1485,22 @@ fn expand_var(
                 return k + 1;
             }
         }
-        /* `${name@Q}`, `${name@U}`, `${name@u}`, `${name@L}`: transform the
-         * value. Q quotes it for reuse as shell input (`'a b'`, an embedded
-         * quote becomes `'\''`), U/L fold the whole value to upper/lower
-         * case, u only the first byte (ASCII, like the rest of the shell).
-         * A set-but-empty variable quotes as `''`; an unset one expands to
-         * nothing. `${@@Q}` / `${*@Q}` transform each positional parameter
-         * and join them with spaces. Any other operator refuses the
-         * statement with `bad substitution` instead of handing back the
-         * untransformed value. */
+        /* `${name@Q}`, `${name@K}`, `${name@U}`, `${name@u}`, `${name@L}`,
+         * `${name@E}`, `${name@A}`, `${name@a}`: transform the value.
+         * Q quotes it for reuse as shell input (`'a b'`, an embedded quote
+         * becomes `'\''`), K is the same quoted text for a plain variable,
+         * U/L fold the whole value to upper/lower case, u only the first
+         * byte (ASCII, like the rest of the shell), E decodes ANSI-C
+         * escapes (`v='a\tb'; echo "${v@E}"` prints a tab), A spells the
+         * variable back as `name='value'` (see `push_a_quoted`), and a
+         * lists attribute flags (none, so empty). A set-but-empty variable
+         * quotes as `''`; an unset one expands to nothing. `${@@op}` /
+         * `${*@op}` transform each positional parameter and join them with
+         * spaces; `${@@A}` / `${*@A}` spell the whole list as
+         * `set -- 'p1' 'p 2'` (nothing when there are no parameters, as in
+         * bash). Any other operator refuses the statement with
+         * `bad substitution` instead of handing back the untransformed
+         * value. */
         {
             let mut k = ns;
             if ns < len && (seg[ns] == b'@' || seg[ns] == b'*') {
@@ -1483,22 +1513,36 @@ fn expand_var(
             if k > ns && k < len && seg[k] == b'@' && k + 2 < len && seg[k + 2] == b'}' {
                 let name = &seg[ns..k];
                 let op = seg[k + 1];
-                if matches!(op, b'Q' | b'U' | b'u' | b'L') {
+                if matches!(op, b'Q' | b'K' | b'U' | b'u' | b'L' | b'E' | b'A' | b'a') {
                     if name == b"@" || name == b"*" {
                         let n = shell.positional_count();
-                        for idx in 1..=n {
-                            if idx > 1 {
-                                push_char(w, q, wlen, b' ', quoted);
+                        if op == b'A' {
+                            if n > 0 {
+                                for &b in b"set --" {
+                                    push_char(w, q, wlen, b, true);
+                                }
+                                for idx in 1..=n {
+                                    push_char(w, q, wlen, b' ', true);
+                                    if let Some(v) = shell.positional(idx) {
+                                        push_a_quoted(v, w, q, wlen);
+                                    }
+                                }
                             }
-                            if let Some(v) = shell.positional(idx) {
-                                push_at_op(op, v, w, q, wlen);
+                        } else {
+                            for idx in 1..=n {
+                                if idx > 1 {
+                                    push_char(w, q, wlen, b' ', quoted);
+                                }
+                                if let Some(v) = shell.positional(idx) {
+                                    push_at_op(op, b"", v, w, q, wlen);
+                                }
                             }
                         }
                     } else {
                         let mut cur = [0u8; 64];
                         let (clen, exists) = param_value(shell, name, &mut cur);
                         if exists {
-                            push_at_op(op, &cur[..clen], w, q, wlen);
+                            push_at_op(op, name, &cur[..clen], w, q, wlen);
                         }
                     }
                     return k + 3;
@@ -1661,32 +1705,129 @@ fn push_var_names_with_prefix(
     }
 }
 
-/// Apply the transform of `${name@Q}`, `${name@U}`, `${name@u}` or
-/// `${name@L}` to one value and append the result to the word buffer.
-/// Every byte is marked literal: the quotes `@Q` produces are data, not
-/// shell syntax, and the folded bytes must not glob either.
+/// Append one value single-quoted for reuse as shell input (`'a b'`, a
+/// quote inside as `'\''`). Shared by `${name@Q}`, `${name@K}` and the
+/// value part of `${name@A}`.
+fn push_q_quoted(
+    val: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    push_char(w, q, wlen, b'\'', true);
+    for &b in val {
+        if b == b'\'' {
+            push_char(w, q, wlen, b'\'', true);
+            push_char(w, q, wlen, b'\\', true);
+            push_char(w, q, wlen, b'\'', true);
+            push_char(w, q, wlen, b'\'', true);
+        } else {
+            push_char(w, q, wlen, b, true);
+        }
+    }
+    push_char(w, q, wlen, b'\'', true);
+}
+
+/// Append one value the way bash's `${name@A}` writes it: `'...'` when the
+/// value is printable UTF-8 (a quote becomes `'\''`), `$'...'` when it
+/// carries a control byte or is not valid UTF-8. Inside `$'...'` the short
+/// escapes bash prints are used (`\a \b \E \f \n \r \t \v`, plus `\\` and
+/// `\'`), every other control / invalid byte becomes a three-digit octal
+/// escape (`\001`, `\037`, `\177`, `\200`). Plain UTF-8 text such as
+/// `中文 a` stays in the single-quoted form, as bash does (probe459d/e.sh).
+fn push_a_quoted(
+    val: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    let valid_utf8 = core::str::from_utf8(val).is_ok();
+    let needs_ansi = !valid_utf8 || val.iter().any(|&b| b < 0x20 || b == 0x7f);
+    if !needs_ansi {
+        push_q_quoted(val, w, q, wlen);
+        return;
+    }
+    push_char(w, q, wlen, b'$', true);
+    push_char(w, q, wlen, b'\'', true);
+    for &b in val {
+        let esc: u8 = match b {
+            0x07 => b'a',
+            0x08 => b'b',
+            0x1b => b'E',
+            0x0c => b'f',
+            0x0a => b'n',
+            0x0d => b'r',
+            0x09 => b't',
+            0x0b => b'v',
+            b'\\' => b'\\',
+            b'\'' => b'\'',
+            _ => 0,
+        };
+        if esc != 0 {
+            push_char(w, q, wlen, b'\\', true);
+            push_char(w, q, wlen, esc, true);
+        } else if b < 0x20 || b == 0x7f || (!valid_utf8 && b >= 0x80) {
+            push_char(w, q, wlen, b'\\', true);
+            push_char(w, q, wlen, b'0' + ((b >> 6) & 7), true);
+            push_char(w, q, wlen, b'0' + ((b >> 3) & 7), true);
+            push_char(w, q, wlen, b'0' + (b & 7), true);
+        } else {
+            push_char(w, q, wlen, b, true);
+        }
+    }
+    push_char(w, q, wlen, b'\'', true);
+}
+
+/// Append `NAME=value` for `${name@A}`.
+fn push_at_a(
+    name: &[u8],
+    val: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    for &b in name {
+        push_char(w, q, wlen, b, true);
+    }
+    push_char(w, q, wlen, b'=', true);
+    push_a_quoted(val, w, q, wlen);
+}
+
+/// Apply the transform of `${name@op}` to one value and append the result
+/// to the word buffer. Every byte is marked literal: the quotes `@Q` /
+/// `@A` produce are data, not shell syntax, and the folded / decoded bytes
+/// must not glob either.
+///
+/// `Q` quote (`'a b'`, embedded quote as `'\''`); `K` the scalar key form
+/// bash prints for a plain variable, which is the same quoted text as `Q`;
+/// `U` / `L` fold the whole value to ASCII upper/lower case and `u` only
+/// the first byte; `E` decodes the value as if it were the body of
+/// `$'...'` (same escapes, same NUL truncation, see `decode_ansi_c`);
+/// `A` spells the variable back as `name='value'` (see `push_a_quoted`);
+/// `a` lists attribute flags, of which nsh variables have none, so nothing.
 fn push_at_op(
     op: u8,
+    name: &[u8],
     val: &[u8],
     w: &mut [u8; PATH_MAX],
     q: &mut [bool; PATH_MAX],
     wlen: &mut usize,
 ) {
     match op {
-        b'Q' => {
-            push_char(w, q, wlen, b'\'', true);
-            for &b in val {
-                if b == b'\'' {
-                    push_char(w, q, wlen, b'\'', true);
-                    push_char(w, q, wlen, b'\\', true);
-                    push_char(w, q, wlen, b'\'', true);
-                    push_char(w, q, wlen, b'\'', true);
-                } else {
-                    push_char(w, q, wlen, b, true);
-                }
-            }
-            push_char(w, q, wlen, b'\'', true);
+        b'Q' | b'K' => push_q_quoted(val, w, q, wlen),
+        b'E' => {
+            decode_ansi_c(val, 0, false, w, q, wlen);
         }
+        b'A' => {
+            /* `${1@A}` on a positional parameter expands to nothing in
+             * bash; only named variables and `set --` (@ / *) have a
+             * spelling. */
+            let positional = !name.is_empty() && name.iter().all(|b| b.is_ascii_digit());
+            if !positional {
+                push_at_a(name, val, w, q, wlen);
+            }
+        }
+        b'a' => {}
         b'U' => {
             for &b in val {
                 push_char(w, q, wlen, b.to_ascii_uppercase(), true);
