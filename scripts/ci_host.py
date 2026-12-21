@@ -451,6 +451,10 @@ OPTIONAL_SHELL = (
     # shell 的路径折叠（apps/src/shell/path.rs）：`~` 与 `~name` 的区别、
     # 反复 `..` 不越过根、输出缓冲不够时拒绝而不是给前缀。
     "shell-path-selftest.sh",
+    # nsh 的顶层行切分（apps/src/shell/scan.rs）：引号、反斜杠转义与
+    # `$( ... )` 是一整个不可拆的单元，`;` `|` `&` 写在其内不切行；
+    # `$( ... )` 的配对括号对引号与转义同样免疫。
+    "shell-scan-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

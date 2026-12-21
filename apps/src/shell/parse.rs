@@ -7,6 +7,7 @@
 //! redirection markers.
 
 use super::path;
+use super::scan;
 use super::{to_str, Capture, Cmd, MAX_ARGS, Shell, PATH_MAX};
 use crate::fs;
 
@@ -421,6 +422,12 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
 
 /// Run `$(...)` starting at a `$` that precedes `(`; advances `i` past the
 /// closing `)`. The result is appended to `w`.
+///
+/// The matching bracket comes from `scan::skip_subst`, the same matcher the
+/// line splitter uses. This function used to count every `)` it saw, so a `)`
+/// inside a quoted argument or escaped as `\)` closed the substitution early:
+/// `echo $(printf '%s' 'a)b')` ran `printf %s 'a` and left the tail `b')` as
+/// an argument of `echo`.
 #[allow(clippy::too_many_arguments)]
 fn finish_subst(
     shell: &mut Shell,
@@ -432,21 +439,7 @@ fn finish_subst(
     quoted: bool,
 ) {
     let start = *i;
-    let mut depth = 1usize;
-    let mut j = start + 2;
-    let len = seg.len();
-    while j < len && depth > 0 {
-        if seg[j] == b'(' {
-            depth += 1;
-        } else if seg[j] == b')' {
-            depth -= 1;
-            if depth == 0 {
-                break;
-            }
-        }
-        j += 1;
-    }
-    if depth == 0 {
+    if let Some(j) = scan::skip_subst(seg, start) {
         let inner = &seg[start + 2..j];
         let mut cap = Capture::new();
         shell.run_subst(inner, &mut cap);

@@ -17,11 +17,17 @@
 #![allow(dead_code)]
 
 pub mod cmds;
+mod scan;
 mod search;
 pub mod parse;
 pub mod path;
 pub mod update;
 pub mod crypto;
+
+/* Statement/pipeline cutting lives in `scan.rs` so the host selftest can
+ * compile it on its own; `trim` keeps its old `shell::trim` name. */
+pub use scan::trim;
+use scan::{has_bg_amp, scan_pipe, scan_sep, sep_kind};
 
 use crate::fs;
 
@@ -950,160 +956,6 @@ pub fn fit_bytes(b: &[u8], max: usize) -> usize {
     n
 }
 
-pub fn trim(b: &[u8]) -> &[u8] {
-    let mut s = 0;
-    let mut e = b.len();
-    while s < e && (b[s] == b' ' || b[s] == b'\t' || b[s] == b'\r' || b[s] == b'\n') {
-        s += 1;
-    }
-    while e > s && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\r' || b[e - 1] == b'\n') {
-        e -= 1;
-    }
-    &b[s..e]
-}
-
-/// Does this statement carry a top-level `&` of its own? `&&` is a separator
-/// and never reaches here (scan_sep cuts the statement at it), so any single
-/// ampersand outside quotes is a request for a background job.
-fn has_bg_amp(stmt: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos < stmt.len() {
-        let c = stmt[pos];
-        if c == b'\'' || c == b'"' {
-            let q = c;
-            pos += 1;
-            while pos < stmt.len() && stmt[pos] != q {
-                pos += 1;
-            }
-            pos += 1;
-            continue;
-        }
-        if c == b'&' {
-            return true;
-        }
-        pos += 1;
-    }
-    false
-}
-
-/// Find the next statement separator (`;`, `&&`, `||`) at the top level
-/// (outside quotes). Returns `(sep_index, next_pos)`; `sep_index == len` means
-/// end of line.
-fn scan_sep(line: &[u8], mut pos: usize) -> (usize, usize) {
-    let len = line.len();
-    while pos < len {
-        let c = line[pos];
-        if c == b'\'' || c == b'"' {
-            let q = c;
-            pos += 1;
-            while pos < len && line[pos] != q {
-                pos += 1;
-            }
-            if pos < len {
-                pos += 1;
-            }
-            continue;
-        }
-        if c == b';' {
-            return (pos, pos + 1);
-        }
-        if c == b'&' && pos + 1 < len && line[pos + 1] == b'&' {
-            return (pos, pos + 2);
-        }
-        if c == b'|' && pos + 1 < len && line[pos + 1] == b'|' {
-            return (pos, pos + 2);
-        }
-        pos += 1;
-    }
-    (len, len)
-}
-
-/// Classify the separator starting at `pos` (0 none, 1 `;`, 2 `&&`, 3 `||`).
-fn sep_kind(line: &[u8], pos: usize) -> u8 {
-    if pos >= line.len() {
-        return 0;
-    }
-    match line[pos] {
-        b';' => 1,
-        b'&' => 2,
-        b'|' => 3,
-        _ => 0,
-    }
-}
-
-/// Split a statement into pipeline stages on top-level `|`. Fills `ranges`
-/// (up to 8) and returns the count.
-fn scan_pipe(stmt: &[u8], ranges: &mut [(usize, usize); 8]) -> usize {
-    let len = stmt.len();
-    let mut start = 0usize;
-    let mut pos = 0usize;
-    let mut count = 0usize;
-    while pos <= len && count < ranges.len() {
-        if pos < len {
-            let c = stmt[pos];
-            if c == b'\'' || c == b'"' {
-                let q = c;
-                pos += 1;
-                while pos < len && stmt[pos] != q {
-                    pos += 1;
-                }
-                if pos < len {
-                    pos += 1;
-                }
-                continue;
-            }
-            if c == b'$' && pos + 1 < len && stmt[pos + 1] == b'(' {
-                /* A pipe inside `$( ... )` belongs to the substitution, not
-                 * to this statement: splitting there used to hand the second
-                 * stage the text `head -1)` and leave the substitution
-                 * unterminated, so `echo $(cat f | head -1)` printed the
-                 * error of a file really named `-1)`. Walk to the matching
-                 * bracket, honouring quotes on the way. */
-                let mut depth = 0usize;
-                let mut q = 0u8;
-                while pos < len {
-                    let d = stmt[pos];
-                    if q != 0 {
-                        if d == q {
-                            q = 0;
-                        }
-                    } else if d == b'\'' || d == b'"' {
-                        q = d;
-                    } else if d == b'(' {
-                        depth += 1;
-                    } else if d == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            pos += 1;
-                            break;
-                        }
-                    }
-                    pos += 1;
-                }
-                continue;
-            }
-            if c == b'|' {
-                let seg = trim(&stmt[start..pos]);
-                if !seg.is_empty() {
-                    ranges[count] = (start, pos);
-                    count += 1;
-                }
-                pos += 1;
-                start = pos;
-                continue;
-            }
-            pos += 1;
-        } else {
-            let seg = trim(&stmt[start..pos]);
-            if !seg.is_empty() {
-                ranges[count] = (start, pos);
-                count += 1;
-            }
-            break;
-        }
-    }
-    count
-}
 
 /// `"<dir>/.nshpipe<seq>"` into `out`, returning the length. The name carries
 /// the sequence number so a pipeline nested in `$( ... )` cannot read the
