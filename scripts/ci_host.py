@@ -312,6 +312,12 @@ OPTIONAL_SHELL = (
     # truncate, and the flags moved to 0x20 in both the record builder and the
     # formatter.
     "ntfs-time-selftest.sh",
+    # The other three copies of those times: the $FILE_NAME key inside the
+    # parent's $I30 entry (what a directory listing is served from) and the
+    # directory's own record. Both were left at 1601-01-01 / at the moment the
+    # directory was created, so a listing showed stale dates and a directory
+    # never showed that anything had been created in it.
+    "ntfs-dir-time-selftest.sh",
     # NTFS $DATA can name a stream whose bytes on the medium are not the file's
     # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. The
     # driver never read the flags at all - a compressed file's runlist is an

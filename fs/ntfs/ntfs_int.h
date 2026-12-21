@@ -132,6 +132,11 @@ static inline UINT64 ntf_now_filetime(void) {
  * A record with no clock (`now == 0`) is left alone. */
 void ntf_record_stamp(UINT8 *rec, UINT64 now, int birth);
 
+/* A name was added to `dir` or removed from it: move the directory's own
+ * modified / MFT-changed times, the way an index update on NTFS does. Returns
+ * 0 when the record was rewritten or there is no clock to write, -1 on I/O. */
+int ntf_dir_touch(ntfs_fs_t *fs, UINT32 dir);
+
 /* Format helpers. */
 int ntf_write_boot(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes);
 

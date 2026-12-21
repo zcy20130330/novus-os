@@ -344,6 +344,32 @@ void ntf_record_stamp(UINT8 *rec, UINT64 now, int birth) {
   }
 }
 
+/* Move a directory's own times on because a name was added to it or removed
+ * from it. Adding a name rewrites $I30, which is an attribute of the directory
+ * record - but the record is written by the index path as a whole and the
+ * times inside it were never touched, so a directory kept the moment it was
+ * created forever: a watcher polling it, or `ls -l` on the parent, saw nothing
+ * change however many files came and went. Only modified / MFT-changed move;
+ * a directory's creation time is not a birth every time a file lands in it.
+ *
+ * The clock is read once per call and a volume that has no time (rtc returns
+ * 0) is left exactly as it was, so "no clock" never stamps a confident date.
+ * Returns 0 when there was nothing to do or the record was rewritten, -1 when
+ * the record could not be read or written. */
+int ntf_dir_touch(ntfs_fs_t *fs, UINT32 dir) {
+  UINT8  rec[NTFS_RECORD_SIZE];
+  UINT64 now = ntf_now_filetime();
+
+  if (fs == NULL || now == 0u) {
+    return 0;
+  }
+  if (ntfs_record_read(fs, dir, rec) != 0) {
+    return -1;
+  }
+  ntf_record_stamp(rec, now, 0);
+  return ntfs_record_write(fs, dir, rec);
+}
+
 /* Decode a runlist into runs[] (relative VCN starts at zero). */
 int ntf_attr_runs(ntfs_fs_t *fs, const UINT8 *a, ntfs_run_t *runs,
                   UINT32 max, UINT32 *n_out, UINT64 *data_size,

@@ -1225,6 +1225,7 @@ static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
                               UINT32 rec, UINT8 is_dir, UINT64 size) {
   UINT32 elen = ntf_entry_len(name);
   UINT32 keylen;
+  UINT64 now = ntf_now_filetime();
   UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
 
   memset(dst, 0, elen);
@@ -1235,6 +1236,17 @@ static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
    * guess at it: the old code multiplied the UTF-8 byte count by two and
    * copied that many bytes out of a 255-unit buffer. */
   keylen = ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  /* An index entry is a FILE_NAME value with its own four times, and a
+   * directory listing is served from these - Explorer and `ls` read the entry
+   * in the parent, not the record. They were left zero, so a file created a
+   * moment ago still listed as 1601-01-01 in its parent even after the record
+   * itself started carrying real times. A new entry is born now. */
+  if (now != 0u) {
+    ntf_st64(key + 0x08, now); /* created */
+    ntf_st64(key + 0x10, now); /* modified */
+    ntf_st64(key + 0x18, now); /* MFT changed */
+    ntf_st64(key + 0x20, now); /* accessed */
+  }
   ntf_st16(dst + 10, (UINT16)keylen);
   memcpy(dst + 0x10, key, keylen);
   return elen;
@@ -1845,6 +1857,20 @@ int ntf_index_remove(ntfs_fs_t *fs, UINT32 dir, const char *name) {
 
 /* ---- public directory operations ------------------------------------- */
 
+/* A directory's own record is not part of its index update: adding a name
+ * rewrites $I30 in that record, but the four times in $STANDARD_INFORMATION
+ * were left at whatever they were, so a directory never showed that anything
+ * had happened inside it. The write is best effort - the name is already in
+ * place by the time this runs, so a failure here must not turn a landed create
+ * into a reported failure; it is logged instead. */
+static void ntf_dir_stamp(ntfs_fs_t *fs, UINT32 dir) {
+  if (ntf_dir_touch(fs, dir) != 0) {
+    kputs("[NTFS] directory time not updated for record ");
+    kputs_hex(dir);
+    kputs("\n");
+  }
+}
+
 static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
                              UINT8 is_dir) {
   UINT32 rec = 0u;
@@ -1878,6 +1904,7 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
       (void)ntf_index_remove(fs, rec, ".");
       goto undo;
     }
+    ntf_dir_stamp(fs, dir);
     return rec;
   undo:
     /* Remove the parent's name before releasing the record: if that write
@@ -1888,6 +1915,7 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
     (void)ntfs_record_free(fs, rec);
     return 0u;
   }
+  ntf_dir_stamp(fs, dir);
   return rec;
 }
 
@@ -1926,6 +1954,7 @@ UINT32 ntfs_create_with_data(ntfs_fs_t *fs, UINT32 dir, const char *name,
     (void)ntfs_record_free(fs, rec);
     return 0u;
   }
+  ntf_dir_stamp(fs, dir);
   return rec;
 }
 
@@ -2080,6 +2109,7 @@ static int ntf_record_rekey(ntfs_fs_t *fs, UINT32 rec, UINT32 parent,
 static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
                                UINT64 real, int shrink) {
   UINT8 *key = e + 0x10;
+  UINT64 now;
 
   if (ntf_le16(e + 10) < 0x42u || ntf_record_from_ref(ntf_le64(e)) != rec) {
     return 0;
@@ -2092,6 +2122,16 @@ static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
   }
   if (shrink != 0 || real > ntf_le64(key + 0x30)) {
     ntf_st64(key + 0x30, real);
+  }
+  /* This is the copy a directory listing shows, so a change to the file has to
+   * move modified / MFT-changed here as well: keeping the record's own times
+   * current while the parent's entry still said "created" made the same file
+   * report two different dates depending on who looked at it. Creation time is
+   * left where it is - this is not a birth. */
+  now = ntf_now_filetime();
+  if (now != 0u) {
+    ntf_st64(key + 0x10, now);
+    ntf_st64(key + 0x18, now);
   }
   return 1;
 }
@@ -2419,6 +2459,7 @@ int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   if (ntf_index_remove(fs, dir, name) != 0) {
     return -1;
   }
+  ntf_dir_stamp(fs, dir);
   return ntfs_record_free(fs, rec);
 }
 
@@ -2526,6 +2567,11 @@ int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
       kputs("[NTFS] rename: cannot repoint the moved directory's \"..\"\n");
       return -1;
     }
+  }
+  /* A rename changes the name list of both directories, so both show it. */
+  ntf_dir_stamp(fs, olddir);
+  if (newdir != olddir) {
+    ntf_dir_stamp(fs, newdir);
   }
   return 0;
 }
