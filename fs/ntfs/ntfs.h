@@ -64,6 +64,10 @@ typedef struct {
   UINT32 type;
   UINT8  non_resident;
   UINT16 flags;      /* header bytes 0x0C..0x0D, see NTFS_ATTR_F_* */
+  /* Non-resident only: the compression unit exponent (header 0x1A), i.e. the
+   * unit is 1 << comp_exp clusters. 0 when the record does not carry one, in
+   * which case the LZNT1 read path uses Windows' 4 (sixteen 4 KiB clusters). */
+  UINT16 comp_exp;
   UINT8 *value;      /* resident value, or a runlist-decoded buffer */
   UINT32 value_len;
   UINT64 data_size;  /* non-resident */

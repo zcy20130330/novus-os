@@ -293,14 +293,20 @@ OPTIONAL_SHELL = (
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
     # NTFS $DATA can name a stream whose bytes on the medium are not the file's
-    # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. Neither
-    # decoder exists here, and the driver never read the flags at all - a
-    # compressed file's runlist is an ordinary runlist, so reading it returned
-    # the encoded bytes as content (a copy that looked complete and was
-    # garbage), and writing or emptying it rewrote a layout it cannot measure.
-    # All three now refuse with one capped log line naming the flag; sparse
-    # streams and resident values keep working.
+    # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. The
+    # driver never read the flags at all - a compressed file's runlist is an
+    # ordinary runlist, so reading it returned the encoded bytes as content (a
+    # copy that looked complete and was garbage), and writing or emptying it
+    # rewrote a layout it cannot measure. LZNT1 is decoded now (fs/ntfs/lznt1.c
+    # plus the unit walk in ntfs_data_read); EFS, and writing or truncating
+    # either shape, still refuse with one capped log line naming the flag.
+    # Sparse streams and resident values keep working.
     "ntfs-compressed-selftest.sh",
+    # The decoder that refusal was waiting for: fs/ntfs/lznt1.c turns an
+    # LZNT1 unit into file bytes, and the same case now proves a compressed
+    # file reads back exactly, that a unit stored raw is not decoded, and
+    # that a stream which does not decode is refused whole.
+    "lznt1-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "ntfs-mkdir-dot-selftest.sh",
     # SYS_STATFS answered "unknown" for every NTFS volume: the driver never set

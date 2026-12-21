@@ -1,23 +1,30 @@
 /* Host-side check for NTFS files whose $DATA is not stored in the clear.
  *
  * Two attribute flags change what the bytes on the medium mean: 0x0001 says
- * the stream is LZNT1-compressed (16-cluster compression units, sparse units
- * standing for zeroes, the last unit padded), 0x4000 says it is EFS-encrypted.
- * This driver implements neither decoder, and it used to ignore both flags
- * entirely - the runlist of a compressed file is a perfectly ordinary runlist,
- * so ntfs_data_read() walked it and handed back the *encoded* bytes as file
- * content. Copying such a file out produced a copy that looked complete and
- * was garbage, reading an encrypted one exposed ciphertext as text, and
- * nothing in the log said so. Writes and truncation were worse: they laid
- * plain bytes into a stream the volume expects as an LZNT1 unit, and rewrote
- * the runlist of a stream whose layout they cannot even measure.
+ * the stream is LZNT1-compressed (compression units of 2^exp clusters, sparse
+ * units standing for zeroes, the last unit padded), 0x4000 says it is
+ * EFS-encrypted.
  *
- * The driver now refuses all three with one log line per cause (capped), and
- * keeps working normally on everything else: sparse streams (flag 0x8000) are
- * still read, resident values are still read even when the flag is set (LZNT1
- * only ever applies to a value that had to leave the record, and EFS data
- * never fits in one), and clearing the flag makes the file readable again,
- * which is how this test proves the refusal did not touch the bytes.
+ * The driver used to ignore both flags entirely - the runlist of a compressed
+ * file is a perfectly ordinary runlist, so ntfs_data_read() walked it and
+ * handed back the *encoded* bytes as file content. Copying such a file out
+ * produced a copy that looked complete and was garbage, reading an encrypted
+ * one exposed ciphertext as text, and nothing in the log said so. A refusal
+ * followed, which was honest but left every compressed file unreadable.
+ *
+ * Reading LZNT1 is implemented now (fs/ntfs/lznt1.c plus the unit walk in
+ * ntfs_data_read). What this test pins down:
+ *   - a well-formed compressed unit decodes to the file's bytes, including a
+ *     read that starts mid-chunk and crosses a chunk boundary;
+ *   - a unit that the encoder could not shrink is stored raw and is read
+ *     as-is, not decoded;
+ *   - a stream that does not decode is refused whole - the caller's buffer is
+ *     left untouched, not half-filled;
+ *   - EFS is still refused, writes and truncation into an LZNT1 stream are
+ *     still refused (this driver can read a unit but cannot produce one), and
+ *     sparse streams and resident values keep working;
+ *   - clearing the flag makes the file readable as before, which is how this
+ *     test proves the refusal never touched the bytes.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,6 +165,37 @@ static int set_data_flags(UINT32 rec, UINT16 flags) {
   return -1;
 }
 
+/* Same walk, but also writes the compression unit exponent (header 0x22). The
+ * flag alone would leave the read path on its default of 16 clusters, which is
+ * right for a real volume and wrong for a test that wants a small unit. */
+static int set_data_encoding(UINT32 rec, UINT16 flags, UINT16 comp_exp) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT32 used;
+  UINT32 o;
+
+  if (ntfs_record_read(&fs, rec, buf) != 0) {
+    return -1;
+  }
+  used = ntf_le32(buf + 0x18);
+  o = ntf_rec_attr_off(buf);
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(buf + o);
+    UINT32 l = ntf_le32(buf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == NTFS_AT_DATA && buf[o + 9] == 0u) {
+      ntf_st16(buf + o + 0x0C, flags);
+      ntf_st16(buf + o + 0x22, comp_exp);
+      return ntfs_record_write(&fs, rec, buf);
+    }
+    o += l;
+  }
+  fprintf(stderr, "fixture: no $DATA in record %u\n", rec);
+  return -1;
+}
+
 static UINT16 data_flags(UINT32 rec) {
   ntfs_attr_t at;
 
@@ -210,13 +248,17 @@ int main(void) {
   CHECK(memcmp(rd, src, 8u * CS) == 0);
   memcpy(before, rd, 8u * CS);
 
-  /* ---- B. flag 0x0001: read refuses, and says which flag ---------------- */
+  /* ---- B. flag 0x0001 over bytes that are not an LZNT1 stream: refused ----
+   * The flag alone does not make a file decodable: this stream is the plain
+   * pattern, whose first 16-bit chunk header has signature bits 0b010 where
+   * LZNT1 requires 0b011. Refusing is the point - decoding what one can and
+   * handing that back would be garbage presented as content. */
   log_reset();
   CHECK(set_data_flags(rec, NTFS_ATTR_F_COMPRESSED) == 0);
   CHECK(data_flags(rec) == NTFS_ATTR_F_COMPRESSED);
   memset(rd, 0xEE, 8u * CS);
   CHECK(ntfs_data_read(&fs, rec, 0u, rd, 8u * CS) == -1);
-  CHECK(log_has("is LZNT1-compressed; this driver cannot decode it, refusing"));
+  CHECK(log_has("is LZNT1-compressed and a compression unit does not decode"));
   /* A refused read must not have written anything into the caller's buffer. */
   CHECK(rd[0] == 0xEEu && rd[8u * CS - 1u] == 0xEEu);
   /* Reading past the end is still "0 bytes", not a refusal: the caller asked
@@ -318,6 +360,108 @@ int main(void) {
   memset(rd, 0, 8u * CS);
   CHECK(ntfs_data_read(&fs, rec, 0u, rd, 8u * CS) == (int)(8u * CS));
   CHECK(memcmp(rd, before, 8u * CS) == 0);
+
+  /* ---- K. a well-formed LZNT1 unit decodes to the file's bytes -----------
+   * Eight KiB of 'Z' is two chunks, each "literal Z, then a 4095-byte
+   * back-reference to it": four payload bytes per chunk, six with the header.
+   * The stream goes into the two clusters the file already owns, with flag
+   * 0x0001 and a unit exponent of 4 (sixteen 4 KiB clusters) - the shape
+   * Windows writes, where the run is *shorter* than the unit, which is what
+   * says "this unit is compressed" in the first place. */
+  {
+    UINT8      *enc = (UINT8 *)malloc(2u * CS);
+    UINT8      *want = (UINT8 *)malloc(2u * CS);
+    UINT8      *got = (UINT8 *)malloc(2u * CS);
+    ntfs_attr_t kat;
+    UINT32      zrec;
+    UINT64      zlcn;
+    UINT32      o = 0u;
+
+    CHECK(enc != NULL && want != NULL && got != NULL);
+    for (i = 0u; i < 2u * CS; i++) {
+      want[i] = 0x5Au;
+    }
+    zrec = ntfs_create_with_data(&fs, fs.root_record, "packed.bin", want,
+                                 2u * CS);
+    CHECK(zrec != 0u);
+    CHECK(ntfs_attr_load(&fs, zrec, NTFS_AT_DATA, &kat) == 0);
+    CHECK(kat.non_resident != 0u);
+    CHECK(kat.n_runs >= 1u && kat.runs[0].count >= 2u);
+    zlcn = kat.runs[0].lcn;
+    kfree(kat.value);
+    memset(enc, 0, 2u * CS);
+    for (i = 0u; i < 2u; i++) {
+      enc[o++] = 0x03u; /* payload length 4 - 1 */
+      enc[o++] = 0xB0u; /* compressed chunk, signature 0b011 */
+      enc[o++] = 0x02u; /* token 1 literal, token 2 back-reference */
+      enc[o++] = 0x5Au; /* the literal */
+      enc[o++] = 0xFCu; /* length 4095 - 3 */
+      enc[o++] = 0x0Fu; /* distance 1 - 1, inside the chunk */
+    }
+    CHECK(blkdev_write(&dev, zlcn * fs.sectors_per_cluster,
+                       (UINTN)(2u * fs.sectors_per_cluster), enc) == 0);
+
+    CHECK(set_data_encoding(zrec, NTFS_ATTR_F_COMPRESSED, 4u) == 0);
+    memset(got, 0, 2u * CS);
+    CHECK(ntfs_data_read(&fs, zrec, 0u, got, 2u * CS) == (int)(2u * CS));
+    CHECK(memcmp(got, want, 2u * CS) == 0);
+    /* A read that starts inside a chunk and crosses the chunk boundary: the
+     * unit has to be decoded from its first cluster, not from the offset. */
+    memset(got, 0, 2u * CS);
+    CHECK(ntfs_data_read(&fs, zrec, 4000u, got, 200u) == 200);
+    CHECK(memcmp(got, want + 4000u, 200u) == 0);
+    /* And one that runs off the end stops at the file's size. */
+    memset(got, 0, 2u * CS);
+    CHECK(ntfs_data_read(&fs, zrec, 2u * CS - 1u, got, 64u) == 1);
+    CHECK(got[0] == 0x5Au);
+
+    /* ---- L. a stream that does not decode is refused whole ---------------- */
+    enc[1] = 0x70u; /* signature bits 0b111: not a chunk header */
+    CHECK(blkdev_write(&dev, zlcn * fs.sectors_per_cluster,
+                       (UINTN)(2u * fs.sectors_per_cluster), enc) == 0);
+    memset(got, 0xEE, 2u * CS);
+    CHECK(ntfs_data_read(&fs, zrec, 0u, got, 2u * CS) == -1);
+    CHECK(got[0] == 0xEEu && got[2u * CS - 1u] == 0xEEu);
+    /* The wording of that refusal is asserted in section B; the counter that
+     * caps the log is shared and has reached its limit by now. */
+    enc[1] = 0xB0u;
+    CHECK(blkdev_write(&dev, zlcn * fs.sectors_per_cluster,
+                       (UINTN)(2u * fs.sectors_per_cluster), enc) == 0);
+    /* Clearing the flag gives the medium's bytes back: the read path decodes
+     * only when the attribute says the stream is encoded. */
+    CHECK(set_data_encoding(zrec, 0u, 0u) == 0);
+    memset(got, 0, 2u * CS);
+    CHECK(ntfs_data_read(&fs, zrec, 0u, got, 2u * CS) == (int)(2u * CS));
+    CHECK(memcmp(got, enc, 2u * CS) == 0);
+
+    free(enc);
+    free(want);
+    free(got);
+  }
+
+  /* ---- M. a unit the encoder could not shrink is stored raw -------------- */
+  {
+    UINT8 *big = (UINT8 *)malloc(4u * CS);
+    UINT8 *got = (UINT8 *)malloc(4u * CS);
+    UINT32 rrec;
+
+    CHECK(big != NULL && got != NULL);
+    for (i = 0u; i < 4u * CS; i++) {
+      big[i] = (UINT8)(i * 91u + 17u);
+    }
+    rrec = ntfs_create_with_data(&fs, fs.root_record, "raw.bin", big, 4u * CS);
+    CHECK(rrec != 0u);
+    /* Unit exponent 2 = four clusters, so the file fills exactly one unit and
+     * every cluster in it is allocated: the unit is raw, and decoding it would
+     * turn the data into nonsense. */
+    CHECK(set_data_encoding(rrec, NTFS_ATTR_F_COMPRESSED, 2u) == 0);
+    memset(got, 0, 4u * CS);
+    CHECK(ntfs_data_read(&fs, rrec, 0u, got, 4u * CS) == (int)(4u * CS));
+    CHECK(memcmp(got, big, 4u * CS) == 0);
+    CHECK(set_data_encoding(rrec, 0u, 0u) == 0);
+    free(big);
+    free(got);
+  }
 
   free(src);
   free(rd);
