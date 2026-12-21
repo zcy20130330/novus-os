@@ -1153,6 +1153,7 @@ fn main() {
     test_shell_posix_453(&mut h);
     test_shell_posix_454(&mut h);
     test_shell_posix_455(&mut h);
+    test_shell_posix_456(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2063,4 +2064,177 @@ fn test_shell_posix_455(h: &mut Harness) {
     h.sh = Shell::new(0);
     h.expect("cmd.bypass.ls", "alias ls='echo fake'; command ls / > /dev/null; echo $?", 0, "0\n");
     h.expect("cmd.pipe", "command echo a | cat", 0, "a\n");
+}
+
+/// Round 456: `test` / `[` (file tests -e -f -d -s -a, string tests -n -z
+/// = == != < >, integer tests -eq -ne -lt -le -gt -ge, `!`, `( )`, -a/-o
+/// logic and bash's argument-count shortcuts), `eval` (join + run in the
+/// current shell, `--`, nesting limit), `:` (no-op), and `read` (pipeline
+/// line input, -r, backslash quoting/continuation, splitting over several
+/// names, REPLY, identifier/option errors).
+fn test_shell_posix_456(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect("t456.setup", "mkdir -p /t456/d; echo hello > /t456/f; touch /t456/empty", 0, "");
+
+    /* ---- test / [ : counts, strings, logic ---- */
+    h.expect("test.empty", "test", 1, "");
+    h.expect("test.str1", "test x", 0, "");
+    h.expect("test.str0", "test \"\"", 1, "");
+    h.expect("test.bang1", "test '!'", 0, "");
+    h.expect("test.bang2a", "test '!' \"\"", 0, "");
+    h.expect("test.bang2b", "test '!' x", 1, "");
+    h.expect("br.empty", "[ ]", 1, "");
+    h.expect("br.str", "[ x ]", 0, "");
+    h.expect("br.missing", "[ x", 2, "[: missing ']'\n");
+    h.expect("br.alone", "[", 2, "[: missing ']'\n");
+    h.expect("br.rbrack", "[ ] ]", 0, "");
+    h.expect("br.bang.rbrack", "[ ! ] ]", 1, "");
+    h.expect("br.dashdash", "[ -- x ]", 2, "[: --: unary operator expected\n");
+    h.expect("test.badunary", "test -Q x", 2, "test: -Q: unary operator expected\n");
+    h.expect("test.two.err", "test a b", 2, "test: a: unary operator expected\n");
+    h.expect("test.three.err", "test a b c", 2, "test: b: binary operator expected\n");
+    h.expect("test.eqeq.err", "test = =", 2, "test: =: unary operator expected\n");
+    h.expect("test.paren2.err", "test '(' x", 2, "test: (: unary operator expected\n");
+    h.expect("test.paren.empty", "test '(' ')'", 2, "test: (: unary operator expected\n");
+    h.expect("test.dd.err", "test -- -e /", 2, "test: -e: binary operator expected\n");
+    h.expect("test.and.miss", "test x -a", 2, "test: x: unary operator expected\n");
+    h.expect("test.toomany", "test x = x = x", 2, "test: too many arguments\n");
+    h.expect("test.paren.open", "test '(' x -o y", 2, "test: ')' expected\n");
+    h.expect("test.eq", "test a = a", 0, "");
+    h.expect("test.eq2", "test a == a", 0, "");
+    h.expect("test.eq.f", "test a = b", 1, "");
+    h.expect("test.ne", "test a != b", 0, "");
+    h.expect("test.ne.f", "test a != a", 1, "");
+    h.expect("test.lt", "test a \"<\" b", 0, "");
+    h.expect("test.lt.f", "test b \"<\" a", 1, "");
+    h.expect("test.gt", "test b \">\" a", 0, "");
+    h.expect("test.emptystr", "test \"\" '=' \"\"", 0, "");
+    h.expect("test.3eq", "test = = =", 0, "");
+    h.expect("test.n.x", "test -n x", 0, "");
+    h.expect("test.n.empty", "test -n \"\"", 1, "");
+    h.expect("test.z.empty", "test -z \"\"", 0, "");
+    h.expect("test.z.x", "test -z x", 1, "");
+    h.expect("test.opt", "test -o errexit", 1, "");
+    h.expect("test.and", "test x -a y", 0, "");
+    h.expect("test.and.f", "test x -a \"\"", 1, "");
+    h.expect("test.or", "test \"\" -o y", 0, "");
+    h.expect("test.or.f", "test \"\" -a y", 1, "");
+    h.expect("test.neg.e", "test '!' -e /nonexistent", 0, "");
+    h.expect("test.neg.n", "test '!' -n x", 1, "");
+    h.expect("test.neg.neg", "test '!' '!' x", 0, "");
+    h.expect("test.neg.neg2", "test '!' '!'", 1, "");
+    h.expect("test.neg.neg3", "test '!' '!' '!'", 0, "");
+    h.expect("test.neg.eq", "test '!' x = y", 0, "");
+    h.expect("test.neg.paren", "test '!' '(' x ')'", 1, "");
+    h.expect("test.paren", "test '(' x ')'", 0, "");
+    h.expect("test.paren.e", "test '(' '' ')'", 1, "");
+    h.expect("test.and3", "test -n x -a -z \"\"", 0, "");
+    h.expect("test.and4", "test -z \"\" -a -z x", 1, "");
+    h.expect("test.mix", "test x = x -a a != b", 0, "");
+    h.expect("test.mix2", "test '(' x -o \"\" ')' -a y", 0, "");
+    h.expect("test.par.and", "test '(' x -a y ')'", 0, "");
+    h.expect("test.a1", "test -a", 0, "");
+    h.expect("test.o1", "test -o", 0, "");
+
+    /* ---- test / [ : files ---- */
+    h.expect("test.e.miss", "test -e /nonexistent", 1, "");
+    h.expect("test.e.root", "test -e /", 0, "");
+    h.expect("test.e.file", "test -e /t456/f", 0, "");
+    h.expect("test.f.root", "test -f /", 1, "");
+    h.expect("test.f.file", "test -f /t456/f", 0, "");
+    h.expect("test.f.dir", "test -f /t456/d", 1, "");
+    h.expect("test.d.root", "test -d /", 0, "");
+    h.expect("test.d.dir", "test -d /t456/d", 0, "");
+    h.expect("test.d.file", "test -d /t456/f", 1, "");
+    h.expect("test.d.miss", "test -d /nonexistent", 1, "");
+    h.expect("test.s.file", "test -s /t456/f", 0, "");
+    h.expect("test.s.empty", "test -s /t456/empty", 1, "");
+    h.expect("test.s.miss", "test -s /nonexistent", 1, "");
+    h.expect("test.a.prev", "test -a /", 0, "");
+    h.expect("test.a.miss", "test -a /nonexistent", 1, "");
+    h.expect("br.file", "[ -f /t456/f ]", 0, "");
+    h.expect("br.dir", "[ -d /t456/d ]", 0, "");
+    h.expect("br.cond", "[ -f /t456/f ] && echo yes || echo no", 0, "yes\n");
+    h.expect("br.cond2", "[ -f /t456/d ] && echo yes || echo no", 0, "no\n");
+
+    /* ---- test : integers ---- */
+    h.expect("test.i.eq", "test 1 -eq 1", 0, "");
+    h.expect("test.i.ne", "test 1 -ne 2", 0, "");
+    h.expect("test.i.ne.f", "test 1 -ne 1", 1, "");
+    h.expect("test.i.lt", "test -1 -lt 0", 0, "");
+    h.expect("test.i.le", "test -5 -le -5", 0, "");
+    h.expect("test.i.gt", "test 5 -gt 3", 0, "");
+    h.expect("test.i.ge", "test 5 -ge 6", 1, "");
+    h.expect("test.i.zero", "test 010 -eq 10", 0, "");
+    h.expect("test.i.zero2", "test 010 -eq 8", 1, "");
+    h.expect("test.i.plus", "test +1 -eq 1", 0, "");
+    h.expect("test.i.and", "test 5 -gt 3 -a 2 -lt 4", 0, "");
+    h.expect("test.i.max", "test 9223372036854775807 -gt 0", 0, "");
+    h.expect("test.i.min", "test -9223372036854775808 -lt 0", 0, "");
+    h.expect("test.i.ovf", "test 9223372036854775808 -gt 0", 2, "test: 9223372036854775808: integer expected\n");
+    h.expect("test.i.bad1", "test 1 -eq 1x", 2, "test: 1x: integer expected\n");
+    h.expect("test.i.bad2", "test 1x -eq 1", 2, "test: 1x: integer expected\n");
+    h.expect("test.i.bad3", "test \"\" -eq 0", 2, "test: : integer expected\n");
+    h.expect("test.i.hex", "test 0x10 -eq 16", 2, "test: 0x10: integer expected\n");
+
+    /* ---- eval ---- */
+    h.expect("ev.basic", "eval echo hi", 0, "hi\n");
+    h.expect("ev.two", "eval \"echo a; echo b\"", 0, "a\nb\n");
+    h.expect("ev.assign", "eval 'x=5'; echo $x", 0, "5\n");
+    h.expect("ev.var", "cmd='echo hello world'; eval $cmd", 0, "hello world\n");
+    h.expect("ev.quote", "eval \"echo 'a b'\"", 0, "a b\n");
+    h.expect("ev.arith", "eval 'echo $((1+2))'", 0, "3\n");
+    h.expect("ev.none", "eval", 0, "");
+    h.expect("ev.dd", "eval --", 0, "");
+    h.expect("ev.dd2", "eval -- echo hi", 0, "hi\n");
+    h.expect("ev.false", "eval false", 1, "");
+    h.expect("ev.nf", "eval nosuchcmd", 127, "nosuchcmd: command not found\n");
+    h.expect("ev.syn", "eval \"echo 'unclosed\"", 2, "nsh: syntax error: unterminated single quote\n");
+    h.expect("ev.or", "eval false || echo ok", 0, "ok\n");
+    h.expect("ev.deep", "eval \"eval 'eval echo deep'\"", 0, "deep\n");
+    h.expect("ev.cd", "eval 'mkdir -p /t456/evd'; eval 'cd /t456/evd'; pwd", 0, "/t456/evd\n");
+    h.expect("ev.pipe", "eval 'echo piped' | cat", 0, "piped\n");
+    h.expect("ev.loop", "x='eval \"$x\"'; eval \"$x\"", 1, "eval: nesting too deep\n");
+    h.sh = Shell::new(0);
+    h.expect("ev.loop.rec", "x='eval \"$x\"'; eval \"$x\"; echo after", 0, "eval: nesting too deep\nafter\n");
+    h.expect("ev.recover", "echo ok", 0, "ok\n");
+    h.expect("ev.exit", "eval 'exit 3'; echo after", 3, "");
+    h.sh = Shell::new(0);
+    h.expect("ev.long", "eval aaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbb cccccccccccccccccccc dddddddddddddddddddd eeeeeeeeeeeeeeeeeeee ffffffffffffffffffff gggggggggggggggggggg hhhhhhhhhhhhhhhhhhhh iiiiiiiiiiiiiiiiiiii jjjjjjjjjjjjjjjjjjjj kkkkkkkkkkkkkkkkkkkk llllllllllllllllllll mmmmmmmmmmmmmmmmmmmm nnnnnnnnnnnnnnnnnnnn oooooooooooooooooooo pppppppppppppppppppp qqqqqqqqqqqqqqqqqqqq rrrrrrrrrrrrrrrrrrrr ssssssssssssssssssss tttttttttttttttttttt uuuuuuuuuuuuuuuuuuuu vvvvvvvvvvvvvvvvvvvv wwwwwwwwwwwwwwwwwwww xxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyy zzzzzzzzzzzzzzzzzzzz", 2, "eval: command too long\n");
+
+    /* ---- : no-op ---- */
+    h.expect("colon.bare", ": ; echo $?", 0, "0\n");
+    h.expect("colon.args", ": a b c; echo $?", 0, "0\n");
+    h.expect("colon.opt", ": -e -x; echo $?", 0, "0\n");
+    h.expect("colon.assign", ": ${colonvar:=def}; echo $colonvar", 0, "def\n");
+    h.expect("colon.false", ": ; false; echo $?", 0, "1\n");
+    h.expect("colon.type", "type :", 0, ": is a shell builtin\n");
+
+    /* ---- read ---- */
+    h.expect("read.type", "command -v test eval read", 0, "test\neval\nread\n");
+    h.expect("read.split", "printf 'a b c\\n' | read r1 r2; echo \"[$r1][$r2]\"", 0, "[a][b c]\n");
+    h.expect("read.split3", "printf '  a   b  c  d  \\n' | read r1 r2 r3; echo \"[$r1][$r2][$r3]\"", 0, "[a][b][c  d]\n");
+    h.expect("read.missing", "printf 'a b\\n' | read r1 r2 r3; echo \"[$r1][$r2][$r3]\"", 0, "[a][b][]\n");
+    h.expect("read.one", "printf 'a b c\\n' | read r1; echo \"[$r1]\"", 0, "[a b c]\n");
+    h.expect("read.trim", "printf '  a  b  \\n' | read r1; echo \"[$r1]\"", 0, "[a  b]\n");
+    h.expect("read.trimlead", "printf ' a\\n' | read r1; echo \"[$r1]\"", 0, "[a]\n");
+    h.expect("read.reply", "printf '  a  b  \\n' | read; echo \"[$REPLY]\"", 0, "[  a  b  ]\n");
+    h.expect("read.reply1", "printf 'a b\\n' | read; echo \"[$REPLY]\"", 0, "[a b]\n");
+    h.expect("read.esc", "printf 'a\\ b c\\n' | read r1 r2; echo \"[$r1][$r2]\"", 0, "[a b][c]\n");
+    h.expect("read.esc.one", "printf 'a\\ b c\\n' | read r1; echo \"[$r1]\"", 0, "[a b c]\n");
+    h.expect("read.esc.bs", "echo 'a\\\\b' | read r1; echo \"[$r1]\"", 0, "[a\\b]\n");
+    h.expect("read.raw", "printf 'a\\ b c\\n' | read -r r1 r2; echo \"[$r1][$r2]\"", 0, "[a\\][b c]\n");
+    h.expect("read.raw.reply", "printf 'a\\ b\\n' | read -r; echo \"[$REPLY]\"", 0, "[a\\ b]\n");
+    h.expect("read.cont", "echo 'a b\\' > /t456/cont; echo 'c d' >> /t456/cont; read r1 r2 < /t456/cont; echo \"[$r1][$r2]\"", 0, "[a][bc d]\n");
+    h.expect("read.raw.cont", "echo 'a\\' > /t456/rcont; echo 'c d' >> /t456/rcont; read -r r1 < /t456/rcont; echo \"[$r1]\"", 0, "[a\\]\n");
+    h.expect("read.raw.nocont", "read -r r2 < /t456/rcont; echo \"rc=$? r2=[$r2]\"", 0, "rc=0 r2=[a\\]\n");
+    h.expect("read.nonl", "printf 'abc' > /t456/nonl; read r1 < /t456/nonl; echo \"rc=$? r=[$r1]\"", 0, "rc=1 r=[abc]\n");
+    h.expect("read.eof", ": > /t456/e0; read r1 < /t456/e0; echo \"rc=$? r=[$r1]\"", 0, "rc=1 r=[]\n");
+    h.expect("read.nlc", "printf '\\n' | read r1; echo \"rc=$? r=[$r1]\"", 0, "rc=0 r=[]\n");
+    h.expect("read.tab", "printf 'a\\tb\\n' | read r1 r2; echo \"[$r1][$r2]\"", 0, "[a][b]\n");
+    h.expect("read.dd", "printf 'a b\\n' | read -- r1 r2; echo \"[$r1][$r2]\"", 0, "[a][b]\n");
+    h.expect("read.err.ident", "printf 'a\\n' | read 1bad; echo rc=$?", 0, "read: 1bad: not a valid identifier\nrc=1\n");
+    h.expect("read.err.long", "printf 'a\\n' | read abcdefghijklmnopq; echo rc=$?", 0, "read: abcdefghijklmnopq: name too long (max 16 bytes)\nrc=1\n");
+    h.expect("read.err.opt", "read -q x", 2, "read: -q: invalid option\nread: usage: read [-r] [--] [name ...]\n");
+    h.expect("read.err.trail", "printf 'a b\\n' | read zzr1 -r; echo \"rc=$? zzr1=[$zzr1]\"", 0, "read: -r: not a valid identifier\nrc=1 zzr1=[]\n");
 }

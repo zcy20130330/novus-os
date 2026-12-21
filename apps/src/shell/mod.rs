@@ -374,6 +374,9 @@ pub struct Shell {
     /// the line (`echo a; echo $((1/0)); echo b` prints `a`, the error, and
     /// not `b`, matching an interactive shell that returns to the prompt).
     abort_line: bool,
+    /// Nesting depth of `eval` (see `cmd_eval`): `eval 'eval ...'` would
+    /// otherwise recurse through `run_line` until the kernel stack runs out.
+    pub eval_depth: usize,
 }
 
 impl Shell {
@@ -418,6 +421,7 @@ impl Shell {
             xerr_msg: [0u8; 128],
             xerr_mlen: 0,
             abort_line: false,
+            eval_depth: 0,
         };
         s.cwd[0] = b'/';
         /* A home directory that exists. The standard tree gives every user

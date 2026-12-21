@@ -6038,6 +6038,547 @@ fn cmd_version(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn
     0
 }
 
+/* ---- test / [ ---------------------------------------------------------- */
+
+/// Unary operators `test` understands. nsh has no permission bits, symlinks
+/// or timestamps of its own (`fs::Stat` carries only size + MODE_FILE/DIR),
+/// so only the questions that map onto real state are accepted here; `-r`,
+/// `-w`, `-x`, `-L`, `-b`, `-c`, `-p`, `-S`... fall through to
+/// "unary operator expected" instead of inventing an answer.
+fn test_is_unary(op: &[u8]) -> bool {
+    matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o")
+}
+
+/// Binary operators (`=`/`==`/`!=`/`<`/`>` are byte-wise string compares;
+/// the `-eq` family is decimal `i64`; `-nt`/`-ot`/`-ef` need timestamps or
+/// inode numbers nsh cannot see, so they are not accepted).
+fn test_is_binary(op: &[u8]) -> bool {
+    matches!(op,
+        b"=" | b"==" | b"!=" | b"<" | b">"
+        | b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
+}
+
+/// Decimal `i64` the way `test` reads integers: optional `+`/`-`, digits
+/// only (leading zeros are decimal: `010 -eq 10`), no hex, no spaces, no
+/// overflow. `None` makes the caller print `<arg>: integer expected`.
+fn test_int(s: &[u8]) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'+' || s[0] == b'-' {
+        neg = s[0] == b'-';
+        i = 1;
+    }
+    if i >= s.len() {
+        return None;
+    }
+    /* Accumulate in negative space so i64::MIN itself is reachable. */
+    let mut v: i64 = 0;
+    while i < s.len() {
+        let b = s[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let d = (b - b'0') as i64;
+        v = v.checked_mul(10)?.checked_sub(d)?;
+        i += 1;
+    }
+    if neg {
+        Some(v)
+    } else {
+        v.checked_neg()
+    }
+}
+
+fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
+    match op {
+        b"-n" => !arg.is_empty(),
+        b"-z" => arg.is_empty(),
+        /* No shell options exist, so every `-o name` question is false. */
+        b"-o" => false,
+        b"-e" | b"-a" | b"-f" | b"-d" | b"-s" => {
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(arg, &mut abs);
+            match fs::stat(to_str(&abs[..n])) {
+                Some(st) => match op {
+                    b"-f" => st.mode == fs::MODE_FILE,
+                    b"-d" => st.mode == fs::MODE_DIR,
+                    b"-s" => st.size > 0,
+                    _ => true,
+                },
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Applied only after [`test_is_binary`] accepted `op`; `Err` names the
+/// operand that was not an integer so the caller can report it.
+fn test_apply_binary<'x>(a: &'x [u8], op: &[u8], b: &'x [u8]) -> Result<bool, &'x [u8]> {
+    Ok(match op {
+        b"=" | b"==" => a == b,
+        b"!=" => a != b,
+        b"<" => a < b,
+        b">" => a > b,
+        _ => {
+            let x = match test_int(a) {
+                Some(v) => v,
+                None => return Err(a),
+            };
+            let y = match test_int(b) {
+                Some(v) => v,
+                None => return Err(b),
+            };
+            match op {
+                b"-eq" => x == y,
+                b"-ne" => x != y,
+                b"-lt" => x < y,
+                b"-le" => x <= y,
+                b"-gt" => x > y,
+                _ => x >= y,
+            }
+        }
+    })
+}
+
+struct Tester<'a, 'b> {
+    shell: &'a mut Shell,
+    args: &'b [&'b [u8]],
+    pos: usize,
+    prog: &'b str,
+    out: &'a mut dyn Sink,
+    depth: u8,
+}
+
+impl<'a, 'b> Tester<'a, 'b> {
+    fn fail_arg(&mut self, arg: &[u8], msg: &str) -> Option<bool> {
+        puts(self.out, self.prog);
+        puts(self.out, ": ");
+        putb(self.out, arg);
+        puts(self.out, ": ");
+        puts(self.out, msg);
+        putc(self.out, b'\n');
+        None
+    }
+
+    fn fail_msg(&mut self, msg: &str) -> Option<bool> {
+        puts(self.out, self.prog);
+        puts(self.out, ": ");
+        puts(self.out, msg);
+        putc(self.out, b'\n');
+        None
+    }
+
+    /// Two-argument rules: `! x` or `OP x`.
+    fn eval2(&mut self, a0: &[u8], a1: &[u8]) -> Option<bool> {
+        if a0 == b"!" {
+            return Some(a1.is_empty());
+        }
+        if test_is_unary(a0) {
+            return Some(test_apply_unary(self.shell, a0, a1));
+        }
+        self.fail_arg(a0, "unary operator expected")
+    }
+
+    /// Three-argument rules: `A OP B`, `! A B`, `( A )`.
+    fn eval3(&mut self, a0: &[u8], a1: &[u8], a2: &[u8]) -> Option<bool> {
+        if test_is_binary(a1) {
+            return match test_apply_binary(a0, a1, a2) {
+                Ok(v) => Some(v),
+                Err(bad) => self.fail_arg(bad, "integer expected"),
+            };
+        }
+        /* `test x -a y` is the 3-argument form: both operands are the
+         * one-word truth tests and `-a`/`-o` combine them. */
+        if a1 == b"-a" {
+            return Some(!a0.is_empty() && !a2.is_empty());
+        }
+        if a1 == b"-o" {
+            return Some(!a0.is_empty() || !a2.is_empty());
+        }
+        if a0 == b"!" {
+            return self.eval2(a1, a2).map(|v| !v);
+        }
+        if a0 == b"(" && a2 == b")" {
+            return Some(!a1.is_empty());
+        }
+        self.fail_arg(a1, "binary operator expected")
+    }
+
+    /// Mirrors bash's argument-count shortcuts for 0..=4 words, then falls
+    /// back to the POSIX grammar (`!`, `( )`, `-a`, `-o`, primaries).
+    fn eval_entry(&mut self) -> Option<bool> {
+        let n = self.args.len();
+        match n {
+            0 => Some(false),
+            1 => Some(!self.args[0].is_empty()),
+            2 => {
+                let (a0, a1) = (self.args[0], self.args[1]);
+                self.eval2(a0, a1)
+            }
+            3 => {
+                let (a0, a1, a2) = (self.args[0], self.args[1], self.args[2]);
+                self.eval3(a0, a1, a2)
+            }
+            4 => {
+                let (a0, a1, a2, a3) = (self.args[0], self.args[1], self.args[2], self.args[3]);
+                if a0 == b"!" {
+                    return self.eval3(a1, a2, a3).map(|v| !v);
+                }
+                if a0 == b"(" && a3 == b")" {
+                    return self.eval2(a1, a2);
+                }
+                self.pos = 0;
+                let v = self.parse_or()?;
+                if self.pos < n {
+                    return self.fail_msg("too many arguments");
+                }
+                Some(v)
+            }
+            _ => {
+                self.pos = 0;
+                let v = self.parse_or()?;
+                if self.pos < n {
+                    return self.fail_msg("too many arguments");
+                }
+                Some(v)
+            }
+        }
+    }
+
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut v = self.parse_and()?;
+        while self.pos < self.args.len() && self.args[self.pos] == b"-o" {
+            self.pos += 1;
+            let r = self.parse_and()?;
+            v = v || r;
+        }
+        Some(v)
+    }
+
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut v = self.parse_not()?;
+        while self.pos < self.args.len() && self.args[self.pos] == b"-a" {
+            self.pos += 1;
+            let r = self.parse_not()?;
+            v = v && r;
+        }
+        Some(v)
+    }
+
+    fn parse_not(&mut self) -> Option<bool> {
+        if self.pos < self.args.len() && self.args[self.pos] == b"!" {
+            self.pos += 1;
+            let v = self.parse_not()?;
+            return Some(!v);
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<bool> {
+        if self.pos >= self.args.len() {
+            return self.fail_msg("argument expected");
+        }
+        let tok = self.args[self.pos];
+        if tok == b"(" {
+            if self.depth >= 16 {
+                return self.fail_msg("expression too deep");
+            }
+            self.depth += 1;
+            self.pos += 1;
+            let v = self.parse_or()?;
+            if self.pos >= self.args.len() || self.args[self.pos] != b")" {
+                return self.fail_msg("')' expected");
+            }
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(v);
+        }
+        /* `A OP B` first: `-n = -n` compares the two strings, it is not a
+         * unary test on `=`, so the binary lookahead has to win. */
+        if self.pos + 2 < self.args.len() && test_is_binary(self.args[self.pos + 1]) {
+            let op = self.args[self.pos + 1];
+            let rhs = self.args[self.pos + 2];
+            self.pos += 3;
+            return match test_apply_binary(tok, op, rhs) {
+                Ok(v) => Some(v),
+                Err(bad) => self.fail_arg(bad, "integer expected"),
+            };
+        }
+        if test_is_unary(tok) {
+            if self.pos + 1 >= self.args.len() {
+                return self.fail_msg("argument expected");
+            }
+            let arg = self.args[self.pos + 1];
+            self.pos += 2;
+            return Some(test_apply_unary(self.shell, tok, arg));
+        }
+        /* Bare word: true when non-empty (one-argument rule). */
+        self.pos += 1;
+        Some(!tok.is_empty())
+    }
+}
+
+fn test_run(shell: &mut Shell, args: &[&[u8]], prog: &str, out: &mut dyn Sink) -> i32 {
+    let mut t = Tester {
+        shell,
+        args,
+        pos: 0,
+        prog,
+        out,
+        depth: 0,
+    };
+    match t.eval_entry() {
+        Some(true) => 0,
+        Some(false) => 1,
+        None => 2,
+    }
+}
+
+/// `test EXPR`: status 0 true, 1 false, 2 for a malformed expression (the
+/// message says which operand was in the wrong place).
+fn cmd_test(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let args = &cmd.argv[1..cmd.argc];
+    test_run(shell, args, "test", out)
+}
+
+/// `[ EXPR ]`: identical to `test`, but the last argument must be `]`.
+fn cmd_bracket(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc < 2 || cmd.argv[cmd.argc - 1] != b"]" {
+        puts(out, "[: missing ']'\n");
+        return 2;
+    }
+    let args = &cmd.argv[1..cmd.argc - 1];
+    test_run(shell, args, "[", out)
+}
+
+/* ---- eval --------------------------------------------------------------- */
+
+const EVAL_LINE_MAX: usize = 512;
+const EVAL_DEPTH_MAX: usize = 8;
+
+/// `eval [--] [arg ...]`: join the arguments with single spaces and run the
+/// result as a command line in this very shell, so assignments, `cd` and
+/// `exit` inside it stick. `eval` used to be an unknown command (status
+/// 127), which broke the common `cmd="ls /"; eval "$cmd"` pattern.
+///
+/// The joined line is capped at [`EVAL_LINE_MAX`] bytes and nesting at
+/// [`EVAL_DEPTH_MAX`] levels; both report an error instead of truncating or
+/// running out of stack.
+fn cmd_eval(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut k = 1usize;
+    if k < cmd.argc && cmd.argv[k] == b"--" {
+        k += 1;
+    }
+    if k >= cmd.argc {
+        return 0;
+    }
+    let mut line = [0u8; EVAL_LINE_MAX];
+    let mut n = 0usize;
+    for i in k..cmd.argc {
+        if i > k {
+            if n >= EVAL_LINE_MAX {
+                puts(out, "eval: command too long\n");
+                return 2;
+            }
+            line[n] = b' ';
+            n += 1;
+        }
+        let a = cmd.argv[i];
+        if n + a.len() > EVAL_LINE_MAX {
+            puts(out, "eval: command too long\n");
+            return 2;
+        }
+        line[n..n + a.len()].copy_from_slice(a);
+        n += a.len();
+    }
+    if shell.eval_depth >= EVAL_DEPTH_MAX {
+        puts(out, "eval: nesting too deep\n");
+        return 1;
+    }
+    shell.eval_depth += 1;
+    let rc = shell.run_line_inherit(&line[..n], out, stdin);
+    shell.eval_depth -= 1;
+    rc
+}
+
+/* ---- : (colon) ---------------------------------------------------------- */
+
+/// `: [args...]`: POSIX no-op. Expansions in the arguments already ran, so
+/// it just succeeds: `: ${x:=default}` sets a default without running a
+/// command, and an empty branch can be written `; :`. No arguments are
+/// interpreted (not even `-x`).
+fn cmd_colon(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn Sink) -> i32 {
+    0
+}
+
+/* ---- read --------------------------------------------------------------- */
+
+const READ_LINE_MAX: usize = 512;
+
+fn read_is_ident(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let f = name[0];
+    if !(f == b'_' || f.is_ascii_alphabetic()) {
+        return false;
+    }
+    for &b in &name[1..] {
+        if !(b == b'_' || b.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `read [-r] [--] [name ...]`: read one line from standard input and split
+/// it on unescaped blanks into the named variables (the last name takes the
+/// rest of the line, trailing blanks trimmed; with no names the raw line
+/// goes to `REPLY`). Without `-r`, a backslash quotes the next byte and a
+/// backslash-newline continues the line; `-r` keeps backslashes as data.
+///
+/// Status is 0 when a newline terminated the line and 1 at end of input
+/// (a partial final line is still assigned, as bash does). Variable names
+/// are checked before anything is read; nsh stores at most 16-byte names
+/// and 64-byte values, and both limits are reported instead of truncating
+/// silently. Custom `IFS` values are not used: splitting is always on
+/// space/tab.
+fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut raw = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut ok = true;
+            let mut bad = 0u8;
+            for &f in &a[1..] {
+                if f == b'r' {
+                    raw = true;
+                } else {
+                    ok = false;
+                    bad = f;
+                }
+            }
+            if !ok {
+                puts(out, "read: -");
+                putc(out, bad);
+                puts(out, ": invalid option\n");
+                puts(out, "read: usage: read [-r] [--] [name ...]\n");
+                return 2;
+            }
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    let no_names = k >= cmd.argc;
+    let mut names: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut nn = 0usize;
+    for i in k..cmd.argc {
+        let name = cmd.argv[i];
+        if !read_is_ident(name) {
+            puts(out, "read: ");
+            putb(out, name);
+            puts(out, ": not a valid identifier\n");
+            return 1;
+        }
+        if name.len() > 16 {
+            puts(out, "read: ");
+            putb(out, name);
+            puts(out, ": name too long (max 16 bytes)\n");
+            return 1;
+        }
+        names[nn] = name;
+        nn += 1;
+    }
+    if no_names {
+        names[0] = b"REPLY";
+        nn = 1;
+    }
+
+    let mut buf = [0u8; READ_LINE_MAX];
+    let mut lit = [false; READ_LINE_MAX];
+    let mut blen = 0usize;
+    let mut got_newline = false;
+    let mut byte = [0u8; 1];
+    loop {
+        if stdin.read(&mut byte) == 0 {
+            break;
+        }
+        let b = byte[0];
+        if b == b'\n' {
+            got_newline = true;
+            break;
+        }
+        if b == b'\\' && !raw {
+            if stdin.read(&mut byte) == 0 {
+                break;
+            }
+            if byte[0] == b'\n' {
+                continue;
+            }
+            if blen < READ_LINE_MAX {
+                buf[blen] = byte[0];
+                lit[blen] = true;
+                blen += 1;
+            }
+            continue;
+        }
+        if blen < READ_LINE_MAX {
+            buf[blen] = b;
+            lit[blen] = false;
+            blen += 1;
+        }
+    }
+    let rc = if got_newline { 0 } else { 1 };
+
+    if no_names {
+        /* `read` with no names hands the whole line to REPLY, leading and
+         * trailing blanks included (bash does not field-split it). */
+        shell.set_var(b"REPLY", &buf[..blen]);
+        return rc;
+    }
+
+    let is_ws = |i: usize| -> bool {
+        !lit[i] && (buf[i] == b' ' || buf[i] == b'\t')
+    };
+    let mut pos = 0usize;
+    while pos < blen && is_ws(pos) {
+        pos += 1;
+    }
+    for i in 0..nn {
+        if i + 1 == nn {
+            let mut end = blen;
+            while end > pos && is_ws(end - 1) {
+                end -= 1;
+            }
+            shell.set_var(names[i], &buf[pos..end]);
+        } else {
+            if pos >= blen {
+                shell.set_var(names[i], b"");
+                continue;
+            }
+            let start = pos;
+            while pos < blen && !is_ws(pos) {
+                pos += 1;
+            }
+            shell.set_var(names[i], &buf[start..pos]);
+            while pos < blen && is_ws(pos) {
+                pos += 1;
+            }
+        }
+    }
+    rc
+}
+
 const BUILTINS: &[(&str, Bfn)] = &[
     ("version", cmd_version),
     ("--version", cmd_version),
@@ -6074,6 +6615,11 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),
+    (":", cmd_colon),
+    ("test", cmd_test),
+    ("[", cmd_bracket),
+    ("eval", cmd_eval),
+    ("read", cmd_read),
     ("exit", cmd_exit),
     ("set", cmd_set),
     ("shift", cmd_shift),
