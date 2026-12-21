@@ -1849,7 +1849,14 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
 }
 
 fn cmd_env(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    for v in shell.vars.iter() {
+    /* `vars` is a fixed VAR_MAX-slot array; only the first `vcount` slots
+     * hold variables. Iterating the whole array printed every unused slot as
+     * a bare "=" line, so plain `env` (and `export` with no arguments)
+     * showed 28 junk lines after the real variables. */
+    for v in shell.vars.iter().take(shell.vcount) {
+        if v.nlen == 0 {
+            continue;
+        }
         putb(out, &v.name[..v.nlen]);
         putc(out, b'=');
         putb(out, &v.val[..v.vlen]);

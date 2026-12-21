@@ -1,0 +1,1463 @@
+//! Host-side end-to-end test for the real `nsh` interpreter (`apps/src/shell`).
+//!
+//! `Shell::run_line` is compiled from the very sources the shipped `nsh`
+//! binary uses, on top of an in-memory VFS that answers the same service
+//! calls (`fs::openat`, `fs::read`, ...) `apps/src/fs.rs` makes. Nothing in
+//! `apps/src/shell` is stubbed except the two external services a shell never
+//! gets an answer from on the host: `nuomi` scripts and `sinfo` spawn/stat
+//! queries (the kernel-side sysinfo port).
+//!
+//! Why this exists: before it, not a single builtin had a host test - every
+//! `grep`/`head`/`tail`/`cp`/`rm` change had to be checked by booting QEMU
+//! and typing into the window. The first case run here caught `grep` printing
+//! an extra blank line after every matched line: `grep_file` passed the
+//! offset *after* the newline to `emit_line`, which copies `end - start`
+//! bytes (newline included) and then appended another one.
+
+#![allow(static_mut_refs)]
+
+#[path = "../apps/src/fs.rs"]
+pub mod fs;
+#[path = "../apps/src/ipc.rs"]
+pub mod ipc;
+#[path = "../apps/src/novusd_proto.rs"]
+pub mod novusd_proto;
+#[path = "../apps/src/sinfo.rs"]
+pub mod sinfo;
+#[path = "../apps/src/shell/mod.rs"]
+pub mod shell;
+#[path = "../apps/src/tzfmt.rs"]
+pub mod tzfmt;
+
+/// Placeholder for the Nuomi interpreter (`crate::nuomi`): the shell only
+/// forwards `nuomi script` to it, and no shell builtin behaviour depends on
+/// the answer, so the harness reports "not available" instead of linking the
+/// 73 KiB interpreter (and its own kernel calls).
+pub mod nuomi {
+    pub fn command(
+        _shell: &mut crate::shell::Shell,
+        _cmd: &crate::shell::Cmd,
+        out: &mut dyn crate::shell::Sink,
+    ) -> i32 {
+        out.write(b"nuomi: not available in host harness\n");
+        1
+    }
+}
+
+/// The kernel service surface `apps/src/fs.rs`, `ipc.rs`, `sinfo.rs` and the
+/// shell talk to. `call()` dispatches to the in-memory VFS below; the rest
+/// are one-line answers chosen so the shell's fallbacks and error paths are
+/// what gets exercised.
+pub mod sys {
+    pub const SVC_OK: i64 = 0;
+    pub const SVC_EGENERIC: i64 = -1;
+    pub const SVC_EINVAL: i64 = -2;
+    pub const SVC_EFAULT: i64 = -3;
+    pub const SVC_EBADF: i64 = -4;
+    pub const SVC_EACCES: i64 = -5;
+    pub const SVC_EPERM: i64 = -6;
+    pub const SVC_ENOMEM: i64 = -7;
+    pub const SVC_ENOSPC: i64 = -8;
+    pub const SVC_EBUSY: i64 = -9;
+    pub const SVC_ENOSYS: i64 = -10;
+    pub const SVC_ERANGE: i64 = -11;
+    pub const SVC_EEXIST: i64 = -12;
+    pub const SVC_ENOENT: i64 = -13;
+    pub const SVC_EINTR: i64 = -14;
+    pub const SVC_EAGAIN: i64 = -15;
+    pub const SVC_EFBIG: i64 = -16;
+    pub const SVC_ESPIPE: i64 = -17;
+    pub const SVC_ENOTSUP: i64 = -18;
+    pub const SVC_EOVERFLOW: i64 = -19;
+    pub const SVC_ETIMEDOUT: i64 = -20;
+    pub const SVC_ECHILD: i64 = -21;
+    pub const SVC_ELOOP: i64 = -22;
+    pub const SVC_ENAMETOOLONG: i64 = -23;
+    pub const SVC_ENOTDIR: i64 = -24;
+    pub const SVC_EISDIR: i64 = -25;
+    pub const SVC_EXDEV: i64 = -26;
+    pub const SVC_ENOTEMPTY: i64 = -27;
+    pub const SVC_EREMOTEIO: i64 = -28;
+    pub const SVC_EIO: i64 = -29;
+    pub const SVC_ENOEXEC: i64 = -30;
+    pub const SVC_EMFILE: i64 = -31;
+    pub const SVC_EROFS: i64 = -32;
+    pub const SVC_ENOTTY: i64 = -33;
+
+    pub fn svc_error_name(code: i64) -> &'static str {
+        match code {
+            0 => "ok",
+            SVC_EINVAL => "invalid argument",
+            SVC_ENOENT => "not found",
+            SVC_EEXIST => "already exists",
+            SVC_ENOTDIR => "not a directory",
+            SVC_EISDIR => "is a directory",
+            SVC_ENOTEMPTY => "directory not empty",
+            SVC_ENOSPC => "no space",
+            _ => "error",
+        }
+    }
+
+    pub const PROCESS_MAX: usize = 10;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ProcessInfo {
+        pub pid: u64,
+        pub ppid: u64,
+        pub state: u64,
+        pub name: [u8; 16],
+    }
+
+    pub const PROT_READ: u64 = 1;
+    pub const PROT_WRITE: u64 = 2;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct LocalTime {
+        pub year: u16,
+        pub month: u8,
+        pub day: u8,
+        pub hour: u8,
+        pub minute: u8,
+        pub second: u8,
+        pub weekday: u8,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    pub struct UpdateInfo {
+        pub uuid: [u8; 8],
+        pub ty: u8,
+        pub level: u8,
+        pub state: u8,
+        pub lock: u8,
+        pub installed_at: u32,
+        pub expires_at: u32,
+        pub before_ver: u64,
+        pub after_ver: u64,
+        pub name: [u8; 48],
+    }
+
+    impl UpdateInfo {
+        pub fn zeroed() -> Self {
+            UpdateInfo {
+                uuid: [0; 8],
+                ty: 0,
+                level: 0,
+                state: 0,
+                lock: 0,
+                installed_at: 0,
+                expires_at: 0,
+                before_ver: 0,
+                after_ver: 0,
+                name: [0; 48],
+            }
+        }
+    }
+
+    pub const GFX3D_F_CLEAR: u32 = 0x01;
+    pub const GFX3D_F_DEPTH: u32 = 0x02;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Gfx3dVertex {
+        pub x: i32,
+        pub y: i32,
+        pub z: i32,
+        pub color: u32,
+    }
+
+    #[repr(C)]
+    pub struct Gfx3dCmd {
+        pub target: u32,
+        pub flags: u32,
+        pub x: u32,
+        pub y: u32,
+        pub w: u32,
+        pub h: u32,
+        pub vertices_va: u32,
+        pub count: u32,
+        pub matrix: [i32; 16],
+        pub light: [i32; 3],
+        pub clear: u32,
+        pub pad: u32,
+    }
+
+    #[repr(C)]
+    pub struct Gfx3dQuery {
+        pub available: u32,
+        pub intel_ready: u32,
+        pub intel_gen: u32,
+        pub max_vertices: u32,
+        pub max_pixels: u32,
+        pub backend: u32,
+        pub triangles: u32,
+        pub reserved: u32,
+    }
+
+    pub fn gfx3d_draw(_cmd: &Gfx3dCmd) -> i64 {
+        -1
+    }
+    pub fn gfx3d_query(_q: &mut Gfx3dQuery) -> i64 {
+        -1
+    }
+    pub fn vmem_alloc(_size: u32, _flags: u32) -> u32 {
+        0
+    }
+    pub fn vmem_free(_handle: u32) -> i64 {
+        0
+    }
+
+    pub fn hwcap(_buf: &mut [u8]) -> i64 {
+        -1
+    }
+    pub fn dmesg(_buf: &mut [u8], _previous: bool) -> i64 {
+        -1
+    }
+    pub fn process_list(_records: &mut [ProcessInfo]) -> i64 {
+        0
+    }
+    pub fn mmap(_len: usize, _prot: u64) -> i64 {
+        -1
+    }
+    pub fn munmap(_addr: u64, _len: usize) -> i64 {
+        -1
+    }
+    pub fn sleep_ticks(_ticks: u64) -> i64 {
+        0
+    }
+    pub fn fork() -> i64 {
+        -1
+    }
+    pub fn wait(_pid: u64) -> Result<i32, i64> {
+        Err(-1)
+    }
+    pub fn getpid() -> u64 {
+        1
+    }
+    pub fn yield_now() {}
+    pub fn exit(code: u64) -> ! {
+        std::process::exit(code as i32)
+    }
+    pub fn localtime() -> Option<LocalTime> {
+        Some(LocalTime {
+            year: 2026,
+            month: 12,
+            day: 21,
+            hour: 21,
+            minute: 30,
+            second: 5,
+            weekday: 1,
+        })
+    }
+    pub fn tz_hours() -> Option<i64> {
+        Some(8)
+    }
+    pub fn tz_set(_hours: i64) -> bool {
+        true
+    }
+    pub fn update_status() -> i64 {
+        -1
+    }
+    pub fn update_check() -> i64 {
+        0
+    }
+    pub fn update_list(_info: &mut [UpdateInfo]) -> i64 {
+        0
+    }
+    pub fn update_install(_uuid: [u8; 8]) -> i64 {
+        -1
+    }
+    pub fn update_apply_local(_path: &[u8]) -> i64 {
+        -1
+    }
+    pub fn update_rollback(_uuid: [u8; 8]) -> i64 {
+        -1
+    }
+    pub fn update_defer(_uuid: [u8; 8]) -> i64 {
+        -1
+    }
+
+    pub fn ipc_send(_port: u64, _ty: u16, _flags: u16, _payload: &[u8]) -> i64 {
+        -1
+    }
+    pub fn ipc_recv(_port: u64, _buf: &mut [u8], _flags: u64) -> i64 {
+        -1
+    }
+
+    pub fn write(bytes: &[u8]) -> i64 {
+        bytes.len() as i64
+    }
+    pub fn console_write(bytes: &[u8]) -> i64 {
+        bytes.len() as i64
+    }
+    pub fn console_read(_buf: &mut [u8]) -> i64 {
+        0
+    }
+
+    pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+        vfs::dispatch(nr, a, b, c, d)
+    }
+
+    /// In-memory filesystem behind the service calls `fs.rs` issues.
+    pub mod vfs {
+        use std::cell::RefCell;
+
+        pub struct Node {
+            pub name: String,
+            pub parent: usize,
+            pub is_dir: bool,
+            pub data: Vec<u8>,
+        }
+
+        #[derive(Clone, Copy)]
+        pub struct Fd {
+            pub node: usize,
+            pub pos: usize,
+            pub flags: u32,
+            pub dir_idx: usize,
+        }
+
+        pub struct Fs {
+            pub nodes: Vec<Node>,
+            pub fds: Vec<Option<Fd>>,
+        }
+
+        thread_local! {
+            static FS: RefCell<Fs> = RefCell::new(Fs::new());
+        }
+
+        pub const O_WRONLY: u32 = 1;
+        pub const O_RDWR: u32 = 2;
+        pub const O_CREAT: u32 = 0x40;
+        pub const O_EXCL: u32 = 0x80;
+        pub const O_TRUNC: u32 = 0x200;
+        pub const O_APPEND: u32 = 0x400;
+
+        const VOL_TOTAL: u64 = 8 * 1024 * 1024;
+
+        impl Fs {
+            pub fn new() -> Fs {
+                let mut fs = Fs {
+                    nodes: vec![Node {
+                        name: "/".to_string(),
+                        parent: 0,
+                        is_dir: true,
+                        data: Vec::new(),
+                    }],
+                    fds: vec![None, None, None],
+                };
+                let _ = fs.mkdir_p("/Users/alice", true);
+                let _ = fs.mkdir_p("/temp", true);
+                fs
+            }
+
+            pub fn resolve(&self, path: &str) -> Option<usize> {
+                if !path.starts_with('/') {
+                    return None;
+                }
+                let mut cur = 0usize;
+                for comp in path.split('/') {
+                    if comp.is_empty() || comp == "." {
+                        continue;
+                    }
+                    if comp == ".." {
+                        cur = self.nodes[cur].parent;
+                        continue;
+                    }
+                    if !self.nodes[cur].is_dir {
+                        return None;
+                    }
+                    let found = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, n)| n.parent == cur && n.name == comp)
+                        .map(|(i, _)| i);
+                    cur = found?;
+                }
+                Some(cur)
+            }
+
+            fn split_parent(path: &str) -> Option<(String, String)> {
+                let mut p = path;
+                while p.len() > 1 && p.ends_with('/') {
+                    p = &p[..p.len() - 1];
+                }
+                let idx = p.rfind('/')?;
+                let name = p[idx + 1..].to_string();
+                if name.is_empty() || name == "." || name == ".." {
+                    return None;
+                }
+                let dir = if idx == 0 {
+                    "/".to_string()
+                } else {
+                    p[..idx].to_string()
+                };
+                Some((dir, name))
+            }
+
+            pub fn mkdir_p(&mut self, path: &str, _quiet: bool) -> Result<usize, i64> {
+                let mut cur = 0usize;
+                for comp in path.split('/') {
+                    if comp.is_empty() || comp == "." {
+                        continue;
+                    }
+                    let found = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, n)| n.parent == cur && n.name == comp)
+                        .map(|(i, _)| i);
+                    cur = match found {
+                        Some(i) => {
+                            if !self.nodes[i].is_dir {
+                                return Err(-24);
+                            }
+                            i
+                        }
+                        None => {
+                            self.nodes.push(Node {
+                                name: comp.to_string(),
+                                parent: cur,
+                                is_dir: true,
+                                data: Vec::new(),
+                            });
+                            self.nodes.len() - 1
+                        }
+                    };
+                }
+                Ok(cur)
+            }
+
+            fn children(&self, dir: usize) -> Vec<usize> {
+                (0..self.nodes.len())
+                    .filter(|&i| i != 0 && self.nodes[i].parent == dir)
+                    .collect()
+            }
+
+            fn alloc_fd(&mut self, fd: Fd) -> Option<u64> {
+                for i in 3..self.fds.len() {
+                    if self.fds[i].is_none() {
+                        self.fds[i] = Some(fd);
+                        return Some(i as u64);
+                    }
+                }
+                self.fds.push(Some(fd));
+                Some((self.fds.len() - 1) as u64)
+            }
+
+            fn used_bytes(&self) -> u64 {
+                self.nodes.iter().map(|n| n.data.len() as u64).sum()
+            }
+        }
+
+        unsafe fn cstr(ptr: u64) -> String {
+            if ptr == 0 {
+                return String::new();
+            }
+            std::ffi::CStr::from_ptr(ptr as *const std::os::raw::c_char)
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        unsafe fn copy_in(ptr: u64, out: &mut [u8]) {
+            if ptr != 0 && !out.is_empty() {
+                std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), out.len());
+            }
+        }
+
+        unsafe fn copy_out(ptr: u64, src: &[u8]) {
+            if ptr != 0 && !src.is_empty() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr as *mut u8, src.len());
+            }
+        }
+
+        const PIPE_SIZE_MAX: usize = 4096;
+
+        pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+            FS.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let fs = &mut *guard;
+                match nr {
+                    // SYS_WRITE / SYS_CONSOLE_WRITE: the harness discards them.
+                    2 | 27 => c as i64,
+                    9 => read_fd(fs, a, b, c),
+                    10 => write_fd(fs, a, b, c),
+                    11 => {
+                        let fd = a as usize;
+                        if fd < fs.fds.len() && fs.fds[fd].is_some() {
+                            fs.fds[fd] = None;
+                            0
+                        } else {
+                            -4
+                        }
+                    }
+                    12 => {
+                        let path = unsafe { cstr(a) };
+                        match fs.resolve(&path) {
+                            Some(idx) => {
+                                let n = &fs.nodes[idx];
+                                let size = if n.is_dir { 0 } else { n.data.len() as u64 };
+                                let mode: u16 = if n.is_dir { 2 } else { 1 };
+                                let mut raw = [0u8; 16];
+                                raw[0..8].copy_from_slice(&size.to_le_bytes());
+                                raw[8..10].copy_from_slice(&mode.to_le_bytes());
+                                unsafe { copy_out(b, &raw) };
+                                0
+                            }
+                            None => -1,
+                        }
+                    }
+                    13 => {
+                        let path = unsafe { cstr(a) };
+                        match fs.resolve(&path) {
+                            Some(idx) if fs.nodes[idx].is_dir => {
+                                match fs.alloc_fd(Fd {
+                                    node: idx,
+                                    pos: 0,
+                                    flags: 0,
+                                    dir_idx: 0,
+                                }) {
+                                    Some(fd) => fd as i64,
+                                    None => -31,
+                                }
+                            }
+                            _ => -1,
+                        }
+                    }
+                    14 => {
+                        let fd = a as usize;
+                        let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                            return -4;
+                        };
+                        let dir = f.node;
+                        let idx = f.dir_idx;
+                        let mut raw = [0u8; 68];
+                        let (ino, mode, name): (u32, u16, String) = if idx == 0 {
+                            (dir as u32 + 1, 2, ".".to_string())
+                        } else if idx == 1 {
+                            (fs.nodes[dir].parent as u32 + 1, 2, "..".to_string())
+                        } else {
+                            let kids = fs.children(dir);
+                            match kids.get(idx - 2) {
+                                Some(&k) => (
+                                    k as u32 + 1,
+                                    if fs.nodes[k].is_dir { 2 } else { 1 },
+                                    fs.nodes[k].name.clone(),
+                                ),
+                                None => return 0,
+                            }
+                        };
+                        if let Some(Some(f)) = fs.fds.get_mut(fd) {
+                            f.dir_idx += 1;
+                        }
+                        let nb = name.as_bytes();
+                        let n = nb.len().min(56);
+                        raw[0..4].copy_from_slice(&ino.to_le_bytes());
+                        raw[4..6].copy_from_slice(&mode.to_le_bytes());
+                        raw[6..8].copy_from_slice(&(n as u16).to_le_bytes());
+                        raw[8..8 + n].copy_from_slice(&nb[..n]);
+                        unsafe { copy_out(b, &raw) };
+                        1
+                    }
+                    15 => {
+                        let path = unsafe { cstr(a) };
+                        let Some((dir, name)) = Fs::split_parent(&path) else {
+                            return -2;
+                        };
+                        let Some(&parent) = fs.resolve(&dir).as_ref() else {
+                            return -13;
+                        };
+                        if !fs.nodes[parent].is_dir {
+                            return -24;
+                        }
+                        if fs.children(parent).iter().any(|&k| fs.nodes[k].name == name) {
+                            return -12;
+                        }
+                        fs.nodes.push(Node {
+                            name,
+                            parent,
+                            is_dir: true,
+                            data: Vec::new(),
+                        });
+                        0
+                    }
+                    20 => {
+                        /* SYS_UNLINK: "Remove a file or an empty directory by
+                         * path. Refuses a non-empty directory..." (kernel/
+                         * trap.c sys_fs_unlink), so `rm -r` empties a
+                         * directory and then unlinks it through this same
+                         * call. The harness has to agree with the kernel, not
+                         * with POSIX unlink(2). */
+                        let path = unsafe { cstr(a) };
+                        let Some(idx) = fs.resolve(&path) else {
+                            return -13;
+                        };
+                        if idx == 0 {
+                            return -1;
+                        }
+                        if fs.nodes[idx].is_dir && !fs.children(idx).is_empty() {
+                            return -27;
+                        }
+                        fs.nodes.remove(idx);
+                        for n in fs.nodes.iter_mut() {
+                            if n.parent > idx {
+                                n.parent -= 1;
+                            }
+                        }
+                        for f in fs.fds.iter_mut().flatten() {
+                            if f.node > idx {
+                                f.node -= 1;
+                            }
+                        }
+                        fs.nodes[0].parent = 0;
+                        0
+                    }
+                    21 => {
+                        let from = unsafe { cstr(a) };
+                        let to = unsafe { cstr(b) };
+                        let Some(src) = fs.resolve(&from) else {
+                            return -13;
+                        };
+                        if src == 0 {
+                            return -1;
+                        }
+                        let Some((pdir, name)) = Fs::split_parent(&to) else {
+                            return -2;
+                        };
+                        let Some(&parent) = fs.resolve(&pdir).as_ref() else {
+                            return -13;
+                        };
+                        if !fs.nodes[parent].is_dir {
+                            return -24;
+                        }
+                        if let Some(dst) = fs.resolve(&to) {
+                            if dst == src {
+                                return 0;
+                            }
+                            if fs.nodes[dst].is_dir && fs.nodes[dst].parent == src {
+                                return -2;
+                            }
+                            if fs.nodes[dst].is_dir {
+                                if !fs.nodes[dst].data.is_empty() {
+                                    return -27;
+                                }
+                                fs.nodes.remove(dst);
+                                for n in fs.nodes.iter_mut() {
+                                    if n.parent > dst {
+                                        n.parent -= 1;
+                                    }
+                                }
+                                for f in fs.fds.iter_mut().flatten() {
+                                    if f.node > dst {
+                                        f.node -= 1;
+                                    }
+                                }
+                            } else {
+                                fs.nodes.remove(dst);
+                                for n in fs.nodes.iter_mut() {
+                                    if n.parent > dst {
+                                        n.parent -= 1;
+                                    }
+                                }
+                                for f in fs.fds.iter_mut().flatten() {
+                                    if f.node > dst {
+                                        f.node -= 1;
+                                    }
+                                }
+                            }
+                        }
+                        let src = fs.resolve(&from).unwrap_or(src);
+                        fs.nodes[src].name = name;
+                        fs.nodes[src].parent = parent;
+                        0
+                    }
+                    22 => 0,
+                    23 => -1,
+                    24 => {
+                        // One active root mount: path "/", dev/fstype "novusfs".
+                        let mut raw = [0u8; 96];
+                        raw[0] = b'/';
+                        raw[64..71].copy_from_slice(b"novusfs");
+                        raw[80..87].copy_from_slice(b"novusfs");
+                        raw[92] = 1;
+                        raw[93] = 0;
+                        unsafe { copy_out(a, &raw) };
+                        1
+                    }
+                    54 => -18,
+                    55 => {
+                        let path = unsafe { cstr(b) };
+                        let flags = c as u32;
+                        match fs.resolve(&path) {
+                            Some(idx) => {
+                                if fs.nodes[idx].is_dir {
+                                    return -25;
+                                }
+                                if flags & (O_WRONLY | O_RDWR) != 0 && flags & O_EXCL != 0 {
+                                    return -12;
+                                }
+                                if flags & O_TRUNC != 0 {
+                                    if flags & (O_WRONLY | O_RDWR) == 0 {
+                                        return -4;
+                                    }
+                                    fs.nodes[idx].data.clear();
+                                }
+                                match fs.alloc_fd(Fd {
+                                    node: idx,
+                                    pos: 0,
+                                    flags,
+                                    dir_idx: 0,
+                                }) {
+                                    Some(fd) => fd as i64,
+                                    None => -31,
+                                }
+                            }
+                            None => {
+                                if flags & O_CREAT == 0 || flags & (O_WRONLY | O_RDWR) == 0 {
+                                    return -13;
+                                }
+                                let Some((dir, name)) = Fs::split_parent(&path) else {
+                                    return -2;
+                                };
+                                let Some(&parent) = fs.resolve(&dir).as_ref() else {
+                                    return -13;
+                                };
+                                if !fs.nodes[parent].is_dir {
+                                    return -24;
+                                }
+                                fs.nodes.push(Node {
+                                    name,
+                                    parent,
+                                    is_dir: false,
+                                    data: Vec::new(),
+                                });
+                                let idx = fs.nodes.len() - 1;
+                                match fs.alloc_fd(Fd {
+                                    node: idx,
+                                    pos: 0,
+                                    flags,
+                                    dir_idx: 0,
+                                }) {
+                                    Some(fd) => fd as i64,
+                                    None => -31,
+                                }
+                            }
+                        }
+                    }
+                    56 => {
+                        // pread: cursor untouched.
+                        let fd = a as usize;
+                        let off = d as usize;
+                        let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                            return -4;
+                        };
+                        let data = &fs.nodes[f.node].data;
+                        if off >= data.len() {
+                            return 0;
+                        }
+                        let n = (data.len() - off).min(c as usize);
+                        let mut tmp = vec![0u8; n];
+                        tmp.copy_from_slice(&data[off..off + n]);
+                        unsafe { copy_out(b, &tmp) };
+                        n as i64
+                    }
+                    57 => {
+                        let fd = a as usize;
+                        let off = d as usize;
+                        let len = c as usize;
+                        let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                            return -4;
+                        };
+                        if f.flags & (O_WRONLY | O_RDWR) == 0 {
+                            return -4;
+                        }
+                        let mut buf = vec![0u8; len];
+                        unsafe { copy_in(b, &mut buf) };
+                        let node = &mut fs.nodes[f.node];
+                        if node.data.len() < off + len {
+                            node.data.resize(off + len, 0);
+                        }
+                        node.data[off..off + len].copy_from_slice(&buf);
+                        len as i64
+                    }
+                    58 => 0,
+                    62 => {
+                        let fd = a as usize;
+                        let off = b as i64;
+                        let whence = c;
+                        let Some(Some(f)) = fs.fds.get_mut(fd) else {
+                            return -4;
+                        };
+                        let size = fs.nodes[f.node].data.len() as i64;
+                        let base = match whence {
+                            0 => 0,
+                            1 => f.pos as i64,
+                            2 => size,
+                            _ => return -2,
+                        };
+                        let target = base + off;
+                        if target < 0 {
+                            return -2;
+                        }
+                        f.pos = target as usize;
+                        target
+                    }
+                    71 => {
+                        let path = unsafe { cstr(a) };
+                        if fs.resolve(&path).is_none() {
+                            return -13;
+                        }
+                        let free = VOL_TOTAL.saturating_sub(fs.used_bytes());
+                        let mut raw = [0u8; 32];
+                        raw[0..8].copy_from_slice(&VOL_TOTAL.to_le_bytes());
+                        raw[8..16].copy_from_slice(&free.to_le_bytes());
+                        raw[16..23].copy_from_slice(b"novusfs");
+                        unsafe { copy_out(b, &raw) };
+                        0
+                    }
+                    72 => {
+                        let fd = a as usize;
+                        let iov = b as *const [u64; 2];
+                        let cnt = c as usize;
+                        let mut total = 0usize;
+                        for k in 0..cnt {
+                            let (base, len) = unsafe { let e = &*iov.add(k); (e[0], e[1]) };
+                            if total >= PIPE_SIZE_MAX {
+                                break;
+                            }
+                            let want = (len as usize).min(PIPE_SIZE_MAX - total);
+                            let n = read_fd(fs, fd as u64, base, want as u64);
+                            if n <= 0 {
+                                if total > 0 {
+                                    break;
+                                }
+                                return n;
+                            }
+                            total += n as usize;
+                            if (n as usize) < want {
+                                break;
+                            }
+                        }
+                        total as i64
+                    }
+                    73 => {
+                        let fd = a as usize;
+                        let iov = b as *const [u64; 2];
+                        let cnt = c as usize;
+                        let mut total = 0usize;
+                        for k in 0..cnt {
+                            let (base, len) = unsafe { let e = &*iov.add(k); (e[0], e[1]) };
+                            if total >= PIPE_SIZE_MAX {
+                                break;
+                            }
+                            let want = (len as usize).min(PIPE_SIZE_MAX - total);
+                            let n = write_fd(fs, fd as u64, base, want as u64);
+                            if n <= 0 {
+                                if total > 0 {
+                                    break;
+                                }
+                                return n;
+                            }
+                            total += n as usize;
+                            if (n as usize) < want {
+                                break;
+                            }
+                        }
+                        total as i64
+                    }
+                    74 => {
+                        let fd = a as usize;
+                        let size = b as usize;
+                        let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                            return -4;
+                        };
+                        let data = &mut fs.nodes[f.node].data;
+                        data.resize(size, 0);
+                        0
+                    }
+                    75 => {
+                        let path = unsafe { cstr(a) };
+                        let Some(idx) = fs.resolve(&path) else {
+                            return -13;
+                        };
+                        if idx == 0 {
+                            return -1;
+                        }
+                        if !fs.nodes[idx].is_dir {
+                            return -24;
+                        }
+                        if !fs.children(idx).is_empty() {
+                            return -27;
+                        }
+                        fs.nodes.remove(idx);
+                        for n in fs.nodes.iter_mut() {
+                            if n.parent > idx {
+                                n.parent -= 1;
+                            }
+                        }
+                        for f in fs.fds.iter_mut().flatten() {
+                            if f.node > idx {
+                                f.node -= 1;
+                            }
+                        }
+                        0
+                    }
+                    76 => -33,
+                    77 => {
+                        let fd = a as usize;
+                        let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                            return -4;
+                        };
+                        let n = &fs.nodes[f.node];
+                        let size = if n.is_dir { 0 } else { n.data.len() as u64 };
+                        let mode: u16 = if n.is_dir { 2 } else { 1 };
+                        let mut raw = [0u8; 16];
+                        raw[0..8].copy_from_slice(&size.to_le_bytes());
+                        raw[8..10].copy_from_slice(&mode.to_le_bytes());
+                        unsafe { copy_out(b, &raw) };
+                        0
+                    }
+                    78 => {
+                        let path = unsafe { cstr(a) };
+                        let size = b as usize;
+                        let Some(idx) = fs.resolve(&path) else {
+                            return -13;
+                        };
+                        if fs.nodes[idx].is_dir {
+                            return -25;
+                        }
+                        fs.nodes[idx].data.resize(size, 0);
+                        0
+                    }
+                    79 => -18,
+                    80 => -18,
+                    81 => {
+                        let fd = a as usize;
+                        let Some(Some(f)) = fs.fds.get_mut(fd) else {
+                            return -4;
+                        };
+                        match b {
+                            3 => f.flags as i64,
+                            4 => {
+                                f.flags = c as u32;
+                                0
+                            }
+                            _ => -18,
+                        }
+                    }
+                    6 => -1,
+                    _ => -10,
+                }
+            })
+        }
+
+        fn read_fd(fs: &mut Fs, a: u64, b: u64, c: u64) -> i64 {
+            let fd = a as usize;
+            let len = c as usize;
+            let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                return -4;
+            };
+            if fs.nodes[f.node].is_dir {
+                return -25;
+            }
+            let data = &fs.nodes[f.node].data;
+            if f.pos >= data.len() {
+                return 0;
+            }
+            let n = (data.len() - f.pos).min(len);
+            let tmp = data[f.pos..f.pos + n].to_vec();
+            unsafe { copy_out(b, &tmp) };
+            if let Some(Some(f)) = fs.fds.get_mut(fd) {
+                f.pos += n;
+            }
+            n as i64
+        }
+
+        fn write_fd(fs: &mut Fs, a: u64, b: u64, c: u64) -> i64 {
+            let fd = a as usize;
+            let len = c as usize;
+            let Some(Some(f)) = fs.fds.get(fd).copied() else {
+                return -4;
+            };
+            if f.flags & (O_WRONLY | O_RDWR) == 0 {
+                return -4;
+            }
+            if fs.nodes[f.node].is_dir {
+                return -25;
+            }
+            let mut buf = vec![0u8; len];
+            unsafe { copy_in(b, &mut buf) };
+            let append = f.flags & O_APPEND != 0;
+            let node = &mut fs.nodes[f.node];
+            let pos = if append { node.data.len() } else { f.pos };
+            if node.data.len() < pos + len {
+                node.data.resize(pos + len, 0);
+            }
+            let mut data = std::mem::take(&mut node.data);
+            data[pos..pos + len].copy_from_slice(&buf);
+            fs.nodes[f.node].data = data;
+            if let Some(Some(f)) = fs.fds.get_mut(fd) {
+                f.pos = pos + len;
+            }
+            len as i64
+        }
+
+        /// Harness helper: create (or replace) a file at `path`.
+        pub fn put_file(path: &str, data: &[u8]) {
+            FS.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let fs = &mut *g;
+                if let Some((dir, name)) = Fs::split_parent(path) {
+                    if let Ok(parent) = fs.mkdir_p(&dir, true) {
+                        if let Some(idx) = fs
+                            .children(parent)
+                            .into_iter()
+                            .find(|&k| !fs.nodes[k].is_dir && fs.nodes[k].name == name)
+                        {
+                            fs.nodes[idx].data = data.to_vec();
+                        } else {
+                            fs.nodes.push(Node {
+                                name,
+                                parent,
+                                is_dir: false,
+                                data: data.to_vec(),
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        /// Harness helper: current contents of the file at `path`.
+        pub fn get_file(path: &str) -> Option<Vec<u8>> {
+            FS.with(|cell| {
+                let g = cell.borrow();
+                let idx = g.resolve(path)?;
+                if g.nodes[idx].is_dir {
+                    None
+                } else {
+                    Some(g.nodes[idx].data.clone())
+                }
+            })
+        }
+
+        pub fn exists(path: &str) -> bool {
+            FS.with(|cell| cell.borrow().resolve(path).is_some())
+        }
+
+        pub fn reset() {
+            FS.with(|cell| {
+                *cell.borrow_mut() = Fs::new();
+            });
+        }
+    }
+}
+
+use shell::{Capture, Shell, Sink};
+
+struct Out {
+    buf: Vec<u8>,
+}
+
+impl Out {
+    fn new() -> Out {
+        Out { buf: Vec::new() }
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf).into_owned()
+    }
+}
+
+impl Sink for Out {
+    fn write(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+}
+
+struct Harness {
+    sh: Shell,
+    checks: usize,
+    fails: usize,
+    fails_shown: usize,
+}
+
+impl Harness {
+    fn new() -> Harness {
+        sys::vfs::reset();
+        Harness {
+            sh: Shell::new(0),
+            checks: 0,
+            fails: 0,
+            fails_shown: 0,
+        }
+    }
+
+    fn run(&mut self, line: &str) -> (i32, String) {
+        let mut out = Out::new();
+        let rc = self.sh.run_line(line.as_bytes(), &mut out);
+        (rc, out.text())
+    }
+
+    fn check(&mut self, name: &str, ok: bool, detail: &str) {
+        self.checks += 1;
+        if !ok {
+            self.fails += 1;
+            if self.fails_shown < 40 {
+                self.fails_shown += 1;
+                println!("FAIL {}: {}", name, detail);
+            }
+        }
+    }
+
+    fn expect(&mut self, name: &str, line: &str, want_rc: i32, want_out: &str) {
+        let (rc, out) = self.run(line);
+        let ok = rc == want_rc && out == want_out;
+        let detail = format!(
+            "line={:?} rc={} (want {}) out={:?} (want {:?})",
+            line, rc, want_rc, out, want_out
+        );
+        self.check(name, ok, &detail);
+    }
+
+    fn expect_out(&mut self, name: &str, line: &str, want_out: &str) {
+        let (rc, out) = self.run(line);
+        let ok = out == want_out;
+        let detail = format!("line={:?} rc={} out={:?} (want {:?})", line, rc, out, want_out);
+        self.check(name, ok, &detail);
+    }
+
+    fn expect_rc(&mut self, name: &str, line: &str, want_rc: i32) {
+        let (rc, out) = self.run(line);
+        let ok = rc == want_rc;
+        let detail = format!("line={:?} rc={} (want {}) out={:?}", line, rc, want_rc, out);
+        self.check(name, ok, &detail);
+    }
+}
+
+
+fn main() {
+    let mut h = Harness::new();
+    test_fs_calls(&mut h);
+    test_grep(&mut h);
+    test_core_builtins(&mut h);
+    test_redir_pipe(&mut h);
+    test_parser(&mut h);
+    test_env(&mut h);
+    test_file_tools(&mut h);
+    test_text_tools(&mut h);
+    test_misc(&mut h);
+    println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
+    if h.fails != 0 {
+        std::process::exit(1);
+    }
+}
+
+/// The VFS itself: make sure the harness speaks the same syscall ABI `fs.rs`
+/// expects before trusting any builtin result built on top of it.
+fn test_fs_calls(h: &mut Harness) {
+    use crate::fs;
+    sys::vfs::put_file("/t.txt", b"hello world\n");
+    let fd = fs::open("/t.txt", false).expect("open");
+    let mut buf = [0u8; 32];
+    let n = fs::read(fd, &mut buf);
+    fs::close(fd);
+    h.check("vfs.read", n == 12 && &buf[..12] == b"hello world\n", "read mismatch");
+
+    let st = fs::stat("/t.txt").expect("stat");
+    h.check("vfs.stat.size", st.size == 12 && st.mode == fs::MODE_FILE, "stat mismatch");
+
+    let f = fs::openat(fs::AT_FDCWD, "/new.txt", fs::O_WRONLY | fs::O_CREAT).expect("create");
+    let ok = fs::write_all(f, b"abc");
+    fs::close(f);
+    h.check("vfs.create", ok && sys::vfs::get_file("/new.txt").as_deref() == Some(&b"abc"[..]), "create mismatch");
+
+    let dfd = fs::opendir("/").expect("opendir");
+    let mut names = Vec::new();
+    while let Some(Some(e)) = fs::readdir(dfd) {
+        names.push(e.name().to_string());
+    }
+    fs::close(dfd);
+    h.check(
+        "vfs.readdir",
+        names.contains(&".".to_string()) && names.contains(&"t.txt".to_string()),
+        &format!("names={:?}", names),
+    );
+}
+
+/// `grep`: the first builtin this harness was written for.
+fn test_grep(h: &mut Harness) {
+    sys::vfs::put_file("/g.txt", b"alpha\nbeta\ngamma\n");
+    sys::vfs::put_file("/g2.txt", b"one\nbeta two\nthree\n");
+
+    h.expect_out("grep.file", "grep beta /g.txt", "beta\n");
+    h.expect_out(
+        "grep.file.multi",
+        "grep a /g.txt",
+        "alpha\nbeta\ngamma\n",
+    );
+    h.expect_out("grep.n", "grep -n a /g.txt", "1:alpha\n2:beta\n3:gamma\n");
+    h.expect_out("grep.v", "grep -v a /g.txt", "");
+    h.expect_out("grep.i", "grep -i ALPHA /g.txt", "alpha\n");
+    h.expect_out("grep.c", "grep -c a /g.txt", "3\n");
+    h.expect_rc("grep.nofinalnl.missing", "grep a /nonl.txt", 2);
+    sys::vfs::put_file("/nonl.txt", b"first\nlast");
+    h.expect_out("grep.lastline", "grep s /nonl.txt", "first\nlast\n");
+    h.expect_out(
+        "grep.twofiles",
+        "grep beta /g.txt /g2.txt",
+        "/g.txt:beta\n/g2.txt:beta two\n",
+    );
+    h.expect_out("grep.l", "grep -l beta /g.txt /g2.txt", "/g.txt\n/g2.txt\n");
+    h.expect_rc("grep.q.hit", "grep -q beta /g.txt", 0);
+    h.expect_rc("grep.q.miss", "grep -q zeta /g.txt", 1);
+    h.expect_rc("grep.miss", "grep zeta /g.txt", 1);
+    h.expect_rc("grep.badopt", "grep -Z a /g.txt", 2);
+    h.expect_out("grep.stdin", "cat /g.txt | grep -n a", "1:alpha\n2:beta\n3:gamma\n");
+
+    /* -q must look at what it found: answering 0 for every readable file made
+     * `grep -q missing f && ...` run the branch meant for a match. */
+    h.expect_rc("grep.q.miss.two", "grep -q zeta /g.txt /g2.txt", 1);
+    h.expect_out("grep.q.and.skip", "grep -q zeta /g.txt && echo hit || echo miss", "miss\n");
+    h.expect_out("grep.q.and.run", "grep -q beta /g.txt && echo hit || echo miss", "hit\n");
+    h.expect_rc("grep.q.stdin.miss", "cat /g.txt | grep -q zeta", 1);
+    h.expect_rc("grep.q.stdin.hit", "cat /g.txt | grep -q beta", 0);
+    h.expect_out(
+        "grep.stdin.nohit.v",
+        "cat /g.txt | grep -v a",
+        "",
+    );
+
+    /* A match in the middle of a file that fills several reads, and the same
+     * through a spilled pipeline stage (grep_file with a descriptor). */
+    let mut big = Vec::new();
+    for i in 0..600 {
+        big.extend_from_slice(format!("row{:04}\n", i).as_bytes());
+    }
+    sys::vfs::put_file("/gbig.txt", &big);
+    h.expect_out("grep.big.line", "grep row0599 /gbig.txt", "row0599\n");
+    h.expect_out("grep.big.count", "grep -c row05 /gbig.txt", "100\n");
+    h.expect_out("grep.spill.first", "cat /gbig.txt | grep -n row0000", "1:row0000\n");
+    h.expect_out("grep.spill.last", "cat /gbig.txt | grep row0599", "row0599\n");
+
+    /* Only the last line of a file may lack a newline: a file WITHOUT one
+     * must not get a phantom empty match printed after it. */
+    sys::vfs::put_file("/noeol.txt", b"aaa\nbbb");
+    h.expect_out("grep.noeol.all", "grep -v zzz /noeol.txt", "aaa\nbbb\n");
+    sys::vfs::put_file("/empty.txt", b"");
+    h.expect_out("grep.empty.file", "grep a /empty.txt", "");
+    h.expect_rc("grep.empty.file.rc", "grep a /empty.txt", 1);
+}
+
+/// Builtins over the in-memory VFS.
+fn test_core_builtins(h: &mut Harness) {
+    h.expect_out("echo", "echo hello world", "hello world\n");
+    h.expect_rc("true", "true", 0);
+    h.expect_rc("false", "false", 1);
+
+    sys::vfs::put_file("/c.txt", b"line1\nline2\nline3\nline4\n");
+    h.expect_out("cat", "cat /c.txt", "line1\nline2\nline3\nline4\n");
+    h.expect_out("wc.l", "wc -l /c.txt", "4 /c.txt\n");
+    h.expect_out("head.n2", "head -n 2 /c.txt", "line1\nline2\n");
+    h.expect_out("tail.n1", "tail -n 1 /c.txt", "line4\n");
+
+    h.expect_rc("mkdir", "mkdir /d", 0);
+    h.expect_rc("touch", "touch /d/f", 0);
+    h.check("touch.exists", sys::vfs::exists("/d/f"), "touch did not create file");
+    h.expect_rc("rm", "rm /d/f", 0);
+    h.check("rm.gone", !sys::vfs::exists("/d/f"), "rm left file");
+    h.expect_rc("rmdir", "rmdir /d", 0);
+
+    sys::vfs::put_file("/big.txt", b"0123456789");
+    h.expect_rc("cp", "cp /big.txt /copy.txt", 0);
+    h.check(
+        "cp.content",
+        sys::vfs::get_file("/copy.txt").as_deref() == Some(&b"0123456789"[..]),
+        "cp content mismatch",
+    );
+    h.expect_rc("mv", "mv /copy.txt /moved.txt", 0);
+    h.check(
+        "mv.exists",
+        !sys::vfs::exists("/copy.txt") && sys::vfs::exists("/moved.txt"),
+        "mv left source or missing dest",
+    );
+}
+
+/// Redirection, pipes, separators.
+fn test_redir_pipe(h: &mut Harness) {
+    h.expect_rc("redir.out", "echo hi > /r.txt", 0);
+    h.check(
+        "redir.content",
+        sys::vfs::get_file("/r.txt").as_deref() == Some(&b"hi\n"[..]),
+        "redir content mismatch",
+    );
+    h.expect_rc("redir.append", "echo again >> /r.txt", 0);
+    h.check(
+        "redir.append.content",
+        sys::vfs::get_file("/r.txt").as_deref() == Some(&b"hi\nagain\n"[..]),
+        "append content mismatch",
+    );
+    h.expect_out("redir.in", "cat < /r.txt", "hi\nagain\n");
+    h.expect_out("pipe", "cat /r.txt | grep again", "again\n");
+    h.expect_rc("and.short", "false && echo no", 1);
+    h.expect_out("and.run", "true && echo yes", "yes\n");
+    h.expect_out("or.run", "false || echo alt", "alt\n");
+    h.expect_rc("or.short", "true || echo no", 0);
+
+    // Escaped separators are literals, and $( ... ) keeps its semicolons.
+    h.expect_out("esc.semi", "echo a\\;b; echo done", "a;b\ndone\n");
+    h.expect_out("esc.pipe", "echo a\\|b", "a|b\n");
+    h.expect_out("subst.semi", "echo $(echo a; echo b)", "a\nb\n");
+    h.expect_out("subst.inner", "echo $(echo 'x)y')", "x)y\n");
+
+    // A pipeline bigger than the 4 KiB in-memory window must spill intact.
+    let mut big = Vec::new();
+    for i in 0..600 {
+        big.extend_from_slice(format!("row{:04}\n", i).as_bytes());
+    }
+    sys::vfs::put_file("/bigp.txt", &big);
+    h.expect_out("pipe.big.count", "cat /bigp.txt | wc -l", "600\n");
+}
+
+/// Quoting and word splitting as the tokeniser sees it.
+fn test_parser(h: &mut Harness) {
+    h.expect_out("quote.single", "echo 'a  b'", "a  b\n");
+    h.expect_out("quote.double", "echo \"a  b\"", "a  b\n");
+    h.expect_out("quote.empty", "echo a \"\" b", "a  b\n");
+    h.expect_out("quote.escaped.quote", "echo \"quoted \\\" ; still\"; true", "quoted \" ; still\n");
+    h.expect_rc("var.exit", "false; echo $?", 0);
+    h.expect_out("var.exit.out", "true; echo $?", "0\n");
+    let _ = Capture::new();
+}
+/// `env` / `export` list only the variables that exist.
+fn test_env(h: &mut Harness) {
+    /* Fresh shell: earlier sections changed HOME/PWD. */
+    h.sh = Shell::new(0);
+    let (_, out) = h.run("env");
+    let lines: Vec<&str> = out.lines().collect();
+    h.check(
+        "env.no.blank.assignments",
+        lines.iter().all(|l| !l.starts_with('=') && l.contains('=')),
+        &format!("lines={:?}", lines),
+    );
+    h.check(
+        "env.baseline",
+        lines.contains(&"HOME=/Users/alice") && lines.contains(&"USER=user") && lines.len() == 4,
+        &format!("lines={:?}", lines),
+    );
+    h.expect_out(
+        "env.after.export",
+        "export FOO=bar; env",
+        "HOME=/Users/alice\nPWD=/\nUSER=user\nSHELL=nsh\nFOO=bar\n",
+    );
+    h.expect_out(
+        "env.after.unset",
+        "unset FOO; env",
+        "HOME=/Users/alice\nPWD=/\nUSER=user\nSHELL=nsh\n",
+    );
+    /* `del_var` swaps the last slot into the hole; the vacated tail slot must
+     * not come back out as a variable. */
+    h.expect_out(
+        "env.unset.first",
+        "unset HOME; env",
+        "SHELL=nsh\nPWD=/\nUSER=user\n",
+    );
+    h.expect_out("export.noargs", "export HOME=/Users/alice; export", "SHELL=nsh\nPWD=/\nUSER=user\nHOME=/Users/alice\n");
+}
+
+/// mkdir -p / rm -r / cp -r / mv / touch, exercised on the VFS.
+fn test_file_tools(h: &mut Harness) {
+    sys::vfs::put_file("/dir/sub/x.txt", b"xx\n");
+    sys::vfs::put_file("/dir/y.md", b"yy\n");
+    h.expect_out("mkdir.p", "mkdir -p /a/b/c; ls -R /a", "/a:\nb \n\n/a/b:\nc \n\n/a/b/c:\n\n");
+    h.expect_out("rm.r", "rm -r /a; ls /a", "ls: /a: no such file or directory\n");
+    h.check("rm.r.gone", !sys::vfs::exists("/a/b/c") && !sys::vfs::exists("/a"), "rm -r left tree");
+    h.expect_out("cp.r", "cp -r /dir /dir2; ls -R /dir2", "/dir2:\nsub y.md \n\n/dir2/sub:\nx.txt \n");
+    h.check(
+        "cp.r.content",
+        sys::vfs::get_file("/dir2/sub/x.txt").as_deref() == Some(&b"xx\n"[..]),
+        "cp -r content",
+    );
+    h.expect_out("mv.tree", "mv /dir2 /dir3; ls -R /dir3", "/dir3:\nsub y.md \n\n/dir3/sub:\nx.txt \n");
+    h.check("mv.tree.src.gone", !sys::vfs::exists("/dir2"), "mv left source");
+    h.expect_rc("rm.rf.missing", "rm -rf /nope", 0);
+    h.expect_rc("rm.missing", "rm /nope", 1);
+    h.expect_rc("rm.dir.refused", "rm /dir", 1);
+    h.expect_rc("touch", "touch /t1 /t2", 0);
+    h.check("touch.exists", sys::vfs::exists("/t1") && sys::vfs::exists("/t2"), "touch");
+    h.expect_rc("touch.c.missing", "touch -c /nope2", 0);
+    h.check("touch.c.nocreate", !sys::vfs::exists("/nope2"), "touch -c created file");
+    h.expect_out("rmdir.file.refused", "touch /ff; rmdir /ff", "rmdir: failed to remove '/ff': not a directory\n");
+    h.check("rmdir.file.kept", sys::vfs::exists("/ff"), "rmdir removed a file");
+    h.expect_rc("stat.missing", "stat /nope", 1);
+    h.expect_out("stat.file", "stat /dir/y.md", "  File: /dir/y.md\n  Size: 3\n  Type: regular file\n");
+    h.expect_out("stat.dir", "stat /dir", "  File: /dir\n  Size: 0\n  Type: directory\n");
+}
+
+/// head/tail/wc/find/tree/cat.
+fn test_text_tools(h: &mut Harness) {
+    sys::vfs::put_file("/c.txt", b"line1\nline2\nline3\nline4\n");
+    h.expect_out("head.c", "head -c 4 /c.txt", "line");
+    h.expect_out("tail.c", "tail -c 4 /c.txt", "ne4\n");
+    h.expect_out("head.neg", "head -n -1 /c.txt", "line1\nline2\nline3\n");
+    h.expect_out("tail.plus", "tail -n +2 /c.txt", "line2\nline3\nline4\n");
+    h.expect_out("wc.c", "wc -c /c.txt", "24 /c.txt\n");
+    h.expect_out("wc.w", "wc -w /c.txt", "4 /c.txt\n");
+    h.expect_out("wc.all", "wc /c.txt", "4 4 24 /c.txt\n");
+    h.expect_out("wc.redir", "wc -l < /c.txt", "4\n");
+    h.expect_out("cat.missing", "cat /nope", "cat: /nope: no such file\n");
+    h.expect_rc("cat.missing.rc", "cat /nope", 1);
+    h.expect_out("cat.empty.stdin", "cat", "");
+    h.expect_out("find.txt", "find /dir -name '*.txt'", "/dir/sub/x.txt\n");
+    h.expect_out("find.type.f", "find /dir -type f", "/dir/sub/x.txt\n/dir/y.md\n");
+    h.expect_out("find.depth", "find /dir -maxdepth 1", "/dir\n/dir/sub\n/dir/y.md\n");
+    h.expect_out("find.type.d", "find /dir -type d", "/dir\n/dir/sub\n");
+    h.expect_out("tree", "tree /dir", "/dir\n  sub\n    x.txt\n  y.md\n");
+    h.expect_out("head.tail.pipe", "head -n 2 /c.txt | tail -n 1", "line2\n");
+    h.expect_out("wc.pipe", "cat /c.txt | wc -c", "24\n");
+}
+
+/// Odds and ends the shell promises: globbing, status shortcuts, cd/pwd,
+/// alias, which, date/tz/version, redirection errors.
+fn test_misc(h: &mut Harness) {
+    let (_, ls_root) = h.run("ls /");
+    h.check(
+        "ls.root",
+        ls_root.contains("dir ") && ls_root.contains("g.txt ") && ls_root.ends_with('\n') && !ls_root.contains(". "),
+        &format!("ls / -> {:?}", ls_root),
+    );
+    h.expect_out("ls.missing", "ls /nope", "ls: /nope: no such file or directory\n");
+    h.expect_out("ls.long", "ls -l /dir", "d 0 sub\n- 3 y.md\n");
+    h.expect_out("ls.recursive", "ls -R /dir", "/dir:\nsub y.md \n\n/dir/sub:\nx.txt \n");
+    h.expect_out("which.builtin", "which ls", "ls is a shell builtin\n");
+    h.expect_out("which.missing", "which nope", "nope: not found\n");
+    h.expect_out("alias.set", "alias ll='ls -l'; alias", "ll='ls -l'\n");
+    h.expect_out("alias.query", "alias ll", "ll='ls -l'\n");
+    h.expect_out("alias.expand", "alias hi='echo hello'; hi there", "hello there\n");
+    h.expect_rc("alias.loop", "alias re='re -x'; re", 127);
+    h.expect_rc("bg.refused", "echo hi &", 2);
+    h.expect_rc("notfound", "nope_cmd", 127);
+    h.expect_out("date", "date", "2026-12-21 21:30:05 UTC+08:00\n");
+    h.expect_out("tz.show", "tz", "UTC+08:00\n");
+    h.expect_out("pwd.cd", "cd /dir; pwd; cd ..; pwd", "/dir\n/\n");
+    h.expect_out("cd.home", "cd; pwd", "/Users/alice\n");
+    h.expect_rc("cd.missing", "cd /nope", 1);
+    h.expect_out("glob.nomatch", "echo /nope*", "/nope*\n");
+    h.expect_out("glob.quoted", "echo '*.txt'", "*.txt\n");
+    h.expect_out("glob.dir", "echo /dir/s*", "/dir/sub\n");
+    h.expect_out("redir.to.dir", "echo hi > /dir", "nsh: redirect: cannot open /dir\n");
+    h.expect_out("redir.in.missing", "cat < /nope", "nsh: cannot open: /nope\n");
+    h.expect_out("redir.in.nospace", "cat </dir/y.md", "yy\n");
+    h.expect_out("export.var", "export FOO=bar; echo $FOO", "bar\n");
+    h.expect_out("var.unset", "echo $NOPE", "\n");
+    h.expect_out("version", "version", "Novus OS 1.6.0 (V1.6-FinalSpec)\n");
+    h.expect_out("operator.chain1", "true && echo T || echo F", "T\n");
+    h.expect_out("operator.chain2", "false && echo T || echo F", "F\n");
+    h.expect_out("grep.exit.status", "grep zeta /g.txt; echo $?", "1\n");
+    h.expect_out("grep.q.exit.status", "grep -q zeta /g.txt; echo $?", "1\n");
+    h.expect_out("grep.q.hit.status", "grep -q beta /g.txt; echo $?", "0\n");
+    h.expect_out("echo.n", "echo -n hi", "hi");
+    h.expect_out("drives", "drives", "MOUNT POINT          DEVICE       FSTYPE      MODE\n/                    novusfs      novusfs     rw\n");
+    h.expect_out("whoami", "whoami", "user\n");
+}

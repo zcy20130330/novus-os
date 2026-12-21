@@ -455,6 +455,10 @@ OPTIONAL_SHELL = (
     # `$( ... )` 是一整个不可拆的单元，`;` `|` `&` 写在其内不切行；
     # `$( ... )` 的配对括号对引号与转义同样免疫。
     "shell-scan-selftest.sh",
+    # nsh 端到端（apps/src/shell + fs.rs/ipc.rs/tzfmt.rs 真实代码 + 内存 VFS
+    # 桩）：把整行命令喂给 Shell::run_line，核对内建命令、重定向、管道、
+    # grep、env 的输出与退出码。
+    "shell-exec-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

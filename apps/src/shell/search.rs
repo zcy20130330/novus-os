@@ -173,8 +173,13 @@ fn grep_file(
             pos += 1;
             if byte == b'\n' {
                 if flags.selects(hit) {
+                    /* `pos` already points past the newline, but emit_line
+                     * copies exactly `end - start` bytes and emit_match adds
+                     * the one newline itself. Passing `pos` therefore printed
+                     * every matched line's newline twice, leaving a blank line
+                     * between matches (`grep beta f` -> "beta\n\n"). */
                     reread |= take_line(
-                        fd, start, pos, label, flags, lineno, &mut any, &mut count, out,
+                        fd, start, pos - 1, label, flags, lineno, &mut any, &mut count, out,
                     )?;
                 }
                 lineno += 1;
@@ -414,10 +419,13 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         out.write(b"\n");
                     }
                 }
-                /* `grep -q` only has to answer yes or no, so the first hit ends
-                 * the search: the rest of the files are not opened, which is
-                 * also what makes `grep -q x huge.log` cheap to ask. */
-                if flags.quiet {
+                /* `grep -q` only has to answer yes or no, so a hit ends the
+                 * search: the rest of the files are not opened, which is also
+                 * what makes `grep -q x huge.log` cheap to ask. The early
+                 * return used to run on every file regardless of `hit`, so a
+                 * pattern that matched nothing still exited 0 after the first
+                 * file and every `grep -q x f && ...` branch fired. */
+                if flags.quiet && hit {
                     return 0;
                 }
             }
