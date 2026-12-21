@@ -1152,6 +1152,7 @@ fn main() {
     test_shell_posix_452(&mut h);
     test_shell_posix_453(&mut h);
     test_shell_posix_454(&mut h);
+    test_shell_posix_455(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1943,4 +1944,123 @@ fn test_shell_posix_454(h: &mut Harness) {
     h.expect("alias.max", "alias abcdefghijklmnop=x; alias abcdefghijklmnop", 0, "alias abcdefghijklmnop='x'\n");
     h.expect("alias.digit.use", "alias 1x='echo one'; 1x", 0, "one\n");
     h.expect("alias.dot", "alias a.b=c", 0, "");
+}
+
+/// Round 455: `${NAME#pat}` / `##` / `%` / `%%` prefix and suffix trimming,
+/// `${NAME:off[:len]}` substrings (negative offset and length, arithmetic
+/// expressions, `${@:n}` positional slices), `${NAME/pat/rep}` replacement
+/// (`//`, `#`, `%`, glob patterns with a quote mask), `${NAME^}` / `^^` / `,`
+/// / `,,` case folding, `$[expr]` arithmetic, and the `command` builtin
+/// (`-v`, `-V`, `-p`, bypassing aliases when it runs a command).
+fn test_shell_posix_455(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- prefix / suffix trimming ---- */
+    h.expect("trim.pfx.short", "x=abcabc; echo \"[${x#a*c}]\"", 0, "[abc]\n");
+    h.expect("trim.pfx.long", "x=abcabc; echo \"[${x##a*c}]\"", 0, "[]\n");
+    h.expect("trim.sfx.short", "x=abcabc; echo \"[${x%c*}]\"", 0, "[abcab]\n");
+    h.expect("trim.sfx.long", "x=abcabc; echo \"[${x%%c*}]\"", 0, "[ab]\n");
+    h.expect("trim.exact", "x=abcabc; echo \"[${x##abc}] [${x%%abc}]\"", 0, "[abc] [abc]\n");
+    h.expect("trim.fixeds", "x=abcabc; echo \"[${x##*a}] [${x%%b*}]\"", 0, "[bc] [a]\n");
+    h.expect("trim.path", "x=/usr/local/bin; echo \"[${x##*/}] [${x%/*}]\"", 0, "[bin] [/usr/local]\n");
+    h.expect("trim.ext", "x=a.b.c; echo \"[${x%.*}] [${x%%.*}] [${x#*.}] [${x##*.}]\"", 0, "[a.b] [a] [b.c] [c]\n");
+    h.expect("trim.empty", "x=abc; echo \"[${x#}] [${x%}]\"", 0, "[abc] [abc]\n");
+    h.expect("trim.nomatch", "x=abc; echo \"[${x#x}] [${x%x}] [${x##x*}] [${x%%*x}]\"", 0, "[abc] [abc] [abc] [abc]\n");
+    h.expect("trim.unset", "echo \"[${ZZ#a}] [${ZZ%a}] [${ZZ##*}] [${ZZ%%*}]\"", 0, "[] [] [] []\n");
+    h.expect("trim.pos", "set -- hello; echo \"[${1%o}] [${1#h}]\"", 0, "[hell] [ello]\n");
+    h.expect("trim.quote.esc", r#"x='a*b'; echo "[${x#a\*}] [${x#a*}]""#, 0, "[b] [*b]\n");
+    h.expect("trim.quote.dq", r#"p='a*'; x='a*b'; echo "[${x#$p}] [${x#"$p"}]""#, 0, "[*b] [b]\n");
+    h.expect("trim.quote.sq", r#"x='a*b'; echo "[${x#'a*'}]""#, 0, "[b]\n");
+    h.expect("trim.star.empty", "x=abc; echo \"[${x#*}] [${x##*}] [${x%*}] [${x%%*}]\"", 0, "[abc] [] [abc] []\n");
+    h.expect("trim.glob", "x=abc; echo \"[${x#[ab]}] [${x##?}] [${x%?}] [${x%%?}]\"", 0, "[bc] [bc] [ab] [ab]\n");
+    h.expect("trim.embed", "x=file.txt; echo ${x%.*}.bak", 0, "file.bak\n");
+
+    /* ---- substring ---- */
+    h.expect("sub.basic", "x=abcdef; echo \"[${x:2}] [${x:2:3}] [${x: -2}] [${x:2:-1}] [${x: -4:2}] [${x:10}] [${x:0:100}]\"", 0,
+             "[cdef] [cde] [ef] [cde] [cd] [] [abcdef]\n");
+    h.expect("sub.edge", "x=abcdef; echo \"[${x:1: -2}] [${x: -10}] [${x:0:-1}] [${x:1:0}] [${x::2}] [${x:}]\"", 0,
+             "[bcd] [] [abcde] [] [ab] [abcdef]\n");
+    h.expect("sub.expr", "x=abc; echo \"[${x:1+1}] [${x: 2 - 1 }]\"", 0, "[c] [bc]\n");
+    h.expect("sub.var", "x=abcabc; k=2; echo \"[${x:k:2}] [${x:$k+1:1}]\"", 0, "[ca] [a]\n");
+    h.expect("sub.unset", "echo \"[${NOPE:1}] [${NOPE:0:2}]\"", 0, "[] []\n");
+    h.expect("sub.at", "set -- aa bb cc; echo \"[${@:2}] [${@:2:1}] [${*:2}] [${@:0:2}] [${@: -1}] [${@:1:1}]\"", 0,
+             "[bb cc] [bb] [bb cc] [nsh aa] [cc] [aa]\n");
+    h.expect("sub.at.empty", "set --; echo \"[${@:1}] [${@:0}] [${@: -1}]\"", 0, "[] [nsh] [nsh]\n");
+    h.expect("sub.err.neg", "x=abcdef; echo ${x:2: -5}", 1, "nsh: arithmetic error: substring expression < 0\n");
+    h.expect("sub.err.abort", "x=abcdef; echo hi; echo ${x:2: -5}; echo after", 1,
+             "hi\nnsh: arithmetic error: substring expression < 0\n");
+    h.expect("sub.err.expr", "x=abc; echo ${x:1+}", 1, "nsh: arithmetic error: operand expected\n");
+    h.expect("sub.recover", "echo ok", 0, "ok\n");
+
+    /* ---- replacement ---- */
+    h.expect("rep.basic", "x=abcd; echo \"[${x/b}] [${x//b}] [${x/b/X}] [${x//[bc]/X}] [${x/#a/S}] [${x/%d/E}]\"", 0,
+             "[acd] [acd] [aXcd] [aXXd] [Sbcd] [abcE]\n");
+    h.expect("rep.longest", "x=abcabc; echo \"[${x/a*c/X}] [${x//a*c/X}] [${x//b/X}]\"; x=abcabc; echo \"[${x//b/X/g}]\"", 0,
+             "[X] [X] [aXcaXc]\n[aX/gcaX/gc]\n");
+    h.expect("rep.amp", r#"x=abc; echo "[${x/b/[&]}] [${x/b/\&}] [${x/b/a&c}]"; x=abc; echo "[${x//b/&&}]""#, 0,
+             "[a[b]c] [a&c] [aabcc]\n[abbc]\n");
+    h.expect("rep.glob", "x=abc; echo \"[${x//*/X}] [${x/*/X}] [${x//?/X}] [${x//[a-b]/Y}] [${x/b*/}]\"", 0,
+             "[X] [X] [XXX] [YYc] [a]\n");
+    h.expect("rep.var", r#"x=abc; echo "[${x/ab/[$x]}] [${x/a/$x}]"; x=hello; p=l; echo "[${x//$p/L}] [${x//"$p"/L}]""#, 0,
+             "[[abc]c] [abcbc]\n[heLLo] [heLLo]\n");
+    h.expect("rep.quote", r#"p='a*'; x='a*b'; echo "[${x/$p/X}] [${x/"$p"/X}] [${x//$p/X}]""#, 0, "[X] [Xb] [X]\n");
+    h.expect("rep.anchor", "x=abcabc; echo \"[${x/#a/X}] [${x/%c/X}] [${x/#b/X}] [${x/%b/X}] [${x/#/P}] [${x/%/S}]\"", 0,
+             "[Xbcabc] [abcabX] [abcabc] [abcabc] [Pabcabc] [abcabcS]\n");
+    h.expect("rep.empty", "x=abc; echo \"[${x/}] [${x//}] [${x/%/}] [${x/#/}]\"", 0, "[abc] [abc] [abc] [abc]\n");
+    h.expect("rep.emptyglob", "x=abc; echo \"[${x//b*/X}] [${x//x*/X}] [${x/b*/X}] [${x/x*/X}] [${x//[bc]/}]\"", 0,
+             "[aX] [abc] [aX] [abc] [a]\n");
+    h.expect("rep.multi", "x=abcabc; echo \"[${x//bc/X}] [${x/*c/X}] [${x/c*/X}] [${x//c*/X}]\"", 0, "[aXaX] [X] [abX] [abX]\n");
+    h.expect("rep.double", "x=aaa; echo \"[${x//a/X}] [${x/aa/X}] [${x//aa/X}]\"", 0, "[XXX] [Xa] [Xa]\n");
+    h.expect("rep.lit", r#"x=abc; echo "[${x/b/[x]}] [${x/b/\\}]""#, 0, "[a[x]c] [a\\c]\n");
+    h.expect("rep.badset", "x=abc; echo \"[${x/[/X}] [${x/a[]/X}] [${x/x/Y}]\"", 0, "[abc] [abc] [abc]\n");
+    h.expect("rep.unset", "echo \"[${ZZ/a/b}] [${ZZ//x/y}]\"", 0, "[] []\n");
+    h.expect("rep.pos", "set -- banana; echo \"[${1//a/o}] [${1/#b/B}]\"", 0, "[bonono] [Banana]\n");
+    h.expect("rep.slash.esc", r#"x=a/c; echo "[${x/\/-/D}] [${x/\//-}]""#, 0, "[a/c] [a-c]\n");
+
+    /* ---- case folding ---- */
+    h.expect("case.low", "x=hello; echo \"[${x^}] [${x^^}] [${x^l}] [${x^^[lo]}] [${x,}] [${x,,}]\"", 0,
+             "[Hello] [HELLO] [hello] [heLLO] [hello] [hello]\n");
+    h.expect("case.up", "y=HELLO; echo \"[${y,}] [${y,,}] [${y,[EL]}] [${y,,[EL]}] [${y^}] [${y^^}]\"", 0,
+             "[hELLO] [hello] [HELLO] [HellO] [HELLO] [HELLO]\n");
+    h.expect("case.mixed", "y=HeLLo; echo \"[${y^l}] [${y^^l}] [${y,^}]\"", 0, "[HeLLo] [HeLLo] [HeLLo]\n");
+    h.expect("case.space", "x='a b'; echo \"[${x^^}] [${x,}]\"", 0, "[A B] [a b]\n");
+    h.expect("case.unset", "echo \"[${ZZ^}] [${ZZ,,}]\"", 0, "[] []\n");
+    h.expect("case.digits", "x=a1b; echo \"[${x^^}]\"", 0, "[A1B]\n");
+
+    /* ---- $[expr] ---- */
+    h.expect("br.arith", "echo $[1+2] $[2*3]", 0, "3 6\n");
+    h.expect("br.arith.var", "x=5; echo $[x+1] $[$x*2]", 0, "6 10\n");
+    h.expect("br.arith.embed", "echo \"$[2+2]x\" a$[1+1]b", 0, "4x a2b\n");
+    h.expect("br.arith.lit", "echo '$[1+2]'", 0, "$[1+2]\n");
+    h.expect("br.arith.err", "echo $[1/0]", 1, "nsh: arithmetic error: division by 0\n");
+    h.expect("br.arith.abort", "echo hi; echo $[1/0]; echo after", 1, "hi\nnsh: arithmetic error: division by 0\n");
+
+    /* ---- command ---- */
+    h.sh = Shell::new(0);
+    h.expect("cmd.run", "command echo hi", 0, "hi\n");
+    h.expect("cmd.none", "command", 0, "");
+    h.expect("cmd.dashdash", "command -- echo ok", 0, "ok\n");
+    h.expect("cmd.p", "command -p echo ok", 0, "ok\n");
+    h.expect("cmd.nested", "command command echo deep", 0, "deep\n");
+    h.expect("cmd.builtin", "command type echo", 0, "echo is a shell builtin\n");
+    h.expect("cmd.notfound", "command nope", 127, "nope: command not found\n");
+    h.expect("cmd.v.builtin", "command -v echo printf command", 0, "echo\nprintf\ncommand\n");
+    h.expect("cmd.v.app", "command -v browser nsh", 0, "/Novus/bin/browser.nuc\n/Novus/bin/nsh.nuc\n");
+    h.expect("cmd.v.nf", "command -v nope", 1, "");
+    h.expect("cmd.v.mix", "command -v echo nope printf", 1, "echo\nprintf\n");
+    h.expect("cmd.v.opt", "command -pv echo", 0, "echo\n");
+    h.expect("cmd.bigv.builtin", "command -V echo", 0, "echo is a shell builtin\n");
+    h.expect("cmd.bigv.app", "command -V browser", 0, "browser is /Novus/bin/browser.nuc\n");
+    h.expect("cmd.bigv.nf", "command -V nope", 1, "command: nope: not found\n");
+    h.expect("cmd.bigv.mix", "command -V nope echo", 1, "command: nope: not found\necho is a shell builtin\n");
+    h.expect("cmd.badopt", "command -t echo", 2, "command: -t: invalid option\ncommand: usage: command [-pVv] command [arg ...]\n");
+    h.sh = Shell::new(0);
+    h.expect("cmd.bypass", "alias echo='echo fake'; echo hi; command echo real", 0, "fake hi\nreal\n");
+    h.sh = Shell::new(0);
+    h.expect("cmd.bypass.notfound", "alias c='echo viaalias'; c; command c", 127, "viaalias\nc: command not found\n");
+    h.expect("cmd.alias.v", "alias c='echo viaalias'; command -v c", 0, "alias c='echo viaalias'\n");
+    h.expect("cmd.alias.V", "alias c='echo viaalias'; command -V c", 0, "c is aliased to 'echo viaalias'\n");
+    h.sh = Shell::new(0);
+    h.expect("cmd.bypass.ls", "alias ls='echo fake'; command ls / > /dev/null; echo $?", 0, "0\n");
+    h.expect("cmd.pipe", "command echo a | cat", 0, "a\n");
 }

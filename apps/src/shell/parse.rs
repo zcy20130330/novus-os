@@ -633,6 +633,22 @@ fn expand_var(
         push_int(w, q, wlen, shell.last, quoted);
         return j + 1;
     }
+    /* `$[expr]`, the old spelling of `$((expr))` that bash still accepts.
+     * It used to be printed literally (`echo $[1+2]` printed `$[1+2]`), so
+     * scripts written in the pre-`$(())` style did arithmetic on text. */
+    if j < len && seg[j] == b'[' {
+        let mut e = j + 1;
+        while e < len && seg[e] != b']' {
+            e += 1;
+        }
+        if e < len {
+            match super::arith::eval(shell, &seg[j + 1..e]) {
+                Ok(v) => push_i64(w, q, wlen, v, quoted),
+                Err(err) => shell.set_arith_err(err),
+            }
+            return e + 1;
+        }
+    }
     /* Special and positional parameters. Before this `$#`, `$@` and `$*`
      * came out literally and `$1`..`$9` looked up a variable whose name was a
      * digit, so `set -- a b` / `echo $#` could not work at all. `$@` and `$*`
@@ -757,32 +773,9 @@ fn expand_var(
                     let wstart = opk + 1;
                     if let Some(close) = find_brace_close(seg, wstart) {
                         let word = &seg[wstart..close];
+                        let all_digits = !name.is_empty() && name.iter().all(|b| b.is_ascii_digit());
                         let mut cur = [0u8; 64];
-                        let mut cur_len = 0usize;
-                        let mut exists = false;
-                        let all_digits = name.iter().all(|b| b.is_ascii_digit());
-                        if all_digits {
-                            let mut idx = 0usize;
-                            for &b in name {
-                                idx = idx.saturating_mul(10).saturating_add((b - b'0') as usize);
-                                if idx > 100000 {
-                                    break;
-                                }
-                            }
-                            if idx == 0 {
-                                cur[..3].copy_from_slice(b"nsh");
-                                cur_len = 3;
-                                exists = true;
-                            } else if let Some(v) = shell.positional(idx) {
-                                cur_len = v.len().min(64);
-                                cur[..cur_len].copy_from_slice(&v[..cur_len]);
-                                exists = true;
-                            }
-                        } else if let Some(v) = shell.get_var(name) {
-                            cur_len = v.len().min(64);
-                            cur[..cur_len].copy_from_slice(&v[..cur_len]);
-                            exists = true;
-                        }
+                        let (cur_len, exists) = param_value(shell, name, &mut cur);
                         let set = exists && (!colon || cur_len > 0);
                         match op {
                             b'-' => {
@@ -836,6 +829,383 @@ fn expand_var(
                         }
                         return close + 1;
                     }
+                }
+            }
+        }
+        /* `${NAME#pat}`, `${NAME##pat}`, `${NAME%pat}`, `${NAME%%pat}`: drop
+         * the shortest/longest prefix or suffix of the value that matches a
+         * glob pattern. Before this every one of them printed literally, so
+         * the dirname/basename/extension idioms (`${p%...}`, `${f##*.}`,
+         * `${f%.*}`) did not work at all. `pat` is expanded ($VAR, $(...))
+         * and may use `*`, `?` and `[...]`; quoted or backslash-escaped
+         * bytes in it match literally. An empty pattern removes nothing.
+         * (Keep slash-star sequences out of comments in this block: Rust
+         * nests block comments, so a glob example that ends a brace with a
+         * slash-star opens a second comment level and swallows the code
+         * below it.) */
+        {
+            let mut k = ns;
+            while k < len && is_var_char(seg[k]) {
+                k += 1;
+            }
+            if k > ns && k < len && (seg[k] == b'#' || seg[k] == b'%') {
+                let name = &seg[ns..k];
+                let mode = seg[k];
+                let mut longest = false;
+                let mut wstart = k + 1;
+                if wstart < len && seg[wstart] == mode {
+                    longest = true;
+                    wstart += 1;
+                }
+                if let Some(close) = find_brace_close(seg, wstart) {
+                    let word = &seg[wstart..close];
+                    let mut pat = [0u8; PATH_MAX];
+                    let mut lit = [false; PATH_MAX];
+                    let plen = pat_expand(shell, word, &mut pat, &mut lit);
+                    let mut cur = [0u8; 64];
+                    let (cur_len, _exists) = param_value(shell, name, &mut cur);
+                    let val = &cur[..cur_len];
+                    let mut outv = [0u8; 64];
+                    let mut on = 0usize;
+                    if plen == 0 {
+                        outv[..cur_len].copy_from_slice(val);
+                        on = cur_len;
+                    } else if mode == b'#' {
+                        let cut = pat_trim_prefix(&pat[..plen], &lit, val, longest);
+                        let rem = &val[cut..];
+                        outv[..rem.len()].copy_from_slice(rem);
+                        on = rem.len();
+                    } else {
+                        let cut = pat_trim_suffix(&pat[..plen], &lit, val, longest);
+                        let rem = &val[..cut];
+                        outv[..rem.len()].copy_from_slice(rem);
+                        on = rem.len();
+                    }
+                    for &b in &outv[..on] {
+                        push_char(w, q, wlen, b, quoted);
+                    }
+                    return close + 1;
+                }
+            }
+        }
+        /* `${NAME/pat/rep}`, `${NAME//pat/rep}`, `${NAME/#pat/rep}`,
+         * `${NAME/%pat/rep}`: replace the first / every / a prefix / a suffix
+         * match of a glob pattern with `rep` (an omitted `rep` deletes the
+         * match, an omitted `/rep` does too). The pattern and the replacement
+         * are expanded first (`${x/a/$x}`, `${x//$p/L}`); a quoted or escaped
+         * byte in the pattern matches literally. A non-anchored empty pattern
+         * leaves the value alone (`${x/}`), and a zero-length match never
+         * replaces anything in the global form. (No star-then-slash examples
+         * in this comment: Rust closes the block comment at that pair.) */
+        {
+            let mut k = ns;
+            while k < len && is_var_char(seg[k]) {
+                k += 1;
+            }
+            if k > ns && k < len && seg[k] == b'/' {
+                let mut p = k + 1;
+                let mut global = false;
+                let mut anchor = 0u8;
+                if p < len && seg[p] == b'/' {
+                    global = true;
+                    p += 1;
+                } else if p < len && (seg[p] == b'#' || seg[p] == b'%') {
+                    anchor = seg[p];
+                    p += 1;
+                }
+                if let Some(close) = find_brace_close(seg, p) {
+                    let body = &seg[p..close];
+                    let (pat_word, rep_word) = match find_body_slash(body) {
+                        Some(sp) => (&body[..sp], &body[sp + 1..]),
+                        None => (body, &body[body.len()..]),
+                    };
+                    let mut pat = [0u8; PATH_MAX];
+                    let mut lit = [false; PATH_MAX];
+                    let plen = pat_expand(shell, pat_word, &mut pat, &mut lit);
+                    let mut rw = [0u8; PATH_MAX];
+                    let mut rq = [false; PATH_MAX];
+                    let mut rlen = 0usize;
+                    /* Expanded unquoted so an unescaped `&` in the replacement
+                     * is seen as unquoted (it stands for the matched text);
+                     * `\&` keeps its quote mark and stays a literal `&`. */
+                    expand_word(shell, rep_word, &mut rw, &mut rq, &mut rlen, false);
+                    let name = &seg[ns..k];
+                    let mut cur = [0u8; 64];
+                    let (cur_len, _exists) = param_value(shell, name, &mut cur);
+                    let val = &cur[..cur_len];
+                    let mut outv = [0u8; PATH_MAX];
+                    let mut on = 0usize;
+                    let mut bnd = [0usize; 66];
+                    let nb = boundaries(val, &mut bnd);
+                    if plen == 0 && anchor == 0 {
+                        outv[..cur_len].copy_from_slice(val);
+                        on = cur_len;
+                    } else if anchor == b'#' {
+                        let mut best: Option<usize> = None;
+                        for bi in 0..nb {
+                            let e = bnd[bi];
+                            if path::pat_match(&pat[..plen], &lit, &val[..e]) {
+                                best = Some(e);
+                            }
+                        }
+                        match best {
+                            Some(e) => {
+                                append_rep(&mut outv, &mut on, &rw, &rq, rlen, &val[..e]);
+                                for &b in &val[e..] {
+                                    if on < PATH_MAX {
+                                        outv[on] = b;
+                                        on += 1;
+                                    }
+                                }
+                            }
+                            None => {
+                                outv[..cur_len].copy_from_slice(val);
+                                on = cur_len;
+                            }
+                        }
+                    } else if anchor == b'%' {
+                        let mut hit: Option<usize> = None;
+                        for bi in 0..nb {
+                            let s = bnd[bi];
+                            if path::pat_match(&pat[..plen], &lit, &val[s..]) {
+                                hit = Some(s);
+                                break;
+                            }
+                        }
+                        match hit {
+                            Some(s) => {
+                                for &b in &val[..s] {
+                                    if on < PATH_MAX {
+                                        outv[on] = b;
+                                        on += 1;
+                                    }
+                                }
+                                append_rep(&mut outv, &mut on, &rw, &rq, rlen, &val[s..]);
+                            }
+                            None => {
+                                outv[..cur_len].copy_from_slice(val);
+                                on = cur_len;
+                            }
+                        }
+                    } else {
+                        let mut i = 0usize;
+                        let mut stopped = false;
+                        while i < cur_len && !stopped {
+                            /* longest match starting at i; a zero-length match
+                             * is not a match */
+                            let mut best: Option<usize> = None;
+                            let mut bi = nb;
+                            while bi > 0 {
+                                bi -= 1;
+                                let e = bnd[bi];
+                                if e < i {
+                                    break;
+                                }
+                                if e > i && path::pat_match(&pat[..plen], &lit, &val[i..e]) {
+                                    best = Some(e);
+                                    break;
+                                }
+                            }
+                            match best {
+                                Some(e) => {
+                                    append_rep(&mut outv, &mut on, &rw, &rq, rlen, &val[i..e]);
+                                    i = e;
+                                    if !global {
+                                        stopped = true;
+                                    }
+                                }
+                                None => {
+                                    let nxt = next_boundary(&bnd[..nb], i);
+                                    while i < nxt && on < PATH_MAX {
+                                        outv[on] = val[i];
+                                        on += 1;
+                                        i += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if stopped {
+                            while i < cur_len && on < PATH_MAX {
+                                outv[on] = val[i];
+                                on += 1;
+                                i += 1;
+                            }
+                        }
+                    }
+                    for &b in &outv[..on] {
+                        push_char(w, q, wlen, b, quoted);
+                    }
+                    return close + 1;
+                }
+            }
+        }
+        /* `${NAME:offset}` and `${NAME:offset:length}`: byte substring of a
+         * variable or positional parameter, with the offset and length
+         * evaluated as arithmetic expressions (`${x:1+1}`). Negative offsets
+         * count from the end (`${x: -2}`); a negative length is an end offset
+         * from the end as well and is refused when it would end before the
+         * start. `${@:n}` / `${*:n}` slice the positional parameters, with
+         * index 0 being `$0`. */
+        {
+            let mut k = ns;
+            let mut is_at = false;
+            if k < len && (seg[k] == b'@' || seg[k] == b'*') {
+                is_at = true;
+                k += 1;
+            } else {
+                while k < len && is_var_char(seg[k]) {
+                    k += 1;
+                }
+            }
+            if k > ns && k < len && seg[k] == b':' {
+                let body_start = k + 1;
+                if let Some(close) = find_brace_close(seg, body_start) {
+                    let body = &seg[body_start..close];
+                    let (off_s, len_s) = match find_top_colon(body) {
+                        Some(c) => (&body[..c], Some(&body[c + 1..])),
+                        None => (body, None),
+                    };
+                    let off = match eval_int(shell, off_s) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            shell.set_arith_err(e);
+                            return close + 1;
+                        }
+                    };
+                    let lopt = match len_s {
+                        Some(ls) => match eval_int(shell, ls) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                shell.set_arith_err(e);
+                                return close + 1;
+                            }
+                        },
+                        None => None,
+                    };
+                    if is_at {
+                        let total = 1 + shell.positional_count() as i64;
+                        let start = if off < 0 { total.saturating_add(off) } else { off };
+                        if start >= 0 && start < total {
+                            let end = match lopt {
+                                None => total,
+                                Some(l) if l >= 0 => start.saturating_add(l).min(total),
+                                Some(l) => {
+                                    let e = total.saturating_add(l);
+                                    if e < start {
+                                        shell.set_arith_err("substring expression < 0");
+                                        return close + 1;
+                                    }
+                                    e.min(total)
+                                }
+                            };
+                            let mut first = true;
+                            let mut idx = start;
+                            while idx < end {
+                                let item: &[u8] = if idx == 0 {
+                                    b"nsh"
+                                } else {
+                                    shell.positional(idx as usize).unwrap_or(b"")
+                                };
+                                if !first {
+                                    push_char(w, q, wlen, b' ', quoted);
+                                }
+                                for &b in item {
+                                    push_char(w, q, wlen, b, quoted);
+                                }
+                                first = false;
+                                idx += 1;
+                            }
+                        }
+                    } else {
+                        let name = &seg[ns..k];
+                        let mut cur = [0u8; 64];
+                        let (cur_len, _exists) = param_value(shell, name, &mut cur);
+                        let vlen = cur_len as i64;
+                        let start = if off < 0 { vlen.saturating_add(off) } else { off };
+                        if start >= 0 && start <= vlen {
+                            let end = match lopt {
+                                None => vlen,
+                                Some(l) if l >= 0 => start.saturating_add(l).min(vlen),
+                                Some(l) => {
+                                    let e = vlen.saturating_add(l);
+                                    if e < start {
+                                        shell.set_arith_err("substring expression < 0");
+                                        return close + 1;
+                                    }
+                                    e
+                                }
+                            };
+                            if end > start {
+                                for &b in &cur[start as usize..end as usize] {
+                                    push_char(w, q, wlen, b, quoted);
+                                }
+                            }
+                        }
+                    }
+                    return close + 1;
+                }
+            }
+        }
+        /* `${NAME^pat}`, `${NAME^^pat}`, `${NAME,pat}`, `${NAME,,pat}`: fold
+         * the first (or every) character of the value to upper/lower case
+         * when it matches `pat` (default `?`, any character). ASCII only,
+         * like the rest of the shell's case folding. */
+        {
+            let mut k = ns;
+            while k < len && is_var_char(seg[k]) {
+                k += 1;
+            }
+            if k > ns && k < len && (seg[k] == b'^' || seg[k] == b',') {
+                let name = &seg[ns..k];
+                let op = seg[k];
+                let mut all = false;
+                let mut wstart = k + 1;
+                if wstart < len && seg[wstart] == op {
+                    all = true;
+                    wstart += 1;
+                }
+                if let Some(close) = find_brace_close(seg, wstart) {
+                    let word = &seg[wstart..close];
+                    let mut pat = [0u8; PATH_MAX];
+                    let mut lit = [false; PATH_MAX];
+                    let mut plen = pat_expand(shell, word, &mut pat, &mut lit);
+                    if plen == 0 {
+                        pat[0] = b'?';
+                        lit[0] = false;
+                        plen = 1;
+                    }
+                    let mut cur = [0u8; 64];
+                    let (cur_len, _exists) = param_value(shell, name, &mut cur);
+                    let mut outv = [0u8; 64];
+                    outv[..cur_len].copy_from_slice(&cur[..cur_len]);
+                    let upper = op == b'^';
+                    let mut bnd = [0usize; 66];
+                    let nb = boundaries(&cur[..cur_len], &mut bnd);
+                    for bi in 0..nb.saturating_sub(1) {
+                        if !all && bi > 0 {
+                            break;
+                        }
+                        let s = bnd[bi];
+                        let e = bnd[bi + 1];
+                        let matched = if word.is_empty() {
+                            true
+                        } else {
+                            path::pat_match(&pat[..plen], &lit, &cur[s..e])
+                        };
+                        if matched {
+                            for j in s..e {
+                                outv[j] = if upper {
+                                    outv[j].to_ascii_uppercase()
+                                } else {
+                                    outv[j].to_ascii_lowercase()
+                                };
+                            }
+                        }
+                    }
+                    for &b in &outv[..cur_len] {
+                        push_char(w, q, wlen, b, quoted);
+                    }
+                    return close + 1;
                 }
             }
         }
@@ -903,6 +1273,335 @@ fn expand_word(
             k += 1;
         }
     }
+}
+
+/// Value of a parameter named in `${...}`: an all-digit name is a positional
+/// parameter (`0` is the shell name `nsh`), anything else a variable. Copies
+/// at most 64 bytes into `cur` and returns `(length, exists)`.
+fn param_value(shell: &Shell, name: &[u8], cur: &mut [u8; 64]) -> (usize, bool) {
+    if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
+        let mut idx = 0usize;
+        for &b in name {
+            idx = idx.saturating_mul(10).saturating_add((b - b'0') as usize);
+            if idx > 100000 {
+                break;
+            }
+        }
+        if idx == 0 {
+            cur[..3].copy_from_slice(b"nsh");
+            return (3, true);
+        }
+        if let Some(v) = shell.positional(idx) {
+            let n = v.len().min(64);
+            cur[..n].copy_from_slice(&v[..n]);
+            return (n, true);
+        }
+        return (0, false);
+    }
+    if let Some(v) = shell.get_var(name) {
+        let n = v.len().min(64);
+        cur[..n].copy_from_slice(&v[..n]);
+        return (n, true);
+    }
+    (0, false)
+}
+
+fn pat_push(pat: &mut [u8; PATH_MAX], lit: &mut [bool; PATH_MAX], plen: &mut usize, b: u8, is_lit: bool) {
+    if *plen < PATH_MAX {
+        pat[*plen] = b;
+        lit[*plen] = is_lit;
+        *plen += 1;
+    }
+}
+
+/// Expand one `$...` inside a pattern word into the pattern buffer, keeping
+/// the quoting of the produced bytes: an expansion inside double quotes is
+/// literal, an unquoted one may contribute wildcards.
+#[allow(clippy::too_many_arguments)]
+fn pat_dollar(
+    shell: &mut Shell,
+    word: &[u8],
+    k: usize,
+    pat: &mut [u8; PATH_MAX],
+    lit: &mut [bool; PATH_MAX],
+    plen: &mut usize,
+    quoted: bool,
+) -> usize {
+    let mut tw = [0u8; PATH_MAX];
+    let mut tq = [false; PATH_MAX];
+    let mut tlen = 0usize;
+    let next = if k + 1 < word.len() && word[k + 1] == b'(' {
+        let mut kk = k;
+        finish_subst(shell, word, &mut kk, &mut tw, &mut tq, &mut tlen, quoted);
+        kk
+    } else {
+        expand_var(shell, word, k, &mut tw, &mut tq, &mut tlen, quoted)
+    };
+    for idx in 0..tlen {
+        pat_push(pat, lit, plen, tw[idx], tq[idx]);
+    }
+    next
+}
+
+/// Expand the pattern word of `${NAME#pat}` and friends into `pat`/`lit`.
+/// `$VAR`, `${...}`, `$(...)` and `$((...))` expand; `\x`, `'...'` and
+/// `"..."` mark their bytes literal so a quoted `*` matches a `*`.
+fn pat_expand(shell: &mut Shell, word: &[u8], pat: &mut [u8; PATH_MAX], lit: &mut [bool; PATH_MAX]) -> usize {
+    let mut plen = 0usize;
+    let mut k = 0usize;
+    while k < word.len() {
+        let c = word[k];
+        if c == b'\\' && k + 1 < word.len() {
+            pat_push(pat, lit, &mut plen, word[k + 1], true);
+            k += 2;
+        } else if c == b'\'' {
+            k += 1;
+            while k < word.len() && word[k] != b'\'' {
+                pat_push(pat, lit, &mut plen, word[k], true);
+                k += 1;
+            }
+            if k < word.len() {
+                k += 1;
+            }
+        } else if c == b'"' {
+            k += 1;
+            while k < word.len() && word[k] != b'"' {
+                if word[k] == b'\\' && k + 1 < word.len() && is_dq_escape(word[k + 1]) {
+                    pat_push(pat, lit, &mut plen, word[k + 1], true);
+                    k += 2;
+                } else if word[k] == b'$' {
+                    k = pat_dollar(shell, word, k, pat, lit, &mut plen, true);
+                } else {
+                    pat_push(pat, lit, &mut plen, word[k], true);
+                    k += 1;
+                }
+            }
+            if k < word.len() {
+                k += 1;
+            }
+        } else if c == b'$' {
+            k = pat_dollar(shell, word, k, pat, lit, &mut plen, false);
+        } else {
+            pat_push(pat, lit, &mut plen, c, false);
+            k += 1;
+        }
+    }
+    plen
+}
+
+fn char_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b & 0xE0 == 0xC0 {
+        2
+    } else if b & 0xF0 == 0xE0 {
+        3
+    } else if b & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Character boundaries of `v` (0 and `v.len()` included), so trimming never
+/// cuts a UTF-8 sequence in half.
+fn boundaries(v: &[u8], out: &mut [usize; 66]) -> usize {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    loop {
+        out[n] = p;
+        n += 1;
+        if p >= v.len() || n >= out.len() {
+            break;
+        }
+        let mut step = char_len(v[p]);
+        if p + step > v.len() {
+            step = 1;
+        }
+        p += step;
+    }
+    n
+}
+
+fn next_boundary(bnd: &[usize], i: usize) -> usize {
+    for &b in bnd.iter() {
+        if b > i {
+            return b;
+        }
+    }
+    i + 1
+}
+
+/// Byte index the value keeps from after `${NAME#pat}` (`longest == false`)
+/// or `${NAME##pat}`; 0 when no prefix matches (value unchanged).
+fn pat_trim_prefix(pat: &[u8], lit: &[bool], val: &[u8], longest: bool) -> usize {
+    if pat.is_empty() {
+        return 0;
+    }
+    let mut bnd = [0usize; 66];
+    let nb = boundaries(val, &mut bnd);
+    if longest {
+        let mut k = nb;
+        while k > 0 {
+            k -= 1;
+            if path::pat_match(pat, lit, &val[..bnd[k]]) {
+                return bnd[k];
+            }
+        }
+    } else {
+        for k in 0..nb {
+            if path::pat_match(pat, lit, &val[..bnd[k]]) {
+                return bnd[k];
+            }
+        }
+    }
+    0
+}
+
+/// Byte index of the suffix removed by `${NAME%pat}` (`longest == false`) or
+/// `${NAME%%pat}`; `val.len()` when no suffix matches (value unchanged).
+fn pat_trim_suffix(pat: &[u8], lit: &[bool], val: &[u8], longest: bool) -> usize {
+    if pat.is_empty() {
+        return val.len();
+    }
+    let mut bnd = [0usize; 66];
+    let nb = boundaries(val, &mut bnd);
+    if longest {
+        for k in 0..nb {
+            if path::pat_match(pat, lit, &val[bnd[k]..]) {
+                return bnd[k];
+            }
+        }
+    } else {
+        let mut k = nb;
+        while k > 0 {
+            k -= 1;
+            if path::pat_match(pat, lit, &val[bnd[k]..]) {
+                return bnd[k];
+            }
+        }
+    }
+    val.len()
+}
+
+/// First top-level `target` byte in the body of a `${...}` operator, skipping
+/// backslash escapes, quotes and nested `${...}` / `$(...)`.
+fn find_top(body: &[u8], target: u8) -> Option<usize> {
+    let len = body.len();
+    let mut p = 0usize;
+    let mut brace = 0usize;
+    let mut paren = 0usize;
+    while p < len {
+        let c = body[p];
+        if c == b'\\' && p + 1 < len {
+            p += 2;
+            continue;
+        }
+        if c == b'\'' {
+            p += 1;
+            while p < len && body[p] != b'\'' {
+                p += 1;
+            }
+            if p < len {
+                p += 1;
+            }
+            continue;
+        }
+        if c == b'"' {
+            p += 1;
+            while p < len && body[p] != b'"' {
+                if body[p] == b'\\' && p + 1 < len {
+                    p += 2;
+                } else {
+                    p += 1;
+                }
+            }
+            if p < len {
+                p += 1;
+            }
+            continue;
+        }
+        if c == b'$' && p + 1 < len {
+            if body[p + 1] == b'{' {
+                brace += 1;
+                p += 2;
+                continue;
+            }
+            if body[p + 1] == b'(' {
+                paren += 1;
+                p += 2;
+                continue;
+            }
+        }
+        if c == b'}' && brace > 0 {
+            brace -= 1;
+            p += 1;
+            continue;
+        }
+        if c == b')' && paren > 0 {
+            paren -= 1;
+            p += 1;
+            continue;
+        }
+        if c == target && brace == 0 && paren == 0 {
+            return Some(p);
+        }
+        p += 1;
+    }
+    None
+}
+
+fn find_body_slash(body: &[u8]) -> Option<usize> {
+    find_top(body, b'/')
+}
+
+/// Append the expanded replacement `rw` to `outv`, replacing every unquoted
+/// `&` with the text the pattern matched (the bash 5.2 replacement rule);
+/// a quoted or backslash-escaped `&` stays a literal `&`.
+fn append_rep(
+    outv: &mut [u8; PATH_MAX],
+    on: &mut usize,
+    rw: &[u8],
+    rq: &[bool],
+    rlen: usize,
+    matched: &[u8],
+) {
+    let mut k = 0usize;
+    while k < rlen {
+        if rw[k] == b'&' && !rq[k] {
+            for &b in matched {
+                if *on < PATH_MAX {
+                    outv[*on] = b;
+                    *on += 1;
+                }
+            }
+        } else if *on < PATH_MAX {
+            outv[*on] = rw[k];
+            *on += 1;
+        }
+        k += 1;
+    }
+}
+
+fn find_top_colon(body: &[u8]) -> Option<usize> {
+    find_top(body, b':')
+}
+
+/// Evaluate the offset/length expression of `${NAME:off:len}`: an empty or
+/// blank expression is 0, anything else goes through the arithmetic evaluator.
+fn eval_int(shell: &mut Shell, expr: &[u8]) -> Result<i64, &'static str> {
+    let mut a = 0usize;
+    let mut b = expr.len();
+    while a < b && expr[a].is_ascii_whitespace() {
+        a += 1;
+    }
+    while b > a && expr[b - 1].is_ascii_whitespace() {
+        b -= 1;
+    }
+    if a == b {
+        return Ok(0);
+    }
+    super::arith::eval(shell, &expr[a..b])
 }
 
 /// Index of the `}` that closes a braced parameter expansion whose body

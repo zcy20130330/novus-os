@@ -3668,6 +3668,130 @@ fn cmd_type(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     status
 }
 
+/// `command [-p] [-v|-V] name [args...]`: run `name` without alias
+/// expansion, or say how the shell would look it up. nsh had no `command`
+/// builtin at all (status 127), so `command -v x`, `command -V x` and
+/// `command ls` (to get past `alias ls='ls -l'`) all failed with
+/// "command: command not found".
+///
+/// * `-v`: `name` for a builtin, `alias name='value'` for an alias,
+///   `/Novus/bin/name.nuc` for a bundled application, nothing and status 1
+///   when unknown;
+/// * `-V`: the verbose form (`name is a shell builtin`, `name is aliased to
+///   'value'`, `name is /Novus/bin/name.nuc`, `command: name: not found`);
+/// * `-p`: accepted and ignored (there is one fixed search path);
+/// * otherwise the command runs with the alias table bypassed, builtins and
+///   applications alike, and its status is passed through (127 = not found).
+fn cmd_command(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut want_v = false;
+    let mut want_big_v = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut ok = true;
+            let mut bad = 0u8;
+            for &f in &a[1..] {
+                match f {
+                    b'p' => {}
+                    b'v' => want_v = true,
+                    b'V' => want_big_v = true,
+                    _ => {
+                        ok = false;
+                        bad = f;
+                    }
+                }
+            }
+            if !ok {
+                puts(out, "command: -");
+                putc(out, bad);
+                puts(out, ": invalid option\n");
+                puts(out, "command: usage: command [-pVv] command [arg ...]\n");
+                return 2;
+            }
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    if want_v || want_big_v {
+        let mut status = 0;
+        for i in k..cmd.argc {
+            let name = cmd.argv[i];
+            let mut aval = [0u8; 64];
+            let mut avlen = 0usize;
+            if let Some(v) = shell.get_alias(name) {
+                avlen = v.len().min(64);
+                aval[..avlen].copy_from_slice(&v[..avlen]);
+            }
+            if avlen > 0 {
+                if want_v {
+                    puts(out, "alias ");
+                    putb(out, name);
+                    puts(out, "='");
+                    putb(out, &aval[..avlen]);
+                    puts(out, "'\n");
+                } else {
+                    putb(out, name);
+                    puts(out, " is aliased to '");
+                    putb(out, &aval[..avlen]);
+                    puts(out, "'\n");
+                }
+            } else if is_builtin(name) {
+                if want_v {
+                    putb(out, name);
+                    putc(out, b'\n');
+                } else {
+                    putb(out, name);
+                    puts(out, " is a shell builtin\n");
+                }
+            } else if KNOWN_APPS.iter().any(|a| a.as_bytes() == name) {
+                if want_v {
+                    puts(out, SYSAPP_DIR);
+                    putc(out, b'/');
+                    putb(out, name);
+                    puts(out, SYSAPP_EXT);
+                    putc(out, b'\n');
+                } else {
+                    putb(out, name);
+                    puts(out, " is ");
+                    puts(out, SYSAPP_DIR);
+                    putc(out, b'/');
+                    putb(out, name);
+                    puts(out, SYSAPP_EXT);
+                    putc(out, b'\n');
+                }
+            } else {
+                if want_big_v {
+                    puts(out, "command: ");
+                    putb(out, name);
+                    puts(out, ": not found\n");
+                }
+                status = 1;
+            }
+        }
+        return status;
+    }
+    if k >= cmd.argc {
+        return 0;
+    }
+    let mut sub = Cmd::new();
+    sub.argc = cmd.argc - k;
+    for i in 0..sub.argc {
+        sub.argv[i] = cmd.argv[k + i];
+    }
+    sub.redir_in = cmd.redir_in;
+    sub.redir_out = cmd.redir_out;
+    sub.append = cmd.append;
+    sub.too_long = cmd.too_long;
+    sub.bad_fd = cmd.bad_fd;
+    run_direct(shell, &sub, stdin, out)
+}
+
 fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Nothing here was parsed as an option: every argument was a path, so
      * `touch -c /w/x` created a file literally named "-c" in the current
@@ -5805,6 +5929,18 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
         return rc;
     }
 
+    run_direct(shell, cmd, stdin, out)
+}
+
+/// Run a command that is already resolved past the alias table: a builtin,
+/// the opt-in cmd.exe compatibility alias, or a bundled application.
+/// [`run`] calls this after the alias lookup, and `command` calls it directly
+/// so `command ls` bypasses `alias ls='ls -l'`.
+fn run_direct(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 0 {
+        return 0;
+    }
+    let name = cmd.argv[0];
     if let Some(f) = lookup_builtin(name) {
         return f(shell, cmd, stdin, out);
     }
@@ -5944,6 +6080,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("whoami", cmd_whoami),
     ("which", cmd_which),
     ("type", cmd_type),
+    ("command", cmd_command),
     ("touch", cmd_touch),
     ("wc", cmd_wc),
     ("head", cmd_head),
