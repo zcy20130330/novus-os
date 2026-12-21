@@ -28,6 +28,21 @@ fn putc(out: &mut dyn Sink, c: u8) {
     out.write(&[c]);
 }
 
+/* Error-channel variants: on a normal sink these are identical to puts/putb/
+ * putc; `printf -v`'s VarSink uses write_err to keep diagnostics out of the
+ * variable while still showing them to the user. */
+fn eputs(out: &mut dyn Sink, s: &str) {
+    out.write_err(s.as_bytes());
+}
+
+fn eputb(out: &mut dyn Sink, b: &[u8]) {
+    out.write_err(b);
+}
+
+fn eputc(out: &mut dyn Sink, c: u8) {
+    out.write_err(&[c]);
+}
+
 fn put_dec(out: &mut dyn Sink, mut v: u64) {
     if v == 0 {
         putc(out, b'0');
@@ -1034,9 +1049,9 @@ fn pf_num(arg: Option<&[u8]>, out: &mut dyn Sink, status: &mut i32) -> PfNum {
     };
     let s = pf_trim(arg);
     if s.is_empty() {
-        puts(out, "printf: ");
-        putb(out, arg);
-        puts(out, ": invalid number\n");
+        eputs(out, "printf: ");
+        eputb(out, arg);
+        eputs(out, ": invalid number\n");
         *status = 1;
         return zero;
     }
@@ -1088,16 +1103,16 @@ fn pf_num(arg: Option<&[u8]>, out: &mut dyn Sink, status: &mut i32) -> PfNum {
         i += 1;
     }
     if bad || digits == 0 {
-        puts(out, "printf: ");
-        putb(out, arg);
-        puts(out, ": invalid number\n");
+        eputs(out, "printf: ");
+        eputb(out, arg);
+        eputs(out, ": invalid number\n");
         *status = 1;
         return PfNum { neg: false, mag: if digits == 0 { 0 } else { mag }, overflow };
     }
     if overflow {
-        puts(out, "printf: ");
-        putb(out, arg);
-        puts(out, ": Numerical result out of range\n");
+        eputs(out, "printf: ");
+        eputb(out, arg);
+        eputs(out, ": Numerical result out of range\n");
         *status = 1;
     }
     PfNum { neg, mag, overflow }
@@ -1204,9 +1219,9 @@ fn pf_float_arg(
         Some(a) => match pf_decimal(Some(a)) {
             Some(v) => v,
             None => {
-                puts(out, "printf: ");
-                putb(out, a);
-                puts(out, ": invalid number\n");
+                eputs(out, "printf: ");
+                eputb(out, a);
+                eputs(out, ": invalid number\n");
                 *status = 1;
                 (false, 0u128, 0i32)
             }
@@ -1707,17 +1722,88 @@ fn next_arg<'a>(args: &[&'a [u8]], ai: &mut usize) -> Option<&'a [u8]> {
 /// arguments run out; `%b` interprets escapes in its argument and `\c` stops
 /// all output. A missing argument is empty / zero; an unknown conversion is
 /// reported as an invalid format character.
-fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+fn cmd_printf(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut var: Option<&[u8]> = None;
     let mut fi = 1usize;
-    if fi < cmd.argc && cmd.argv[fi] == b"--" {
-        fi += 1;
+    while fi < cmd.argc {
+        let a = cmd.argv[fi];
+        if a == b"--" {
+            fi += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' {
+            if a[1] == b'v' {
+                let name: &[u8];
+                if a.len() > 2 {
+                    name = &a[2..];
+                    fi += 1;
+                } else if fi + 1 < cmd.argc {
+                    name = cmd.argv[fi + 1];
+                    fi += 2;
+                } else {
+                    eputs(out, "printf: -v: option requires an argument\n");
+                    eputs(out, "printf: usage: printf [-v var] format [arguments]\n");
+                    return 2;
+                }
+                if !read_is_ident(name) {
+                    eputs(out, "printf: ");
+                    eputb(out, name);
+                    eputs(out, ": not a valid identifier\n");
+                    return 2;
+                }
+                if name.len() > 16 {
+                    eputs(out, "printf: ");
+                    eputb(out, name);
+                    eputs(out, ": name too long (max 16 bytes)\n");
+                    return 2;
+                }
+                var = Some(name);
+                continue;
+            }
+            eputs(out, "printf: -");
+            eputc(out, a[1]);
+            eputs(out, ": invalid option\n");
+            eputs(out, "printf: usage: printf [-v var] format [arguments]\n");
+            return 2;
+        }
+        break;
     }
     if fi >= cmd.argc {
-        puts(out, "printf: usage: printf format [arguments]\n");
+        eputs(out, "printf: usage: printf [-v var] format [arguments]\n");
         return 2;
     }
     let fmt = cmd.argv[fi];
     let args = &cmd.argv[fi + 1..cmd.argc];
+    match var {
+        Some(name) => {
+            let mut vs = VarSink {
+                data: Capture::new(),
+                err: &mut *out,
+            };
+            let status = printf_format(fmt, args, &mut vs);
+            shell.set_var(name, &vs.data.buf[..vs.data.len]);
+            status
+        }
+        None => printf_format(fmt, args, out),
+    }
+}
+
+/// Sink for `printf -v`: formatted text is captured, diagnostics pass through.
+struct VarSink<'a> {
+    data: Capture,
+    err: &'a mut dyn Sink,
+}
+
+impl<'a> Sink for VarSink<'a> {
+    fn write(&mut self, data: &[u8]) {
+        self.data.write(data);
+    }
+    fn write_err(&mut self, data: &[u8]) {
+        self.err.write(data);
+    }
+}
+
+fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
     let mut ai = 0usize;
     let mut status = 0i32;
     loop {
@@ -1742,7 +1828,7 @@ fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
             }
             k += 1;
             if k >= fmt.len() {
-                puts(out, "printf: '%': missing format character\n");
+                eputs(out, "printf: '%': missing format character\n");
                 return 1;
             }
             if fmt[k] == b'%' {
@@ -1807,7 +1893,7 @@ fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
                 k += 1;
             }
             if k >= fmt.len() {
-                puts(out, "printf: %: invalid format character\n");
+                eputs(out, "printf: %: invalid format character\n");
                 return 1;
             }
             let conv = fmt[k];
@@ -1872,9 +1958,9 @@ fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
                     pf_general(out, a, plus, space, alt, width, left, zero, prec, conv == b'G', &mut status);
                 }
                 _ => {
-                    puts(out, "printf: %");
-                    putc(out, conv);
-                    puts(out, ": invalid format character\n");
+                    eputs(out, "printf: %");
+                    eputc(out, conv);
+                    eputs(out, ": invalid format character\n");
                     return 1;
                 }
             }

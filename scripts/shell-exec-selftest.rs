@@ -1164,6 +1164,7 @@ fn main() {
     test_shell_posix_464(&mut h);
     test_shell_posix_465(&mut h);
     test_shell_posix_466(&mut h);
+    test_shell_posix_467(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1908,7 +1909,7 @@ fn test_shell_posix_454(h: &mut Harness) {
     h.expect("pf.len", "printf '%zu|%ld|\\n' 42 42", 0, "42|42|\n");
     h.expect("pf.badconv", "printf '%w\\n' x", 1, "printf: %w: invalid format character\n");
     h.expect("pf.pct.end", "printf '%'", 1, "printf: '%': missing format character\n");
-    h.expect("pf.usage", "printf", 2, "printf: usage: printf format [arguments]\n");
+    h.expect("pf.usage", "printf", 2, "printf: usage: printf [-v var] format [arguments]\n");
     h.expect("pf.esc.c", "printf 'a\\cb\\n'", 0, "a\\cb\n");
     h.expect("pf.esc.hex", "printf '\\x41\\x42\\n'", 0, "AB\n");
     h.expect("pf.esc.oct", "printf '\\0101' | wc -c", 0, "2\n");
@@ -3688,6 +3689,134 @@ fn test_shell_posix_466(h: &mut Harness) {
     h.expect("bang.syn.pipe", "! | cat", 2, "nsh: syntax error: unexpected token '|'\n");
     h.expect("bang.syn.after.pipe", "echo hi | ! cat", 2, "nsh: syntax error: unexpected token '!'\n");
     h.expect("bang.syn.mid", "! true | ! false", 2, "nsh: syntax error: unexpected token '!'\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}/// Round 467: `printf -v var` writes the formatted text into shell variable
+/// VAR instead of standard output, so scripts can build strings without a
+/// command substitution (which costs a subshell and strips trailing
+/// newlines). `-vvar` is accepted, a later `-v` wins over an earlier one,
+/// `--` ends the options, and an unknown `-x` is an invalid option (status 2)
+/// rather than a literal format. Diagnostics (invalid option, identifier,
+/// format or number) use a separate error channel and never enter VAR, while
+/// text formatted before an error is still assigned as bash does. nsh keeps
+/// its 16-byte name / 64-byte value limits and reports an over-long name.
+/// Expected results were checked against msys bash 5.3 in probe467*.sh.
+fn test_shell_posix_467(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- basic capture ---- */
+    h.expect("pv.basic", "printf -v v 'hi'; printf '[%s]\\n' \"$v\"", 0, "[hi]\n");
+    h.expect("pv.silent", "printf -v v 'hidden'; echo after", 0, "after\n");
+    h.expect("pv.num", "printf -v v '%05d/%x' 42 255; echo \"$v\"", 0, "00042/ff\n");
+    h.expect("pv.overwrite", "v=old; printf -v v new; echo \"$v\"", 0, "new\n");
+    h.expect("pv.empty", "v=old; printf -v v '%s'; echo \"[$v]\"", 0, "[]\n");
+    h.expect("pv.newline", "printf -v v 'a\\nb'; printf '<%s>' \"$v\"", 0, "<a\nb>");
+    h.expect("pv.space", "printf -v v ' a b '; printf '[%s]' \"$v\"", 0, "[ a b ]");
+    h.expect("pv.underscore", "printf -v _a1 '%d' 9; echo \"$_a1\"", 0, "9\n");
+    h.expect("pv.selfref", "v=old; printf -v v '%s' \"$v-new\"; echo \"$v\"", 0, "old-new\n");
+
+    /* ---- format reuse, escapes and conversions ---- */
+    h.expect("pv.reuse", "printf -v v '%s-' a b c; echo \"$v\"", 0, "a-b-c-\n");
+    h.expect("pv.missing", "printf -v v '%d/%s' 7; echo \"$v\"", 0, "7/\n");
+    h.expect("pv.star", "printf -v v '%*s' 5 hi; echo \"[$v]\"", 0, "[   hi]\n");
+    h.expect("pv.star.neg", "printf -v v '%*s' -4 hi; echo \"[$v]\"", 0, "[hi  ]\n");
+    h.expect("pv.prec", "printf -v v '%.*s/%c/%c' 2 abc abc xyz; echo \"$v\"", 0, "ab/a/x\n");
+    h.expect("pv.percent", "printf -v v '100%%'; echo \"$v\"", 0, "100%\n");
+    h.expect("pv.flags", "printf -v v '%+d/%#x/%#o' 5 255 8; echo \"$v\"", 0, "+5/0xff/010\n");
+    h.expect("pv.esc", "printf -v v '\\101\\x42'; echo \"$v\"", 0, "AB\n");
+    h.expect("pv.b", "printf -v v '%b' 'a\\tb'; printf '<%s>' \"$v\"", 0, "<a\tb>");
+    h.expect("pv.b.stop", "printf -v v '%b' 'a\\cb'; echo \"[$v]\"", 0, "[a]\n");
+    h.expect("pv.no.c", "printf -v v 'a\\cb'; echo \"[$v]\"", 0, "[a\\cb]\n");
+    h.expect("pv.charconst", "printf -v v '%d' \"'A\"; echo \"$v\"", 0, "65\n");
+    h.expect("pv.float", "printf -v v '%.2f' 3.14159; echo \"$v\"", 0, "3.14\n");
+    h.expect("pv.sci", "printf -v v '%e' 123.456; echo \"$v\"", 0, "1.234560e+02\n");
+    h.expect("pv.gen", "printf -v v '%g' 1000000; echo \"$v\"", 0, "1e+06\n");
+
+    /* ---- expansion, substitution and eval ---- */
+    h.expect("pv.subst", "printf -v v '%s' \"$(echo sub)\"; echo \"$v\"", 0, "sub\n");
+    h.expect("pv.cmdsubst", "x=$(printf -v v 's%s' ub; echo \"$v\"); echo \"$x\"", 0, "sub\n");
+    h.expect("pv.eval", "eval 'printf -v v \"%s\" evalx'; echo \"$v\"", 0, "evalx\n");
+    h.sh = Shell::new(0);
+    h.expect("pv.under.u", "set -u; printf -v v ok; echo \"$v\"; set +u", 0, "ok\n");
+
+    /* ---- option forms ---- */
+    h.expect("pv.attached", "printf -vv x; echo \"$v\"", 0, "x\n");
+    h.expect("pv.multi", "v=keep; printf -v v -v w '%s' hi; echo \"v=[$v] w=[$w]\"", 0, "v=[keep] w=[hi]\n");
+    h.expect("pv.dashdash", "printf -v v -- '%s' x; printf -v w -- -v; echo \"$v/$w\"", 0, "x/-v\n");
+    h.expect("pv.dash.only", "printf -; echo :$?", 0, "-:0\n");
+    h.expect("pv.dashdash.format", "printf -- -v; echo :$?", 0, "-v:0\n");
+    h.expect("pv.after.format", "unset v; printf x -v v; echo \"rc=$? v=[$v]\"", 0, "xrc=0 v=[]\n");
+    h.expect("pv.name.16", "printf -v abcdefghijklmnop x; echo \"$abcdefghijklmnop\"", 0, "x\n");
+
+    /* ---- option and identifier errors ---- */
+    h.expect(
+        "pv.no.format",
+        "v=keep; printf -v v; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: usage: printf [-v var] format [arguments]\nrc=2 v=[keep]\n",
+    );
+    h.expect(
+        "pv.v.noarg",
+        "printf -v",
+        2,
+        "printf: -v: option requires an argument\nprintf: usage: printf [-v var] format [arguments]\n",
+    );
+    h.expect("pv.bad.opt", "printf -x", 2, "printf: -x: invalid option\nprintf: usage: printf [-v var] format [arguments]\n");
+    h.expect(
+        "pv.bad.opt2",
+        "printf -q '%s' hi",
+        2,
+        "printf: -q: invalid option\nprintf: usage: printf [-v var] format [arguments]\n",
+    );
+    h.expect(
+        "pv.bad.opt.after.v",
+        "v=keep; printf -v v -x; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: -x: invalid option\nprintf: usage: printf [-v var] format [arguments]\nrc=2 v=[keep]\n",
+    );
+    h.expect("pv.invalid.dash", "printf -v a-b x", 2, "printf: a-b: not a valid identifier\n");
+    h.expect("pv.invalid.digit", "printf -v 1abc x", 2, "printf: 1abc: not a valid identifier\n");
+    h.expect("pv.invalid.empty", "printf -v '' x", 2, "printf: : not a valid identifier\n");
+    h.expect("pv.invalid.dashdash", "printf -v -- x", 2, "printf: --: not a valid identifier\n");
+    h.expect(
+        "pv.name.long",
+        "printf -v abcdefghijklmnopq x",
+        2,
+        "printf: abcdefghijklmnopq: name too long (max 16 bytes)\n",
+    );
+    h.expect(
+        "pv.usage.plain",
+        "printf --",
+        2,
+        "printf: usage: printf [-v var] format [arguments]\n",
+    );
+
+    /* ---- diagnostics never enter the variable; partial data is kept ---- */
+    h.expect(
+        "pv.badfmt.partial",
+        "v=old; printf -v v 'ab%Z' 1; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: %Z: invalid format character\nrc=1 v=[ab]\n",
+    );
+    h.expect(
+        "pv.badfmt.missing",
+        "printf -v v 'ab%'; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: '%': missing format character\nrc=1 v=[ab]\n",
+    );
+    h.expect(
+        "pv.badnum.partial",
+        "printf -v v 'ab%d' 12x; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: 12x: invalid number\nrc=1 v=[ab12]\n",
+    );
+    h.expect(
+        "pv.badfloat",
+        "printf -v v 'x%f' abc; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: abc: invalid number\nrc=1 v=[x0.000000]\n",
+    );
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

@@ -108,6 +108,12 @@ pub const PEND_ERR_MAX: usize = 512;
 /// used for `$(...)` and pipes.
 pub trait Sink {
     fn write(&mut self, data: &[u8]);
+    /// Write an error diagnostic. Interactive and capture sinks have one
+    /// stream, so the default forwards to `write`; `printf -v` keeps formatted
+    /// data in a variable while diagnostics still go to the shell's output.
+    fn write_err(&mut self, data: &[u8]) {
+        self.write(data);
+    }
     /// `clear` asks the real terminal to wipe its scrollback; a capture buffer
     /// ignores it.
     fn clear_screen(&mut self) {}
