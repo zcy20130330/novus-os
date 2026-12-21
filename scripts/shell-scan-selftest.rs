@@ -267,6 +267,16 @@ fn main() {
         ("echo a &&", Some("unexpected end of file")),
         ("echo a ||", Some("unexpected end of file")),
         ("echo a && echo b |", Some("unexpected end of file")),
+        /* Round 454: nsh has no subshell syntax, so a parenthesis outside
+         * quotes / escapes / a completed `$( ... )` unit is an error. */
+        ("echo $((1+2)))", Some("unexpected token ')'")),
+        ("echo $((1+2))", None),
+        ("echo (a)", Some("unexpected token '('")),
+        ("echo a)", Some("unexpected token ')'")),
+        ("echo $(echo x) (echo y)", Some("unexpected token '('")),
+        ("echo '(a)'", None),
+        ("echo \\(a\\)", None),
+        ("echo \"(a)\"", None),
     ];
     for &(input, want) in syn_cases {
         checks += 1;

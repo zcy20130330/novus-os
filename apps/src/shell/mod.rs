@@ -18,6 +18,7 @@
 
 pub mod cmds;
 mod scan;
+mod arith;
 mod search;
 pub mod parse;
 pub mod path;
@@ -358,6 +359,21 @@ pub struct Shell {
     pos: [[u8; POS_LEN]; POS_MAX],
     pos_len: [usize; POS_MAX],
     pcount: usize,
+    /// Arithmetic-expansion failure from the last parse (`$((1/0))`): the
+    /// statement runner refuses the command with status 1 before it runs.
+    arith_err: Option<&'static str>,
+    /// `${NAME:?word}` error state (see `raise_xerr`): the message is written
+    /// and the statement refused by the runner.
+    xerr: bool,
+    xerr_name: [u8; 32],
+    xerr_nlen: usize,
+    xerr_msg: [u8; 128],
+    xerr_mlen: usize,
+    /// Set by `run_statement` when an arithmetic or `${NAME:?word}` error
+    /// refused the statement; `run_line_with` then stops running the rest of
+    /// the line (`echo a; echo $((1/0)); echo b` prints `a`, the error, and
+    /// not `b`, matching an interactive shell that returns to the prompt).
+    abort_line: bool,
 }
 
 impl Shell {
@@ -395,6 +411,13 @@ impl Shell {
             pos: [[0u8; POS_LEN]; POS_MAX],
             pos_len: [0usize; POS_MAX],
             pcount: 0,
+            arith_err: None,
+            xerr: false,
+            xerr_name: [0u8; 32],
+            xerr_nlen: 0,
+            xerr_msg: [0u8; 128],
+            xerr_mlen: 0,
+            abort_line: false,
         };
         s.cwd[0] = b'/';
         /* A home directory that exists. The standard tree gives every user
@@ -552,6 +575,49 @@ impl Shell {
         }
         self.pcount = left;
         true
+    }
+
+    /// Record an arithmetic-expansion failure found while parsing a command
+    /// (`$((1/0))`, `$((1+))`). Only the first error is kept.
+    pub fn set_arith_err(&mut self, e: &'static str) {
+        if self.arith_err.is_none() {
+            self.arith_err = Some(e);
+        }
+    }
+
+    /// Take the pending arithmetic error, if any.
+    pub fn take_arith_err(&mut self) -> Option<&'static str> {
+        self.arith_err.take()
+    }
+
+    /// Record a `${NAME:?word}` failure: the statement must be refused with
+    /// `nsh: NAME: message` and status 1. Only the first error is kept.
+    pub fn raise_xerr(&mut self, name: &[u8], msg: &[u8]) {
+        if self.xerr {
+            return;
+        }
+        self.xerr = true;
+        self.xerr_nlen = name.len().min(32);
+        self.xerr_name[..self.xerr_nlen].copy_from_slice(&name[..self.xerr_nlen]);
+        self.xerr_mlen = msg.len().min(128);
+        self.xerr_msg[..self.xerr_mlen].copy_from_slice(&msg[..self.xerr_mlen]);
+    }
+
+    pub fn has_xerr(&self) -> bool {
+        self.xerr
+    }
+
+    /// Write the pending `${NAME:?...}` error to `out` and clear it.
+    pub fn write_xerr(&mut self, out: &mut dyn Sink) {
+        if !self.xerr {
+            return;
+        }
+        self.xerr = false;
+        out.write(b"nsh: ");
+        out.write(&self.xerr_name[..self.xerr_nlen]);
+        out.write(b": ");
+        out.write(&self.xerr_msg[..self.xerr_mlen]);
+        out.write(b"\n");
     }
 
     pub fn del_var(&mut self, name: &[u8]) {
@@ -806,6 +872,10 @@ impl Shell {
                     self.last = c;
                     break;
                 }
+                if self.abort_line {
+                    self.abort_line = false;
+                    break;
+                }
             }
             /* Classify the separator the scan just stopped at. Passing `pos`
              * (the start of the statement that was just run) instead of `sep`
@@ -877,6 +947,32 @@ impl Shell {
             let seg = &stmt[ranges[i].0..ranges[i].1];
             let cmd = parse::parse_command(self, seg, &mut scratch);
             let is_last = i + 1 == n;
+
+            /* `$((expr))` that failed to evaluate: refuse the statement with
+             * status 1 and a reason instead of running the command with a
+             * missing argument. Same for an unset `${NAME:?word}`. */
+            if let Some(e) = self.take_arith_err() {
+                if let Some(f) = stdin_fd.take() {
+                    fs::close(f);
+                }
+                self.clear_spill();
+                out.write(b"nsh: arithmetic error: ");
+                out.write(e.as_bytes());
+                out.write(b"\n");
+                self.last = 1;
+                self.abort_line = true;
+                return 1;
+            }
+            if self.has_xerr() {
+                if let Some(f) = stdin_fd.take() {
+                    fs::close(f);
+                }
+                self.clear_spill();
+                self.write_xerr(out);
+                self.last = 1;
+                self.abort_line = true;
+                return 1;
+            }
 
             if cmd.too_long {
                 /* The word buffer is PATH_MAX bytes. Anything larger used to

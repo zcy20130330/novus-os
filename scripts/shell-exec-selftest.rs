@@ -1151,6 +1151,7 @@ fn main() {
     test_shell_syntax(&mut h);
     test_shell_posix_452(&mut h);
     test_shell_posix_453(&mut h);
+    test_shell_posix_454(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1778,4 +1779,168 @@ fn test_shell_posix_452(h: &mut Harness) {
     h.expect("exit2.prefix", "V=1 exit 9; echo no", 9, "");
     h.sh = Shell::new(0);
     h.expect_out("exit2.after.reset", "echo ok", "ok\n");
+}
+
+/// Round 454: arithmetic expansion `$(( ... ))` (operators, bases,
+/// variables, assignment, short-circuit, errors), the `${NAME:-word}` /
+/// `:=` / `:+` / `:?` family (with nesting and positional names), the
+/// `printf` builtin (escapes, flags, width, precision, `%b`, integers in
+/// several bases, fixed-point `%f` with half-to-even rounding), the `type`
+/// builtin, alias-name validation, and stray `(` / `)` syntax errors.
+fn test_shell_posix_454(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- arithmetic expansion ---- */
+    h.expect("arith.add", "echo $((1+2))", 0, "3\n");
+    h.expect("arith.mul", "echo $(( 2 * 3 ))", 0, "6\n");
+    h.expect("arith.divmod", "echo $((10/3)) $((10%3)) $((-10/3)) $((10%-3))", 0, "3 1 -3 1\n");
+    h.expect("arith.shift", "echo $((1<<4)) $((256>>4)) $((-8>>1)) $((1<<64))", 0, "16 16 -4 1\n");
+    h.expect("arith.prec", "echo $((1+2*3)) $(((1+2)*3)) $((2**3**2)) $((-2**2))", 0, "7 9 512 -4\n");
+    h.expect("arith.base", "echo $((0x10)) $((0X1f)) $((010)) $((10#12)) $((2#101)) $((16#ff)) $((36#z))", 0, "16 31 8 12 5 255 35\n");
+    h.expect("arith.var", "x=5; echo $((x+1)) $(( $x + 1 )) $(( ${x} * 2 )); echo $((x))", 0, "6 6 10\n5\n");
+    h.expect("arith.var.rec", "x=1+2; echo $((x)) $((x*2))", 0, "3 6\n");
+    h.expect("arith.var.bad", "x=abc; echo $((x+1))", 0, "1\n");
+    h.expect("arith.unset", "echo $((unsetq)) $((unsetq+1)); echo $((unsetq))", 0, "0 1\n0\n");
+    h.expect("arith.assign", "x=3; echo $((x=7)); echo $x", 0, "7\n7\n");
+    h.expect("arith.assign.ops", "x=3; echo $((x+=4)) $((x*=2)); echo $x", 0, "7 14\n14\n");
+    h.expect("arith.assign.ops2", "a=5; echo $((a += 2)) $((a -= 1)) $((a *= 3)) $((a /= 2)) $((a %= 4))", 0, "7 6 18 9 1\n");
+    h.expect("arith.bitops2", "a=5; echo $(( a << 2 )) $(( a >> 1 )) $(( a & 3 )) $(( a | 8 )) $(( a ^ 1 ))", 0, "20 2 1 13 4\n");
+    h.expect("arith.param", "set -- 5 7; echo $(( $1 + $2 )) $(( $# ))", 0, "12 2\n");
+    h.expect("arith.param2", "set -- a b c; echo $(( ${#} ))", 0, "3\n");
+    h.expect("arith.status", "false; echo $(( $? )); true; echo $(( $? ))", 0, "1\n0\n");
+    h.expect("arith.unary", "echo $((-3)) $((+4)) $((!0)) $((!1)) $((~0))", 0, "-3 4 1 0 -1\n");
+    h.expect("arith.cmp", "echo $((2>1)) $((2<1)) $((2==2)) $((2!=2)) $((2>=3)) $((2<=2))", 0, "1 0 1 0 0 1\n");
+    h.expect("arith.logic", "echo $((1&&0)) $((1||0)) $((5&3)) $((5|2)) $((5^1)) $(( 1 && 0 || 1 ))", 0, "0 1 1 7 4 1\n");
+    h.expect("arith.ternary", "echo $(( 1 < 2 ? 10 : 20 )) $((1>2?10:20))", 0, "10 20\n");
+    h.expect("arith.comma", "echo $((1,2,3))", 0, "3\n");
+    h.expect("arith.short", "echo $((0 && 1/0)) $((1 || 1/0)) $((0 ? 1/0 : 5))", 0, "0 1 5\n");
+    h.expect("arith.wrap", "echo $(( -9223372036854775808 - 1 ))", 0, "9223372036854775807\n");
+    h.expect("arith.subst", "echo $(( $(echo 3) + 1 )) $(( $((1+2)) + 1 ))", 0, "4 4\n");
+    h.expect("arith.embed", "echo \"$((1+2))x\" a$((1+2))b", 0, "3x a3b\n");
+    h.expect("arith.squote.lit", "echo '$((1+2))'", 0, "$((1+2))\n");
+    h.expect("arith.nocreate", "touch /ar1; echo $((1>ar1)); cat /ar1 | wc -c", 0, "1\n0\n");
+
+    /* arithmetic errors: the statement is refused, the rest of the line
+     * does not run, the shell itself keeps going */
+    h.expect("arith.err.zero", "echo $((1/0))", 1, "nsh: arithmetic error: division by 0\n");
+    h.expect("arith.err.zero.mul", "echo $((1%0))", 1, "nsh: arithmetic error: division by 0\n");
+    h.expect("arith.err.op", "echo $((1+))", 1, "nsh: arithmetic error: operand expected\n");
+    h.expect("arith.err.empty", "echo $(( ))", 1, "nsh: arithmetic error: operand expected\n");
+    h.expect("arith.err.digits", "echo $((08))", 1, "nsh: arithmetic error: value too great for base\n");
+    h.expect("arith.err.base", "echo $((2#102))", 1, "nsh: arithmetic error: value too great for base\n");
+    h.expect("arith.err.rec", "x=x; echo $((x+1))", 1, "nsh: arithmetic error: expression recursion level exceeded\n");
+    h.expect("arith.err.cmd", "echo $((echo hi))", 1, "nsh: arithmetic error: syntax error in expression\n");
+    h.expect("arith.abort", "echo hi; echo $((1/0)); echo after", 1, "hi\nnsh: arithmetic error: division by 0\n");
+    h.expect("arith.recover", "echo ok", 0, "ok\n");
+
+    /* ---- syntax errors: stray parentheses outside quotes ---- */
+    h.expect("syn.close.paren", "echo $((1+2)))", 2, "nsh: syntax error: unexpected token ')'\n");
+    h.expect("syn.open.paren", "echo (a)", 2, "nsh: syntax error: unexpected token '('\n");
+    h.expect("syn.lone.paren", "echo a)", 2, "nsh: syntax error: unexpected token ')'\n");
+    h.expect("syn.after.subst", "echo $(echo x) (echo y)", 2, "nsh: syntax error: unexpected token '('\n");
+    h.expect("syn.paren.quoted2", "echo '(a)'", 0, "(a)\n");
+
+    /* ---- ${NAME:-word} and friends ---- */
+    h.expect("param.default", "v=V; echo ${NOPE:-def} ${v:+set} [${NOPE:+set}] [${NOPE:-}]", 0, "def set [] []\n");
+    h.expect("param.default.space", "echo ${NOPE:-a b}", 0, "a b\n");
+    h.expect("param.default.space.q", "echo \"${NOPE:-a b}\"", 0, "a b\n");
+    h.expect("param.assign", "echo ${ASG:=new}; echo $ASG", 0, "new\nnew\n");
+    h.expect("param.assign2", "echo ${ASG2:=v} ${ASG2:-other}", 0, "v v\n");
+    h.expect("param.empty", "E=; echo [${E:-d}] [${E-d}] [${E:+alt}] [${E+alt}]", 0, "[d] [] [] [alt]\n");
+    h.expect("param.set", "U=unset2; echo [${U-unset2}] [${U:-d}] [${U:+a}]", 0, "[unset2] [unset2] [a]\n");
+    h.expect("param.word.var", "y=Y; echo ${PU:-$y} ${PU:-${y:-none}}", 0, "Y Y\n");
+    h.expect("param.word.arith", "echo ${PA:-$((1+2))}", 0, "3\n");
+    h.expect("param.embed", "echo ${PE:-a}b a${PE:-b}c", 0, "ab abc\n");
+    h.expect("param.pos", "set -- a; echo ${1:-x} ${2:-y}", 0, "a y\n");
+    h.expect("param.xerr.word", "echo ${PX:?boom}", 1, "nsh: PX: boom\n");
+    h.expect("param.xerr.empty", "echo ${PX2:?}", 1, "nsh: PX2: parameter null or not set\n");
+    h.expect("param.xerr.nocolon", "echo ${PX3?}", 1, "nsh: PX3: parameter not set\n");
+    h.expect("param.xerr.emptyvar", "U=; echo ${U:?msg}", 1, "nsh: U: msg\n");
+    h.expect("param.xerr.emptyvar0", "U=; echo ${U:?}", 1, "nsh: U: parameter null or not set\n");
+    h.expect("param.xerr.abort", "echo hi; echo ${PX4:?boom}; echo after", 1, "hi\nnsh: PX4: boom\n");
+
+    /* ---- printf ---- */
+    h.expect("pf.lit", "printf 'hello\\n'", 0, "hello\n");
+    h.expect("pf.s", "printf '%s-%s\\n' a b c d", 0, "a-b\nc-d\n");
+    h.expect("pf.reuse", "printf 'a%sb' x y; echo .", 0, "axbayb.\n");
+    h.expect("pf.s.two", "printf '%s' 'x' 'y'", 0, "xy");
+    h.expect("pf.s.missing", "printf '%s %s %s\\n' a", 0, "a  \n");
+    h.expect("pf.c", "printf '%c%c|\\n' ab cd", 0, "ac|\n");
+    h.expect("pf.c.empty", "printf '%c|\\n' ''", 0, "|\n");
+    h.expect("pf.pct", "printf '%%d\\n'", 0, "%d\n");
+    h.expect("pf.dashdash", "printf -- '-%s\\n' x", 0, "-x\n");
+    h.expect("pf.d", "printf '%d\\n' 42", 0, "42\n");
+    h.expect("pf.d.missing", "printf '%d\\n'", 0, "0\n");
+    h.expect("pf.d.missing2", "printf '%d %d\\n' 1", 0, "1 0\n");
+    h.expect("pf.d.empty", "printf '%d\\n' ''", 1, "printf: : invalid number\n0\n");
+    h.expect("pf.d.tail", "printf '%d\\n' 12abc", 1, "printf: 12abc: invalid number\n12\n");
+    h.expect("pf.d.two", "printf '%d %d\\n' 12abc 5", 1, "printf: 12abc: invalid number\n12 5\n");
+    h.expect("pf.d.base", "printf '%d\\n' 0x10 010", 0, "16\n8\n");
+    h.expect("pf.d.sign", "printf '%d\\n' +5 ' 7 '", 0, "5\n7\n");
+    h.expect("pf.d.quote", "printf '%d\\n' \"'A\"", 0, "65\n");
+    h.expect("pf.d.min", "printf '%d\\n' -9223372036854775808", 0, "-9223372036854775808\n");
+    h.expect("pf.d.max", "printf '%d\\n' 9223372036854775807", 0, "9223372036854775807\n");
+    h.expect("pf.d.overflow", "printf '%d\\n' 99999999999999999999", 1, "printf: 99999999999999999999: Numerical result out of range\n9223372036854775807\n");
+    h.expect("pf.u.neg", "printf '%u\\n' -1", 0, "18446744073709551615\n");
+    h.expect("pf.u.max", "printf '%u\\n' 18446744073709551615", 0, "18446744073709551615\n");
+    h.expect("pf.flags", "printf '%05d|%-5d|%+d|% d\\n' 42 42 42 42", 0, "00042|42   |+42| 42\n");
+    h.expect("pf.hex", "printf '%x %X %o\\n' 255 255 8", 0, "ff FF 10\n");
+    h.expect("pf.alt", "printf '%#x %#X %#o\\n' 255 255 8", 0, "0xff 0XFF 010\n");
+    h.expect("pf.alt.zero", "printf '%#05x|\\n' 255", 0, "0x0ff|\n");
+    h.expect("pf.prec", "printf '%.3d|%.0d|\\n' 7 0", 0, "007||\n");
+    h.expect("pf.alt.oct", "printf '%#.0o|\\n' 0", 0, "0|\n");
+    h.expect("pf.width.star", "printf '%*d|%*d|%-*d|\\n' 5 42 -5 42 5 42", 0, "   42|42   |42   |\n");
+    h.expect("pf.s.width", "printf '%5s|%-5s|\\n' ab ab", 0, "   ab|ab   |\n");
+    h.expect("pf.s.prec", "printf '%.2s|%.3s|\\n' abcdef abcdef", 0, "ab|abc|\n");
+    h.expect("pf.s.widthprec", "printf '%5.1s|%-5.1s|\\n' abc abc", 0, "    a|a    |\n");
+    h.expect("pf.len", "printf '%zu|%ld|\\n' 42 42", 0, "42|42|\n");
+    h.expect("pf.badconv", "printf '%w\\n' x", 1, "printf: %w: invalid format character\n");
+    h.expect("pf.pct.end", "printf '%'", 1, "printf: '%': missing format character\n");
+    h.expect("pf.usage", "printf", 2, "printf: usage: printf format [arguments]\n");
+    h.expect("pf.esc.c", "printf 'a\\cb\\n'", 0, "a\\cb\n");
+    h.expect("pf.esc.hex", "printf '\\x41\\x42\\n'", 0, "AB\n");
+    h.expect("pf.esc.oct", "printf '\\0101' | wc -c", 0, "2\n");
+    h.expect("pf.esc.u", "printf '\\u4e2d\\n'", 0, "中\n");
+    h.expect("pf.esc.tab", "printf 'x\\ty\\n'", 0, "x\ty\n");
+    h.expect("pf.esc.bs", "printf 'a\\\\'", 0, "a\\");
+    h.expect("pf.b", "printf '%b\\n' 'a\\tb'", 0, "a\tb\n");
+    h.expect("pf.b.stop", "printf '%b' 'a\\cb'; echo END", 0, "aEND\n");
+    h.expect("pf.b.oct", "printf '%b\\n' '\\0101 \\101'", 0, "A A\n");
+    h.expect("pf.b.hex", "printf '%b\\n' '\\x41\\x42'", 0, "AB\n");
+    h.expect("pf.b.width", "printf '%5b|\\n' 'a\\tb'", 0, "  a\tb|\n");
+    h.expect("pf.b.prec", "printf '%.2b|\\n' 'abcdef'", 0, "ab|\n");
+    h.expect("pf.f.basic", "printf '%f\\n' 3.14", 0, "3.140000\n");
+    h.expect("pf.f.prec", "printf '%.2f\\n' 3.14159", 0, "3.14\n");
+    h.expect("pf.f.width", "printf '%5.2f|%-8.3f|%08.2f|\\n' 3.14159 3.14159 -3.14159", 0, " 3.14|3.142   |-0003.14|\n");
+    h.expect("pf.f.round", "printf '%.0f %.0f %.0f %.0f\\n' 2.5 3.5 0.5 -2.5", 0, "2 4 0 -2\n");
+    h.expect("pf.f.star", "printf '%.*f\\n' 2 3.14159", 0, "3.14\n");
+    h.expect("pf.f.exp", "printf '%f\\n' 1e3", 0, "1000.000000\n");
+    h.expect("pf.f.negzero", "printf '%f\\n' -0", 0, "-0.000000\n");
+    h.expect("pf.f.missing", "printf '%f %f\\n' 1.5", 0, "1.500000 0.000000\n");
+    h.expect("pf.f.bad", "printf '%f\\n' abc", 1, "printf: abc: invalid number\n0.000000\n");
+    h.expect("pf.f.big", "printf '%f\\n' 123456789012345678901234567890", 0, "123456789012345678901234567890.000000\n");
+    h.expect("pf.and", "printf '%s\\n' 'a' && echo ok", 0, "a\nok\n");
+
+    /* ---- type ---- */
+    h.sh = Shell::new(0);
+    h.expect("type.builtin", "type echo ls", 0, "echo is a shell builtin\nls is a shell builtin\n");
+    h.expect("type.app", "type browser", 0, "browser is /Novus/bin/browser.nuc\n");
+    h.expect("type.notfound", "type nope", 1, "type: nope: not found\n");
+    h.expect("type.cont", "type echo nope ls", 1, "echo is a shell builtin\ntype: nope: not found\nls is a shell builtin\n");
+    h.expect("type.t", "type -t echo browser nsh", 0, "builtin\nfile\nfile\n");
+    h.expect("type.t.nf", "type -t nope", 1, "type: nope: not found\n");
+    h.expect("type.p", "type -p echo browser", 0, "/Novus/bin/browser.nuc\n");
+    h.expect("type.none", "type", 0, "");
+    h.expect("type.alias", "alias ll='ls -l'; type ll; type -t ll; type -a ll", 0, "ll is aliased to 'ls -l'\nalias\nll is aliased to 'ls -l'\n");
+    h.expect("type.unalias", "alias ll='echo aliased'; unalias ll; type -t ll", 1, "type: ll: not found\n");
+    h.expect("type.badopt", "type -x echo", 2, "type: -x: invalid option\ntype: usage: type [-apt] name [name ...]\n");
+
+    /* ---- alias name validation ---- */
+    h.sh = Shell::new(0);
+    h.expect("alias.slash", "alias a/b=c", 1, "alias: a/b: invalid alias name\n");
+    h.expect("alias.empty", "alias =y", 1, "alias: =y: invalid alias name\n");
+    h.expect("alias.long", "alias abcdefghijklmnopqrst=x", 1, "alias: abcdefghijklmnopqrst: name too long (max 16 bytes)\n");
+    h.expect("alias.max", "alias abcdefghijklmnop=x; alias abcdefghijklmnop", 0, "alias abcdefghijklmnop='x'\n");
+    h.expect("alias.digit.use", "alias 1x='echo one'; 1x", 0, "one\n");
+    h.expect("alias.dot", "alias a.b=c", 0, "");
 }

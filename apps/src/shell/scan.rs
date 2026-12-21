@@ -368,6 +368,14 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                 None => return Some("unterminated $("),
             }
         }
+        if c == b'(' || c == b')' {
+            /* nsh has no subshell or function syntax, so a parenthesis
+             * outside quotes, escapes and a `$( ... )` / `$(( ... ))` unit
+             * cannot start or end anything: `echo $((1+2)))` and `echo (a)`
+             * are syntax errors in bash, and the stray `)` used to be printed
+             * as part of the argument (`3)`). */
+            return Some(if c == b'(' { "unexpected token '('" } else { "unexpected token ')'" });
+        }
         if c == b';' {
             if i + 1 < len && line[i + 1] == b';' {
                 return Some("unexpected token ';;'");

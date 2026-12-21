@@ -7,7 +7,7 @@
 //! `sinfo::spawn_name` by [`run`]; there is no exec, so a builtin that needs
 //! another program simply runs it as a nested pipeline stage.
 
-use super::{to_str, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
+use super::{to_str, Capture, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
 use super::update::cmd_update;
 use super::search::{cmd_find, cmd_grep};
 use crate::fs;
@@ -837,6 +837,792 @@ fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
         putc(out, b'\n');
     }
     0
+}
+
+/* ---- printf ------------------------------------------------------------ */
+
+/// Write `n` copies of `c` to `out`.
+fn put_n(out: &mut dyn Sink, c: u8, mut n: usize) {
+    let mut buf = [0u8; 32];
+    for b in buf.iter_mut() {
+        *b = c;
+    }
+    while n > 0 {
+        let k = n.min(buf.len());
+        out.write(&buf[..k]);
+        n -= k;
+    }
+}
+
+/// Emit `prefix` + `body` padded to `width` columns: spaces on the left (or
+/// right when `left`), or zeros between the prefix (sign, `0x`) and the body
+/// when the `0` flag is active.
+fn put_padded(out: &mut dyn Sink, prefix: &[u8], body: &[u8], width: usize, left: bool, zero: bool) {
+    let total = prefix.len() + body.len();
+    let pad = if width > total { width - total } else { 0 };
+    if left {
+        out.write(prefix);
+        out.write(body);
+        put_n(out, b' ', pad);
+    } else if zero {
+        out.write(prefix);
+        put_n(out, b'0', pad);
+        out.write(body);
+    } else {
+        put_n(out, b' ', pad);
+        out.write(prefix);
+        out.write(body);
+    }
+}
+
+/// Read up to `max` hex digits from `a[*i..]`, returning `(value, count)`.
+fn pf_hex(a: &[u8], i: &mut usize, max: usize) -> (u32, usize) {
+    let mut val = 0u32;
+    let mut n = 0usize;
+    while n < max && *i < a.len() {
+        let d = match a[*i] {
+            b'0'..=b'9' => (a[*i] - b'0') as u32,
+            b'a'..=b'f' => (a[*i] - b'a') as u32 + 10,
+            b'A'..=b'F' => (a[*i] - b'A') as u32 + 10,
+            _ => break,
+        };
+        val = val * 16 + d;
+        *i += 1;
+        n += 1;
+    }
+    (val, n)
+}
+
+/// `\uHHHH` / `\UHHHHHHHH` (one to four / one to eight hex digits) written as
+/// UTF-8; no digit at all leaves `\u` / `\U` literal, and a value past
+/// U+10FFFF or in the surrogate range becomes U+FFFD.
+fn pf_unicode(out: &mut dyn Sink, a: &[u8], i: &mut usize, c: u8) {
+    let maxd = if c == b'u' { 4 } else { 8 };
+    let (val, n) = pf_hex(a, i, maxd);
+    if n == 0 {
+        putc(out, b'\\');
+        putc(out, c);
+    } else if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+        put_utf8(out, 0xFFFD);
+    } else {
+        put_utf8(out, val);
+    }
+}
+
+/// Octal escape: `first` is the first octal digit, up to `extra` more are
+/// consumed; the low byte is emitted.
+fn pf_octal(out: &mut dyn Sink, a: &[u8], i: &mut usize, first: u8, extra: usize) {
+    let mut val = (first - b'0') as u32;
+    let mut n = 0usize;
+    while n < extra && *i < a.len() && (b'0'..=b'7').contains(&a[*i]) {
+        val = val * 8 + (a[*i] - b'0') as u32;
+        *i += 1;
+        n += 1;
+    }
+    putc(out, (val & 0xff) as u8);
+}
+
+/// One backslash escape inside a `printf` format string (`*i` points at the
+/// byte after the backslash). Unknown escapes stay literal - `\c` in a format
+/// prints `\c`, as bash does; only a `%b` argument treats `\c` as "stop".
+fn fmt_escape(out: &mut dyn Sink, f: &[u8], i: &mut usize) {
+    let c = f[*i];
+    *i += 1;
+    match c {
+        b'n' => putc(out, b'\n'),
+        b't' => putc(out, b'\t'),
+        b'r' => putc(out, b'\r'),
+        b'a' => putc(out, 0x07),
+        b'b' => putc(out, 0x08),
+        b'e' | b'E' => putc(out, 0x1b),
+        b'f' => putc(out, 0x0c),
+        b'v' => putc(out, 0x0b),
+        b'\\' => putc(out, b'\\'),
+        b'"' => putc(out, b'"'),
+        b'\'' => putc(out, b'\''),
+        b'x' => {
+            let (val, n) = pf_hex(f, i, 2);
+            if n == 0 {
+                putc(out, b'\\');
+                putc(out, b'x');
+            } else {
+                putc(out, (val & 0xff) as u8);
+            }
+        }
+        b'u' | b'U' => pf_unicode(out, f, i, c),
+        b'0'..=b'7' => pf_octal(out, f, i, c, 2),
+        _ => {
+            putc(out, b'\\');
+            putc(out, c);
+        }
+    }
+}
+
+/// One backslash escape of a `%b` argument (`*i` points at the byte after the
+/// backslash). Returns true when `\c` asks for all output to stop. Unlike the
+/// format string, `%b` accepts `\0NNN` (up to three octal digits after the
+/// leading zero) as well as `\NNN`.
+fn b_escape(out: &mut dyn Sink, a: &[u8], i: &mut usize) -> bool {
+    let c = a[*i];
+    *i += 1;
+    match c {
+        b'n' => putc(out, b'\n'),
+        b't' => putc(out, b'\t'),
+        b'r' => putc(out, b'\r'),
+        b'a' => putc(out, 0x07),
+        b'b' => putc(out, 0x08),
+        b'e' | b'E' => putc(out, 0x1b),
+        b'f' => putc(out, 0x0c),
+        b'v' => putc(out, 0x0b),
+        b'\\' => putc(out, b'\\'),
+        b'"' => putc(out, b'"'),
+        b'\'' => putc(out, b'\''),
+        b'c' => return true,
+        b'0' => pf_octal(out, a, i, b'0', 3),
+        b'1'..=b'7' => pf_octal(out, a, i, c, 2),
+        b'x' => {
+            let (val, n) = pf_hex(a, i, 2);
+            if n == 0 {
+                putc(out, b'\\');
+                putc(out, b'x');
+            } else {
+                putc(out, (val & 0xff) as u8);
+            }
+        }
+        b'u' | b'U' => pf_unicode(out, a, i, c),
+        _ => {
+            putc(out, b'\\');
+            putc(out, c);
+        }
+    }
+    false
+}
+
+/// Trim ASCII whitespace from both ends of `b`.
+fn pf_trim(b: &[u8]) -> &[u8] {
+    let mut a = 0usize;
+    let mut e = b.len();
+    while a < e && (b[a] == b' ' || b[a] == b'\t' || b[a] == b'\n' || b[a] == b'\r') {
+        a += 1;
+    }
+    while e > a && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\n' || b[e - 1] == b'\r') {
+        e -= 1;
+    }
+    &b[a..e]
+}
+
+/// A numeric `printf` operand: sign plus 64-bit magnitude (so `-1` under
+/// `%u` has its two's-complement value, and `-9223372036854775808` fits).
+struct PfNum {
+    neg: bool,
+    mag: u64,
+    overflow: bool,
+}
+
+/// Parse a numeric operand of `printf`: optional blanks and sign, `0x` hex,
+/// leading-`0` octal or decimal, or a leading `'` / `"` naming a character
+/// (`'A` is 65). A bad byte after a valid prefix keeps the prefix and reports
+/// `invalid number` with status 1, the way bash prints 12 for `12abc`.
+fn pf_num(arg: Option<&[u8]>, out: &mut dyn Sink, status: &mut i32) -> PfNum {
+    let zero = PfNum { neg: false, mag: 0, overflow: false };
+    /* A missing argument is zero without a complaint (`printf '%d %d\n' 1`
+     * prints `1 0`); an argument that is present but empty or not a number
+     * is reported as invalid, as bash does (`printf '%d' ''`). */
+    let arg = match arg {
+        Some(a) => a,
+        None => return zero,
+    };
+    let s = pf_trim(arg);
+    if s.is_empty() {
+        puts(out, "printf: ");
+        putb(out, arg);
+        puts(out, ": invalid number\n");
+        *status = 1;
+        return zero;
+    }
+    if s[0] == b'\'' || s[0] == b'"' {
+        let mag = if s.len() > 1 { s[1] as u64 } else { 0 };
+        return PfNum { neg: false, mag, overflow: false };
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if s[i] == b'+' {
+        i += 1;
+    }
+    let mut base: u32 = 10;
+    if i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X') {
+        base = 16;
+        i += 2;
+    } else if i < s.len() && s[i] == b'0' && i + 1 < s.len() {
+        base = 8;
+    }
+    let mut mag: u64 = 0;
+    let mut digits = 0usize;
+    let mut bad = false;
+    let mut overflow = false;
+    while i < s.len() {
+        let d = match s[i] {
+            b'0'..=b'9' => (s[i] - b'0') as u32,
+            b'a'..=b'f' if base == 16 => (s[i] - b'a') as u32 + 10,
+            b'A'..=b'F' if base == 16 => (s[i] - b'A') as u32 + 10,
+            _ => {
+                bad = true;
+                break;
+            }
+        };
+        if d >= base {
+            bad = true;
+            break;
+        }
+        match mag.checked_mul(base as u64).and_then(|v| v.checked_add(d as u64)) {
+            Some(v) => mag = v,
+            None => {
+                overflow = true;
+                mag = u64::MAX;
+            }
+        }
+        digits += 1;
+        i += 1;
+    }
+    if bad || digits == 0 {
+        puts(out, "printf: ");
+        putb(out, arg);
+        puts(out, ": invalid number\n");
+        *status = 1;
+        return PfNum { neg: false, mag: if digits == 0 { 0 } else { mag }, overflow };
+    }
+    if overflow {
+        puts(out, "printf: ");
+        putb(out, arg);
+        puts(out, ": Numerical result out of range\n");
+        *status = 1;
+    }
+    PfNum { neg, mag, overflow }
+}
+
+fn pf_signed(n: &PfNum) -> i64 {
+    if n.neg {
+        n.mag.wrapping_neg() as i64
+    } else if n.mag > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        n.mag as i64
+    }
+}
+
+fn pf_unsigned(n: &PfNum) -> u64 {
+    if n.neg {
+        n.mag.wrapping_neg()
+    } else {
+        n.mag
+    }
+}
+
+/// Parse a decimal operand of `%f` into `(negative, mantissa, exp10)` with
+/// value = sign * mantissa * 10^exp10. Digits, an optional fraction and an
+/// optional `e±N` exponent are accepted; anything else is `None`.
+fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32)> {
+    let arg = arg?;
+    let s = pf_trim(arg);
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if s[i] == b'+' {
+        i += 1;
+    }
+    let mut mant: u128 = 0;
+    let mut ndig = 0usize;
+    let mut frac = 0i32;
+    let mut dot = false;
+    while i < s.len() {
+        let c = s[i];
+        if c.is_ascii_digit() {
+            mant = mant.checked_mul(10)?.checked_add((c - b'0') as u128)?;
+            ndig += 1;
+            if dot {
+                frac += 1;
+            }
+            i += 1;
+        } else if c == b'.' && !dot {
+            dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if ndig == 0 {
+        return None;
+    }
+    let mut exp10: i32 = 0;
+    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        i += 1;
+        let mut eneg = false;
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            eneg = s[i] == b'-';
+            i += 1;
+        }
+        let mut ev: i32 = 0;
+        let mut ed = 0usize;
+        while i < s.len() && s[i].is_ascii_digit() {
+            ev = ev.saturating_mul(10).saturating_add((s[i] - b'0') as i32);
+            if ev > 100000 {
+                ev = 100000;
+            }
+            i += 1;
+            ed += 1;
+        }
+        if ed == 0 {
+            return None;
+        }
+        exp10 = if eneg { -ev } else { ev };
+    }
+    if i != s.len() {
+        return None;
+    }
+    Some((neg, mant, exp10 - frac))
+}
+
+/// `%f`: fixed-point decimal with `prec` digits after the point (default 6),
+/// done entirely in integer arithmetic - the operand is read as an exact
+/// decimal `mantissa * 10^exp10`, scaled by 10^prec and rounded half-to-even,
+/// so `%.0f` of 2.5 is 2 and `%.2f` of 3.14159 is 3.14 without touching
+/// floating point (the kernel target builds without an FPU runtime).
+#[allow(clippy::too_many_arguments)]
+fn pf_fixed(
+    out: &mut dyn Sink,
+    arg: Option<&[u8]>,
+    plus: bool,
+    space: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+    status: &mut i32,
+) {
+    let mut prec = prec.unwrap_or(6);
+    if prec > 18 {
+        prec = 18;
+    }
+    let (neg, mant, exp10) = match arg {
+        /* Missing argument: 0.000000 with no error (`printf '%f %f' 1.5`). */
+        None => (false, 0u128, 0i32),
+        Some(a) => match pf_decimal(Some(a)) {
+            Some(v) => v,
+            None => {
+                puts(out, "printf: ");
+                putb(out, a);
+                puts(out, ": invalid number\n");
+                *status = 1;
+                (false, 0u128, 0i32)
+            }
+        },
+    };
+    let e = exp10 + prec as i32;
+    let scaled: u128;
+    if e >= 0 {
+        let mut m = mant;
+        let mut k = e;
+        let mut sat = false;
+        while k > 0 {
+            m = match m.checked_mul(10) {
+                Some(v) => v,
+                None => {
+                    sat = true;
+                    break;
+                }
+            };
+            k -= 1;
+        }
+        scaled = if sat { u128::MAX } else { m };
+    } else {
+        let mut k = -e;
+        if k > 38 {
+            k = 38;
+        }
+        let mut d: u128 = 1;
+        let mut kk = k;
+        while kk > 0 {
+            d = d.saturating_mul(10);
+            kk -= 1;
+        }
+        let mut q = mant / d;
+        let r = mant % d;
+        let twice = r.saturating_mul(2);
+        if twice > d || (twice == d && (q & 1) == 1) {
+            q = q.saturating_add(1);
+        }
+        scaled = q;
+    }
+    let mut scale: u128 = 1;
+    for _ in 0..prec {
+        scale = scale.saturating_mul(10);
+    }
+    let int_part = scaled / scale;
+    let frac_part = scaled % scale;
+    let mut body = [0u8; 80];
+    let mut blen = 0usize;
+    let mut tmp = [0u8; 40];
+    let mut tn = 0usize;
+    let mut v = int_part;
+    if v == 0 {
+        tmp[0] = b'0';
+        tn = 1;
+    } else {
+        while v > 0 && tn < tmp.len() {
+            tmp[tn] = b'0' + (v % 10) as u8;
+            v /= 10;
+            tn += 1;
+        }
+    }
+    while tn > 0 {
+        tn -= 1;
+        if blen < body.len() {
+            body[blen] = tmp[tn];
+            blen += 1;
+        }
+    }
+    if prec > 0 {
+        if blen < body.len() {
+            body[blen] = b'.';
+            blen += 1;
+        }
+        let mut fd = [b'0'; 18];
+        let mut fv = frac_part;
+        for k in (0..prec).rev() {
+            fd[k] = b'0' + (fv % 10) as u8;
+            fv /= 10;
+        }
+        for &b in &fd[..prec] {
+            if blen < body.len() {
+                body[blen] = b;
+                blen += 1;
+            }
+        }
+    }
+    let mut prefix = [0u8; 1];
+    let mut plen = 0usize;
+    if neg {
+        prefix[plen] = b'-';
+        plen += 1;
+    } else if plus {
+        prefix[plen] = b'+';
+        plen += 1;
+    } else if space {
+        prefix[plen] = b' ';
+        plen += 1;
+    }
+    put_padded(out, &prefix[..plen], &body[..blen], width, left, zero);
+}
+
+/// Emit an unsigned integer in `base` with the flags of a `printf` integer
+/// conversion (`%d %i %u %o %x %X`).
+#[allow(clippy::too_many_arguments)]
+fn pf_int(
+    out: &mut dyn Sink,
+    mag: u64,
+    base: u64,
+    upper: bool,
+    minus: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+) {
+    let mut rev = [0u8; 24];
+    let mut n = 0usize;
+    let mut v = mag;
+    if v == 0 {
+        if prec != Some(0) {
+            rev[0] = b'0';
+            n = 1;
+        }
+    } else {
+        while v > 0 {
+            let d = (v % base) as u8;
+            rev[n] = if d < 10 {
+                b'0' + d
+            } else if upper {
+                b'A' + d - 10
+            } else {
+                b'a' + d - 10
+            };
+            v /= base;
+            n += 1;
+        }
+    }
+    let mut buf = [0u8; 24];
+    for k in 0..n {
+        buf[k] = rev[n - 1 - k];
+    }
+    let mut dlen = n;
+    let mut zero = zero;
+    if let Some(p) = prec {
+        /* A precision on an integer conversion is the minimum digit count
+         * and turns the `0` flag off (C printf rules). */
+        zero = false;
+        if dlen < p {
+            let pad = p - dlen;
+            if pad + dlen <= buf.len() {
+                for k in (0..dlen).rev() {
+                    buf[k + pad] = buf[k];
+                }
+                for k in 0..pad {
+                    buf[k] = b'0';
+                }
+                dlen += pad;
+            }
+        }
+    }
+    let mut prefix = [0u8; 3];
+    let mut plen = 0usize;
+    if minus {
+        prefix[plen] = b'-';
+        plen += 1;
+    } else if plus {
+        prefix[plen] = b'+';
+        plen += 1;
+    } else if space {
+        prefix[plen] = b' ';
+        plen += 1;
+    }
+    if alt {
+        if base == 16 && mag != 0 {
+            prefix[plen] = b'0';
+            prefix[plen + 1] = if upper { b'X' } else { b'x' };
+            plen += 2;
+        } else if base == 8 && (dlen == 0 || buf[0] != b'0') {
+            prefix[plen] = b'0';
+            plen += 1;
+        }
+    }
+    put_padded(out, &prefix[..plen], &buf[..dlen], width, left, zero);
+}
+
+/// Emit a string with `prec` as a maximum byte count and `width` as the
+/// minimum field width (spaces on the right when `left`).
+fn pf_str(out: &mut dyn Sink, s: &[u8], width: usize, left: bool, prec: Option<usize>) {
+    let mut b = s;
+    if let Some(p) = prec {
+        if b.len() > p {
+            b = &b[..p];
+        }
+    }
+    let pad = if width > b.len() { width - b.len() } else { 0 };
+    if left {
+        out.write(b);
+        put_n(out, b' ', pad);
+    } else {
+        put_n(out, b' ', pad);
+        out.write(b);
+    }
+}
+
+fn next_arg<'a>(args: &[&'a [u8]], ai: &mut usize) -> Option<&'a [u8]> {
+    if *ai < args.len() {
+        let a = args[*ai];
+        *ai += 1;
+        Some(a)
+    } else {
+        None
+    }
+}
+
+/// `printf format [arg...]`: POSIX formatted output. nsh had no `printf`, so
+/// every script that used `printf '%s\n' "$x"` or `printf '%05d'` failed with
+/// "printf: command not found" (status 127).
+///
+/// Supported: backslash escapes in the format (`\n \t \r \a \b \e \f \v \\ \"
+/// \' \nnn` octal, `\xHH`, `\uHHHH`, `\UHHHHHHHH`); `%%` and the conversions
+/// `%s %b %c %d %i %u %o %x %X %f %F`; flags `- + space # 0`; field width and
+/// precision (literal or `*`); length modifiers are accepted and ignored
+/// (every integer is 64-bit). The format is reused until the arguments run
+/// out; `%b` interprets escapes in its argument and `\c` stops all output. A
+/// missing argument is empty / zero. `%e`/`%E`/`%g`/`%G` are not implemented
+/// and are reported as an invalid format character, as is any unknown
+/// conversion.
+fn cmd_printf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut fi = 1usize;
+    if fi < cmd.argc && cmd.argv[fi] == b"--" {
+        fi += 1;
+    }
+    if fi >= cmd.argc {
+        puts(out, "printf: usage: printf format [arguments]\n");
+        return 2;
+    }
+    let fmt = cmd.argv[fi];
+    let args = &cmd.argv[fi + 1..cmd.argc];
+    let mut ai = 0usize;
+    let mut status = 0i32;
+    loop {
+        let start_ai = ai;
+        let mut stop = false;
+        let mut k = 0usize;
+        while k < fmt.len() {
+            let c = fmt[k];
+            if c == b'\\' {
+                k += 1;
+                if k < fmt.len() {
+                    fmt_escape(out, fmt, &mut k);
+                } else {
+                    putc(out, b'\\');
+                }
+                continue;
+            }
+            if c != b'%' {
+                putc(out, c);
+                k += 1;
+                continue;
+            }
+            k += 1;
+            if k >= fmt.len() {
+                puts(out, "printf: '%': missing format character\n");
+                return 1;
+            }
+            if fmt[k] == b'%' {
+                putc(out, b'%');
+                k += 1;
+                continue;
+            }
+            let mut left = false;
+            let mut plus = false;
+            let mut space = false;
+            let mut alt = false;
+            let mut zero = false;
+            while k < fmt.len() {
+                match fmt[k] {
+                    b'-' => left = true,
+                    b'+' => plus = true,
+                    b' ' => space = true,
+                    b'#' => alt = true,
+                    b'0' => zero = true,
+                    _ => break,
+                }
+                k += 1;
+            }
+            let mut width = 0usize;
+            if k < fmt.len() && fmt[k] == b'*' {
+                k += 1;
+                let w = pf_signed(&pf_num(next_arg(args, &mut ai), out, &mut status));
+                if w < 0 {
+                    left = true;
+                    width = w.wrapping_neg().min(4096) as usize;
+                } else {
+                    width = (w as usize).min(4096);
+                }
+            } else {
+                while k < fmt.len() && fmt[k].is_ascii_digit() {
+                    width = width.saturating_mul(10).saturating_add((fmt[k] - b'0') as usize);
+                    k += 1;
+                }
+                if width > 4096 {
+                    width = 4096;
+                }
+            }
+            let mut prec: Option<usize> = None;
+            if k < fmt.len() && fmt[k] == b'.' {
+                k += 1;
+                if k < fmt.len() && fmt[k] == b'*' {
+                    k += 1;
+                    let pv = pf_signed(&pf_num(next_arg(args, &mut ai), out, &mut status));
+                    if pv >= 0 {
+                        prec = Some((pv as usize).min(4096));
+                    }
+                } else {
+                    let mut p = 0usize;
+                    while k < fmt.len() && fmt[k].is_ascii_digit() {
+                        p = p.saturating_mul(10).saturating_add((fmt[k] - b'0') as usize);
+                        k += 1;
+                    }
+                    prec = Some(p.min(4096));
+                }
+            }
+            while k < fmt.len() && matches!(fmt[k], b'h' | b'l' | b'L' | b'j' | b'z' | b't') {
+                k += 1;
+            }
+            if k >= fmt.len() {
+                puts(out, "printf: %: invalid format character\n");
+                return 1;
+            }
+            let conv = fmt[k];
+            k += 1;
+            match conv {
+                b's' => {
+                    let a = next_arg(args, &mut ai).unwrap_or(b"");
+                    pf_str(out, a, width, left, prec);
+                }
+                b'c' => {
+                    let a = next_arg(args, &mut ai).unwrap_or(b"");
+                    let s = if a.is_empty() { &a[..] } else { &a[..1] };
+                    pf_str(out, s, width, left, None);
+                }
+                b'b' => {
+                    let a = next_arg(args, &mut ai).unwrap_or(b"");
+                    let mut cap = Capture::new();
+                    let mut i = 0usize;
+                    while i < a.len() {
+                        if a[i] == b'\\' && i + 1 < a.len() {
+                            i += 1;
+                            if b_escape(&mut cap, a, &mut i) {
+                                stop = true;
+                                break;
+                            }
+                        } else {
+                            cap.write(&a[i..i + 1]);
+                            i += 1;
+                        }
+                    }
+                    pf_str(out, &cap.buf[..cap.len], width, left, prec);
+                }
+                b'd' | b'i' => {
+                    let n = pf_num(next_arg(args, &mut ai), out, &mut status);
+                    let v = pf_signed(&n);
+                    let minus = v < 0;
+                    let mag = if v < 0 { v.wrapping_neg() as u64 } else { v as u64 };
+                    pf_int(out, mag, 10, false, minus, plus, space, alt, width, left, zero, prec);
+                }
+                b'u' => {
+                    let n = pf_num(next_arg(args, &mut ai), out, &mut status);
+                    pf_int(out, pf_unsigned(&n), 10, false, false, false, false, alt, width, left, zero, prec);
+                }
+                b'o' => {
+                    let n = pf_num(next_arg(args, &mut ai), out, &mut status);
+                    pf_int(out, pf_unsigned(&n), 8, false, false, false, false, alt, width, left, zero, prec);
+                }
+                b'x' | b'X' => {
+                    let n = pf_num(next_arg(args, &mut ai), out, &mut status);
+                    pf_int(out, pf_unsigned(&n), 16, conv == b'X', false, false, false, alt, width, left, zero, prec);
+                }
+                b'f' | b'F' => {
+                    let a = next_arg(args, &mut ai);
+                    pf_fixed(out, a, plus, space, width, left, zero, prec, &mut status);
+                }
+                _ => {
+                    puts(out, "printf: %");
+                    putc(out, conv);
+                    puts(out, ": invalid format character\n");
+                    return 1;
+                }
+            }
+            if stop {
+                break;
+            }
+        }
+        if stop || ai >= args.len() || ai == start_ai {
+            break;
+        }
+    }
+    status
 }
 
 fn mkdir_one(_shell: &Shell, ap: &str) -> bool {
@@ -2763,6 +3549,125 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     status
 }
 
+/// `type [-a] [-t] [-p] name...`: say how each name would be interpreted.
+/// nsh had no `type` at all (status 127, "type: command not found"), so a
+/// script asking whether something is a builtin had to scrape `which`
+/// output. The three kinds are the ones `which` knows: aliases, shell
+/// builtins and the bundled applications under `/Novus/bin`.
+///
+/// * default: `name is a shell builtin`, `name is aliased to 'value'` or
+///   `name is /Novus/bin/name.nuc`;
+/// * `-t`: just the word `alias`, `builtin` or `file`;
+/// * `-a`: every match instead of only the first (a name may be both an
+///   alias and a builtin);
+/// * `-p`: only the application path (`/Novus/bin/name.nuc`), nothing for a
+///   builtin or alias, as bash does;
+/// * unknown names print `type: name: not found` and leave status 1; an
+///   unknown option is status 2 with the usage line.
+fn cmd_type(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut want_t = false;
+    let mut want_a = false;
+    let mut want_p = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut ok = true;
+            let mut bad = 0u8;
+            for &f in &a[1..] {
+                match f {
+                    b't' => want_t = true,
+                    b'a' => want_a = true,
+                    b'p' => want_p = true,
+                    _ => {
+                        ok = false;
+                        bad = f;
+                    }
+                }
+            }
+            if !ok {
+                puts(out, "type: -");
+                putc(out, bad);
+                puts(out, ": invalid option\n");
+                puts(out, "type: usage: type [-apt] name [name ...]\n");
+                return 2;
+            }
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    let mut status = 0;
+    for i in k..cmd.argc {
+        let name = cmd.argv[i];
+        let mut found = false;
+        let mut stop = false;
+        let mut aval = [0u8; 64];
+        let mut avlen = 0usize;
+        if let Some(v) = shell.get_alias(name) {
+            avlen = v.len().min(64);
+            aval[..avlen].copy_from_slice(&v[..avlen]);
+        }
+        if avlen > 0 {
+            found = true;
+            if want_t {
+                puts(out, "alias\n");
+            } else if !want_p {
+                putb(out, name);
+                puts(out, " is aliased to '");
+                putb(out, &aval[..avlen]);
+                puts(out, "'\n");
+            }
+            if !want_a {
+                stop = true;
+            }
+        }
+        if !stop && is_builtin(name) {
+            found = true;
+            if want_t {
+                puts(out, "builtin\n");
+            } else if !want_p {
+                putb(out, name);
+                puts(out, " is a shell builtin\n");
+            }
+            if !want_a {
+                stop = true;
+            }
+        }
+        if !stop && KNOWN_APPS.iter().any(|a| a.as_bytes() == name) {
+            found = true;
+            if want_t {
+                puts(out, "file\n");
+            } else if want_p {
+                puts(out, SYSAPP_DIR);
+                putc(out, b'/');
+                putb(out, name);
+                puts(out, SYSAPP_EXT);
+                putc(out, b'\n');
+            } else {
+                putb(out, name);
+                puts(out, " is ");
+                puts(out, SYSAPP_DIR);
+                putc(out, b'/');
+                putb(out, name);
+                puts(out, SYSAPP_EXT);
+                putc(out, b'\n');
+            }
+        }
+        if !found {
+            puts(out, "type: ");
+            putb(out, name);
+            puts(out, ": not found\n");
+            status = 1;
+        }
+    }
+    status
+}
+
 fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Nothing here was parsed as an option: every argument was a path, so
      * `touch -c /w/x` created a file literally named "-c" in the current
@@ -4146,8 +5051,33 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             }
         }
         match eq {
-            Some(p) if p > 0 => shell.set_alias(&a[..p], &a[p + 1..]),
-            Some(_) => {}
+            Some(p) if p > 0 => {
+                /* Validate the name instead of storing it blindly: the alias
+                 * table holds 16-byte names, so a longer one was cut short
+                 * and the alias could never be called by the name that was
+                 * typed; a `/` in the name is refused by bash too, and an
+                 * empty name (`alias =y`) used to be accepted silently. */
+                let name = &a[..p];
+                if name.contains(&b'/') {
+                    puts(out, "alias: ");
+                    putb(out, name);
+                    puts(out, ": invalid alias name\n");
+                    status = 1;
+                } else if name.len() > 16 {
+                    puts(out, "alias: ");
+                    putb(out, name);
+                    puts(out, ": name too long (max 16 bytes)\n");
+                    status = 1;
+                } else {
+                    shell.set_alias(name, &a[p + 1..]);
+                }
+            }
+            Some(_) => {
+                puts(out, "alias: ");
+                putb(out, a);
+                puts(out, ": invalid alias name\n");
+                status = 1;
+            }
             None => match shell.get_alias(a) {
                 Some(val) => {
                     /* bash/POSIX re-inputtable form: `alias name='value'`.
@@ -4981,6 +5911,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("pwd", cmd_pwd),
     ("cat", cmd_cat),
     ("echo", cmd_echo),
+    ("printf", cmd_printf),
     ("mkdir", cmd_mkdir),
     ("rmdir", cmd_rmdir),
     ("rm", cmd_rm),
@@ -5012,6 +5943,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("shift", cmd_shift),
     ("whoami", cmd_whoami),
     ("which", cmd_which),
+    ("type", cmd_type),
     ("touch", cmd_touch),
     ("wc", cmd_wc),
     ("head", cmd_head),

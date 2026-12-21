@@ -57,6 +57,22 @@ fn push_int(
     }
 }
 
+/// Append the decimal form of a 64-bit value; `$((...))` arithmetic results
+/// expand through this.
+fn push_i64(
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    v: i64,
+    quoted: bool,
+) {
+    let mut buf = [0u8; 24];
+    let n = super::arith::fmt_i64(v, &mut buf);
+    for &b in &buf[..n] {
+        push_char(w, q, wlen, b, quoted);
+    }
+}
+
 fn push_bytes(scratch: &mut [u8], spos: &mut usize, b: &[u8]) -> (usize, usize) {
     let start = *spos;
     let mut k = 0;
@@ -530,6 +546,28 @@ fn finish_subst(
     quoted: bool,
 ) {
     let start = *i;
+    /* `$(( expression ))` is integer arithmetic, not a command substitution
+     * of a subshell: in bash `$((` always opens an arithmetic expansion.
+     * `skip_subst` already balances the parentheses (the first `(` opens the
+     * substitution, the second is the first bracket of the expression), so
+     * the expansion closes at the same `)` it returns and the byte before it
+     * is the second closing parenthesis. Before this, `$((1+2))` ran a
+     * command named `(1+2)` and `$((a>b))` even created a file named `b)`.
+     * A failed evaluation is recorded on the shell; the statement runner
+     * refuses the command with status 1 (see `Shell::take_arith_err`). */
+    if start + 2 < seg.len() && seg[start + 2] == b'(' {
+        if let Some(j) = scan::skip_subst(seg, start) {
+            if j > start + 2 && seg[j - 1] == b')' {
+                let inner = &seg[start + 3..j - 1];
+                match super::arith::eval(shell, inner) {
+                    Ok(v) => push_i64(w, q, wlen, v, quoted),
+                    Err(e) => shell.set_arith_err(e),
+                }
+                *i = j + 1;
+                return;
+            }
+        }
+    }
     if let Some(j) = scan::skip_subst(seg, start) {
         let inner = &seg[start + 2..j];
         let mut cap = Capture::new();
@@ -688,6 +726,119 @@ fn expand_var(
                 return d + 1;
             }
         }
+        /* `${NAME:-word}`, `${NAME-word}`, `${NAME:+word}`, `${NAME+word}`,
+         * `${NAME:=word}`, `${NAME=word}` and `${NAME:?word}` / `${NAME?word}`.
+         * The braced operators POSIX scripts use to give a variable a default
+         * were printed literally before: `echo ${NOPE:-def}` printed
+         * `${NOPE:-def}` and `echo ${HOME:+set}` printed `${HOME:+set}`.
+         * With a colon the test also counts an empty value as unset. `word`
+         * is itself expanded (`${NOPE:-$HOME}`, `${NOPE:-${OTHER:-x}}`), and
+         * `${NAME:=word}` stores the default back in the shell. `${NAME:?word}`
+         * refuses the statement with the message (or the POSIX default text).
+         * Positional parameters may be named as well (`${1:-x}`). */
+        {
+            let mut k = ns;
+            while k < len && is_var_char(seg[k]) {
+                k += 1;
+            }
+            if k > ns
+                && k < len
+                && (seg[k] == b':'
+                    || seg[k] == b'-'
+                    || seg[k] == b'+'
+                    || seg[k] == b'='
+                    || seg[k] == b'?')
+            {
+                let name = &seg[ns..k];
+                let colon = seg[k] == b':';
+                let opk = if colon { k + 1 } else { k };
+                if opk < len && matches!(seg[opk], b'-' | b'+' | b'=' | b'?') {
+                    let op = seg[opk];
+                    let wstart = opk + 1;
+                    if let Some(close) = find_brace_close(seg, wstart) {
+                        let word = &seg[wstart..close];
+                        let mut cur = [0u8; 64];
+                        let mut cur_len = 0usize;
+                        let mut exists = false;
+                        let all_digits = name.iter().all(|b| b.is_ascii_digit());
+                        if all_digits {
+                            let mut idx = 0usize;
+                            for &b in name {
+                                idx = idx.saturating_mul(10).saturating_add((b - b'0') as usize);
+                                if idx > 100000 {
+                                    break;
+                                }
+                            }
+                            if idx == 0 {
+                                cur[..3].copy_from_slice(b"nsh");
+                                cur_len = 3;
+                                exists = true;
+                            } else if let Some(v) = shell.positional(idx) {
+                                cur_len = v.len().min(64);
+                                cur[..cur_len].copy_from_slice(&v[..cur_len]);
+                                exists = true;
+                            }
+                        } else if let Some(v) = shell.get_var(name) {
+                            cur_len = v.len().min(64);
+                            cur[..cur_len].copy_from_slice(&v[..cur_len]);
+                            exists = true;
+                        }
+                        let set = exists && (!colon || cur_len > 0);
+                        match op {
+                            b'-' => {
+                                if set {
+                                    for &b in &cur[..cur_len] {
+                                        push_char(w, q, wlen, b, quoted);
+                                    }
+                                } else {
+                                    expand_word(shell, word, w, q, wlen, quoted);
+                                }
+                            }
+                            b'+' => {
+                                if set {
+                                    expand_word(shell, word, w, q, wlen, quoted);
+                                }
+                            }
+                            b'=' => {
+                                if set {
+                                    for &b in &cur[..cur_len] {
+                                        push_char(w, q, wlen, b, quoted);
+                                    }
+                                } else {
+                                    let before = *wlen;
+                                    expand_word(shell, word, w, q, wlen, quoted);
+                                    let end = *wlen;
+                                    if !all_digits && name.len() <= 16 {
+                                        shell.set_var(name, &w[before..end]);
+                                    }
+                                }
+                            }
+                            b'?' => {
+                                if set {
+                                    for &b in &cur[..cur_len] {
+                                        push_char(w, q, wlen, b, quoted);
+                                    }
+                                } else {
+                                    let before = *wlen;
+                                    expand_word(shell, word, w, q, wlen, quoted);
+                                    let end = *wlen;
+                                    if end > before {
+                                        shell.raise_xerr(name, &w[before..end]);
+                                    } else if colon {
+                                        shell.raise_xerr(name, b"parameter null or not set");
+                                    } else {
+                                        shell.raise_xerr(name, b"parameter not set");
+                                    }
+                                    *wlen = before;
+                                }
+                            }
+                            _ => {}
+                        }
+                        return close + 1;
+                    }
+                }
+            }
+        }
         let mut k = ns;
         while k < len && is_var_char(seg[k]) {
             k += 1;
@@ -721,4 +872,64 @@ fn expand_var(
         push_char(w, q, wlen, b'$', quoted);
         i + 1
     }
+}
+
+/// Expand the `word` of a `${NAME:-word}`-style parameter expansion: `$VAR`,
+/// `${...}`, `$(...)`, `$((...))` and backslash escapes are expanded, every
+/// other byte is copied. `word` is a slice of the same line buffer, so
+/// [`expand_var`] can walk it with the same rules as the top level.
+fn expand_word(
+    shell: &mut Shell,
+    word: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    quoted: bool,
+) {
+    let mut k = 0usize;
+    while k < word.len() {
+        let c = word[k];
+        if c == b'$' {
+            if k + 1 < word.len() && word[k + 1] == b'(' {
+                finish_subst(shell, word, &mut k, w, q, wlen, quoted);
+            } else {
+                k = expand_var(shell, word, k, w, q, wlen, quoted);
+            }
+        } else if c == b'\\' && k + 1 < word.len() {
+            push_char(w, q, wlen, word[k + 1], true);
+            k += 2;
+        } else {
+            push_char(w, q, wlen, c, quoted);
+            k += 1;
+        }
+    }
+}
+
+/// Index of the `}` that closes a braced parameter expansion whose body
+/// starts at `start`; nested `${...}` pairs are balanced. `None` when the
+/// brace is never closed (the caller then leaves the text literal).
+fn find_brace_close(seg: &[u8], start: usize) -> Option<usize> {
+    let len = seg.len();
+    let mut p = start;
+    let mut depth = 0usize;
+    while p < len {
+        let c = seg[p];
+        if c == b'\\' && p + 1 < len {
+            p += 2;
+            continue;
+        }
+        if c == b'$' && p + 1 < len && seg[p + 1] == b'{' {
+            depth += 1;
+            p += 2;
+            continue;
+        }
+        if c == b'}' {
+            if depth == 0 {
+                return Some(p);
+            }
+            depth -= 1;
+        }
+        p += 1;
+    }
+    None
 }
