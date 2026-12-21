@@ -292,6 +292,16 @@ OPTIONAL_SHELL = (
     "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
+    # $DATA header 0x38 is the valid data length: the bytes between it and
+    # data_size belong to the file but were never written, so NTFS says they
+    # read as zeros. The driver only ever wrote 0x38 (always equal to
+    # data_size) and never read it, so on a Windows volume with a preallocated
+    # or lazily-initialized tail the read handed back the stale cluster
+    # contents - a freed file's body, or another file's data - as this file's
+    # bytes. Reads now stop at the valid length, a write that grows it zeroes
+    # the range first, and a header that claims more initialized data than data
+    # is clamped instead of trusted.
+    "ntfs-vdl-selftest.sh",
     # NTFS $DATA can name a stream whose bytes on the medium are not the file's
     # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. The
     # driver never read the flags at all - a compressed file's runlist is an

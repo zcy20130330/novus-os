@@ -401,6 +401,13 @@ int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out) {
     /* Compression unit exponent, used only by the LZNT1 read path. A record
      * without one still reads: see the default in ntf_data_read_lznt1(). */
     out->comp_exp = ntf_le16(a + 0x22);
+    /* Initialized size: how much of the stream was ever written. A record that
+     * claims more than data_size is corrupt; the read and write paths clamp it
+     * rather than trust it. */
+    out->init_size = ntf_le64(a + 0x38);
+    if (out->init_size > out->data_size) {
+      out->init_size = out->data_size;
+    }
   }
   return 0;
 }
@@ -855,22 +862,56 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
   }
   {
     ntfs_attr_t at;
-    int         rc;
+    /* Valid data length (attribute header 0x38, Initialized Size). The bytes
+     * between it and data_size belong to the file but were never written: the
+     * media there still holds whatever the clusters held before they were
+     * allocated - a freed file's body, or another file's data. NTFS says a read
+     * of that range answers zeros, and this driver only ever reads it from the
+     * medium, so a preallocated tail (SetFileValidData, a resumed download, a
+     * stream resized by a writer that zero-fills lazily) handed back stale
+     * bytes as file content - the same quiet leak the ext4 unwritten-extent
+     * path had. The write path here already keeps 0x38 in step with data_size;
+     * this is the reading half of that contract.
+     *
+     * A record that claims more initialised data than data is corrupt: clamp it
+     * to data_size rather than trust a field that would let the read walk past
+     * the file. */
+    UINT64 vdl = ntf_le64(a + 0x38);
+    UINT32 tail = 0u;   /* request bytes past the valid length */
+    UINT32 want = len;
+    int    rc;
 
+    if (vdl > size) {
+      vdl = size;
+    }
+    if (off >= vdl) {
+      memset(buf, 0, len);
+      return (int)len;
+    }
+    if (off + len > vdl) {
+      tail = (UINT32)(off + len - vdl);
+      want = len - tail;
+    }
     if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0 ||
         at.non_resident == 0u) {
       kfree(at.value);
       return -1;
     }
     if ((at.flags & NTFS_ATTR_F_COMPRESSED) != 0u) {
-      rc = ntf_data_read_lznt1(fs, rec, &at, off, buf, len);
-    } else if (ntf_run_read(fs, at.runs, at.n_runs, off, buf, len) != 0) {
+      rc = ntf_data_read_lznt1(fs, rec, &at, off, buf, want);
+    } else if (ntf_run_read(fs, at.runs, at.n_runs, off, buf, want) != 0) {
       rc = -1;
     } else {
-      rc = (int)len;
+      rc = (int)want;
     }
     kfree(at.value);
-    return rc;
+    if (rc < 0) {
+      return rc;
+    }
+    if (tail != 0u) {
+      memset((UINT8 *)buf + want, 0, tail);
+    }
+    return (int)len;
   }
 }
 
@@ -1805,6 +1846,27 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
       if (zend > at.data_size &&
           ntf_zero_gap(fs, at.runs, at.n_runs, at.data_size,
                        zend - at.data_size) != 0) {
+        kfree(at.value);
+        return -1;
+      }
+    }
+    /* The same argument one field down, and the reason the write half needs it
+     * now that the read half honours 0x38: a volume written by Windows can
+     * carry a tail between the valid data length and data_size that holds
+     * whatever the clusters held before (SetFileValidData, a resumed download,
+     * a stream resized lazily). A write that lands past the valid length and
+     * then grows 0x38 over that range would publish the stale bytes as file
+     * content. Zero the range being initialised, up to the write itself and
+     * never past data_size, before the bytes go down. */
+    if (at.init_size < at.data_size) {
+      UINT64 zend = (off < span) ? off : span;
+
+      if (zend > at.data_size) {
+        zend = at.data_size;
+      }
+      if (zend > at.init_size &&
+          ntf_zero_gap(fs, at.runs, at.n_runs, at.init_size,
+                       zend - at.init_size) != 0) {
         kfree(at.value);
         return -1;
       }
