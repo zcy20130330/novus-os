@@ -820,17 +820,37 @@ fn finish_subst(
 
 /// Append every positional parameter, separated by one space (`$@`, `$*`,
 /// `$@`). With no parameters nothing is appended.
+/// Append the positional parameters joined by spaces (`$@`) or, for `$*`
+/// (`star`), by the first character of `$IFS` (`IFS=:; set -- a b` makes
+/// `$*` read `a:b`; an empty `$IFS` joins with nothing, an unset one with a
+/// space, as in bash).
 fn push_positional_all(
     shell: &Shell,
     w: &mut [u8; PATH_MAX],
     q: &mut [bool; PATH_MAX],
     wlen: &mut usize,
     quoted: bool,
+    star: bool,
 ) {
     let n = shell.positional_count();
+    let mut sep = [b' '; 4];
+    let mut sep_len = 1usize;
+    if star {
+        if let Some(ifs) = shell.get_var(b"IFS") {
+            if ifs.is_empty() {
+                sep_len = 0;
+            } else {
+                let cl = char_len(ifs[0]).min(ifs.len());
+                sep[..cl].copy_from_slice(&ifs[..cl]);
+                sep_len = cl;
+            }
+        }
+    }
     for idx in 1..=n {
         if idx > 1 {
-            push_char(w, q, wlen, b' ', quoted);
+            for &b in &sep[..sep_len] {
+                push_char(w, q, wlen, b, quoted);
+            }
         }
         if let Some(v) = shell.positional(idx) {
             for &b in v.iter() {
@@ -888,7 +908,7 @@ fn expand_var(
                 return j + 1;
             }
             b'@' | b'*' => {
-                push_positional_all(shell, w, q, wlen, quoted);
+                push_positional_all(shell, w, q, wlen, quoted, seg[j] == b'*');
                 return j + 1;
             }
             b'0' => {
@@ -938,7 +958,7 @@ fn expand_var(
             }
         }
         if ns + 1 < len && (seg[ns] == b'@' || seg[ns] == b'*') && seg[ns + 1] == b'}' {
-            push_positional_all(shell, w, q, wlen, quoted);
+            push_positional_all(shell, w, q, wlen, quoted, seg[ns] == b'*');
             return ns + 2;
         }
         /* `${1}` .. `${9}` (and multi-digit forms, which simply read as
@@ -1601,10 +1621,66 @@ fn expand_var(
     }
 }
 
+/// Expand the body of a double-quoted run that starts at `start` (the byte
+/// just after the opening `"`), stopping at the closing `"` or the end of
+/// the word. Backslash removes itself only before `$`, `` ` ``, `"`, `\`
+/// and a newline; before anything else it stays. `$...` expands in quoted
+/// mode, so the result never globs. Returns the index after the closing
+/// quote.
+fn expand_word_dq(
+    shell: &mut Shell,
+    word: &[u8],
+    start: usize,
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) -> usize {
+    let mut k = start;
+    while k < word.len() {
+        let c = word[k];
+        if c == b'"' {
+            return k + 1;
+        }
+        if c == b'\\' && k + 1 < word.len() {
+            let n = word[k + 1];
+            if n == b'\n' {
+                k += 2;
+            } else if is_dq_escape(n) {
+                push_char(w, q, wlen, n, true);
+                k += 2;
+            } else {
+                push_char(w, q, wlen, b'\\', true);
+                k += 1;
+            }
+            continue;
+        }
+        if c == b'$' {
+            if k + 1 < word.len() && word[k + 1] == b'(' {
+                finish_subst(shell, word, &mut k, w, q, wlen, true);
+            } else {
+                k = expand_var(shell, word, k, w, q, wlen, true);
+            }
+            continue;
+        }
+        push_char(w, q, wlen, c, true);
+        k += 1;
+    }
+    k
+}
+
 /// Expand the `word` of a `${NAME:-word}`-style parameter expansion: `$VAR`,
-/// `${...}`, `$(...)`, `$((...))` and backslash escapes are expanded, every
-/// other byte is copied. `word` is a slice of the same line buffer, so
-/// [`expand_var`] can walk it with the same rules as the top level.
+/// `${...}`, `$(...)`, `$((...))`, `$'...'`, `$"..."`, quotes and backslash
+/// escapes are expanded, every other byte is copied. `word` is a slice of
+/// the same line buffer, so [`expand_var`] can walk it with the same rules
+/// as the top level.
+///
+/// Quote removal happens here as it does in bash: `'...'` is literal text,
+/// `"..."` / `$"..."` expand `$...` in quoted mode and drop the quotes, and
+/// a backslash before nothing special is removed. Before this only `$` and
+/// `\` were handled, so `${NOPE:-"a b"}` kept its double quotes,
+/// `${NOPE:-$"hi"}` printed `$"hi"` and `${NOPE:-'$x'}` expanded inside
+/// single quotes. A leading `~` / `~/` of an unquoted word expands to
+/// `$HOME` (bash leaves it alone when the word sits inside double quotes).
 fn expand_word(
     shell: &mut Shell,
     word: &[u8],
@@ -1614,16 +1690,46 @@ fn expand_word(
     quoted: bool,
 ) {
     let mut k = 0usize;
+    if !quoted && !word.is_empty() && word[0] == b'~' && (word.len() == 1 || word[1] == b'/') {
+        let mut home = [0u8; 64];
+        let mut hn = 0usize;
+        let mut have = false;
+        if let Some(h) = shell.get_var(b"HOME") {
+            hn = h.len().min(64);
+            home[..hn].copy_from_slice(&h[..hn]);
+            have = true;
+        }
+        if have {
+            for &b in &home[..hn] {
+                push_char(w, q, wlen, b, quoted);
+            }
+            let home_slash = hn > 0 && home[hn - 1] == b'/';
+            k = if home_slash { 2 } else { 1 };
+        }
+    }
     while k < word.len() {
         let c = word[k];
         if c == b'$' {
             if k + 1 < word.len() && word[k + 1] == b'\'' {
                 k = push_ansi_c(word, k, w, q, wlen);
+            } else if k + 1 < word.len() && word[k + 1] == b'"' {
+                k = expand_word_dq(shell, word, k + 2, w, q, wlen);
             } else if k + 1 < word.len() && word[k + 1] == b'(' {
                 finish_subst(shell, word, &mut k, w, q, wlen, quoted);
             } else {
                 k = expand_var(shell, word, k, w, q, wlen, quoted);
             }
+        } else if c == b'\'' {
+            k += 1;
+            while k < word.len() && word[k] != b'\'' {
+                push_char(w, q, wlen, word[k], true);
+                k += 1;
+            }
+            if k < word.len() {
+                k += 1;
+            }
+        } else if c == b'"' {
+            k = expand_word_dq(shell, word, k + 1, w, q, wlen);
         } else if c == b'\\' && k + 1 < word.len() {
             push_char(w, q, wlen, word[k + 1], true);
             k += 2;
@@ -1906,29 +2012,59 @@ fn pat_expand(shell: &mut Shell, word: &[u8], pat: &mut [u8; PATH_MAX], lit: &mu
                 k += 1;
             }
         } else if c == b'"' {
-            k += 1;
-            while k < word.len() && word[k] != b'"' {
-                if word[k] == b'\\' && k + 1 < word.len() && is_dq_escape(word[k + 1]) {
-                    pat_push(pat, lit, &mut plen, word[k + 1], true);
-                    k += 2;
-                } else if word[k] == b'$' {
-                    k = pat_dollar(shell, word, k, pat, lit, &mut plen, true);
-                } else {
-                    pat_push(pat, lit, &mut plen, word[k], true);
-                    k += 1;
-                }
-            }
-            if k < word.len() {
-                k += 1;
-            }
+            k = pat_dquote(shell, word, k + 1, pat, lit, &mut plen);
         } else if c == b'$' {
-            k = pat_dollar(shell, word, k, pat, lit, &mut plen, false);
+            if k + 1 < word.len() && word[k + 1] == b'\'' {
+                /* `$'...'` in a pattern: decode the escapes into literal
+                 * pattern bytes, so `${w%$'*'}` strips a real `*`. */
+                let mut tw = [0u8; PATH_MAX];
+                let mut tq = [false; PATH_MAX];
+                let mut tlen = 0usize;
+                k = push_ansi_c(word, k, &mut tw, &mut tq, &mut tlen);
+                for idx in 0..tlen {
+                    pat_push(pat, lit, &mut plen, tw[idx], true);
+                }
+            } else if k + 1 < word.len() && word[k + 1] == b'"' {
+                k = pat_dquote(shell, word, k + 2, pat, lit, &mut plen);
+            } else {
+                k = pat_dollar(shell, word, k, pat, lit, &mut plen, false);
+            }
         } else {
             pat_push(pat, lit, &mut plen, c, false);
             k += 1;
         }
     }
     plen
+}
+
+/// Double-quoted run inside a pattern word (`"..."`, `$"..."`): everything
+/// is literal, `$...` expands in quoted mode and the backslash before `$`,
+/// `` ` ``, `"`, `\` or a newline removes itself. `start` is the byte after
+/// the opening quote; returns the index after the closing one.
+fn pat_dquote(
+    shell: &mut Shell,
+    word: &[u8],
+    start: usize,
+    pat: &mut [u8; PATH_MAX],
+    lit: &mut [bool; PATH_MAX],
+    plen: &mut usize,
+) -> usize {
+    let mut k = start;
+    while k < word.len() && word[k] != b'"' {
+        if word[k] == b'\\' && k + 1 < word.len() && is_dq_escape(word[k + 1]) {
+            pat_push(pat, lit, plen, word[k + 1], true);
+            k += 2;
+        } else if word[k] == b'$' {
+            k = pat_dollar(shell, word, k, pat, lit, plen, true);
+        } else {
+            pat_push(pat, lit, plen, word[k], true);
+            k += 1;
+        }
+    }
+    if k < word.len() {
+        k += 1;
+    }
+    k
 }
 
 fn char_len(b: u8) -> usize {

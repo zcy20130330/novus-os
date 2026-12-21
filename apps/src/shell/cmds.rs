@@ -6436,17 +6436,18 @@ fn read_is_ident(name: &[u8]) -> bool {
 }
 
 /// `read [-r] [--] [name ...]`: read one line from standard input and split
-/// it on unescaped blanks into the named variables (the last name takes the
-/// rest of the line, trailing blanks trimmed; with no names the raw line
-/// goes to `REPLY`). Without `-r`, a backslash quotes the next byte and a
-/// backslash-newline continues the line; `-r` keeps backslashes as data.
+/// it on the characters listed in `$IFS` (unset means space/tab/newline, an
+/// empty value turns splitting off) into the named variables; the last name
+/// takes the rest of the line (see the splitting block below for the exact
+/// POSIX.2 rules). With no names the raw line goes to `REPLY` unsplit.
+/// Without `-r`, a backslash quotes the next byte and a backslash-newline
+/// continues the line; `-r` keeps backslashes as data.
 ///
 /// Status is 0 when a newline terminated the line and 1 at end of input
 /// (a partial final line is still assigned, as bash does). Variable names
 /// are checked before anything is read; nsh stores at most 16-byte names
 /// and 64-byte values, and both limits are reported instead of truncating
-/// silently. Custom `IFS` values are not used: splitting is always on
-/// space/tab.
+/// silently.
 fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut raw = false;
     let mut k = 1usize;
@@ -6547,36 +6548,160 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         return rc;
     }
 
-    let is_ws = |i: usize| -> bool {
-        !lit[i] && (buf[i] == b' ' || buf[i] == b'\t')
-    };
-    let mut pos = 0usize;
-    while pos < blen && is_ws(pos) {
-        pos += 1;
+    /* Field splitting with $IFS, following the POSIX.2 rules bash's `read`
+     * implements (builtins/read.def + get_word_from_string): $IFS names the
+     * delimiter characters (unset means " \t\n"; empty disables splitting).
+     * Unescaped bytes in IFS split fields; a run of IFS whitespace
+     * (space/tab/newline) is one delimiter; a non-blank IFS character is a
+     * delimiter of its own and absorbs adjacent IFS blanks, so with IFS=' :'
+     * the text " : " separates two fields while "::" leaves an empty one.
+     * The last variable takes the rest of the line, except when the rest is
+     * exactly one field followed only by delimiters: then that field alone
+     * is assigned (`IFS=: read a b` on "x:y:" gives b=y). Trailing IFS
+     * blanks are trimmed from the rest. Escaped bytes (`\:`) never split.
+     * probe460b~f.sh checked each rule against msys bash 5.3. */
+    let mut ifs_arr = [0u8; 64];
+    let mut ifs_len = 0usize;
+    if let Some(v) = shell.get_var(b"IFS") {
+        let n = v.len().min(64);
+        ifs_arr[..n].copy_from_slice(&v[..n]);
+        ifs_len = n;
+    } else {
+        ifs_arr[..3].copy_from_slice(b" \t\n");
+        ifs_len = 3;
     }
-    for i in 0..nn {
-        if i + 1 == nn {
-            let mut end = blen;
-            while end > pos && is_ws(end - 1) {
-                end -= 1;
+    let ifs = &ifs_arr[..ifs_len];
+    let default_ifs = ifs == b" \t\n";
+    /* Length of the delimiter character at POS (0 when not a delimiter): an
+     * unescaped character that appears in IFS, matched at UTF-8 boundaries
+     * so a multi-byte IFS character such as `中` works. */
+    let sep_len_at = |pos: usize| -> usize {
+        if pos >= blen || lit[pos] {
+            return 0;
+        }
+        let l = utf8_seq_len(buf[pos]);
+        if pos + l > blen {
+            return 0;
+        }
+        let mut i = 0usize;
+        while i < ifs.len() {
+            let il = utf8_seq_len(ifs[i]);
+            let end = (i + il).min(ifs.len());
+            if end - i == l && ifs[i..end] == buf[pos..pos + l] {
+                return l;
             }
-            shell.set_var(names[i], &buf[pos..end]);
-        } else {
-            if pos >= blen {
-                shell.set_var(names[i], b"");
-                continue;
+            i += il;
+        }
+        0
+    };
+    let is_blank = |b: u8| -> bool { b == b' ' || b == b'\t' || b == b'\n' };
+    /* Unescaped IFS whitespace at POS. */
+    let blank_at = |pos: usize| -> bool { pos < blen && !lit[pos] && is_blank(buf[pos]) && ifs.contains(&buf[pos]) };
+    /* get_word_from_string(): take one field starting at *POS and move *POS
+     * past the field and its delimiter run. */
+    let word_at = |pos: &mut usize| -> Option<(usize, usize)> {
+        let mut p = *pos;
+        if p >= blen {
+            return None;
+        }
+        if default_ifs {
+            while blank_at(p) {
+                p += 1;
             }
-            let start = pos;
-            while pos < blen && !is_ws(pos) {
-                pos += 1;
-            }
-            shell.set_var(names[i], &buf[start..pos]);
-            while pos < blen && is_ws(pos) {
-                pos += 1;
+            if p >= blen {
+                *pos = p;
+                return None;
             }
         }
+        let start = p;
+        while p < blen {
+            if sep_len_at(p) != 0 {
+                break;
+            }
+            let step = if lit[p] { 1 } else { utf8_seq_len(buf[p]).min(blen - p) };
+            p += step;
+        }
+        let end = p;
+        let whitesep = p < blen && is_blank(buf[p]);
+        if p < blen {
+            p += sep_len_at(p);
+        }
+        while blank_at(p) {
+            p += 1;
+        }
+        if p < blen && whitesep && sep_len_at(p) != 0 && !is_blank(buf[p]) {
+            p += sep_len_at(p);
+            while blank_at(p) {
+                p += 1;
+            }
+        }
+        *pos = p;
+        Some((start, end))
+    };
+
+    /* Leading IFS whitespace is not part of the first field. */
+    let mut pos = 0usize;
+    while blank_at(pos) {
+        pos += 1;
     }
+    let mut i = 0usize;
+    while i + 1 < nn {
+        if pos < blen {
+            match word_at(&mut pos) {
+                Some((s, e)) => shell.set_var(names[i], &buf[s..e]),
+                None => shell.set_var(names[i], b""),
+            }
+        } else {
+            shell.set_var(names[i], b"");
+        }
+        i += 1;
+    }
+    /* Last variable: the rest of the line, or the single field left when
+     * nothing but a delimiter run follows it. */
+    let mut last_start = pos;
+    let mut last_end = blen;
+    if pos < blen {
+        let t1 = pos;
+        let word = word_at(&mut pos);
+        if pos >= blen {
+            match word {
+                Some((s, e)) => {
+                    last_start = s;
+                    last_end = e;
+                }
+                None => {
+                    last_start = t1;
+                    last_end = t1;
+                }
+            }
+        } else {
+            let mut e = blen;
+            while e > t1 && is_blank(buf[e - 1]) && ifs.contains(&buf[e - 1]) {
+                e -= 1;
+            }
+            last_start = t1;
+            last_end = e;
+        }
+    }
+    shell.set_var(names[nn - 1], &buf[last_start..last_end]);
     rc
+}
+
+/// Length in bytes of the UTF-8 sequence introduced by the lead byte `b`
+/// (1 for an ASCII or malformed byte), used when walking `read` input and
+/// `$IFS` character by character.
+fn utf8_seq_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b & 0xE0 == 0xC0 {
+        2
+    } else if b & 0xF0 == 0xE0 {
+        3
+    } else if b & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    }
 }
 
 const BUILTINS: &[(&str, Bfn)] = &[

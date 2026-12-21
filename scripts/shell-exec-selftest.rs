@@ -1157,6 +1157,7 @@ fn main() {
     test_shell_posix_457(&mut h);
     test_shell_posix_458(&mut h);
     test_shell_posix_459(&mut h);
+    test_shell_posix_460(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2477,4 +2478,120 @@ fn test_shell_posix_459(h: &mut Harness) {
     /* ---- operators that remain unsupported still refuse the statement ---- */
     h.expect("at459.bad.P", "v=x; echo ${v@P}", 1, "nsh: ${v@P}: bad substitution\n");
     h.expect("at459.recover", "echo ok", 0, "ok\n");
+}
+
+/// Round 460: `read` splits with `$IFS` (the POSIX.2 rules bash implements:
+/// runs of IFS whitespace, single non-blank IFS delimiters absorbing
+/// adjacent blanks, the last variable taking the remainder or the lone
+/// remaining field, trailing-blank trim, empty IFS turning splitting off,
+/// multi-byte delimiters, an escaped byte never splitting), `$*` / `${*}`
+/// join the positional parameters with the first character of `$IFS`, and
+/// the word of `${NAME:-word}` and friends goes through quote removal
+/// (`"..."`, `'...'`, `$"..."`, `$'...'`, backslash) plus a leading `~/`
+/// tilde expansion. Expected values were checked one by one against msys
+/// bash 5.3 (probe460b~h.sh, diff460.py).
+fn test_shell_posix_460(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- read with IFS=':' ---- */
+    h.expect("readifs.basic", "printf 'x:y:z\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[x][y:z]\n");
+    h.expect("readifs.three", "printf 'x:y:z\\n' | IFS=: read a b c; echo \"[$a][$b][$c]\"", 0, "[x][y][z]\n");
+    h.expect("readifs.emptyfield", "printf 'x::y\\n' | IFS=: read a b c; echo \"[$a][$b][$c]\"", 0, "[x][][y]\n");
+    h.expect("readifs.lead.delim", "printf ':a:b\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[][a:b]\n");
+    h.expect("readifs.trail.one", "printf 'x:y:\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[x][y]\n");
+    h.expect("readifs.trail.two", "printf 'x:y::\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[x][y::]\n");
+    h.expect("readifs.only.d2", "printf '::\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[][]\n");
+    h.expect("readifs.only.d3", "printf ':::\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[][::]\n");
+    h.expect("readifs.only.d3c", "printf ':::\\n' | IFS=: read a b c; echo \"[$a][$b][$c]\"", 0, "[][][]\n");
+    h.expect("readifs.one.rest", "printf 'x:y:\\n' | IFS=: read a; echo \"[$a]\"", 0, "[x:y:]\n");
+    h.expect("readifs.one.delim", "printf ':\\n' | IFS=: read a; echo \"[$a]\"", 0, "[]\n");
+    h.expect("readifs.missing", "printf 'x:y\\n' | IFS=: read a b c d; echo \"[$a][$b][$c][$d]\"", 0, "[x][y][][]\n");
+    h.expect("readifs.nocolon", "printf 'x\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[x][]\n");
+    h.expect("readifs.emptyline", "printf '\\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[][]\n");
+    h.expect("readifs.space.kept", "printf '  x:y  \\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[  x][y  ]\n");
+    h.expect("readifs.mid.blank", "printf 'a:b: \\n' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[a][b: ]\n");
+
+    /* ---- read with IFS=' :' (IFS blanks + a non-blank delimiter) ---- */
+    h.expect("readifs.ws.pair", "printf 'x : y :\\n' | IFS=' :' read a b; echo \"[$a][$b]\"", 0, "[x][y]\n");
+    h.expect("readifs.ws.mid", "printf ' : a : : b : \\n' | IFS=' :' read a b c; echo \"[$a][$b][$c]\"", 0, "[][a][: b :]\n");
+    h.expect("readifs.ws.rest", "printf ' a : b : c \\n' | IFS=' :' read a b; echo \"[$a][$b]\"", 0, "[a][b : c]\n");
+    h.expect("readifs.ws.one.rest", "printf ' : x : \\n' | IFS=' :' read a; echo \"[$a]\"", 0, "[: x :]\n");
+    h.expect("readifs.ws.one.tail", "printf 'x  :  \\n' | IFS=' :' read a; echo \"[$a]\"", 0, "[x]\n");
+    h.expect("readifs.ws.one.lead", "printf ' :x\\n' | IFS=' :' read a; echo \"[$a]\"", 0, "[:x]\n");
+    h.expect("readifs.ws.lead2", "printf ' :x\\n' | IFS=' :' read a b; echo \"[$a][$b]\"", 0, "[][x]\n");
+    h.expect("readifs.ws.blanks", "printf '   \\n' | IFS=' :' read a b; echo \"[$a][$b]\"", 0, "[][]\n");
+    h.expect("readifs.ws.trail", "printf 'x:y:  \\n' | IFS=' :' read a b; echo \"[$a][$b]\"", 0, "[x][y]\n");
+
+    /* ---- read with IFS='' (splitting off) and REPLY ---- */
+    h.expect("readifs.off.2", "printf '  x  y  \\n' | IFS= read a b; echo \"[$a][$b]\"", 0, "[  x  y  ][]\n");
+    h.expect("readifs.off.1", "printf '  x  \\n' | IFS= read a; echo \"[$a]\"", 0, "[  x  ]\n");
+    h.expect("readifs.reply.colon", "printf '  a : b  \\n' | IFS=: read; echo \"[$REPLY]\"", 0, "[  a : b  ]\n");
+    h.expect("readifs.reply.empty", "printf '  a : b  \\n' | IFS= read; echo \"[$REPLY]\"", 0, "[  a : b  ]\n");
+
+    /* ---- read: escapes and IFS ---- */
+    h.expect("readifs.esc.colon", "printf '%s\\n' 'x\\:y:z' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[x:y][z]\n");
+    h.expect("readifs.esc.colon.raw", "printf '%s\\n' 'x\\:y:z' | IFS=: read -r a b; echo \"[$a][$b]\"", 0, "[x\\][y:z]\n");
+    h.expect("readifs.esc.space.tail", "printf '%s\\n' 'x:y\\ ' | IFS=: read a b; echo \"[$a][$b]\"", 0, "[x][y ]\n");
+    h.expect("readifs.esc.ws.tail", "printf '%s\\n' 'x:y : z\\ ' | IFS=' :' read a b; echo \"[$a][$b]\"", 0, "[x][y : z]\n");
+    h.expect("readifs.esc.raw.tail", "printf '%s\\n' 'x:y:z\\' | IFS=: read -r a b c; echo \"[$a][$b][$c]\"", 0, "[x][y][z\\]\n");
+
+    /* ---- read: multi-byte IFS characters ---- */
+    h.expect("readifs.mb.two", "printf '%s\\n' 'a中b:c' | IFS=中 read a b c; echo \"[$a][$b][$c]\"", 0, "[a][b:c][]\n");
+    h.expect("readifs.mb.one", "printf '%s\\n' 'a中b中' | IFS=中 read a; echo \"[$a]\"", 0, "[a中b中]\n");
+    h.expect("readifs.mb.lead", "printf '%s\\n' '中a中' | IFS=中 read a b; echo \"[$a][$b]\"", 0, "[][a]\n");
+    h.expect("readifs.mb.mix", "printf '%s\\n' 'x中:y中' | IFS=中: read a b; echo \"[$a][$b]\"", 0, "[x][:y中]\n");
+
+    /* ---- read: IFS as a prefix assignment / unset goes back to blanks ---- */
+    h.expect("readifs.prefix.restore", "printf 'a:b\\n' | IFS=: read x1 x2; echo \"[$x1][$x2] IFS=[$IFS]\"", 0, "[a][b] IFS=[]\n");
+    h.expect("readifs.persist", "IFS=:; printf 'a:b c\\n' | read x1 x2; echo \"[$x1][$x2]\"; unset IFS", 0, "[a][b c]\n");
+    h.expect("readifs.unset.default", "IFS=:; unset IFS; printf 'a b\\n' | read x1 x2; echo \"[$x1][$x2]\"", 0, "[a][b]\n");
+    h.expect("readifs.tab.ifs", "IFS=$'\\t'; printf 'a b\\tc\\n' | read x1 x2; echo \"[$x1][$x2]\"; unset IFS", 0, "[a b][c]\n");
+
+    /* ---- $* / ${*} join with the first character of IFS ---- */
+    h.expect("star.ifs.default", "unset IFS; set -- p q; echo \"[$*]\"", 0, "[p q]\n");
+    h.expect("star.ifs.colon", "IFS=:; set -- p q; echo \"[$*][$@]\"", 0, "[p:q][p q]\n");
+    h.expect("star.ifs.empty", "IFS=; set -- p q; echo \"[$*]\"", 0, "[pq]\n");
+    h.expect("star.ifs.utf8", "IFS='中:'; set -- p q; echo \"[$*]\"", 0, "[p中q]\n");
+    h.expect("star.ifs.braced", "IFS=:; set -- p q; echo \"[${*}]\"", 0, "[p:q]\n");
+    h.expect("star.ifs.empty.set", "IFS=:; set --; echo \"[$*]\"", 0, "[]\n");
+    h.expect("star.ifs.one", "IFS=:; set -- p; echo \"[$*]\"", 0, "[p]\n");
+    h.expect("star.ifs.later", "set -- p q; IFS=:; echo \"[$*]\"; unset IFS", 0, "[p:q]\n");
+    h.expect("star.ifs.unquoted", "IFS=:; set -- p q; echo [$*]; unset IFS", 0, "[p:q]\n");
+
+    /* ---- ${NAME:-word}: quote removal and tilde in the word ---- */
+    h.expect("word.dq", "unset x; echo A${x:-\"a b\"}Z", 0, "Aa bZ\n");
+    h.expect("word.sq", "unset x; echo A${x:-'a b'}Z", 0, "Aa bZ\n");
+    h.expect("word.bs", "unset x; echo A${x:-a\\ b}Z", 0, "Aa bZ\n");
+    h.expect("word.dq.var", "v=1; echo A${v:+\"q $v\"}Z", 0, "Aq 1Z\n");
+    h.expect("word.dollar.dq", "unset x; v=1; echo A${x:-$\"hi $v\"}Z", 0, "Ahi 1Z\n");
+    h.expect("word.dq.esc.quote", "unset x; echo A${x:-\"a\\\"b\"}Z", 0, "Aa\"bZ\n");
+    h.expect("word.dq.esc.bs", "unset x; echo A${x:-\"a\\\\b\"}Z", 0, "Aa\\bZ\n");
+    h.expect("word.dq.keep.bs", "unset x; echo A${x:-\"a\\nb\"}Z", 0, "Aa\\nbZ\n");
+    h.expect("word.sq.keep.bs", "unset x; echo A${x:-'a\\n'}Z", 0, "Aa\\nZ\n");
+    h.expect("word.ansi", "unset x; echo A${x:-$'a\\tb'}Z", 0, "Aa\tbZ\n");
+    h.expect("word.sq.noexp", "unset x; echo A${x:-'$(echo sub)'}Z", 0, "A$(echo sub)Z\n");
+    h.expect("word.tilde", "unset x; echo A${x:-~}Z", 0, "A/Users/aliceZ\n");
+    h.expect("word.tilde.path", "unset x; echo A${x:-~/z}Z", 0, "A/Users/alice/zZ\n");
+    h.expect("word.tilde.quoted", "unset x; echo \"[${x:-~}]\"", 0, "[~]\n");
+    h.expect("word.mixed", "unset x; echo A${x:-'a'\"b\"c\\ d}Z", 0, "Aabc dZ\n");
+    h.expect("word.dq.outer", "unset x; echo \"[${x:-\"a b\"}]\"", 0, "[a b]\n");
+    h.expect("word.dq.outer.var", "unset x; echo \"[${x:-$\"hi\"}]\"", 0, "[hi]\n");
+    h.expect("word.dq.cmdsub", "unset x; echo A${x:-\"$(echo sub)\"}Z", 0, "AsubZ\n");
+    h.expect("word.dq.dollar.ws", "unset x; echo A${x:-\"$ x\"}Z", 0, "A$ xZ\n");
+    h.expect("word.sq.dollar", "unset x; echo A${x:-'$ x'}Z", 0, "A$ xZ\n");
+    h.expect("word.colon.plus", "x=1; echo A${x:+\"alt\"}Z", 0, "AaltZ\n");
+    h.expect("word.colon.plus.sq", "x=1; echo A${x:+'alt'}Z", 0, "AaltZ\n");
+    h.expect("word.var.quoted", "unset x; a='a b'; echo A${x:-\"$a\"}Z", 0, "Aa bZ\n");
+    h.expect("word.var.sq", "unset x; a='a b'; echo A${x:-'$a'}Z", 0, "A$aZ\n");
+    h.expect("word.glob.quoted", "unset x; echo A${x:-\"*\"}Z", 0, "A*Z\n");
+    h.expect("word.rep.sq", "a='a b'; echo A${a/*/'q r'}Z", 0, "Aq rZ\n");
+    h.expect("word.rep.dq.amp", "a='abc'; echo A${a/b/\"&\"}Z", 0, "Aa&cZ\n");
+    h.expect("word.xerr", "unset x; echo ${x:?\"bad thing\"}", 1, "nsh: x: bad thing\n");
+    h.expect("word.recover", "echo ok", 0, "ok\n");
+
+    /* ---- patterns: $'...' and $"..." in ${NAME#pat} / ${NAME%pat} ---- */
+    h.expect("pat.ansi.star", "w='a*'; echo A${w%$'*'}Z", 0, "AaZ\n");
+    h.expect("pat.ansi.lit", "w='a*b'; echo A${w#$'a'}Z", 0, "A*bZ\n");
+    h.expect("pat.dollar.dq", "w='a b'; p='a '; echo A${w#$\"$p\"}Z", 0, "AbZ\n");
+    h.expect("pat.dq.var", "w='a*b'; q='a*'; echo A${w#\"$q\"}Z", 0, "AbZ\n");
 }
