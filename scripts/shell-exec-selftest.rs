@@ -1154,6 +1154,7 @@ fn main() {
     test_shell_posix_454(&mut h);
     test_shell_posix_455(&mut h);
     test_shell_posix_456(&mut h);
+    test_shell_posix_457(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2237,4 +2238,69 @@ fn test_shell_posix_456(h: &mut Harness) {
     h.expect("read.err.long", "printf 'a\\n' | read abcdefghijklmnopq; echo rc=$?", 0, "read: abcdefghijklmnopq: name too long (max 16 bytes)\nrc=1\n");
     h.expect("read.err.opt", "read -q x", 2, "read: -q: invalid option\nread: usage: read [-r] [--] [name ...]\n");
     h.expect("read.err.trail", "printf 'a b\\n' | read zzr1 -r; echo \"rc=$? zzr1=[$zzr1]\"", 0, "read: -r: not a valid identifier\nrc=1 zzr1=[]\n");
+}
+
+/// Round 457: `${!name}` indirect expansion, `${!prefix*}` / `${!prefix@}`
+/// variable-name listing, and the `${name@Q}` / `@U` / `@u` / `@L`
+/// transforms (bash 5.2 reference outputs from probe457a/b/d.sh).
+fn test_shell_posix_457(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- ${!name} indirect expansion ---- */
+    h.expect("ind.basic", "x=hello; y=x; echo ${!y}", 0, "hello\n");
+    h.expect("ind.dq", "x=hello; y=x; echo \"[${!y}]\"", 0, "[hello]\n");
+    h.expect("ind.two", "a=b; b=c; c=done; echo ${!a} ${!b}", 0, "c done\n");
+    h.expect("ind.unset.target", "r2=missingv; echo \"[${!r2}]\"", 0, "[]\n");
+    h.expect("ind.num.unset", "r6=7; echo \"[${!r6}]\"", 0, "[]\n");
+    h.expect("ind.unset.ref", "unset q_none; echo ${!q_none}; echo after", 1, "nsh: q_none: invalid indirect expansion\n");
+    h.expect("ind.empty.ref", "z=; echo \"[${!z}]\"", 1, "nsh: : invalid variable name\n");
+    h.expect("ind.bad.space", "r4=\"a b\"; echo ${!r4}; echo after", 1, "nsh: a b: invalid variable name\n");
+    h.expect("ind.bad.lead", "r3=1bad; echo ${!r3}", 1, "nsh: 1bad: invalid variable name\n");
+    h.expect("ind.pos", "set -- one two; r5=1; echo ${!r5}", 0, "one\n");
+    h.expect("ind.pos.ref", "set -- iv1 iv2; iv1=val1; echo ${!1}", 0, "val1\n");
+    h.expect("ind.abort", "unset ix; echo before; echo ${!ix}; echo after", 1, "before\nnsh: ix: invalid indirect expansion\n");
+    h.expect("ind.rc0", "x=hello; y=x; echo ${!y} > /dev/null; echo $?", 0, "0\n");
+
+    /* ---- ${!prefix*} / ${!prefix@} ---- */
+    h.expect("pfx.setup", "pfx_b=1; pfx_a=2; pfx_c=3; pfx=0", 0, "");
+    h.expect("pfx.star", "echo ${!pfx_*}", 0, "pfx_a pfx_b pfx_c\n");
+    h.expect("pfx.at", "echo ${!pfx_@}", 0, "pfx_a pfx_b pfx_c\n");
+    h.expect("pfx.dq", "echo \"[${!pfx_*}][${!pfx_@}]\"", 0, "[pfx_a pfx_b pfx_c][pfx_a pfx_b pfx_c]\n");
+    h.expect("pfx.one", "only_one=5; echo ${!only_*}", 0, "only_one\n");
+    h.expect("pfx.none", "echo \"[${!zzz_*}]\"", 0, "[]\n");
+    h.expect("pfx.exact.indirect", "echo \"[${!pfx}]\"", 0, "[nsh]\n");
+
+    /* ---- ${name@Q} ---- */
+    h.expect("at.q.space", "v=\"a b\"; echo ${v@Q}", 0, "'a b'\n");
+    h.expect("at.q.quote", "v=\"a b'c\"; echo ${v@Q}", 0, "'a b'\\''c'\n");
+    h.expect("at.q.plain", "w=plain; echo \"${w@Q}\"", 0, "'plain'\n");
+    h.expect("at.q.empty", "e=; echo \"[${e@Q}]\"", 0, "['']\n");
+    h.expect("at.q.unset", "unset u_none; echo \"[${u_none@Q}]\"", 0, "[]\n");
+    h.expect("at.q.special", "qv='x$y\"z'; echo ${qv@Q}", 0, "'x$y\"z'\n");
+    h.expect("at.q.glob", "gv='*'; echo ${gv@Q}", 0, "'*'\n");
+    h.expect("at.q.pos", "set -- \"a b\" c; echo ${1@Q}", 0, "'a b'\n");
+    h.expect("at.q.at", "set -- \"a b\" c; echo ${@@Q}", 0, "'a b' 'c'\n");
+    h.expect("at.q.star", "set -- \"a b\" c; echo ${*@Q}", 0, "'a b' 'c'\n");
+    h.expect("at.q.at.empty", "set --; echo \"[${@@Q}]\"", 0, "[]\n");
+    h.expect("at.q.pos.unset", "set --; echo \"[${1@Q}]\"", 0, "[]\n");
+    h.expect("at.q.embed.in.word", "v=\"a b\"; echo x${v@Q}y", 0, "x'a b'y\n");
+
+    /* ---- ${name@U} / @u / @L ---- */
+    h.expect("at.U", "cu=abC; echo ${cu@U}", 0, "ABC\n");
+    h.expect("at.u", "cu=abC; echo ${cu@u}", 0, "AbC\n");
+    h.expect("at.L", "cu=abC; echo ${cu@L}", 0, "abc\n");
+    h.expect("at.U.empty", "e=; echo \"[${e@U}][${e@u}][${e@L}]\"", 0, "[][][]\n");
+    h.expect("at.U.unset", "echo \"[${u_none@U}][${u_none@L}][${u_none@u}]\"", 0, "[][][]\n");
+    h.expect("at.u.digit", "du=1abc; echo ${du@u}", 0, "1abc\n");
+    h.expect("at.u.low", "lu=hello; echo ${lu@u}", 0, "Hello\n");
+    h.expect("at.mixed", "mv=MiXeD123; echo ${mv@U} ${mv@L} ${mv@u}", 0, "MIXED123 mixed123 MiXeD123\n");
+    h.expect("at.U.pos", "set -- ab cd; echo ${@@U}", 0, "AB CD\n");
+    h.expect("at.u.pos", "set -- ab cd; echo ${*@u}", 0, "Ab Cd\n");
+    h.expect("at.U.pos1", "set -- ab cd; echo ${2@L} ${1@Q}", 0, "cd 'ab'\n");
+
+    /* ---- unknown operator ---- */
+    h.expect("at.bad", "bx=5; echo ${bx@Z}", 1, "nsh: ${bx@Z}: bad substitution\n");
+    h.expect("at.bad.abort", "bx=5; echo before; echo ${bx@Z}; echo after", 1, "before\nnsh: ${bx@Z}: bad substitution\n");
+    h.expect("at.bad.dq", "bx=5; echo \"${bx@z}\"", 1, "nsh: ${bx@z}: bad substitution\n");
+    h.expect("at.plain.after", "echo ok", 0, "ok\n");
 }

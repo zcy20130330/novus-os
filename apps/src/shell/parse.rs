@@ -1209,6 +1209,115 @@ fn expand_var(
                 }
             }
         }
+        /* `${!name}`: indirect expansion - the value of the variable whose
+         * name is the value of `name` (`y=x; x=hi; echo ${!y}` -> `hi`).
+         * Before this it was printed literally. An all-digit value is a
+         * positional parameter, the same way `${NAME}` reads one, and the
+         * reference itself may be positional (`${!1}`). A reference that is
+         * unset is refused with `invalid indirect expansion`, one whose
+         * value is not a valid variable name with `invalid variable name`,
+         * like `${NAME:?word}` refuses the statement. `${!prefix*}` and
+         * `${!prefix@}` list the sorted names of the variables that start
+         * with `prefix`, joined by spaces (nsh stores variables in
+         * assignment order, bash lists them sorted). */
+        if ns < len && seg[ns] == b'!' {
+            let mut k = ns + 1;
+            while k < len && is_var_char(seg[k]) {
+                k += 1;
+            }
+            if k > ns + 1
+                && k + 1 < len
+                && (seg[k] == b'*' || seg[k] == b'@')
+                && seg[k + 1] == b'}'
+            {
+                push_var_names_with_prefix(shell, &seg[ns + 1..k], w, q, wlen, quoted);
+                return k + 2;
+            }
+            if k > ns + 1 && k < len && seg[k] == b'}' {
+                let refname = &seg[ns + 1..k];
+                let mut target = [0u8; 64];
+                let (tlen, exists) = param_value(shell, refname, &mut target);
+                if !exists {
+                    shell.raise_xerr(refname, b"invalid indirect expansion");
+                    return k + 1;
+                }
+                let tname = &target[..tlen];
+                let digits = !tname.is_empty() && tname.iter().all(|b| b.is_ascii_digit());
+                let ident = !tname.is_empty()
+                    && !tname[0].is_ascii_digit()
+                    && tname.iter().all(|&b| is_var_char(b));
+                if !digits && !ident {
+                    shell.raise_xerr(tname, b"invalid variable name");
+                    return k + 1;
+                }
+                let mut cur = [0u8; 64];
+                let (clen, _) = param_value(shell, tname, &mut cur);
+                for &b in &cur[..clen] {
+                    push_char(w, q, wlen, b, quoted);
+                }
+                return k + 1;
+            }
+        }
+        /* `${name@Q}`, `${name@U}`, `${name@u}`, `${name@L}`: transform the
+         * value. Q quotes it for reuse as shell input (`'a b'`, an embedded
+         * quote becomes `'\''`), U/L fold the whole value to upper/lower
+         * case, u only the first byte (ASCII, like the rest of the shell).
+         * A set-but-empty variable quotes as `''`; an unset one expands to
+         * nothing. `${@@Q}` / `${*@Q}` transform each positional parameter
+         * and join them with spaces. Any other operator refuses the
+         * statement with `bad substitution` instead of handing back the
+         * untransformed value. */
+        {
+            let mut k = ns;
+            if ns < len && (seg[ns] == b'@' || seg[ns] == b'*') {
+                k = ns + 1;
+            } else {
+                while k < len && is_var_char(seg[k]) {
+                    k += 1;
+                }
+            }
+            if k > ns && k < len && seg[k] == b'@' && k + 2 < len && seg[k + 2] == b'}' {
+                let name = &seg[ns..k];
+                let op = seg[k + 1];
+                if matches!(op, b'Q' | b'U' | b'u' | b'L') {
+                    if name == b"@" || name == b"*" {
+                        let n = shell.positional_count();
+                        for idx in 1..=n {
+                            if idx > 1 {
+                                push_char(w, q, wlen, b' ', quoted);
+                            }
+                            if let Some(v) = shell.positional(idx) {
+                                push_at_op(op, v, w, q, wlen);
+                            }
+                        }
+                    } else {
+                        let mut cur = [0u8; 64];
+                        let (clen, exists) = param_value(shell, name, &mut cur);
+                        if exists {
+                            push_at_op(op, &cur[..clen], w, q, wlen);
+                        }
+                    }
+                    return k + 3;
+                }
+                let mut body = [0u8; 40];
+                let mut bn = 0usize;
+                body[bn] = b'$';
+                body[bn + 1] = b'{';
+                bn += 2;
+                for &b in name {
+                    if bn + 2 < body.len() {
+                        body[bn] = b;
+                        bn += 1;
+                    }
+                }
+                body[bn] = b'@';
+                body[bn + 1] = op;
+                body[bn + 2] = b'}';
+                bn += 3;
+                shell.raise_xerr(&body[..bn], b"bad substitution");
+                return k + 3;
+            }
+        }
         let mut k = ns;
         while k < len && is_var_char(seg[k]) {
             k += 1;
@@ -1304,6 +1413,92 @@ fn param_value(shell: &Shell, name: &[u8], cur: &mut [u8; 64]) -> (usize, bool) 
         return (n, true);
     }
     (0, false)
+}
+
+/// Names of the variables that start with `prefix`, sorted the way bash
+/// lists them for `${!prefix*}` / `${!prefix@}` and joined by single spaces.
+/// nsh keeps its variables in assignment order, so the sort is done here.
+fn push_var_names_with_prefix(
+    shell: &Shell,
+    prefix: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    quoted: bool,
+) {
+    let mut names: [&[u8]; super::VAR_MAX] = [b""; super::VAR_MAX];
+    let mut n = 0usize;
+    for idx in 0..shell.var_count() {
+        if let Some((name, _)) = shell.var_at(idx) {
+            if name.len() >= prefix.len() && &name[..prefix.len()] == prefix && n < names.len() {
+                names[n] = name;
+                n += 1;
+            }
+        }
+    }
+    for a in 1..n {
+        let key = names[a];
+        let mut b = a;
+        while b > 0 && names[b - 1] > key {
+            names[b] = names[b - 1];
+            b -= 1;
+        }
+        names[b] = key;
+    }
+    for idx in 0..n {
+        if idx > 0 {
+            push_char(w, q, wlen, b' ', quoted);
+        }
+        for &c in names[idx] {
+            push_char(w, q, wlen, c, quoted);
+        }
+    }
+}
+
+/// Apply the transform of `${name@Q}`, `${name@U}`, `${name@u}` or
+/// `${name@L}` to one value and append the result to the word buffer.
+/// Every byte is marked literal: the quotes `@Q` produces are data, not
+/// shell syntax, and the folded bytes must not glob either.
+fn push_at_op(
+    op: u8,
+    val: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    match op {
+        b'Q' => {
+            push_char(w, q, wlen, b'\'', true);
+            for &b in val {
+                if b == b'\'' {
+                    push_char(w, q, wlen, b'\'', true);
+                    push_char(w, q, wlen, b'\\', true);
+                    push_char(w, q, wlen, b'\'', true);
+                    push_char(w, q, wlen, b'\'', true);
+                } else {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            push_char(w, q, wlen, b'\'', true);
+        }
+        b'U' => {
+            for &b in val {
+                push_char(w, q, wlen, b.to_ascii_uppercase(), true);
+            }
+        }
+        b'L' => {
+            for &b in val {
+                push_char(w, q, wlen, b.to_ascii_lowercase(), true);
+            }
+        }
+        b'u' => {
+            for (idx, &b) in val.iter().enumerate() {
+                let c = if idx == 0 { b.to_ascii_uppercase() } else { b };
+                push_char(w, q, wlen, c, true);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn pat_push(pat: &mut [u8; PATH_MAX], lit: &mut [bool; PATH_MAX], plen: &mut usize, b: u8, is_lit: bool) {
