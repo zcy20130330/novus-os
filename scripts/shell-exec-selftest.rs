@@ -1155,6 +1155,7 @@ fn main() {
     test_shell_posix_455(&mut h);
     test_shell_posix_456(&mut h);
     test_shell_posix_457(&mut h);
+    test_shell_posix_458(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2303,4 +2304,84 @@ fn test_shell_posix_457(h: &mut Harness) {
     h.expect("at.bad.abort", "bx=5; echo before; echo ${bx@Z}; echo after", 1, "before\nnsh: ${bx@Z}: bad substitution\n");
     h.expect("at.bad.dq", "bx=5; echo \"${bx@z}\"", 1, "nsh: ${bx@z}: bad substitution\n");
     h.expect("at.plain.after", "echo ok", 0, "ok\n");
+}
+
+/// Round 458: bash ANSI-C quoting `$'...'` (decoded escapes, quoted result,
+/// NUL truncation of the unit) and the locale-translation spelling `$"..."`.
+/// Reference outputs from msys bash 5.3 in a UTF-8 locale (probe458a/b/c/d.sh).
+fn test_shell_posix_458(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- plain and simple escapes ---- */
+    h.expect("ans.plain", "echo $'hello'", 0, "hello\n");
+    h.expect("ans.nl.tab", "printf '%s' $'a\\nb\\tc'", 0, "a\nb\tc");
+    h.expect("ans.simple", "printf '%s' $'\\a\\b\\e\\E\\f\\r\\v'", 0, "\x07\x08\x1b\x1b\x0c\r\x0b");
+    h.expect("ans.quotes", "printf '%s' $'\\\\\\'\\\"'", 0, "\\'\"");
+    h.expect("ans.esc.quote", "echo $'it\\'s'", 0, "it's\n");
+    h.expect("ans.backslash", "printf '%s' $'\\\\'", 0, "\\");
+    h.expect("ans.echo.nl", "echo $'one\\ntwo'", 0, "one\ntwo\n");
+
+    /* ---- octal / hex / unicode ---- */
+    h.expect("ans.octal", "printf '%s' $'\\101\\102\\7'", 0, "AB\x07");
+    h.expect("ans.octal.3", "printf '%s' $'\\0101'", 0, "\x081");
+    h.expect("ans.hex", "printf '%s' $'\\x41\\x4a\\x1Z\\x1'", 0, "AJ\x01Z\x01");
+    h.expect("ans.hex.2dig", "printf '%s' $'\\x123'", 0, "\x123");
+    h.expect("ans.hex.utf8", "printf '%s' $'\\xe4\\xb8\\xad'", 0, "中");
+    h.expect("ans.u.bmp", "echo $'\\u4e2d\\u6587'", 0, "中文\n");
+    h.expect("ans.U", "printf '%s' $'\\U0001F600'", 0, "\u{1F600}");
+    h.expect("ans.u.len", "printf '%s' $'\\u41\\U41\\u12345'", 0, "AA\u{1234}5");
+    /* Not a Unicode scalar: bash emits broken UTF-8 (ED A0 80 / 5 bytes);
+     * nsh keeps argv valid UTF-8 and substitutes U+FFFD. */
+    h.expect("ans.u.surrogate", "echo A$'\\uD800'B", 0, "A\u{FFFD}B\n");
+    h.expect("ans.U.toobig", "echo A$'\\U00200000'B", 0, "A\u{FFFD}B\n");
+    h.expect("ans.U.max", "echo $'\\U0010FFFF' | wc -c", 0, "5\n");
+
+    /* ---- \cX control characters ---- */
+    h.expect("ans.ctrl", "printf '%s' $'\\cA\\ca'", 0, "\x01\x01");
+    h.expect("ans.ctrl.del", "printf '%s' $'\\c?'", 0, "\x7f");
+    h.expect("ans.ctrl.bracket", "printf '%s' $'\\c['", 0, "\x1b");
+    h.expect("ans.ctrl.digit", "printf '%s' $'\\c1'", 0, "\x11");
+    h.expect("ans.ctrl.esc.pair", "printf '%s' $'\\c\\\\A'", 0, "\x1cA");
+    h.expect("ans.ctrl.esc.alone", "printf '%s' $'\\c\\\\n'", 0, "\x1cn");
+    h.expect("ans.ctrl.backslash", "printf '%s' $'\\c\\\\'", 0, "\x1c");
+
+    /* ---- unknown / incomplete escapes stay literal ---- */
+    h.expect("ans.unknown", "echo $'\\z\\q\\x\\u\\U\\c'", 0, "\\z\\q\\x\\u\\U\\c\n");
+    h.expect("ans.unknown.X", "printf '%s' $'\\X41'", 0, "\\X41");
+    h.expect("ans.non.octal", "printf '%s' $'\\8\\9'", 0, "\\8\\9");
+    h.expect("ans.brace.literal", "printf '%s' $'\\u{4e2d}'", 0, "\\u{4e2d}");
+
+    /* ---- NUL truncates only the unit ---- */
+    h.expect("ans.nul.octal", "echo x$'a\\0b'y", 0, "xay\n");
+    h.expect("ans.nul.hex", "echo A$'x\\x0y'B", 0, "AxB\n");
+    h.expect("ans.nul.u", "echo A$'x\\u0000y'B", 0, "AxB\n");
+    h.expect("ans.nul.ctrl", "echo A$'\\c 'B", 0, "AB\n");
+
+    /* ---- one quoted word: no split, no glob, no separator ---- */
+    h.expect("ans.empty.arg", "set -- $''; echo $#", 0, "1\n");
+    h.expect("ans.space.arg", "set -- $'a b'; echo \"$# [$1]\"", 0, "1 [a b]\n");
+    h.expect("ans.semi", "echo $'a;b'", 0, "a;b\n");
+    h.expect("ans.pipe", "echo $'a|b'", 0, "a|b\n");
+    h.expect("ans.amp", "echo $'a&b'", 0, "a&b\n");
+    h.expect("ans.comment", "echo $'a#b' # note", 0, "a#b\n");
+    h.expect("ans.glob.star", "echo $'*'", 0, "*\n");
+    h.expect("ans.concat", "set -- $'a'$'b c'; echo \"$# [$1]\"", 0, "1 [ab c]\n");
+    h.expect("ans.assign", "x=$'a b'; echo \"[$x]\"", 0, "[a b]\n");
+    h.expect("ans.cmdsub", "echo $(echo $'x\\ny')", 0, "x\ny\n");
+    h.expect("ans.dq.literal", "echo \"$'a\\nb'\"", 0, "$'a\\nb'\n");
+    h.expect("ans.subst.paren", "echo $(echo $'a)b')", 0, "a)b\n");
+    h.expect("ans.param.word", "u=''; echo \"[${u:-$'d\\te'}]\"", 0, "[d\te]\n");
+
+    /* ---- $"..." locale-translation spelling ---- */
+    h.expect("loc.plain", "echo $\"hello\"", 0, "hello\n");
+    h.expect("loc.space", "echo $\"a b\"", 0, "a b\n");
+    h.expect("loc.semi", "echo $\"a;b\"", 0, "a;b\n");
+    h.expect("loc.empty", "echo $\"\"", 0, "\n");
+    h.expect("loc.no.esc", "echo $\"a\\nb\"", 0, "a\\nb\n");
+
+    /* ---- unterminated $'...' is a syntax error, nothing runs ---- */
+    h.expect("ans.unterm", "echo $'abc", 2, "nsh: syntax error: unterminated single quote\n");
+    h.expect("ans.unterm.esc", "echo $'a\\'", 2, "nsh: syntax error: unterminated single quote\n");
+    h.expect("ans.unterm.semi", "echo first; echo $'a; echo b", 2, "nsh: syntax error: unterminated single quote\n");
+    h.expect("ans.recover", "echo ok", 0, "ok\n");
 }

@@ -104,6 +104,192 @@ fn push_char(
     }
 }
 
+/// Encode one code point for `$'\uHHHH'` / `$'\UHHHHHHHH'`. A surrogate
+/// (`U+D800..U+DFFF`) or a value above `U+10FFFF` is not a valid Unicode
+/// scalar and would not survive nsh's valid-UTF-8 argv rule (`finish_word`
+/// drops everything from the first invalid byte on, which used to turn
+/// `$'\uD800'` into an empty argument), so it becomes U+FFFD.
+fn push_utf8_cp(
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    cp: u32,
+    quoted: bool,
+) {
+    let cp = if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { 0xfffd } else { cp };
+    if cp < 0x80 {
+        push_char(w, q, wlen, cp as u8, quoted);
+    } else if cp < 0x800 {
+        push_char(w, q, wlen, (0xc0 | (cp >> 6)) as u8, quoted);
+        push_char(w, q, wlen, (0x80 | (cp & 0x3f)) as u8, quoted);
+    } else if cp < 0x10000 {
+        push_char(w, q, wlen, (0xe0 | (cp >> 12)) as u8, quoted);
+        push_char(w, q, wlen, (0x80 | ((cp >> 6) & 0x3f)) as u8, quoted);
+        push_char(w, q, wlen, (0x80 | (cp & 0x3f)) as u8, quoted);
+    } else {
+        push_char(w, q, wlen, (0xf0 | (cp >> 18)) as u8, quoted);
+        push_char(w, q, wlen, (0x80 | ((cp >> 12) & 0x3f)) as u8, quoted);
+        push_char(w, q, wlen, (0x80 | ((cp >> 6) & 0x3f)) as u8, quoted);
+        push_char(w, q, wlen, (0x80 | (cp & 0x3f)) as u8, quoted);
+    }
+}
+
+/// Decode one bash ANSI-C string `$'...'` that starts at `i` (the `$`) and
+/// append the decoded bytes to the current word as quoted text. Returns the
+/// index just past the closing `'` (or `seg.len()` when it is unterminated;
+/// `scan::check_syntax` refuses that case before the tokeniser runs).
+///
+/// Escapes follow bash (probe458a/b/c.sh, UTF-8 locale):
+/// `\a \b \e \E \f \n \r \t \v \\ \' \" \?`, 1-3 digit octal `\nnn` (value
+/// masked to a byte), 1-2 digit hex `\xHH`, 1-4 digit `\uHHHH`, 1-8 digit
+/// `\UHHHHHHHH` (encoded as UTF-8), `\cX` = `X & 0x1f` with `\c?` = DEL and
+/// `\c\\` = 0x1c. An escape with no digits (`\x`, `\u`, `\c` at end) or an
+/// unknown letter (`\z`, `\X`) stays literal, backslash included. A NUL
+/// (`\0`, `\x0`, `\u0000`) truncates the rest of the unit only: in
+/// `x$'a\0b'y` bash keeps `xay`.
+fn push_ansi_c(
+    seg: &[u8],
+    i: usize,
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) -> usize {
+    let len = seg.len();
+    let mut k = i + 2;
+    while k < len {
+        let c = seg[k];
+        if c == b'\'' {
+            return k + 1;
+        }
+        if c != b'\\' || k + 1 >= len {
+            push_char(w, q, wlen, c, true);
+            k += 1;
+            continue;
+        }
+        let e = seg[k + 1];
+        let simple = match e {
+            b'a' => 0x07u8,
+            b'b' => 0x08,
+            b'e' | b'E' => 0x1b,
+            b'f' => 0x0c,
+            b'n' => 0x0a,
+            b'r' => 0x0d,
+            b't' => 0x09,
+            b'v' => 0x0b,
+            b'\\' => b'\\',
+            b'\'' => b'\'',
+            b'"' => b'"',
+            b'?' => b'?',
+            _ => 0,
+        };
+        if simple != 0 {
+            push_char(w, q, wlen, simple, true);
+            k += 2;
+            continue;
+        }
+        if e >= b'0' && e <= b'7' {
+            /* Up to three octal digits; bash masks the value to one byte
+             * (`$'\777'` is 0xFF, `$'\0101'` is 0x08 then `1`). */
+            let mut v = 0u32;
+            let mut d = 0usize;
+            while d < 3 && k + 1 + d < len && seg[k + 1 + d] >= b'0' && seg[k + 1 + d] <= b'7' {
+                v = (v << 3) | (seg[k + 1 + d] - b'0') as u32;
+                d += 1;
+            }
+            let b = (v & 0xff) as u8;
+            k += 1 + d;
+            if b == 0 {
+                return skip_to_ansi_c_end(seg, k);
+            }
+            push_char(w, q, wlen, b, true);
+            continue;
+        }
+        if e == b'x' || e == b'u' || e == b'U' {
+            let maxd = if e == b'x' { 2 } else if e == b'u' { 4 } else { 8 };
+            let mut v = 0u32;
+            let mut d = 0usize;
+            while d < maxd && k + 2 + d < len {
+                let h = seg[k + 2 + d];
+                let hv = match h {
+                    b'0'..=b'9' => (h - b'0') as u32,
+                    b'a'..=b'f' => (h - b'a' + 10) as u32,
+                    b'A'..=b'F' => (h - b'A' + 10) as u32,
+                    _ => break,
+                };
+                v = v.wrapping_mul(16).wrapping_add(hv);
+                d += 1;
+            }
+            if d == 0 {
+                /* `\x` with no hex digits is literal, backslash included. */
+                push_char(w, q, wlen, b'\\', true);
+                push_char(w, q, wlen, e, true);
+                k += 2;
+                continue;
+            }
+            k += 2 + d;
+            if e == b'x' {
+                let b = (v & 0xff) as u8;
+                if b == 0 {
+                    return skip_to_ansi_c_end(seg, k);
+                }
+                push_char(w, q, wlen, b, true);
+            } else {
+                if v == 0 {
+                    return skip_to_ansi_c_end(seg, k);
+                }
+                push_utf8_cp(w, q, wlen, v, true);
+            }
+            continue;
+        }
+        if e == b'c' {
+            if k + 2 >= len || seg[k + 2] == b'\'' {
+                /* `\c` at the end of the string is literal (the `'` that
+                 * follows is the closing quote, not a control target: using
+                 * it as `'` & 0x1f ate the quote and swallowed the rest of
+                 * the line, so `$'\c'` printed BEL instead of `\c`). */
+                push_char(w, q, wlen, b'\\', true);
+                push_char(w, q, wlen, b'c', true);
+                k += 2;
+                continue;
+            }
+            let x = seg[k + 2];
+            /* bash takes the byte after `\c` as the control target; when that
+             * byte is a backslash it eats an escaped `\\` as one character
+             * (`$'\c\\A'` is 0x1c then `A`; `$'\c\n'` is 0x1c then `n`). */
+            let esc_pair = x == b'\\' && k + 3 < len && seg[k + 3] == b'\\';
+            let r = if x == b'?' { 0x7fu8 } else { x & 0x1f };
+            k += if esc_pair { 4 } else { 3 };
+            if r == 0 {
+                return skip_to_ansi_c_end(seg, k);
+            }
+            push_char(w, q, wlen, r, true);
+            continue;
+        }
+        /* Unknown escape: keep the backslash and the letter. */
+        push_char(w, q, wlen, b'\\', true);
+        push_char(w, q, wlen, e, true);
+        k += 2;
+    }
+    len
+}
+
+/// Index just past the closing `'` of the `$'...'` unit whose body is being
+/// scanned at `k`, used after a NUL byte truncated the unit's output.
+fn skip_to_ansi_c_end(seg: &[u8], mut k: usize) -> usize {
+    let len = seg.len();
+    while k < len {
+        if seg[k] == b'\\' {
+            k += 2;
+            continue;
+        }
+        if seg[k] == b'\'' {
+            return k + 1;
+        }
+        k += 1;
+    }
+    len
+}
+
 fn add_arg_with_glob(
     shell: &mut Shell,
     word: &[u8],
@@ -395,6 +581,24 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             continue;
         }
         if c == b'$' {
+            if i + 1 < len && seg[i + 1] == b'\'' {
+                /* `$'...'` ANSI-C quoting (bash extension): decode escapes
+                 * and treat the result as a quoted word, so `*`/`?` in it
+                 * never glob and `;`/`|`/`#` inside never split. */
+                i = push_ansi_c(seg, i, &mut w, &mut q, &mut wlen);
+                saw_quote = true;
+                in_word = true;
+                continue;
+            }
+            if i + 1 < len && seg[i + 1] == b'"' {
+                /* `$"..."` locale translation string: in this single-locale
+                 * shell it is the same as `"..."` with the `$` dropped. */
+                in_double = true;
+                saw_quote = true;
+                in_word = true;
+                i += 2;
+                continue;
+            }
             if i + 1 < len && seg[i + 1] == b'(' {
                 finish_subst(shell, seg, &mut i, &mut w, &mut q, &mut wlen, false);
                 in_word = true;
@@ -1369,7 +1573,9 @@ fn expand_word(
     while k < word.len() {
         let c = word[k];
         if c == b'$' {
-            if k + 1 < word.len() && word[k + 1] == b'(' {
+            if k + 1 < word.len() && word[k + 1] == b'\'' {
+                k = push_ansi_c(word, k, w, q, wlen);
+            } else if k + 1 < word.len() && word[k + 1] == b'(' {
                 finish_subst(shell, word, &mut k, w, q, wlen, quoted);
             } else {
                 k = expand_var(shell, word, k, w, q, wlen, quoted);

@@ -82,6 +82,12 @@ fn main() {
         ("echo $(echo \"a;b\") ; ls", "echo $(echo \"a;b\")\u{241f}ls"),
         ("echo $(echo \"x\\\";y\") ; ls", "echo $(echo \"x\\\";y\")\u{241f}ls"),
         ("echo $((1+2)); ls", "echo $((1+2))\u{241f}ls"),
+        // Round 458: `$'...'` ANSI-C string is one opaque unit; a backslash
+        // escapes the next byte, so `$'\''` does not end at the escaped quote.
+        ("echo $'a;b'; echo c", "echo $'a;b'\u{241f}echo c"),
+        ("echo $'it\\'s; still'; echo c", "echo $'it\\'s; still'\u{241f}echo c"),
+        ("echo $'a\\\\'; echo c", "echo $'a\\\\'\u{241f}echo c"),
+        ("echo $'a&&b' || echo c", "echo $'a&&b'\u{241f}echo c"),
     ];
     for &(input, want) in sep_cases {
         checks += 1;
@@ -114,6 +120,8 @@ fn main() {
         ("echo $(echo \"a|b\") | cat", "echo $(echo \"a|b\")\u{241f}cat"),
         ("echo $(echo $(echo a | cat) | cat) | wc -l", "echo $(echo $(echo a | cat) | cat)\u{241f}wc -l"),
         ("cat f | grep -E 'a|b' | wc -l", "cat f\u{241f}grep -E 'a|b'\u{241f}wc -l"),
+        ("echo $'a|b' | cat", "echo $'a|b'\u{241f}cat"),
+        ("echo $'a\\'|b' | cat", "echo $'a\\'|b'\u{241f}cat"),
     ];
     for &(input, want) in pipe_cases {
         checks += 1;
@@ -142,6 +150,9 @@ fn main() {
         ("cat <&0", false),
         ("echo a &>/f", true),
         ("echo a & echo b", true),
+        ("echo $'a&b'", false),
+        ("echo $'&'", false),
+        ("echo $'a\\'&b'", false),
     ];
     for &(input, want) in amp_cases {
         checks += 1;
@@ -277,6 +288,18 @@ fn main() {
         ("echo '(a)'", None),
         ("echo \\(a\\)", None),
         ("echo \"(a)\"", None),
+        /* Round 458: `$'...'` ANSI-C string and `$"..."` translation string. */
+        ("echo $'a;b'", None),
+        ("echo $'a;b' ; echo c", None),
+        ("echo $'a\\''", None),
+        ("echo $'a(b'", None),
+        ("echo $\"a;b\"", None),
+        ("echo \"$'a;b\"", None),
+        ("echo $\"x;y\" && echo z", None),
+        ("echo $'\\''; echo ok", None),
+        ("echo $'abc", Some("unterminated single quote")),
+        ("echo $'a; echo b", Some("unterminated single quote")),
+        ("echo $'a\\'", Some("unterminated single quote")),
     ];
     for &(input, want) in syn_cases {
         checks += 1;

@@ -58,6 +58,18 @@ pub fn skip_subst(line: &[u8], pos: usize) -> Option<usize> {
             p += 1;
             continue;
         }
+        if q == 0 && d == b'$' && p + 1 < len && line[p + 1] == b'\'' {
+            /* `$'...'` inside a substitution: a `)` in there belongs to the
+             * string (`$(echo $'a)b')`), and a backslash escapes the next byte
+             * so `$'\')'` does not end the string at `\'`. */
+            match skip_ansi_c(line, p) {
+                Some(close) => {
+                    p = close;
+                    continue;
+                }
+                None => return None,
+            }
+        }
         if q == b'"' {
             if d == b'\\' && p + 1 < len {
                 p += 2;
@@ -89,13 +101,46 @@ pub fn skip_subst(line: &[u8], pos: usize) -> Option<usize> {
     None
 }
 
+/// If `line[pos..]` starts with `$'` (bash ANSI-C quoting), return the index
+/// just past its closing `'`, or `None` when it is never closed. Inside
+/// `$'...'` a backslash escapes the next byte even if that byte is `'`, so
+/// `$'\''` and `$'a\\'` are single units; the plain single-quote rule (stop at
+/// the first `'`) closed them in the wrong place and left the tail unterminated.
+pub fn skip_ansi_c(line: &[u8], pos: usize) -> Option<usize> {
+    let len = line.len();
+    if pos + 1 >= len || line[pos] != b'$' || line[pos + 1] != b'\'' {
+        return None;
+    }
+    let mut p = pos + 2;
+    while p < len {
+        if line[p] == b'\\' {
+            p += 2;
+            continue;
+        }
+        if line[p] == b'\'' {
+            return Some(p + 1);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// True when `line[pos..]` opens a `$'...'` ANSI-C quote.
+fn is_ansi_c(line: &[u8], pos: usize) -> bool {
+    pos + 1 < line.len() && line[pos] == b'$' && line[pos + 1] == b'\''
+}
+
 /// Skip one lexical unit that starts at `pos`: a quoted run, a backslash
-/// escape or a `$( ... )` substitution. Returns the index just past it, or
-/// `line.len()` when an unterminated quote or substitution runs to the end.
+/// escape, a `$'...'` ANSI-C string or a `$( ... )` substitution. Returns the
+/// index just past it, or `line.len()` when an unterminated quote or
+/// substitution runs to the end.
 pub fn skip_unit(line: &[u8], pos: usize) -> usize {
     let len = line.len();
     if pos >= len {
         return len;
+    }
+    if is_ansi_c(line, pos) {
+        return skip_ansi_c(line, pos).unwrap_or(len);
     }
     match line[pos] {
         b'\\' => {
@@ -149,6 +194,7 @@ pub fn has_bg_amp(stmt: &[u8]) -> bool {
         if c == b'\''
             || c == b'"'
             || c == b'\\'
+            || is_ansi_c(stmt, pos)
             || (c == b'$' && pos + 1 < stmt.len() && stmt[pos + 1] == b'(')
         {
             pos = skip_unit(stmt, pos);
@@ -192,6 +238,7 @@ pub fn comment_start(line: &[u8]) -> usize {
         if c == b'\''
             || c == b'"'
             || c == b'\\'
+            || is_ansi_c(line, pos)
             || (c == b'$' && pos + 1 < len && line[pos + 1] == b'(')
         {
             pos = skip_unit(line, pos);
@@ -232,6 +279,7 @@ pub fn scan_sep(line: &[u8], mut pos: usize) -> (usize, usize) {
         if c == b'\''
             || c == b'"'
             || c == b'\\'
+            || is_ansi_c(line, pos)
             || (c == b'$' && pos + 1 < len && line[pos + 1] == b'(')
         {
             pos = skip_unit(line, pos);
@@ -301,6 +349,21 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
         if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
             i += 1;
             continue;
+        }
+        if is_ansi_c(line, i) {
+            /* `$'...'` is one opaque word: a `;`/`|`/`#` inside does not
+             * count, and it is an error when the closing `'` is missing
+             * (bash: "unexpected EOF while looking for matching `''"). */
+            match skip_ansi_c(line, i) {
+                Some(p) => {
+                    i = p;
+                    empty = false;
+                    after_op = false;
+                    missing = false;
+                    continue;
+                }
+                None => return Some("unterminated single quote"),
+            }
         }
         if c == b'\'' {
             let mut p = i + 1;
@@ -476,6 +539,7 @@ pub fn scan_pipe(stmt: &[u8], ranges: &mut [(usize, usize); 8]) -> usize {
             if c == b'\''
                 || c == b'"'
                 || c == b'\\'
+                || is_ansi_c(stmt, pos)
                 || (c == b'$' && pos + 1 < len && stmt[pos + 1] == b'(')
             {
                 /* Quotes, escapes and `$( ... )` are opaque: a pipe inside
