@@ -1434,6 +1434,118 @@ INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   return (INT64)done;
 }
 
+/* ---- releasing a preallocated run -----------------------------------------
+ * ext4_write() may not put data into a block whose extent still says its
+ * contents are undefined. The general conversion is a tree edit - split the run
+ * into the prefix, the block being written and the suffix, then zero the
+ * neighbours - and this driver does not do that. One case needs no surgery at
+ * all: a write that covers the run from its first block to its last. The run
+ * keeps its start, its length and its position, and the only thing that has to
+ * change is the bit in ee_len that marks it unwritten. Doing that is what makes
+ * a copy onto a file Linux preallocated with fallocate() work, instead of the
+ * whole file being refused.
+ *
+ * mode 0 asks the question and clears the bit when the run is covered whole;
+ * mode 1 puts it back after a failed write, so a run nothing was stored into
+ * still reads as zeros.
+ *
+ * Returns 0 when the flag was rewritten, 1 when this call cannot do it (the
+ * medium is untouched) and -1 when the extent node could not be written back.
+ */
+static int ext_flag_run(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
+                        UINT32 lblk, UINT32 last, int mode,
+                        UINT32 *run_first, UINT32 *run_len) {
+  UINT8  *node = in->i_block;
+  UINT32  depth, entries, i;
+  UINT32  node_max = EXT4_EXTENTS_PER_LEAF;
+  UINT32  blk_max = (fs->block_size - 12u) / 12u;
+  UINT32  want_depth = 0xFFFFFFFFu;
+  UINT64  node_blk = 0;
+  int     in_root = 1;
+
+  for (;;) {
+    if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
+      return 1;
+    }
+    entries = ext4_rd16(node + 2);
+    depth = ext4_rd16(node + 6);
+    if (depth > EXT4_EXTENT_DEPTH_MAX ||
+        (want_depth != 0xFFFFFFFFu && depth != want_depth) ||
+        entries > node_max) {
+      return 1; /* a tree map_walk() itself would refuse */
+    }
+    if (depth == 0u) {
+      break;
+    }
+    {
+      UINT32 chosen = 0;
+      int    found = 0;
+
+      for (i = 0; i < entries; i++) {
+        if (ext4_rd32(node + 12u + i * 12u) <= lblk) {
+          chosen = i;
+          found = 1;
+        }
+      }
+      if (!found) {
+        return 1;
+      }
+      node_blk = ((UINT64)ext4_rd16(node + 12u + chosen * 12u + 8) << 32) |
+                 ext4_rd32(node + 12u + chosen * 12u + 4);
+      if (ext4_blk_read(fs, node_blk, g_blk) != 0) {
+        return 1;
+      }
+      if (!ext4_csum_extent_block_ok(fs, ino, in->gen, g_blk)) {
+        return 1;
+      }
+      node = g_blk;
+      node_max = blk_max;
+      want_depth = depth - 1u;
+      in_root = 0;
+    }
+  }
+  for (i = 0; i < entries; i++) {
+    UINT8 *e = node + 12u + i * 12u;
+    UINT32 first = ext4_rd32(e);
+    UINT32 raw = ext4_rd16(e + 4);
+    UINT32 real;
+
+    real = raw & 0x7FFFu;
+    if (mode == 0) {
+      if (raw <= 32768u) {
+        continue; /* an initialised run: nothing to release */
+      }
+      if (lblk < first || lblk >= first + real) {
+        continue;
+      }
+      /* Only a write that owns the whole run may clear the bit: the blocks it
+       * does not cover would otherwise read as whatever the medium holds. */
+      if (first < lblk || (UINT64)first + real - 1u > (UINT64)last) {
+        return 1;
+      }
+      *run_first = first;
+      *run_len = real;
+      ext4_wr16(e + 4, (UINT16)real);
+    } else {
+      if (first != *run_first || real != *run_len) {
+        continue;
+      }
+      ext4_wr16(e + 4, (UINT16)(real | 0x8000u));
+    }
+    if (in_root != 0) {
+      /* The root lives in the inode record: the inode write at the end of
+       * ext4_write() publishes it, checksum included. */
+      return 0;
+    }
+    ext4_csum_extent_block(fs, ino, in->gen, node);
+    if (ext4_blk_write(fs, node_blk, node) != 0) {
+      return -1;
+    }
+    return 0;
+  }
+  return 1;
+}
+
 INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                  UINT32 len) {
   ext4_inode_t    in;
@@ -1444,6 +1556,14 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   int             blockmap;
   int             changed = 0;
   int             mapped_any = 0;
+  /* A run released by this call: its blocks hold no file data yet, so the part
+   * of each block this write does not cover has to read as zeros, and a failure
+   * later in the call has to put the unwritten bit back. */
+  UINT32          zero_run_end = 0;
+  UINT32          flip_first = 0;
+  UINT32          flip_len = 0;
+  UINT64          flip_off = 0;
+  int             flipped = 0;
 
   if (fs == NULL || buf == NULL) {
     return -1;
@@ -1508,16 +1628,33 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
       goto partial;
     }
     if (unwritten != 0) {
-      /* The block exists but the extent still says its contents are
-       * undefined. Writing it means converting the run: split it into the
-       * unwritten prefix, this one initialised block and the unwritten rest,
-       * zero-fill the neighbours that were never written, and clear the flag -
-       * tree surgery this driver does not have. Refusing is the honest answer:
-       * before this check the bytes went to the medium and the extent stayed
-       * unwritten, so every other ext4 reader (this one included) kept
+      /* The block exists but the extent still says its contents are undefined.
+       * Writing it means converting the run: a write that owns the run whole
+       * only has to clear the bit (ext_flag_run() above), while a write that
+       * covers part of it would need a split and the zero-filled neighbours
+       * this driver does not build. Refusing the second case is the honest
+       * answer: before this check the bytes went to the medium and the extent
+       * stayed unwritten, so every other ext4 reader (this one included) kept
        * reading zeros while the file looked updated here. */
-      kputs("[EXT4] write into an unwritten extent is not supported; refused\n");
-      goto partial;
+      UINT32 run_first = 0;
+      UINT32 run_len = 0;
+      UINT32 last = (UINT32)((off + (UINT64)len - 1u) / fs->block_size);
+      int    fr;
+
+      /* A leaf this call rewrites in place is snapshotted first, the same way
+       * an extent insert is, so a failed inode write puts the old tree back. */
+      wr_snap_extent_leaf(fs, &in, lblk);
+      fr = ext_flag_run(fs, ino, &in, lblk, last, 0, &run_first, &run_len);
+      if (fr != 0) {
+        kputs("[EXT4] write into an unwritten extent is not supported; refused\n");
+        goto partial;
+      }
+      flipped = 1;
+      flip_first = run_first;
+      flip_len = run_len;
+      flip_off = (UINT64)run_first * fs->block_size;
+      zero_run_end = run_first + run_len;
+      changed = 1;
     }
     if (rc == 0) {
       /* The block has no space yet: give it one. Whichever layout the inode
@@ -1531,6 +1668,12 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
         goto partial;
       }
       fresh_here = 1;
+      memset(g_blk, 0, fs->block_size);
+    } else if (lblk < zero_run_end) {
+      /* A run released by this call: whatever the medium still holds in these
+       * blocks was never the file's data, so the part of the block this write
+       * does not cover has to read as zeros - exactly what it read as before
+       * the release. */
       memset(g_blk, 0, fs->block_size);
     } else if (ext4_blk_read(fs, phys, g_blk) != 0) {
       goto partial;
@@ -1600,6 +1743,20 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   return (INT64)done;
 
 partial:
+  /* A run this call released but did not fill whole puts its bit back: the
+   * blocks it does not count would otherwise become visible as whatever the
+   * medium holds there. `done` drops to the run's first byte so the count and
+   * the map agree. */
+  if (flipped != 0) {
+    if (ext_flag_run(fs, ino, &in, flip_first, 0u, 1, &flip_first,
+                     &flip_len) != 0) {
+      kputs("[EXT4] write: unwritten run flag not restored after a failed write\n");
+    }
+    if (flip_off >= off && flip_off - off < (UINT64)done) {
+      done = (UINT32)(flip_off - off);
+    }
+    flipped = 0;
+  }
   /* A write that stopped part way has three things to answer for, and this
    * path used to get all of them wrong. The blocks it had already given the
    * file were dropped with the in-memory inode (the extent branch returned

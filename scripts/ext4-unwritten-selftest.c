@@ -22,7 +22,15 @@
  *   5. a write into initialised data still works, so the refusal is not a
  *      blanket "no writes to extent files";
  *   6. a write that crosses from initialised into unwritten data lands what it
- *      can and stops at the run (partial count, run untouched).
+ *      can and stops at the run (partial count, run untouched);
+ *   7. a write that covers the run whole releases it - the bytes land, the run
+ *      stops reading as zeros, and the extent keeps its start and its length;
+ *   8. the bytes of a released run that the write does not cover read as zeros,
+ *      not as whatever the medium still held;
+ *   9. a write that covers part of the run is still refused, and the medium is
+ *      byte-identical afterwards;
+ *  10. a block write that fails half way through a released run puts the
+ *      unwritten bit back and reports that nothing landed.
  */
 
 #include <stdio.h>
@@ -79,9 +87,14 @@ int ext4_blk_read(ext4_fs_t *f, UINT64 blk, void *buf) {
   return 0;
 }
 
+static int g_fail_blk = -1;
+
 int ext4_blk_write(ext4_fs_t *f, UINT64 blk, const void *buf) {
   if (blk >= BLOCKS) {
     return -1;
+  }
+  if (g_fail_blk >= 0 && blk == (UINT64)g_fail_blk) {
+    return -1; /* a medium that refuses one block, for the restore path */
   }
   memcpy(medium[blk], buf, f->block_size);
   return 0;
@@ -276,6 +289,109 @@ int main(void) {
     /* 8. Reading past the end still answers 0, not a refusal. */
     rc = ext4_read(&fs, INO, 6u * BS, rd, 16u);
     CHECK(rc == 0);
+
+    /* 9. A write that covers the whole run releases it: the bytes land, the
+     *    blocks stop reading as zeros, and the extent keeps its start and its
+     *    length. This is the case a copy onto a fallocate()d file needs. */
+    build_inode();
+    all_bytes(medium[30], BS, 0xAA);
+    all_bytes(medium[31], BS, 0xAA);
+    all_bytes(medium[40], BS, 0xBB);
+    all_bytes(medium[41], BS, 0xBB);
+    all_bytes(medium[42], BS, 0xBB);
+    all_bytes(medium[50], BS, 0xCC);
+    g_log_n = 0;
+    g_log[0] = '\0';
+    memset(rd, 0xEE, 3u * BS);
+    rc = ext4_write(&fs, INO, 2u * BS, rd, 3u * BS);
+    CHECK(rc == 3u * BS);
+    CHECK(allocs == 0u);
+    CHECK(g_log_n == 0u);
+    CHECK(all_are(medium[40], BS, 0xEE));
+    CHECK(all_are(medium[41], BS, 0xEE));
+    CHECK(all_are(medium[42], BS, 0xEE));
+    CHECK(all_are(medium[30], BS, 0xAA));
+    CHECK(all_are(medium[50], BS, 0xCC));
+    CHECK(medium[INO_BLK][0x44] == 3u);            /* ee_len 3, */
+    CHECK((medium[INO_BLK][0x45] & 0x80u) == 0u);  /* no unwritten bit */
+    memset(rd, 0x77, sizeof(rd));
+    CHECK(ext4_read(&fs, INO, 2u * BS, rd, 3u * BS) == (INT64)(3u * BS));
+    CHECK(all_are(rd, 3u * BS, 0xEE));
+
+    /* 10. A write that starts mid-block inside the run still covers it whole
+     *     (blocks 2..4), so it is allowed - and the bytes it does not cover
+     *     must read as zeros, not as the stale 0xBB the medium still held. */
+    build_inode();
+    all_bytes(medium[40], BS, 0xBB);
+    all_bytes(medium[41], BS, 0xBB);
+    all_bytes(medium[42], BS, 0xBB);
+    g_log_n = 0;
+    g_log[0] = '\0';
+    memset(rd, 0xEE, 3u * BS);
+    rc = ext4_write(&fs, INO, 2u * BS + 100u, rd, 3u * BS - 100u);
+    CHECK(rc == (INT64)(3u * BS - 100u));
+    CHECK(all_are(medium[40], 100u, 0x00));
+    CHECK(all_are(medium[40] + 100u, BS - 100u, 0xEE));
+    CHECK(all_are(medium[41], BS, 0xEE));
+    CHECK(all_are(medium[42], BS, 0xEE));
+    memset(rd, 0x77, sizeof(rd));
+    CHECK(ext4_read(&fs, INO, 2u * BS, rd, 3u * BS) == (INT64)(3u * BS));
+    CHECK(all_are(rd, 100u, 0x00));
+    CHECK(all_are(rd + 100u, 3u * BS - 100u, 0xEE));
+
+    /* 11. A write that covers only part of the run is still refused, and the
+     *     medium is byte-identical afterwards. */
+    build_inode();
+    all_bytes(medium[40], BS, 0xBB);
+    all_bytes(medium[41], BS, 0xBB);
+    all_bytes(medium[42], BS, 0xBB);
+    memcpy(inode_snapshot, medium[INO_BLK], BS);
+    g_log_n = 0;
+    g_log[0] = '\0';
+    rc = ext4_write(&fs, INO, 2u * BS, rd, 2u * BS);   /* blocks 2-3 of 3 */
+    CHECK(rc == -1);
+    CHECK(log_has("write into an unwritten extent is not supported; refused"));
+    CHECK(all_are(medium[40], BS, 0xBB));
+    CHECK(all_are(medium[41], BS, 0xBB));
+    CHECK(all_are(medium[42], BS, 0xBB));
+    CHECK(memcmp(medium[INO_BLK], inode_snapshot, BS) == 0);
+
+    /* 12. A write that starts in initialised data and reaches the end of the
+     *     run is allowed too, and the block it starts in keeps its prefix. */
+    build_inode();
+    all_bytes(medium[31], BS, 0xAA);
+    all_bytes(medium[40], BS, 0xBB);
+    all_bytes(medium[41], BS, 0xBB);
+    all_bytes(medium[42], BS, 0xBB);
+    memset(rd, 0xEE, 4u * BS);
+    rc = ext4_write(&fs, INO, 1u * BS + 100u, rd, 4u * BS - 100u);
+    CHECK(rc == (INT64)(4u * BS - 100u));
+    CHECK(all_are(medium[31], 100u, 0xAA));
+    CHECK(all_are(medium[31] + 100u, BS - 100u, 0xEE));
+    CHECK(all_are(medium[40], BS, 0xEE));
+    CHECK(all_are(medium[41], BS, 0xEE));
+    CHECK(all_are(medium[42], BS, 0xEE));
+    CHECK((medium[INO_BLK][0x45] & 0x80u) == 0u);
+
+    /* 13. A block write that fails half way through a released run puts the
+     *     bit back and reports that nothing landed: blocks the caller is not
+     *     told about may not become visible. */
+    build_inode();
+    all_bytes(medium[40], BS, 0xBB);
+    all_bytes(medium[41], BS, 0xBB);
+    all_bytes(medium[42], BS, 0xBB);
+    g_log_n = 0;
+    g_log[0] = '\0';
+    g_fail_blk = 41;
+    memset(rd, 0xEE, 3u * BS);
+    rc = ext4_write(&fs, INO, 2u * BS, rd, 3u * BS);
+    g_fail_blk = -1;
+    CHECK(rc == -1);
+    CHECK((medium[INO_BLK][0x45] & 0x80u) != 0u);
+    CHECK(log_has("unwritten run flag not restored") == 0);
+    memset(rd, 0x77, sizeof(rd));
+    CHECK(ext4_read(&fs, INO, 2u * BS, rd, 3u * BS) == (INT64)(3u * BS));
+    CHECK(all_are(rd, 3u * BS, 0x00));
   }
 
   printf("ext4 unwritten extent: %u checks, %u failures\n", checks, failures);
