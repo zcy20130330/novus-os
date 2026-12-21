@@ -870,7 +870,12 @@ impl Shell {
                     out.write(b"nsh: background jobs ('&') are not supported\n");
                     self.last = 2;
                 } else {
-                    self.last = self.run_statement(stmt, out, inh.take());
+                    /* Hand the inherited stream to every statement, not just
+                     * the first: `eval 'read a; read b'` (and an alias whose
+                     * value has several commands) reads `b` from where `a`
+                     * stopped because run_statement puts the unread tail back
+                     * when the statement ends. */
+                    self.last = self.run_statement(stmt, out, inh.as_deref_mut());
                 }
                 if let Some(c) = self.exit_code {
                     self.last = c;
@@ -927,7 +932,7 @@ impl Shell {
         &mut self,
         stmt: &[u8],
         out: &mut dyn Sink,
-        inh: Option<&mut Stdin>,
+        mut inh: Option<&mut Stdin>,
     ) -> i32 {
         let mut ranges: [(usize, usize); 8] = [(0, 0); 8];
         let n = scan_pipe(stmt, &mut ranges);
@@ -938,12 +943,57 @@ impl Shell {
         // Stdin for the current stage: a descriptor for `< file` and for the
         // spill file a previous stage wrote, memory otherwise. An inherited
         // descriptor is moved in whole; closing it stays with its owner.
-        let mut stdin = match inh {
+        let mut stdin = match inh.as_deref_mut() {
             Some(s) => s.take(),
             None => Stdin::new(),
         };
         let mut stdin_fd: Option<u64> = None;
+        /* `< file` swaps the stage's stream for a command; the inherited input
+         * is kept here so it can be handed back afterwards. */
+        let mut saved_stdin: Option<Stdin> = None;
 
+        /* Spill files belong to the statement whose pipeline created them:
+         * a nested statement (eval, an alias value) must not clear or
+         * overwrite the outer pipeline's scratch while it is still being
+         * read, so park the outer pointer and restore it on the way out. */
+        let saved_spill = self.spill_live;
+        self.spill_live = 0;
+        let status = self.run_stages(stmt, &ranges[..n], out, &mut stdin, &mut stdin_fd, &mut saved_stdin);
+        if let Some(f) = stdin_fd.take() {
+            fs::close(f);
+        }
+        self.clear_spill();
+        self.spill_live = saved_spill;
+        /* A single command leaves whatever it did not read in `stdin`; hand
+         * that tail back so the next statement on the same inherited stream
+         * (`eval 'read a; read b'`, a multi-command alias) resumes where this
+         * one stopped. Pipelines end with a spent spill file, so the
+         * inherited stream is not returned for them. */
+        if n == 1 {
+            if let Some(s) = saved_stdin.take() {
+                stdin = s;
+            }
+            if let Some(slot) = inh.as_deref_mut() {
+                *slot = stdin;
+            }
+        }
+        status
+    }
+
+    /// The stage loop of [`Shell::run_statement`]; `stdin`, `stdin_fd` and
+    /// `saved_stdin` live in the caller so the unread input can be restored
+    /// after every exit path (including the early refusals).
+    #[allow(clippy::too_many_arguments)]
+    fn run_stages(
+        &mut self,
+        stmt: &[u8],
+        ranges: &[(usize, usize)],
+        out: &mut dyn Sink,
+        stdin: &mut Stdin,
+        stdin_fd: &mut Option<u64>,
+        saved_stdin: &mut Option<Stdin>,
+    ) -> i32 {
+        let n = ranges.len();
         let mut scratch = [0u8; SCRATCH];
         let mut status = 0i32;
 
@@ -1028,12 +1078,12 @@ impl Shell {
                         /* `< /dev/null` is an empty stream; the VFS has no
                          * /dev tree, so the conventional name is honoured
                          * here instead of failing to open. */
-                        stdin = Stdin::new();
+                        *saved_stdin = Some(core::mem::replace(stdin, Stdin::new()));
                     } else {
                         match self.open_input(path) {
                             Some(fd) => {
-                                stdin = Stdin::from_fd(fd);
-                                stdin_fd = Some(fd);
+                                *saved_stdin = Some(core::mem::replace(stdin, Stdin::from_fd(fd)));
+                                *stdin_fd = Some(fd);
                             }
                             None => {
                                 /* A missing `< file` used to read as an empty
@@ -1062,7 +1112,7 @@ impl Shell {
                 if ap == "/dev/null" {
                     /* `>/dev/null` discards the output (see NullSink). */
                     let mut null = NullSink;
-                    status = cmds::run(self, &cmd, &mut stdin, &mut null);
+                    status = cmds::run(self, &cmd, stdin, &mut null);
                 } else {
                 /* `>` empties the target through O_TRUNC inside open(). It
                  * used to unlink first and create afterwards, so a full disk
@@ -1079,7 +1129,7 @@ impl Shell {
                     }
                     Ok(fd) => {
                         let mut fsink = FileSink::new(fd);
-                        status = cmds::run(self, &cmd, &mut stdin, &mut fsink);
+                        status = cmds::run(self, &cmd, stdin, &mut fsink);
                         fs::close(fd);
                         if !fsink.ok() {
                             out.write(b"nsh: redirect: write failed\n");
@@ -1089,7 +1139,7 @@ impl Shell {
                 }
                 }
             } else if is_last {
-                status = cmds::run(self, &cmd, &mut stdin, out);
+                status = cmds::run(self, &cmd, stdin, out);
             } else {
                 /* Middle stage: spill so the next one is not limited to a
                  * 4 KiB window. If no scratch file can be created the stage
@@ -1097,7 +1147,7 @@ impl Shell {
                  * being passed on as if the stream had ended there. */
                 let (fd, at) = self.open_spill();
                 let mut sink = SpillSink::new(fd);
-                status = cmds::run(self, &cmd, &mut stdin, &mut sink);
+                status = cmds::run(self, &cmd, stdin, &mut sink);
                 if let Some(f) = stdin_fd.take() {
                     fs::close(f);
                 }
@@ -1109,22 +1159,18 @@ impl Shell {
                         self.drop_spill(at);
                         status = 1;
                     } else {
-                        stdin = Stdin::from_fd(f);
-                        stdin_fd = Some(f);
+                        *stdin = Stdin::from_fd(f);
+                        *stdin_fd = Some(f);
                         self.keep_spill(at);
                     }
                 } else {
                     if sink.cut() {
                         out.write(b"nsh: pipe: output truncated at 4096 bytes\n");
                     }
-                    stdin = Stdin::from_bytes(sink.bytes());
+                    *stdin = Stdin::from_bytes(sink.bytes());
                 }
             }
         }
-        if let Some(f) = stdin_fd.take() {
-            fs::close(f);
-        }
-        self.clear_spill();
         status
     }
 

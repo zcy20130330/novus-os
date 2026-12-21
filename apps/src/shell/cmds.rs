@@ -6435,21 +6435,71 @@ fn read_is_ident(name: &[u8]) -> bool {
     true
 }
 
-/// `read [-r] [--] [name ...]`: read one line from standard input and split
-/// it on the characters listed in `$IFS` (unset means space/tab/newline, an
-/// empty value turns splitting off) into the named variables; the last name
-/// takes the rest of the line (see the splitting block below for the exact
-/// POSIX.2 rules). With no names the raw line goes to `REPLY` unsplit.
+/// Parse the COUNT argument of `read -n`/`-N`, the way bash's `legal_number`
+/// does for `intval`: decimal digits with an optional leading `+` or `-`, no
+/// whitespace, no hex/octal prefix, no overflow past a C `int`, and a negative
+/// value other than zero refused. `None` makes the caller report
+/// `<arg>: invalid number` (or `invalid hex number` for a `0x` prefix).
+fn read_count(s: &[u8]) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'+' || s[0] == b'-' {
+        neg = s[0] == b'-';
+        i = 1;
+    }
+    if i >= s.len() {
+        return None;
+    }
+    let mut v: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+        if v > 0x7fff_ffff {
+            return None;
+        }
+        i += 1;
+    }
+    if neg && v != 0 {
+        return None;
+    }
+    Some(v)
+}
+
+/// `read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]`: read
+/// input from standard input and split it on the characters listed in `$IFS`
+/// (unset means space/tab/newline, an empty value turns splitting off) into
+/// the named variables; the last name takes the rest of the line (see the
+/// splitting block below for the exact POSIX.2 rules). With no names the raw
+/// line goes to `REPLY` unsplit.
 /// Without `-r`, a backslash quotes the next byte and a backslash-newline
 /// continues the line; `-r` keeps backslashes as data.
+/// `-d delim` ends the line at the first byte of DELIM instead of newline
+/// (an empty DELIM means NUL); `-n nchars` stops after nchars characters or
+/// at the delimiter, whichever comes first; `-N nchars` reads exactly nchars
+/// characters with no delimiter and no IFS splitting (all of it goes to the
+/// first name); `-s` is accepted as a no-op because nsh never echoes the
+/// input it reads. Characters are counted as UTF-8 sequences the way bash
+/// counts them in a UTF-8 locale; NUL bytes in the input are skipped unless
+/// NUL is the delimiter (bash's read.def). A count of 0 returns at once with
+/// empty values, as bash 5.3 does.
 ///
-/// Status is 0 when a newline terminated the line and 1 at end of input
-/// (a partial final line is still assigned, as bash does). Variable names
-/// are checked before anything is read; nsh stores at most 16-byte names
-/// and 64-byte values, and both limits are reported instead of truncating
-/// silently.
+/// Status is 0 when a delimiter (or the -n/-N count) was reached and 1 at
+/// end of input (a partial final line is still assigned, as bash does).
+/// Variable names are checked before anything is read; nsh stores at most
+/// 16-byte names and 64-byte values, and both limits are reported instead
+/// of truncating silently. probe461a~d.sh checked each rule against msys
+/// bash 5.3.
 fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut raw = false;
+    let mut delim = b'\n';
+    let mut ignore_delim = false;
+    let mut nlimit: Option<usize> = None;
     let mut k = 1usize;
     while k < cmd.argc {
         let a = cmd.argv[k];
@@ -6458,22 +6508,63 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
             break;
         }
         if a.len() > 1 && a[0] == b'-' && a != b"-" {
-            let mut ok = true;
-            let mut bad = 0u8;
-            for &f in &a[1..] {
-                if f == b'r' {
-                    raw = true;
-                } else {
-                    ok = false;
-                    bad = f;
+            let mut ci = 1usize;
+            while ci < a.len() {
+                let f = a[ci];
+                ci += 1;
+                match f {
+                    b'r' => raw = true,
+                    /* Never echoed by nsh, so there is nothing to silence. */
+                    b's' => {}
+                    b'd' | b'n' | b'N' => {
+                        /* The value is the rest of this word (`-d:`, `-n2`),
+                         * or the next argument (`-d :`, `-n 3`). */
+                        let val: &[u8] = if ci < a.len() {
+                            let v = &a[ci..];
+                            ci = a.len();
+                            v
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            cmd.argv[k]
+                        } else {
+                            puts(out, "read: -");
+                            putc(out, f);
+                            puts(out, ": option requires an argument\n");
+                            puts(out, "read: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\n");
+                            return 2;
+                        };
+                        if f == b'd' {
+                            delim = if val.is_empty() { 0 } else { val[0] };
+                        } else {
+                            match read_count(val) {
+                                Some(v) => {
+                                    if f == b'N' {
+                                        ignore_delim = true;
+                                    }
+                                    nlimit = Some(v);
+                                }
+                                None => {
+                                    puts(out, "read: ");
+                                    putb(out, val);
+                                    puts(out, ": ");
+                                    if val.len() >= 2 && val[0] == b'0' && (val[1] == b'x' || val[1] == b'X') {
+                                        puts(out, "invalid hex number\n");
+                                    } else {
+                                        puts(out, "invalid number\n");
+                                    }
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        puts(out, "read: -");
+                        putc(out, f);
+                        puts(out, ": invalid option\n");
+                        puts(out, "read: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\n");
+                        return 2;
+                    }
                 }
-            }
-            if !ok {
-                puts(out, "read: -");
-                putc(out, bad);
-                puts(out, ": invalid option\n");
-                puts(out, "read: usage: read [-r] [--] [name ...]\n");
-                return 2;
             }
             k += 1;
             continue;
@@ -6505,46 +6596,103 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         nn = 1;
     }
 
+    let delim_opt: Option<u8> = if ignore_delim { None } else { Some(delim) };
     let mut buf = [0u8; READ_LINE_MAX];
     let mut lit = [false; READ_LINE_MAX];
     let mut blen = 0usize;
-    let mut got_newline = false;
+    let mut got_delim = false;
+    let mut at_eof = false;
+    let mut nr = 0usize;
     let mut byte = [0u8; 1];
-    loop {
-        if stdin.read(&mut byte) == 0 {
-            break;
-        }
-        let b = byte[0];
-        if b == b'\n' {
-            got_newline = true;
-            break;
-        }
-        if b == b'\\' && !raw {
+    /* `-n 0` / `-N 0`: bash 5.3 returns at once without reading, storing
+     * empty values (probe461d z1~z5). */
+    if nlimit != Some(0) {
+        'outer: loop {
             if stdin.read(&mut byte) == 0 {
+                at_eof = true;
                 break;
             }
-            if byte[0] == b'\n' {
-                continue;
+            let mut b = byte[0];
+            let mut escaped = false;
+            if b == b'\\' && !raw {
+                if stdin.read(&mut byte) == 0 {
+                    at_eof = true;
+                    break;
+                }
+                if byte[0] == b'\n' {
+                    continue;
+                }
+                b = byte[0];
+                escaped = true;
+            }
+            if !escaped {
+                if let Some(d) = delim_opt {
+                    if b == d {
+                        got_delim = true;
+                        break;
+                    }
+                }
+                /* read.def: `if (c == '\0' && delim != '\0') continue;` —
+                 * NUL bytes are dropped unless NUL is the delimiter. */
+                if b == 0 && delim_opt != Some(0) {
+                    continue;
+                }
             }
             if blen < READ_LINE_MAX {
-                buf[blen] = byte[0];
-                lit[blen] = true;
+                buf[blen] = b;
+                lit[blen] = escaped;
                 blen += 1;
             }
-            continue;
-        }
-        if blen < READ_LINE_MAX {
-            buf[blen] = b;
-            lit[blen] = false;
-            blen += 1;
+            /* A non-ASCII lead byte pulls its continuation bytes straight
+             * from the input (bash's read_mbchar): the sequence is one
+             * character for -n/-N and its tail is never a delimiter or an
+             * escape byte. */
+            let seq = utf8_seq_len(b).min(4);
+            let mut got = 1usize;
+            while got < seq {
+                if stdin.read(&mut byte) == 0 {
+                    at_eof = true;
+                    break 'outer;
+                }
+                if blen < READ_LINE_MAX {
+                    buf[blen] = byte[0];
+                    lit[blen] = escaped;
+                    blen += 1;
+                }
+                got += 1;
+            }
+            nr += 1;
+            if let Some(lim) = nlimit {
+                if nr >= lim {
+                    break;
+                }
+            }
         }
     }
-    let rc = if got_newline { 0 } else { 1 };
+    /* The loop leaves only on the delimiter (success), at end of input
+     * (status 1, partial text still assigned) or because -n/-N reached its
+     * count (success). */
+    let rc = if got_delim || nlimit == Some(0) {
+        0
+    } else if at_eof {
+        1
+    } else {
+        0
+    };
 
     if no_names {
         /* `read` with no names hands the whole line to REPLY, leading and
          * trailing blanks included (bash does not field-split it). */
         shell.set_var(b"REPLY", &buf[..blen]);
+        return rc;
+    }
+    if ignore_delim {
+        /* `-N` clears the IFS set in bash, so nothing is split: the whole
+         * text goes to the first name and the rest are set empty. */
+        shell.set_var(names[0], &buf[..blen]);
+        for i in 1..nn {
+            shell.set_var(names[i], b"");
+        }
         return rc;
     }
 

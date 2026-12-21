@@ -1158,6 +1158,7 @@ fn main() {
     test_shell_posix_458(&mut h);
     test_shell_posix_459(&mut h);
     test_shell_posix_460(&mut h);
+    test_shell_posix_461(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2239,7 +2240,7 @@ fn test_shell_posix_456(h: &mut Harness) {
     h.expect("read.dd", "printf 'a b\\n' | read -- r1 r2; echo \"[$r1][$r2]\"", 0, "[a][b]\n");
     h.expect("read.err.ident", "printf 'a\\n' | read 1bad; echo rc=$?", 0, "read: 1bad: not a valid identifier\nrc=1\n");
     h.expect("read.err.long", "printf 'a\\n' | read abcdefghijklmnopq; echo rc=$?", 0, "read: abcdefghijklmnopq: name too long (max 16 bytes)\nrc=1\n");
-    h.expect("read.err.opt", "read -q x", 2, "read: -q: invalid option\nread: usage: read [-r] [--] [name ...]\n");
+    h.expect("read.err.opt", "read -q x", 2, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\n");
     h.expect("read.err.trail", "printf 'a b\\n' | read zzr1 -r; echo \"rc=$? zzr1=[$zzr1]\"", 0, "read: -r: not a valid identifier\nrc=1 zzr1=[]\n");
 }
 
@@ -2594,4 +2595,110 @@ fn test_shell_posix_460(h: &mut Harness) {
     h.expect("pat.ansi.lit", "w='a*b'; echo A${w#$'a'}Z", 0, "A*bZ\n");
     h.expect("pat.dollar.dq", "w='a b'; p='a '; echo A${w#$\"$p\"}Z", 0, "AbZ\n");
     h.expect("pat.dq.var", "w='a*b'; q='a*'; echo A${w#\"$q\"}Z", 0, "AbZ\n");
+}
+
+/// Round 461: `read` learned `-d` (custom delimiter, an empty argument means
+/// NUL), `-n`/`-N` (character counts: `-n` stops early at the delimiter,
+/// `-N` ignores it and turns IFS splitting off), `-s` (accepted; nsh never
+/// echoes input), option values attached to the flag (`-d:`, `-n2`), the
+/// count-0 immediate return, UTF-8-aware counting and NUL-byte skipping.
+/// Every expectation was checked against msys bash 5.3 (probe461a~e.sh).
+fn test_shell_posix_461(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- -n NCHARS: stop after N characters or at the delimiter ---- */
+    h.expect("readn.basic", "printf 'abcdef\\n' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.delim", "printf 'ab\\ncd\\n' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
+    h.expect("readn.exact", "printf 'abc' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.eof", "printf 'ab' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[ab]\n");
+    h.expect("readn.long", "printf 'ab\\n' | read -n 5 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
+    h.expect("readn.one", "printf 'a\\n' | read -n 2 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a]\n");
+    h.expect("readn.seq", "printf 'abcdefg' | eval 'read -n 2 x; read -n 2 y; echo \"rc=$? x=[$x] y=[$y]\"'", 0, "rc=0 x=[ab] y=[cd]\n");
+    h.expect("readn.cont", "printf 'a\\\\\\nbcd\\n' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.attached", "printf 'abcdef\\n' | read -n2 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
+    h.expect("readn.cluster", "printf 'abcdef\\n' | read -rn3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.esc", "printf 'a\\ bcd' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a b]\n");
+    h.expect("readn.esccolon", "printf 'a\\\\:b' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a:b]\n");
+    h.expect("readn.rawesc", "printf 'a\\\\:b' | read -r -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a\\:]\n");
+    h.expect("readn.split", "printf 'a b c\\n' | read -n 3 x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[a] y=[b]\n");
+    h.expect("readn.split5", "printf 'a b c' | read -n 5 x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[a] y=[b c]\n");
+    h.expect("readn.split4", "printf 'a b c d\\n' | read -n 4 x y z; echo \"rc=$? x=[$x] y=[$y] z=[$z]\"", 0, "rc=0 x=[a] y=[b] z=[]\n");
+    h.expect("readn.utf8", "printf '中文abc\\n' | read -n 2 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[中文]\n");
+    h.expect("readn.utf8esc", "printf '\\\\中x' | read -n 2 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[中x]\n");
+    h.expect("readn.zero", "printf 'abc\\n' | eval 'x=old; read -n 0 x; echo \"rc=$? x=[$x]\"; read z; echo \"z=[$z]\"'", 0, "rc=0 x=[]\nz=[abc]\n");
+    h.expect("readn.plus", "printf 'abcdef\\n' | read -n +3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.octal", "printf 'abcdef\\n' | read -n 03 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.negzero", "printf 'abc\\n' | eval 'read -n -0 x; echo \"rc=$? x=[$x]\"; read z; echo \"z=[$z]\"'", 0, "rc=0 x=[]\nz=[abc]\n");
+    h.expect("readn.delim.n", "printf 'abc:def' | read -n 5 -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readn.nul", "printf 'a\\0b\\n' | read -n 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
+
+    /* ---- -N NCHARS: exactly N characters, no delimiter, no IFS split ---- */
+    h.sh = Shell::new(0);
+    h.expect("readN.basic", "printf 'abcdef\\n' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readN.newline", "printf 'ab\\ncd\\n' | eval 'read -N 3 x; echo \"rc=$? x=[$x]\"; read -N 3 y; echo \"rc=$? y=[$y]\"'", 0, "rc=0 x=[ab\n]\nrc=0 y=[cd\n]\n");
+    h.expect("readN.eof", "printf 'ab' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[ab]\n");
+    h.expect("readN.exact", "printf 'abc' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readN.partialnl", "printf 'a\\n' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[a\n]\n");
+    h.expect("readN.split", "printf 'a b c\\n' | read -N 3 x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[a b] y=[]\n");
+    h.expect("readN.space", "printf '  a b\\n' | read -N 4 x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[  a ] y=[]\n");
+    h.expect("readN.partial", "printf 'ab\\ncd\\n' | eval 'x=old; y=old; read -N 5 x y; echo \"rc=$? x=[$x] y=[$y]\"'", 0, "rc=0 x=[ab\ncd] y=[]\n");
+    h.expect("readN.attached", "printf 'abcdef\\n' | read -N3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readN.esc", "printf 'a\\ bcd' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a b]\n");
+    h.expect("readN.raw", "printf 'a\\ bcd' | read -r -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a\\ ]\n");
+    h.expect("readN.cont", "printf 'ab\\\\\\ncd\\n' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readN.esccolon", "printf 'a\\\\:b' | read -N 3 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a:b]\n");
+    h.expect("readN.zero", "printf 'abc\\n' | eval 'x=old; y=old; read -N 0 x y; echo \"rc=$? x=[$x] y=[$y]\"; read z; echo \"z=[$z]\"'", 0, "rc=0 x=[] y=[]\nz=[abc]\n");
+    h.expect("readN.utf8", "printf '中文abc\\n' | read -N 2 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[中文]\n");
+    h.expect("readN.dashdash", "printf 'abc\\n' | read -N 3 -- x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[abc] y=[]\n");
+
+    /* ---- -d DELIM: custom line terminator (empty = NUL) ---- */
+    h.sh = Shell::new(0);
+    h.expect("readd.basic", "printf 'a:b\\n' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a]\n");
+    h.expect("readd.multi", "printf 'abc:def\\n' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[abc]\n");
+    h.expect("readd.attached", "printf 'a:b:c' | read -d: x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a]\n");
+    h.expect("readd.firstbyte", "printf 'axbxc' | read -d xy a; echo \"rc=$? a=[$a]\"", 0, "rc=0 a=[a]\n");
+    h.expect("readd.split", "printf 'a b:rest' | read -d : x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[a] y=[b]\n");
+    h.expect("readd.splitlead", "printf ' a  b :rest' | read -d : x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[a] y=[b]\n");
+    h.expect("readd.eofsplit", "printf 'a b' | read -d : x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=1 x=[a] y=[b]\n");
+    h.expect("readd.seq", "printf 'a:b:c' | eval 'read -d : x; echo \"1 rc=$? x=[$x]\"; read -d : y; echo \"2 rc=$? y=[$y]\"'", 0, "1 rc=0 x=[a]\n2 rc=0 y=[b]\n");
+    h.expect("readd.seq3", "printf 'one:two:three' | eval 'read -d : a; read -d : b; read -d : c; echo \"rc=$? [$a][$b][$c]\"'", 0, "rc=1 [one][two][three]\n");
+    h.expect("readd.seq4", "printf 'one:two:three' | eval 'read -d : a; read -d : b; read -d : c; read -d : e; echo \"rc=$? [$a][$b][$c][$e]\"'", 0, "rc=1 [one][two][three][]\n");
+    h.expect("readd.trailenl", "printf 'a:\\n' | eval 'read -d : x; echo \"1 rc=$? x=[$x]\"; read -d : y; echo \"2 rc=$? y=[$y]\"'", 0, "1 rc=0 x=[a]\n2 rc=1 y=[]\n");
+    h.expect("readd.esc", "printf 'a\\\\:b:c' | eval 'read -d : x; echo \"rc=$? x=[$x]\"; read -d : y; echo \"rc2=$? y=[$y]\"'", 0, "rc=0 x=[a:b]\nrc2=1 y=[c]\n");
+    h.expect("readd.rawesc", "printf 'a\\\\:b:c' | read -r -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a\\]\n");
+    h.expect("readd.newline", "printf 'a\\nb:c' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a\nb]\n");
+    h.expect("readd.trailnl", "printf 'a\\nb\\n' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[a\nb]\n");
+    h.expect("readd.trailnl2", "printf 'a\\n\\n' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[a]\n");
+    h.expect("readd.blanks", "printf '    \\n' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[]\n");
+    h.expect("readd.nlonly", "printf '\\n' | read -d : x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[]\n");
+    h.expect("readd.onefield", "printf 'a\\n' | read -d : x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=1 x=[a] y=[]\n");
+    h.expect("readd.dashdash", "printf 'a b\\n' | read -d : -- x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=1 x=[a] y=[b]\n");
+    h.expect("readd.ifs", "printf 'x y\\nz:w' | IFS=' ' read -d : x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=0 x=[x] y=[y\nz]\n");
+    h.expect("readd.ifs2", "printf 'a<b>c\\nd\\n' | IFS='<>' read -d : x y; echo \"rc=$? x=[$x] y=[$y]\"", 0, "rc=1 x=[a] y=[b>c\nd\n]\n");
+    h.expect("readd.nul", "printf 'a\\0b\\0c' | read -d '' x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a]\n");
+    h.expect("readd.nulseq", "printf 'a\\0b\\0c' | eval 'read -d \"\" x; echo \"1 rc=$? x=[$x]\"; read -d \"\" y; echo \"2 rc=$? y=[$y]\"'", 0, "1 rc=0 x=[a]\n2 rc=0 y=[b]\n");
+    h.expect("readd.eofnul", "printf 'a b\\n' | read -d '' x; echo \"rc=$? x=[$x]\"", 0, "rc=1 x=[a b]\n");
+    h.expect("readd.sd", "printf 'a:bc' | read -sd : x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[a]\n");
+
+    /* ---- -s accepted as a no-op (nsh never echoes input) ---- */
+    h.sh = Shell::new(0);
+    h.expect("reads.basic", "printf 'a b\\n' | read -s r1 r2; echo \"rc=$? [$r1][$r2]\"", 0, "rc=0 [a][b]\n");
+    h.expect("reads.cluster", "printf 'a b\\n' | read -sr r1 r2; echo \"rc=$? [$r1][$r2]\"", 0, "rc=0 [a][b]\n");
+    h.expect("reads.n", "printf 'abcdef\\n' | read -sn 2 x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
+
+    /* ---- NUL bytes in the input are skipped unless NUL is the delimiter ---- */
+    h.expect("read.nulskip", "printf 'a\\0b\\n' | read x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
+
+    /* ---- bad options and bad counts ---- */
+    h.expect("read.err.d", "read -d; echo rc=$?", 0, "read: -d: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.n", "read -n; echo rc=$?", 0, "read: -n: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.N", "read -N; echo rc=$?", 0, "read: -N: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.num", "printf 'a\\n' | read -n abc x; echo rc=$?", 0, "read: abc: invalid number\nrc=1\n");
+    h.expect("read.err.hex", "printf 'a\\n' | read -n 0x3 x; echo rc=$?", 0, "read: 0x3: invalid hex number\nrc=1\n");
+    h.expect("read.err.empty", "printf 'a\\n' | read -N '' x; echo rc=$?", 0, "read: : invalid number\nrc=1\n");
+    h.expect("read.err.neg", "printf 'a\\n' | read -n -1 x; echo rc=$?", 0, "read: -1: invalid number\nrc=1\n");
+    h.expect("read.err.huge", "printf 'a\\n' | read -n 99999999999999999999 x; echo rc=$?", 0, "read: 99999999999999999999: invalid number\nrc=1\n");
+    h.expect("read.err.cluster", "read -rnd : 2 x; echo rc=$?", 0, "read: d: invalid number\nrc=1\n");
+    h.expect("read.err.optcluster", "read -rq x; echo rc=$?", 0, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.recover", "echo ok", 0, "ok\n");
 }
