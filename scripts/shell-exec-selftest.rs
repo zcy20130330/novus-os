@@ -1166,6 +1166,7 @@ fn main() {
     test_shell_posix_466(&mut h);
     test_shell_posix_467(&mut h);
     test_shell_posix_468(&mut h);
+    test_shell_posix_469(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4049,6 +4050,275 @@ fn test_shell_posix_468(h: &mut Harness) {
         "printf -v v 'x%f' 1.5x; echo \"rc=$? v=[$v]\"",
         0,
         "printf: 1.5x: invalid number\nrc=1 v=[x1.500000]\n",
+    );
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_469(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- inf / infinity / nan / nan(...) ---- */
+    h.expect("inf469.lower", "printf '<%f>\\n' inf", 0, "<inf>\n");
+    h.expect("inf469.neg", "printf '<%f>\\n' -inf", 0, "<-inf>\n");
+    h.expect("inf469.plus", "printf '<%f>\\n' +inf", 0, "<inf>\n");
+    h.expect("inf469.upper", "printf '<%f>\\n' INF", 0, "<inf>\n");
+    h.expect("inf469.word", "printf '<%f>\\n' infinity", 0, "<inf>\n");
+    h.expect("inf469.word.plus", "printf '<%f>\\n' +infinity", 0, "<inf>\n");
+    h.expect("inf469.word.neg", "printf '<%f>\\n' -infinity", 0, "<-inf>\n");
+    h.expect(
+        "inf469.tail",
+        "printf '<%f>\\n' infx",
+        1,
+        "<printf: infx: invalid number\ninf>\n",
+    );
+    h.expect(
+        "inf469.word.tail",
+        "printf '<%f>\\n' infinityx",
+        1,
+        "<printf: infinityx: invalid number\ninf>\n",
+    );
+    h.expect(
+        "inf469.partial",
+        "printf '<%f>\\n' in",
+        1,
+        "<printf: in: invalid number\n0.000000>\n",
+    );
+    h.expect("nan469.lower", "printf '<%f>\\n' nan", 0, "<nan>\n");
+    h.expect("nan469.neg", "printf '<%f>\\n' -nan", 0, "<-nan>\n");
+    h.expect("nan469.plus", "printf '<%f>\\n' +nan", 0, "<nan>\n");
+    h.expect("nan469.upper", "printf '<%f>\\n' NAN", 0, "<nan>\n");
+    h.expect("nan469.arg", "printf '<%f>\\n' 'nan(1)'", 0, "<nan>\n");
+    h.expect("nan469.emptyarg", "printf '<%f>\\n' 'nan()'", 0, "<nan>\n");
+    h.expect("nan469.negarg", "printf '<%f>\\n' '-nan(1)'", 0, "<-nan>\n");
+    h.expect(
+        "nan469.tail",
+        "printf '<%f>\\n' nanx",
+        1,
+        "<printf: nanx: invalid number\nnan>\n",
+    );
+    h.expect(
+        "nan469.open",
+        "printf '<%f>\\n' 'nan('",
+        1,
+        "<printf: nan(: invalid number\nnan>\n",
+    );
+    h.expect(
+        "nan469.closejunk",
+        "printf '<%f>\\n' 'nan(a)b'",
+        1,
+        "<printf: nan(a)b: invalid number\nnan>\n",
+    );
+    h.expect("inf469.convF", "printf '[%F]\\n' inf", 0, "[INF]\n");
+    h.expect("nan469.convF", "printf '[%F]\\n' nan", 0, "[NAN]\n");
+    h.expect("inf469.convE", "printf '[%E]\\n' inf", 0, "[INF]\n");
+    h.expect("nan469.convG", "printf '[%G]\\n' nan", 0, "[NAN]\n");
+    h.expect("nan469.conve", "printf '[%e]\\n' nan", 0, "[nan]\n");
+    h.expect("inf469.convg", "printf '[%g]\\n' inf", 0, "[inf]\n");
+    h.expect(
+        "inf469.pair",
+        "printf '<%f>|<%f>\\n' inf -nan",
+        0,
+        "<inf>|<-nan>\n",
+    );
+
+    /* ---- signs, flags, width and precision on non-finite values ---- */
+    h.expect("inf469.plusflag", "printf '<%+f>\\n' inf", 0, "<+inf>\n");
+    h.expect("inf469.spaceflag", "printf '<% f>\\n' inf", 0, "< inf>\n");
+    h.expect("nan469.plusflag", "printf '<%+f>\\n' nan", 0, "<+nan>\n");
+    h.expect("nan469.spaceflag", "printf '<% f>\\n' nan", 0, "< nan>\n");
+    h.expect("inf469.plusneg", "printf '<%+f>\\n' -inf", 0, "<-inf>\n");
+    h.expect("inf469.spaceneg", "printf '<% f>\\n' -inf", 0, "<-inf>\n");
+    h.expect("nan469.plusneg", "printf '<%+f>\\n' -nan", 0, "<-nan>\n");
+    h.expect("inf469.hash", "printf '<%#f>\\n' inf", 0, "<inf>\n");
+    h.expect("inf469.width.right", "printf '[%10f]\\n' inf", 0, "[       inf]\n");
+    h.expect("inf469.width.left", "printf '[%-10f]\\n' inf", 0, "[inf       ]\n");
+    h.expect("inf469.zero", "printf '[%010f]\\n' inf", 0, "[       inf]\n");
+    h.expect("inf469.zero.neg", "printf '[%010f]\\n' -inf", 0, "[      -inf]\n");
+    h.expect("inf469.zero.plus", "printf '[%+010f]\\n' inf", 0, "[      +inf]\n");
+    h.expect("inf469.zero.space", "printf '[% 010f]\\n' inf", 0, "[       inf]\n");
+    h.expect("inf469.prec", "printf '[%10.2f]\\n' inf", 0, "[       inf]\n");
+    h.expect("nan469.prec", "printf '[%10.2f]\\n' nan", 0, "[       nan]\n");
+    h.expect("nan469.width.left", "printf '[%-10f]\\n' nan", 0, "[nan       ]\n");
+    h.expect("inf469.zero.E", "printf '[%010E]\\n' inf", 0, "[       INF]\n");
+    h.expect("nan469.width", "printf '[%8f]\\n' nan", 0, "[     nan]\n");
+    h.expect(
+        "inf469.mixwidth",
+        "printf '<%5.1f>|<%5.1f>\\n' inf -nan",
+        0,
+        "<  inf>|< -nan>\n",
+    );
+
+    /* ---- hexadecimal floats ---- */
+    h.expect("hex469.int", "printf '<%f>\\n' 0x10", 0, "<16.000000>\n");
+    h.expect("hex469.upperx", "printf '<%f>\\n' 0X1.8p1", 0, "<3.000000>\n");
+    h.expect("hex469.nop", "printf '<%f>\\n' 0x1.8", 0, "<1.500000>\n");
+    h.expect("hex469.leadingdot", "printf '<%f>\\n' 0x.8p0", 0, "<0.500000>\n");
+    h.expect("hex469.negexp", "printf '<%f>\\n' 0x1p-2", 0, "<0.250000>\n");
+    h.expect("hex469.frac", "printf '<%f>\\n' 0x1.fp3", 0, "<15.500000>\n");
+    h.expect("hex469.upperP", "printf '<%f>\\n' 0x1.8P+1", 0, "<3.000000>\n");
+    h.expect("hex469.negzero", "printf '<%f>\\n' -0x0p0", 0, "<-0.000000>\n");
+    h.expect("hex469.neg", "printf '<%f>\\n' -0x1p2", 0, "<-4.000000>\n");
+    h.expect("hex469.space", "printf '<%f>\\n' ' 0x10'", 0, "<16.000000>\n");
+    h.expect(
+        "hex469.big",
+        "printf '<%f>\\n' 0x1p100",
+        0,
+        "<1267650600228229401496703205376.000000>\n",
+    );
+    h.expect(
+        "hex469.mant",
+        "printf '<%f>\\n' 0x123456789abcdef",
+        0,
+        "<81985529216486895.000000>\n",
+    );
+    h.expect("hex469.fracval", "printf '<%f>\\n' 0x1.23456789abcdefp0", 0, "<1.137778>\n");
+    h.expect("hex469.small", "printf '<%f>\\n' 0x1p-10", 0, "<0.000977>\n");
+    h.expect("hex469.e", "printf '<%e>\\n' 0x1p10", 0, "<1.024000e+03>\n");
+    h.expect("hex469.g", "printf '<%g>\\n' 0x1p10", 0, "<1024>\n");
+    h.expect("hex469.e.small", "printf '<%e>\\n' 0x1p-10", 0, "<9.765625e-04>\n");
+    h.expect("hex469.g.small", "printf '<%g>\\n' 0x1p-10", 0, "<0.000976562>\n");
+    h.expect("hex469.e.frac", "printf '<%e>\\n' 0x1.23456789abcdefp0", 0, "<1.137778e+00>\n");
+    h.expect("hex469.e.128", "printf '<%e>\\n' 0x1p128", 0, "<3.402824e+38>\n");
+    h.expect("hex469.e.maxexp", "printf '<%e>\\n' 0x1p16383", 0, "<5.948657e+4931>\n");
+    h.expect("hex469.overflow", "printf '<%e>\\n' 0x1p16384", 0, "<inf>\n");
+    h.expect("hex469.underflow", "printf '<%e>\\n' 0x1p-16446", 0, "<0.000000e+00>\n");
+
+    /* ---- malformed hex floats and error wording ---- */
+    h.expect(
+        "hex469.tail",
+        "printf '<%f>\\n' 0x10g",
+        1,
+        "<printf: 0x10g: invalid hex number\n16.000000>\n",
+    );
+    h.expect(
+        "hex469.bare",
+        "printf '<%f>\\n' 0x",
+        1,
+        "<printf: 0x: invalid hex number\n0.000000>\n",
+    );
+    h.expect(
+        "hex469.bad",
+        "printf '<%f>\\n' 0xg",
+        1,
+        "<printf: 0xg: invalid hex number\n0.000000>\n",
+    );
+    h.expect(
+        "hex469.pnosign",
+        "printf '<%f>\\n' 0xp1",
+        1,
+        "<printf: 0xp1: invalid hex number\n0.000000>\n",
+    );
+    h.expect(
+        "hex469.dotp",
+        "printf '<%f>\\n' 0x.p0",
+        1,
+        "<printf: 0x.p0: invalid hex number\n0.000000>\n",
+    );
+    h.expect(
+        "hex469.danglingp",
+        "printf '<%f>\\n' 0x1p",
+        1,
+        "<printf: 0x1p: invalid hex number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.danglingp.frac",
+        "printf '<%f>\\n' 0x1.8p",
+        1,
+        "<printf: 0x1.8p: invalid hex number\n1.500000>\n",
+    );
+    h.expect(
+        "hex469.dangling.plus",
+        "printf '<%f>\\n' 0x1p+",
+        1,
+        "<printf: 0x1p+: invalid hex number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.pjunk",
+        "printf '<%f>\\n' 0x1p+x",
+        1,
+        "<printf: 0x1p+x: invalid hex number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.xjunk",
+        "printf '<%f>\\n' 0x1x",
+        1,
+        "<printf: 0x1x: invalid hex number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.spacep",
+        "printf '<%f>\\n' '0x1.8 p1'",
+        1,
+        "<printf: 0x1.8 p1: invalid hex number\n1.500000>\n",
+    );
+    h.expect(
+        "hex469.trailspace",
+        "printf '<%f>\\n' '0x1.8p1 '",
+        1,
+        "<printf: 0x1.8p1 : invalid hex number\n3.000000>\n",
+    );
+    h.expect(
+        "hex469.doubledot",
+        "printf '<%f>\\n' 0x1.2.3p1",
+        1,
+        "<printf: 0x1.2.3p1: invalid hex number\n1.125000>\n",
+    );
+    h.expect(
+        "hex469.upperXp",
+        "printf '<%f>\\n' 0X1p",
+        1,
+        "<printf: 0X1p: invalid number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.upperXg",
+        "printf '<%f>\\n' 0Xg",
+        1,
+        "<printf: 0Xg: invalid number\n0.000000>\n",
+    );
+    h.expect(
+        "hex469.neg0x",
+        "printf '<%f>\\n' -0x1p",
+        1,
+        "<printf: -0x1p: invalid number\n-1.000000>\n",
+    );
+    h.expect(
+        "hex469.space0x",
+        "printf '<%f>\\n' ' 0x1p'",
+        1,
+        "<printf:  0x1p: invalid number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.plus0x",
+        "printf '<%f>\\n' +0x1p",
+        1,
+        "<printf: +0x1p: invalid number\n1.000000>\n",
+    );
+    h.expect(
+        "hex469.econv.err",
+        "printf '<%e>\\n' 0x1p",
+        1,
+        "<printf: 0x1p: invalid hex number\n1.000000e+00>\n",
+    );
+    h.expect(
+        "hex469.gconv.err",
+        "printf '<%g>\\n' 0x1p",
+        1,
+        "<printf: 0x1p: invalid hex number\n1>\n",
+    );
+
+    /* ---- integration with -v ---- */
+    h.expect(
+        "inf469.v",
+        "printf -v v '%f' inf; echo \"[$v] rc=$?\"",
+        0,
+        "[inf] rc=0\n",
+    );
+    h.expect(
+        "hex469.v.tail",
+        "printf -v v '%f' 0x10g; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: 0x10g: invalid hex number\nrc=1 v=[16.000000]\n",
     );
 
     /* Leave the shell in its default option state for any later test. */

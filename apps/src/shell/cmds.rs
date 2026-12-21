@@ -1136,15 +1136,41 @@ fn pf_unsigned(n: &PfNum) -> u64 {
     }
 }
 
-/// Parse a decimal operand of `%f`/`%e`/`%g` into `(negative, mantissa,
-/// exp10, trailing)` with value = sign * mantissa * 10^exp10. Leading
-/// blanks, a sign, digits, an optional fraction and a valid `e±N` exponent
-/// are accepted. Like C's `strtod` (and bash's `printf`), the number ends
-/// at the first byte that cannot continue it: `1.5x` yields 1.5 with
-/// `trailing = true` and `1e` yields 1 (the dangling exponent is not
-/// consumed). `None` means there were no digits at all, so the operand
-/// formats as zero and reports `invalid number`.
-fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32, bool)> {
+/// Parsed floating operand. `Num` is `(-1)^neg * mant * 10^exp10` in
+/// integer arithmetic (the decimal path used by `%f`/`%e`/`%g`);
+/// `Inf`/`Nan` keep the sign so `-inf`/`-nan` print with their sign.
+#[derive(Clone, Copy)]
+enum PfFloat {
+    Num(bool, u128, i32),
+    Inf(bool),
+    Nan(bool),
+}
+
+fn pf_hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse an operand of `%f`/`%e`/`%g` the way C's `strtod` (and bash's
+/// `printf`, which uses long double) does. Leading blanks and a sign are
+/// followed by:
+/// - `inf` / `infinity` and `nan` / `nan(...)`, case-insensitive;
+/// - a hexadecimal float `0x...`/`0X...` with an optional fraction and an
+///   optional valid `p±N` binary exponent, converted exactly to
+///   `mant * 10^exp10` (digits beyond 38 significant decimals are rounded,
+///   and the long double exponent limits 2^16384 / 2^-16445 turn into
+///   `Inf` / zero);
+/// - a decimal number with an optional fraction and `e±N` exponent.
+/// Like `strtod`, parsing stops at the first byte that cannot continue the
+/// number: `1.5x` yields 1.5 with `trailing = true`, `1e` yields 1, and
+/// `0x1p` yields 1 (dangling exponent marker left as trailing). `None`
+/// means there were no digits at all, so the caller reports the operand as
+/// invalid and formats zero.
+fn pf_float_parse(arg: Option<&[u8]>) -> Option<(PfFloat, bool)> {
     let arg = arg?;
     let mut i = 0usize;
     while i < arg.len()
@@ -1162,6 +1188,145 @@ fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32, bool)> {
         i += 1;
     } else if arg[i] == b'+' {
         i += 1;
+    }
+    if i >= arg.len() {
+        return None;
+    }
+    /* inf / infinity and nan / nan(chars): strtod ignores case. `infinity`
+     * only consumes the suffix when all five bytes are there; a lone `inf`
+     * leaves whatever follows as trailing garbage. `nan(...)` consumes up to
+     * the closing parenthesis only when one exists (`nan(` leaves `(`). */
+    if arg.len() - i >= 3 && arg[i..i + 3].eq_ignore_ascii_case(b"inf") {
+        i += 3;
+        if arg.len() - i >= 5 && arg[i..i + 5].eq_ignore_ascii_case(b"inity") {
+            i += 5;
+        }
+        return Some((PfFloat::Inf(neg), i != arg.len()));
+    }
+    if arg.len() - i >= 3 && arg[i..i + 3].eq_ignore_ascii_case(b"nan") {
+        i += 3;
+        if i < arg.len() && arg[i] == b'(' {
+            if let Some(rel) = arg[i + 1..].iter().position(|&c| c == b')') {
+                i = i + 1 + rel + 1;
+            }
+        }
+        return Some((PfFloat::Nan(neg), i != arg.len()));
+    }
+    /* Hexadecimal float: only take this path when at least one hex digit
+     * follows `0x`/`0X` (before or after one dot). Otherwise fall through to
+     * the decimal parser, which reads the leading `0` and leaves `x...` as
+     * trailing garbage, matching strtod's fallback (`0x` -> 0, `0xg` -> 0)
+     * while the error text still says invalid hex for a raw `0x` prefix. */
+    if i + 1 < arg.len() && arg[i] == b'0' && (arg[i + 1] == b'x' || arg[i + 1] == b'X') {
+        let mut j = i + 2;
+        let mut h: u128 = 0;
+        let mut ndig = 0usize;
+        let mut frac = 0i32;
+        let mut dot = false;
+        let mut overflow = false;
+        while j < arg.len() {
+            if let Some(d) = pf_hex_digit(arg[j]) {
+                match h.checked_mul(16).and_then(|v| v.checked_add(d as u128)) {
+                    Some(v) => h = v,
+                    None => overflow = true,
+                }
+                ndig += 1;
+                if dot {
+                    frac += 1;
+                }
+                j += 1;
+            } else if arg[j] == b'.' && !dot {
+                dot = true;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if ndig > 0 {
+            if overflow {
+                return None;
+            }
+            let mut exp2: i64 = 0;
+            if j < arg.len() && (arg[j] == b'p' || arg[j] == b'P') {
+                let mut q = j + 1;
+                let mut eneg = false;
+                if q < arg.len() && (arg[q] == b'+' || arg[q] == b'-') {
+                    eneg = arg[q] == b'-';
+                    q += 1;
+                }
+                let dstart = q;
+                let mut ev: i64 = 0;
+                while q < arg.len() && arg[q].is_ascii_digit() {
+                    ev = ev.saturating_mul(10).saturating_add((arg[q] - b'0') as i64);
+                    if ev > 1000000 {
+                        ev = 1000000;
+                    }
+                    q += 1;
+                }
+                /* A `p` with no digits is trailing garbage (`0x1p` is 1.0). */
+                if q > dstart {
+                    exp2 = if eneg { -ev } else { ev };
+                    j = q;
+                }
+            }
+            let trailing = j != arg.len();
+            if h == 0 {
+                return Some((PfFloat::Num(neg, 0, 0), trailing));
+            }
+            let mut shift = exp2.saturating_sub(4i64 * frac as i64);
+            /* Factor out powers of two first so the decimal mantissa stays
+             * small (0x1.8p1 -> 3 exactly, not 24*5^3*10^-3). */
+            while shift < 0 && (h & 1) == 0 {
+                h >>= 1;
+                shift += 1;
+            }
+            /* Normalise to mantissa * 10^exp10. Each bit step either fits
+             * exactly or drops one least-significant decimal digit before
+             * continuing, keeping ~38 significant digits so %f/%e/%g (which
+             * cap precision at 18) still round correctly. */
+            let mut m = h;
+            let mut exp10: i32 = 0;
+            if shift >= 0 {
+                if shift + (127 - m.leading_zeros() as i64) >= 16384 {
+                    return Some((PfFloat::Inf(neg), trailing));
+                }
+                let mut steps = shift;
+                while steps > 0 {
+                    match m.checked_mul(2) {
+                        Some(v) => m = v,
+                        None => {
+                            let rem = m % 10;
+                            m = m / 10 + if rem >= 5 { 1 } else { 0 };
+                            exp10 += 1;
+                            m = m.saturating_mul(2);
+                        }
+                    }
+                    steps -= 1;
+                }
+            } else {
+                if shift + (127 - m.leading_zeros() as i64) < -16445 {
+                    return Some((PfFloat::Num(neg, 0, 0), trailing));
+                }
+                let mut steps = (-shift) as u64;
+                while steps > 0 {
+                    match m.checked_mul(5) {
+                        Some(v) => {
+                            m = v;
+                            exp10 -= 1;
+                        }
+                        None => {
+                            let rem = m % 10;
+                            m = m / 10 + if rem >= 5 { 1 } else { 0 };
+                            exp10 += 1;
+                            m = m.saturating_mul(5);
+                            exp10 -= 1;
+                        }
+                    }
+                    steps -= 1;
+                }
+            }
+            return Some((PfFloat::Num(neg, m, exp10), trailing));
+        }
     }
     let mut mant: u128 = 0;
     let mut ndig = 0usize;
@@ -1210,41 +1375,72 @@ fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32, bool)> {
             i = j;
         }
     }
-    Some((neg, mant, exp10 - frac, i != arg.len()))
+    Some((PfFloat::Num(neg, mant, exp10 - frac), i != arg.len()))
 }
 
 /// Parse a floating conversion operand (`%f`/`%e`/`%g`): a missing argument
 /// is zero, no leading number reports `invalid number` and formats zero,
 /// and a valid numeric prefix with trailing bytes (`1.5x`) formats that
-/// prefix while still reporting `invalid number` and status 1, matching
-/// bash's C printf.
-fn pf_float_arg(
-    out: &mut dyn Sink,
-    arg: Option<&[u8]>,
-    status: &mut i32,
-) -> (bool, u128, i32) {
+/// prefix while still reporting the error and status 1, matching bash's C
+/// printf. Bash says `invalid hex number` only when the operand's first two
+/// bytes are literally lowercase `0x`; `-0x`, ` 0x1p` and `0X1p` report
+/// `invalid number` instead, because the check looks at the raw operand
+/// before strtod skips spaces and signs.
+fn pf_float_arg(out: &mut dyn Sink, arg: Option<&[u8]>, status: &mut i32) -> PfFloat {
     match arg {
         /* Missing argument: zero with no error (`printf '%f %f' 1.5`). */
-        None => (false, 0u128, 0i32),
-        Some(a) => match pf_decimal(Some(a)) {
-            Some((neg, mant, exp10, trailing)) => {
-                if trailing {
+        None => PfFloat::Num(false, 0u128, 0i32),
+        Some(a) => {
+            let (val, trailing) = match pf_float_parse(Some(a)) {
+                Some(v) => v,
+                None => {
                     eputs(out, "printf: ");
                     eputb(out, a);
-                    eputs(out, ": invalid number\n");
+                    if a.starts_with(b"0x") {
+                        eputs(out, ": invalid hex number\n");
+                    } else {
+                        eputs(out, ": invalid number\n");
+                    }
                     *status = 1;
+                    return PfFloat::Num(false, 0u128, 0i32);
                 }
-                (neg, mant, exp10)
-            }
-            None => {
+            };
+            if trailing {
                 eputs(out, "printf: ");
                 eputb(out, a);
-                eputs(out, ": invalid number\n");
+                if a.starts_with(b"0x") {
+                    eputs(out, ": invalid hex number\n");
+                } else {
+                    eputs(out, ": invalid number\n");
+                }
                 *status = 1;
-                (false, 0u128, 0i32)
             }
-        },
+            val
+        }
     }
+}
+
+/// Emit `inf`/`nan` (uppercase for `%F`/`%E`/`%G`) with sign, field width
+/// and left justification. C printf ignores precision and the `0` flag for
+/// non-finite values, so padding is always spaces.
+fn pf_nonfinite(
+    out: &mut dyn Sink,
+    neg: bool,
+    nan: bool,
+    upper: bool,
+    plus: bool,
+    space: bool,
+    width: usize,
+    left: bool,
+) {
+    let word: &[u8] = match (nan, upper) {
+        (false, false) => b"inf",
+        (false, true) => b"INF",
+        (true, false) => b"nan",
+        (true, true) => b"NAN",
+    };
+    let (prefix, plen) = pf_sign_prefix(neg, plus, space);
+    put_padded(out, &prefix[..plen], word, width, left, false);
 }
 
 /// Round `mant * 10^exp10` to `keep` significant decimal digits and return
@@ -1385,7 +1581,17 @@ fn pf_scientific(
     status: &mut i32,
 ) {
     let prec = prec.unwrap_or(6).min(18);
-    let (neg, mant, exp10) = pf_float_arg(out, arg, status);
+    let (neg, mant, exp10) = match pf_float_arg(out, arg, status) {
+        PfFloat::Num(n, m, e) => (n, m, e),
+        PfFloat::Inf(n) => {
+            pf_nonfinite(out, n, false, upper, plus, space, width, left);
+            return;
+        }
+        PfFloat::Nan(n) => {
+            pf_nonfinite(out, n, true, upper, plus, space, width, left);
+            return;
+        }
+    };
     let (digits, exp) = pf_sci_round(mant, exp10, prec + 1);
     let mut body = [0u8; 128];
     let mut bl = 0usize;
@@ -1426,7 +1632,17 @@ fn pf_general(
     if prec == 0 {
         prec = 1;
     }
-    let (neg, mant, exp10) = pf_float_arg(out, arg, status);
+    let (neg, mant, exp10) = match pf_float_arg(out, arg, status) {
+        PfFloat::Num(n, m, e) => (n, m, e),
+        PfFloat::Inf(n) => {
+            pf_nonfinite(out, n, false, upper, plus, space, width, left);
+            return;
+        }
+        PfFloat::Nan(n) => {
+            pf_nonfinite(out, n, true, upper, plus, space, width, left);
+            return;
+        }
+    };
     let (digits, exp) = pf_sci_round(mant, exp10, prec);
     let mut body = [0u8; 128];
     let mut bl = 0usize;
@@ -1508,13 +1724,24 @@ fn pf_fixed(
     left: bool,
     zero: bool,
     prec: Option<usize>,
+    upper: bool,
     status: &mut i32,
 ) {
     let mut prec = prec.unwrap_or(6);
     if prec > 18 {
         prec = 18;
     }
-    let (neg, mant, exp10) = pf_float_arg(out, arg, status);
+    let (neg, mant, exp10) = match pf_float_arg(out, arg, status) {
+        PfFloat::Num(n, m, e) => (n, m, e),
+        PfFloat::Inf(n) => {
+            pf_nonfinite(out, n, false, upper, plus, space, width, left);
+            return;
+        }
+        PfFloat::Nan(n) => {
+            pf_nonfinite(out, n, true, upper, plus, space, width, left);
+            return;
+        }
+    };
     let e = exp10 + prec as i32;
     let scaled: u128;
     if e >= 0 {
@@ -2148,7 +2375,7 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                 }
                 b'f' | b'F' => {
                     let a = next_arg(args, &mut ai);
-                    pf_fixed(out, a, plus, space, alt, width, left, zero, prec, &mut status);
+                    pf_fixed(out, a, plus, space, alt, width, left, zero, prec, conv == b'F', &mut status);
                 }
                 b'e' | b'E' => {
                     let a = next_arg(args, &mut ai);
