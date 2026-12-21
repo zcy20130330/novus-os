@@ -1038,9 +1038,11 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   ntf_st16(rec + 0x28, 4u);
   ntf_st32(rec + 0x2C, recno);
 
-  /* STANDARD_INFORMATION. */
+  /* STANDARD_INFORMATION. The value is four FILETIMEs followed by the
+   * attribute flags at 0x20; the flags used to be written at 0x00, which put
+   * 32 ticks in the creation time and left the attribute field zero. */
   memset(v, 0, 48u);
-  ntf_st32(v, 0x20u); /* FILE_ATTRIBUTE_ARCHIVE */
+  ntf_st32(v + 0x20u, 0x20u); /* FILE_ATTRIBUTE_ARCHIVE */
   if (!ntf_attr_room(off, ntf_align8(NTFS_ATTR_HDR + 48u))) {
     return -1;
   }
@@ -1196,6 +1198,12 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   ntf_st32(rec + off + 4, 0u);
   off += 8u;
   ntf_st32(rec + 0x18, off);
+  /* Every time in this record is still zero at this point: $STANDARD_INFORMATION
+   * is built empty and $FILE_NAME only gets parent ref + sizes. That is what a
+   * file made here looked like on Windows - created/accessed/modified all
+   * 1601-01-01 - so stamp the new name with the current time before it is
+   * published. A volume with no clock keeps the zeros rather than lying. */
+  ntf_record_stamp(rec, ntf_now_filetime(), 1);
   return ntfs_record_write(fs, recno, rec);
 }
 
@@ -2306,6 +2314,11 @@ static int ntf_size_store(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real,
   if (shrink != 0 || real > ntf_le64(buf + voff + 0x30)) {
     ntf_st64(buf + voff + 0x30, real);
   }
+  /* The size changed, which is a modification: move modified / MFT-changed on
+   * both copies ($STANDARD_INFORMATION and this record's $FILE_NAME) with it.
+   * Windows and every `ls -l` on Linux read these, and they used to stay at
+   * whatever the file was created with. */
+  ntf_record_stamp(buf, ntf_now_filetime(), 0);
   if (ntfs_record_write(fs, rec, buf) != 0) {
     return -1;
   }

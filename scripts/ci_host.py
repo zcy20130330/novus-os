@@ -302,6 +302,16 @@ OPTIONAL_SHELL = (
     # the range first, and a header that claims more initialized data than data
     # is clamped instead of trusted.
     "ntfs-vdl-selftest.sh",
+    # Every NTFS record carries four times twice: $STANDARD_INFORMATION at
+    # 0x00/0x08/0x10/0x18 and the unnamed $FILE_NAME at 0x08/0x10/0x18/0x20.
+    # The driver wrote neither, so a file created here came out as
+    # 1601-01-01T00:00:00Z on Windows and kept that as its modification date
+    # forever; worse, the attribute flags were written at SI offset 0x00
+    # instead of 0x20, which put 32 ticks in the creation time and left the
+    # flags zero. Records are now stamped from rtc_unix() on create / write /
+    # truncate, and the flags moved to 0x20 in both the record builder and the
+    # formatter.
+    "ntfs-time-selftest.sh",
     # NTFS $DATA can name a stream whose bytes on the medium are not the file's
     # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. The
     # driver never read the flags at all - a compressed file's runlist is an

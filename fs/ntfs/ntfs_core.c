@@ -277,6 +277,73 @@ static const UINT8 *ntf_attr_find_raw(const UINT8 *rec, UINT32 type,
   return NULL;
 }
 
+/* Write `now` into the record's $STANDARD_INFORMATION and $FILE_NAME values.
+ * Both copies exist (Windows keeps them in step; Explorer sorts and shows the
+ * SI one) and this driver wrote neither: every file it created carried
+ * 1601-01-01 for all four times, and a file edited in place kept its creation
+ * date forever. `birth` also sets created/accessed - only a record built from
+ * scratch does that; a later change only moves modified and MFT-changed. */
+void ntf_record_stamp(UINT8 *rec, UINT64 now, int birth) {
+  UINT32 off;
+  UINT32 used;
+
+  if (rec == NULL || now == 0u) {
+    return;
+  }
+  off = ntf_rec_attr_off(rec);
+  used = ntf_le32(rec + 0x18);
+  while (off + NTFS_ATTR_HDR <= used) {
+    UINT8 *a = rec + off;
+    UINT32 t = ntf_le32(a);
+    UINT32 len = ntf_le32(a + 4);
+    UINT32 vlen;
+    UINT32 voff;
+    UINT8 *v;
+
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (off + len > NTFS_RECORD_SIZE) {
+      break; /* torn record: nothing past here can be trusted */
+    }
+    /* Resident only: a non-resident SI/FN value is not a shape NTFS has. */
+    if (a[8] != 0u || (t != NTFS_AT_STANDARD_INFO && t != NTFS_AT_FILE_NAME)) {
+      off += len;
+      continue;
+    }
+    vlen = ntf_le32(a + 0x10);
+    voff = ntf_le16(a + 0x14);
+    if (voff < NTFS_ATTR_HDR || voff > len || vlen > len - voff) {
+      off += len;
+      continue;
+    }
+    v = a + voff;
+    if (t == NTFS_AT_STANDARD_INFO && vlen >= 0x20u) {
+      /* created 0x00, modified 0x08, MFT-changed 0x10, accessed 0x18. */
+      if (birth != 0) {
+        ntf_st64(v + 0x00, now);
+      }
+      ntf_st64(v + 0x08, now);
+      ntf_st64(v + 0x10, now);
+      if (birth != 0) {
+        ntf_st64(v + 0x18, now);
+      }
+    } else if (t == NTFS_AT_FILE_NAME && vlen >= 0x28u) {
+      /* parent ref 0x00, created 0x08, modified 0x10, MFT-changed 0x18,
+       * accessed 0x20 (the value then carries sizes, flags and the name). */
+      if (birth != 0) {
+        ntf_st64(v + 0x08, now);
+      }
+      ntf_st64(v + 0x10, now);
+      ntf_st64(v + 0x18, now);
+      if (birth != 0) {
+        ntf_st64(v + 0x20, now);
+      }
+    }
+    off += len;
+  }
+}
+
 /* Decode a runlist into runs[] (relative VCN starts at zero). */
 int ntf_attr_runs(ntfs_fs_t *fs, const UINT8 *a, ntfs_run_t *runs,
                   UINT32 max, UINT32 *n_out, UINT64 *data_size,
@@ -1774,6 +1841,10 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
       ntf_st32(a + 0x10, (UINT32)(off + len));
       vlen = (UINT32)(off + len);
     }
+    /* The bytes changed, so the file's times change with them - including a
+     * write that leaves the length alone (the size-only path below would not
+     * notice one). */
+    ntf_record_stamp(rbuf, ntf_now_filetime(), 0);
     if (ntfs_record_write(fs, rec, rbuf) != 0) {
       kfree(at.value);
       return -1;
@@ -1914,6 +1985,17 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     if (end > ntf_le64(a + 0x38)) {
       ntf_st64(a + 0x38, end);
       grow = 1;
+    }
+    /* A write is a modification even when it did not make the file longer: an
+     * in-place overwrite of the same length would otherwise keep the creation
+     * date as its modification date on the medium forever. */
+    {
+      UINT64 now = ntf_now_filetime();
+
+      if (now != 0u) {
+        ntf_record_stamp(rbuf, now, 0);
+        grow = 1;
+      }
     }
     if (grow && ntfs_record_write(fs, rec, rbuf) != 0) {
       ntf_data_log("size update refused by the disk");
