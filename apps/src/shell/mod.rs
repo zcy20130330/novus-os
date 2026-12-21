@@ -32,6 +32,49 @@ use scan::{check_syntax, comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kin
 
 use crate::fs;
 
+/// Cut any leading reserved-word `!` tokens off a statement. A `!` is only
+/// reserved when it stands alone as a word (followed by whitespace, end of
+/// statement or a shell metacharacter); `!echo`, `echo !`, `\!` and quoted
+/// `'!'` stay ordinary words. Each `!` toggles the result, so `! ! true`
+/// behaves like `true`. Returns the remaining statement and whether the
+/// pipeline is negated.
+fn strip_bang_prefix(mut stmt: &[u8]) -> (&[u8], bool) {
+    let mut neg = false;
+    loop {
+        while !stmt.is_empty()
+            && (stmt[0] == b' ' || stmt[0] == b'\t' || stmt[0] == b'\r' || stmt[0] == b'\n')
+        {
+            stmt = &stmt[1..];
+        }
+        if !stmt.is_empty() && stmt[0] == b'!' {
+            let boundary = stmt.len() == 1
+                || matches!(
+                    stmt[1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
+                );
+            if boundary {
+                neg = !neg;
+                stmt = &stmt[1..];
+                continue;
+            }
+        }
+        break;
+    }
+    (trim(stmt), neg)
+}
+
+/// Apply a leading `!` to a pipeline status: success becomes 1 and every
+/// non-zero status becomes 0, as POSIX `! pipeline` requires.
+fn neg_status(st: i32, negate: bool) -> i32 {
+    if !negate {
+        st
+    } else if st == 0 {
+        1
+    } else {
+        0
+    }
+}
+
 pub use path::PATH_MAX;
 
 pub const MAX_ARGS: usize = 40;
@@ -1176,6 +1219,7 @@ impl Shell {
              * ends the shell at `false`). `e_suppress` carries the same
              * exemption into a compound `eval` running as an exempt command. */
             let exempt = kind == 2 || kind == 3;
+            let mut last_negated = false;
             if !stmt.is_empty() && !skip {
                 if has_bg_amp(stmt) {
                     /* `cmd &` asks for a background job. There are none, and
@@ -1195,7 +1239,9 @@ impl Shell {
                      * when the statement ends. */
                     let outer_supp = self.e_suppress;
                     self.e_suppress = outer_supp || exempt;
-                    self.last = self.run_statement(stmt, out, inh.as_deref_mut());
+                    let (st, negated) = self.run_statement(stmt, out, inh.as_deref_mut());
+                    self.last = st;
+                    last_negated = negated;
                     self.e_suppress = outer_supp;
                 }
                 if let Some(c) = self.exit_code {
@@ -1206,7 +1252,7 @@ impl Shell {
                     self.abort_line = false;
                     break;
                 }
-                if self.opt_e && !self.e_suppress && !exempt && self.last != 0 {
+                if self.opt_e && !self.e_suppress && !exempt && !last_negated && self.last != 0 {
                     self.exit_code = Some(self.last);
                     break;
                 }
@@ -1269,16 +1315,21 @@ impl Shell {
     /// Run one `;`-/`&&`/`||`-separated statement, which may be a pipeline of
     /// `|`-separated commands. `inh` supplies the input of the first stage
     /// when the caller already has one (alias expansion inside a pipeline).
+    ///
+    /// Returns the statement status and whether the pipeline carried a
+    /// leading reserved word `!`: `! cmd` reports 0 for any non-zero status
+    /// (and 1 for success), and a negated pipeline is exempt from `set -e`.
     fn run_statement(
         &mut self,
         stmt: &[u8],
         out: &mut dyn Sink,
         mut inh: Option<&mut Stdin>,
-    ) -> i32 {
+    ) -> (i32, bool) {
+        let (stmt, negate) = strip_bang_prefix(stmt);
         let mut ranges: [(usize, usize); 8] = [(0, 0); 8];
         let n = scan_pipe(stmt, &mut ranges);
         if n == 0 {
-            return 0;
+            return (if negate { 1 } else { 0 }, negate);
         }
 
         // Stdin for the current stage: a descriptor for `< file` and for the
@@ -1299,7 +1350,7 @@ impl Shell {
          * read, so park the outer pointer and restore it on the way out. */
         let saved_spill = self.spill_live;
         self.spill_live = 0;
-        let status = self.run_stages(stmt, &ranges[..n], out, &mut stdin, &mut stdin_fd, &mut saved_stdin);
+        let (status, normal) = self.run_stages(stmt, &ranges[..n], out, &mut stdin, &mut stdin_fd, &mut saved_stdin, negate);
         if let Some(f) = stdin_fd.take() {
             fs::close(f);
         }
@@ -1318,12 +1369,17 @@ impl Shell {
                 *slot = stdin;
             }
         }
-        status
+        (status, negate && normal)
     }
 
     /// The stage loop of [`Shell::run_statement`]; `stdin`, `stdin_fd` and
     /// `saved_stdin` live in the caller so the unread input can be restored
     /// after every exit path (including the early refusals).
+    ///
+    /// The second return value is false for expansion/parse-level refusals
+    /// (arithmetic error, `${NAME:?word}`, over-long argument, `2>`), which
+    /// are shell errors rather than command failures and therefore neither
+    /// negated by `!` nor exempt from `set -e`.
     #[allow(clippy::too_many_arguments)]
     fn run_stages(
         &mut self,
@@ -1333,7 +1389,8 @@ impl Shell {
         stdin: &mut Stdin,
         stdin_fd: &mut Option<u64>,
         saved_stdin: &mut Option<Stdin>,
-    ) -> i32 {
+        negate: bool,
+    ) -> (i32, bool) {
         let n = ranges.len();
         let mut scratch = [0u8; SCRATCH];
         let mut status = 0i32;
@@ -1371,7 +1428,7 @@ impl Shell {
                 out.write(b"\n");
                 self.last = 1;
                 self.abort_line = true;
-                return 1;
+                return (1, false);
             }
             if self.has_xerr() {
                 if let Some(f) = stdin_fd.take() {
@@ -1386,7 +1443,7 @@ impl Shell {
                 }
                 self.last = 1;
                 self.abort_line = true;
-                return 1;
+                return (1, false);
             }
 
             if cmd.too_long {
@@ -1414,7 +1471,7 @@ impl Shell {
                     }
                 }
                 out.write(b" bytes)\n");
-                return 1;
+                return (1, false);
             }
 
             if cmd.bad_fd {
@@ -1430,7 +1487,7 @@ impl Shell {
                 self.clear_spill();
                 out.write(b"nsh: stderr redirection is not supported (stderr shares stdout)\n");
                 self.last = 2;
-                return 2;
+                return (2, false);
             }
 
             /* `set -x`: one line per leading assignment, then the command,
@@ -1462,7 +1519,7 @@ impl Shell {
                                 out.write(b"nsh: cannot open: ");
                                 out.write(path);
                                 out.write(b"\n");
-                                return 1;
+                                return (neg_status(1, negate), true);
                             }
                         }
                     }
@@ -1476,7 +1533,7 @@ impl Shell {
                 let an = self.abs_path(cmd.redir_out.unwrap(), &mut abs);
                 if an == 0 {
                     out.write(b"nsh: redirect: path too long\n");
-                    return 1;
+                    return (neg_status(1, negate), true);
                 }
                 let ap = to_str(&abs[..an]);
                 if ap == "/dev/null" {
@@ -1495,7 +1552,7 @@ impl Shell {
                         out.write(b"nsh: redirect: cannot open ");
                         out.write(ap.as_bytes());
                         out.write(b"\n");
-                        return 1;
+                        return (neg_status(1, negate), true);
                     }
                     Ok(fd) => {
                         let mut fsink = FileSink::new(fd);
@@ -1544,11 +1601,12 @@ impl Shell {
                 pipefail_status = status;
             }
         }
-        if self.opt_pipefail && n > 1 && pipefail_status != 0 {
+        let raw = if self.opt_pipefail && n > 1 && pipefail_status != 0 {
             pipefail_status
         } else {
             status
-        }
+        };
+        (neg_status(raw, negate), true)
     }
 
     /// True when `path` names the null device (`/dev/null`, or `~`-relative to

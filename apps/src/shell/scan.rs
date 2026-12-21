@@ -344,11 +344,32 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
     let mut empty = true;
     let mut after_op = false;
     let mut missing = false;
+    /* Right after a single `|`: a `!` there is a syntax error in bash
+     * (`echo hi | ! cat`), because `!` only negates a whole pipeline. */
+    let mut after_pipe = false;
+    /* True while the current command position holds only reserved `!`
+     * words: `! ;` is accepted as an empty negated pipeline. */
+    let mut bang_only = false;
     while i < len {
         let c = line[i];
         if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
             i += 1;
             continue;
+        }
+        if c == b'!' && empty {
+            let boundary = i + 1 == len
+                || matches!(
+                    line[i + 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')'
+                );
+            if boundary {
+                if after_pipe {
+                    return Some("unexpected token '!'");
+                }
+                bang_only = true;
+                i += 1;
+                continue;
+            }
         }
         if is_ansi_c(line, i) {
             /* `$'...'` is one opaque word: a `;`/`|`/`#` inside does not
@@ -360,6 +381,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                     empty = false;
                     after_op = false;
                     missing = false;
+                    after_pipe = false;
+                    bang_only = false;
                     continue;
                 }
                 None => return Some("unterminated single quote"),
@@ -377,6 +400,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
             empty = false;
             after_op = false;
             missing = false;
+            after_pipe = false;
+            bang_only = false;
             continue;
         }
         if c == b'"' {
@@ -410,6 +435,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
             empty = false;
             after_op = false;
             missing = false;
+            after_pipe = false;
+            bang_only = false;
             continue;
         }
         if c == b'\\' {
@@ -417,6 +444,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
             empty = false;
             after_op = false;
             missing = false;
+            after_pipe = false;
+            bang_only = false;
             continue;
         }
         if c == b'$' && i + 1 < len && line[i + 1] == b'(' {
@@ -426,6 +455,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                     empty = false;
                     after_op = false;
                     missing = false;
+                    after_pipe = false;
+                    bang_only = false;
                     continue;
                 }
                 None => return Some("unterminated $("),
@@ -443,13 +474,15 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
             if i + 1 < len && line[i + 1] == b';' {
                 return Some("unexpected token ';;'");
             }
-            if empty || after_op {
+            if (empty && !bang_only) || after_op {
                 return Some("unexpected token ';'");
             }
             i += 1;
             empty = true;
             after_op = true;
             missing = false;
+            after_pipe = false;
+            bang_only = false;
             continue;
         }
         if c == b'|' {
@@ -461,6 +494,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                 empty = true;
                 after_op = true;
                 missing = true;
+                after_pipe = false;
+                bang_only = false;
                 continue;
             }
             if empty || after_op {
@@ -470,6 +505,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
             empty = true;
             after_op = true;
             missing = true;
+            after_pipe = true;
+            bang_only = false;
             continue;
         }
         if c == b'&' {
@@ -481,6 +518,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                 empty = true;
                 after_op = true;
                 missing = true;
+                after_pipe = false;
+                bang_only = false;
                 continue;
             }
             if empty || after_op {
@@ -490,6 +529,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
             empty = true;
             after_op = true;
             missing = false;
+            after_pipe = false;
+            bang_only = false;
             continue;
         }
         if c == b'<' || c == b'>' {
@@ -514,6 +555,8 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
         empty = false;
         after_op = false;
         missing = false;
+        after_pipe = false;
+        bang_only = false;
         i += 1;
     }
     if missing {

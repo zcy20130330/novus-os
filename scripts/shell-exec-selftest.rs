@@ -1163,6 +1163,7 @@ fn main() {
     test_shell_posix_463(&mut h);
     test_shell_posix_464(&mut h);
     test_shell_posix_465(&mut h);
+    test_shell_posix_466(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -3529,6 +3530,164 @@ fn test_shell_posix_465(h: &mut Harness) {
     h.expect("t465.v.ifs", "IFS=:; test -v IFS; echo $?", 0, "0\n");
     h.expect("t465.v.ifs.unset", "unset IFS; test -v IFS; echo $?", 0, "1\n");
     h.expect("t465.v.under.u", "v465=; set -u; test -v v465; echo $?", 0, "0\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 466: leading reserved word `!` negates a whole pipeline: status 0
+/// becomes 1, any non-zero status becomes 0, `! ! cmd` toggles back, a
+/// negated pipeline is exempt from `set -e` (but does not clear the failing
+/// status), `set -o pipefail` is applied before negation, and a lone `!`
+/// negates the empty command (status 1). `!` is only reserved when it stands
+/// alone as a word; `!echo`, `echo !`, `\!` and quoted `!` are untouched.
+/// Syntax errors from a `!` without a command before `&&`, `||` or `|` are
+/// refused like bash. Expected results were checked against msys bash 5.3 in
+/// probe466*.sh.
+fn test_shell_posix_466(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- basic negation and status ---- */
+    h.expect("bang.true", "! true; echo $?", 0, "1\n");
+    h.expect("bang.false", "! false; echo $?", 0, "0\n");
+    h.expect("bang.true.rc", "! true", 1, "");
+    h.expect("bang.false.rc", "! false", 0, "");
+    h.expect("bang.persist.t", "! true", 1, "");
+    h.expect("bang.persist.t.next", "echo $?", 0, "1\n");
+    h.expect("bang.persist.f", "! false", 0, "");
+    h.expect("bang.persist.f.next", "echo $?", 0, "0\n");
+    h.expect("bang.or.t", "! true || echo no; ! false || echo yes", 0, "no\n");
+    h.expect("bang.and.t", "! true && echo no; ! false && echo yes", 0, "yes\n");
+    h.expect("bang.or.chain", "false || ! true || echo recovery", 0, "recovery\n");
+    h.expect("bang.and.chain", "true && ! false && echo ok", 0, "ok\n");
+    h.expect("bang.and.status", "! true && echo no; echo after=$?", 0, "after=1\n");
+    h.expect("bang.or.status", "! false || echo no; echo after=$?", 0, "after=0\n");
+    h.expect("bang.spaces", "!  true; echo $?", 0, "1\n");
+    h.expect("bang.tab", "!\ttrue; echo $?", 0, "1\n");
+    h.expect("bang.cmd.rc", "!   echo ok", 1, "ok\n");
+    h.expect("bang.last.cmd", "! true; echo ok", 0, "ok\n");
+
+    /* ---- multiple bangs and lone bang ---- */
+    h.expect("bang.double.true", "! ! true; echo $?", 0, "0\n");
+    h.expect("bang.double.false", "! ! false; echo $?", 0, "1\n");
+    h.expect("bang.triple.true", "! ! ! true; echo $?", 0, "1\n");
+    h.expect("bang.alone", "!", 1, "");
+    h.expect("bang.double.alone", "! !", 0, "");
+    h.expect("bang.triple.alone", "! ! !", 1, "");
+    h.expect("bang.semi", "! ; echo x", 0, "x\n");
+    h.expect("bang.double.semi", "! ! ; echo x", 0, "x\n");
+    h.expect("bang.twice.t", "! true; ! true; echo $?", 0, "1\n");
+    h.expect("bang.twice.f", "! true; ! false; echo $?", 0, "0\n");
+
+    /* ---- pipes and pipefail ---- */
+    h.expect("bang.pipe.hit", "! echo hi | grep hi; echo $?", 0, "hi\n1\n");
+    h.expect("bang.pipe.miss", "! echo hi | grep zz; echo $?", 0, "0\n");
+    h.expect("bang.pipe.tf", "! true | false; echo $?", 0, "0\n");
+    h.expect("bang.pipe.ft", "! false | true; echo $?", 0, "1\n");
+    h.expect("bang.pipe.cat.t", "! true | cat; echo $?", 0, "1\n");
+    h.expect("bang.pipe.cat.f", "! false | cat; echo $?", 0, "1\n");
+    h.expect("bang.pipe.cat3.f", "! false | cat | cat; echo $?", 0, "1\n");
+    h.expect("bang.pipe.normal", "true | cat; echo $?", 0, "0\n");
+    h.expect("bang.pipe.double", "! ! echo hi | cat; echo $?", 0, "hi\n0\n");
+    h.expect("bang.pf.on.tf", "set -o pipefail; ! true | false; echo $?", 0, "0\n");
+    h.expect("bang.pf.on.ft", "set -o pipefail; ! false | true; echo $?", 0, "0\n");
+    h.expect("bang.pf.on.ff", "set -o pipefail; ! false | false; echo $?", 0, "0\n");
+    h.expect("bang.pf.on.cat3", "set -o pipefail; ! false | cat | cat; echo $?", 0, "0\n");
+    h.expect("bang.pf.on.miss", "set -o pipefail; ! echo hi | grep zz; echo $?", 0, "0\n");
+    h.expect("bang.pf.off.normal", "set -o pipefail; true | false; echo $?", 0, "1\n");
+
+    /* ---- set -e exemption ---- */
+    h.sh = Shell::new(0);
+    h.expect("bang.e.t", "set -e; ! true; echo after", 0, "after\n");
+    h.expect("bang.e.f", "set -e; ! false; echo after", 0, "after\n");
+    h.expect("bang.e.pipe", "set -e; ! false | true; echo after", 0, "after\n");
+    h.expect("bang.e.pipe3", "set -e; ! false | false; echo after", 0, "after\n");
+    h.expect("bang.e.status", "set -e; ! true; echo st=$?; echo after", 0, "st=1\nafter\n");
+    h.expect("bang.e.alone.rc", "set -e; ! true", 1, "");
+    h.expect("bang.e.alone.after", "echo after", 0, "after\n");
+    h.sh = Shell::new(0);
+    h.expect("bang.e.false.rc", "set -e; ! false", 0, "");
+    h.expect("bang.e.eval", "set -e; eval '! true'; echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("bang.e.subst.fail", "set -e; x=$( ! true ); echo after", 1, "");
+    h.sh = Shell::new(0);
+    h.expect("bang.e.subst.ok", "set -e; x=$( ! false ); echo after", 0, "after\n");
+
+    /* ---- xtrace omits the reserved word ---- */
+    h.sh = Shell::new(0);
+    h.expect(
+        "bang.trace",
+        "set -o xtrace; ! true; echo \"st=$?\"; set +o xtrace",
+        0,
+        "+ true\n+ echo st=1\nst=1\n+ set +o xtrace\n",
+    );
+
+    /* ---- words that are not the reserved word ---- */
+    h.sh = Shell::new(0);
+    h.expect("bang.word.echo", "echo !", 0, "!\n");
+    h.expect("bang.word.echo2", "echo ! !", 0, "! !\n");
+    h.expect("bang.word.quoted", "echo \"!\"", 0, "!\n");
+    h.expect("bang.word.single", "echo '!'", 0, "!\n");
+    h.expect("bang.word.gluem", "!echo hi; echo $?", 0, "!echo: command not found\n127\n");
+    h.expect("bang.word.escaped", "\\! true; echo $?", 0, "!: command not found\n127\n");
+    h.expect("bang.word.double", "echo ! !", 0, "! !\n");
+
+    /* ---- assignments and builtins ---- */
+    h.expect("bang.assign", "! x=1; echo $?; echo x=$x", 0, "1\nx=1\n");
+    h.expect("bang.export", "! export V=1; echo $? V=$V", 0, "1 V=1\n");
+    h.expect("bang.unset", "! unset V; echo $?", 0, "1\n");
+    h.expect("bang.test.t", "! test 1 = 1; echo $?", 0, "1\n");
+    h.expect("bang.test.f", "! test 1 = 2; echo $?", 0, "0\n");
+    h.expect("bang.bracket", "x=1; ! [ \"$x\" = 2 ]; echo $?", 0, "0\n");
+    h.expect("bang.double.assign", "x=1; ! ! x=2; echo $? x=$x", 0, "0 x=2\n");
+
+    /* ---- redirections are normal command failures and negate ---- */
+    h.expect("bang.redir.null", "! true > /dev/null; echo $?", 0, "1\n");
+    h.expect(
+        "bang.redir.in.missing",
+        "! cat < /no/such/file; echo $?",
+        0,
+        "nsh: cannot open: /no/such/file\n0\n",
+    );
+    h.expect(
+        "bang.redir.out.missing",
+        "! echo hi > /no/such/dir/file; echo $?",
+        0,
+        "nsh: redirect: cannot open /no/such/dir/file\n0\n",
+    );
+    h.sh = Shell::new(0);
+    h.expect(
+        "bang.e.redir.missing",
+        "set -e; ! cat < /no/such/file; echo after",
+        0,
+        "nsh: cannot open: /no/such/file\nafter\n",
+    );
+
+    /* ---- expansion errors stay fatal and are not negated ---- */
+    h.sh = Shell::new(0);
+    h.expect("bang.xerr", "! echo ${x:?boom}; echo $?", 1, "nsh: x: boom\n");
+    h.sh = Shell::new(0);
+    h.expect("bang.arith", "! echo $((1/0)); echo $?", 1, "nsh: arithmetic error: division by 0\n");
+    h.sh = Shell::new(0);
+    h.expect("bang.e.xerr", "set -e; ! echo ${x:?boom}; echo after", 1, "nsh: x: boom\n");
+
+    /* ---- substitution and eval ---- */
+    h.sh = Shell::new(0);
+    h.expect("bang.subst.f", "x=$( ! false; echo $? ); echo \"sub=$x\"", 0, "sub=0\n");
+    h.expect("bang.subst.rc.t", "x=$( ! true ); echo \"rc=$? [$x]\"", 0, "rc=1 []\n");
+    h.expect("bang.subst.rc.f", "x=$( ! false ); echo \"rc=$? [$x]\"", 0, "rc=0 []\n");
+    h.expect("bang.eval.f", "eval '! false'; echo \"st=$?\"", 0, "st=0\n");
+    h.expect("bang.eval.t", "eval '! true'; echo \"st=$?\"", 0, "st=1\n");
+    h.expect("bang.eval.and", "eval '! false && echo yes'; echo \"st=$?\"", 0, "yes\nst=0\n");
+    h.expect("bang.neg.eval", "! eval 'false'; echo $?", 0, "0\n");
+
+    /* ---- syntax errors around a missing command ---- */
+    h.sh = Shell::new(0);
+    h.expect("bang.syn.and", "! && echo yes", 2, "nsh: syntax error: unexpected token '&&'\n");
+    h.expect("bang.syn.or", "! || echo yes", 2, "nsh: syntax error: unexpected token '||'\n");
+    h.expect("bang.syn.pipe", "! | cat", 2, "nsh: syntax error: unexpected token '|'\n");
+    h.expect("bang.syn.after.pipe", "echo hi | ! cat", 2, "nsh: syntax error: unexpected token '!'\n");
+    h.expect("bang.syn.mid", "! true | ! false", 2, "nsh: syntax error: unexpected token '!'\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
