@@ -1563,6 +1563,338 @@ fn pf_sign_prefix(neg: bool, plus: bool, space: bool) -> ([u8; 1], usize) {
     (prefix, plen)
 }
 
+/// Convert a non-zero value `mant * 10^exp10` into the 64-bit significand
+/// and binary exponent of an x87 long double (64-bit significand), the
+/// format `%a`/`%A` prints. Returns `(sig, exp2, overflow)`: normal values
+/// have bit 63 of `sig` set and value `sig * 2^(exp2 - 63)`; zero is an
+/// underflow (including subnormals below 2^-16445); `overflow` means the
+/// magnitude reached 2^16384 (`inf`). All arithmetic stays in integers and
+/// keeps ~120 significant bits while scaling by 5, so the final 64-bit
+/// round-to-nearest-even agrees with glibc for operands with up to 38 digits.
+fn pf_dec_to_bin(mant: u128, exp10: i32) -> (u64, i32, bool) {
+    if mant == 0 {
+        return (0, 0, false);
+    }
+    let mut sticky = false;
+    let (m, scale): (u128, i64);
+    if exp10 >= 0 {
+        let mut mm = mant;
+        let mut dropped: i64 = 0;
+        let mut k = exp10;
+        while k > 0 {
+            while mm > u128::MAX / 5 {
+                if (mm & 1) != 0 {
+                    sticky = true;
+                }
+                mm >>= 1;
+                dropped += 1;
+            }
+            mm *= 5;
+            k -= 1;
+            let top = exp10 as i64 + dropped + (128 - mm.leading_zeros()) as i64 - 1;
+            if top > 16390 {
+                return (0, 0, true);
+            }
+        }
+        m = mm;
+        scale = exp10 as i64 + dropped;
+    } else {
+        let k = -(exp10 as i64);
+        let mut q = mant;
+        let mut s: i64 = 0;
+        let mut n = k;
+        while n > 0 {
+            while q != 0 && q < (1u128 << 120) {
+                q <<= 1;
+                s += 1;
+            }
+            let rem = q % 5;
+            q /= 5;
+            if rem != 0 {
+                sticky = true;
+            }
+            n -= 1;
+            if q != 0 {
+                let top = -(s + k) + (128 - q.leading_zeros()) as i64 - 1;
+                if top < -16500 {
+                    return (0, 0, false);
+                }
+            }
+        }
+        m = q;
+        scale = -(s + k);
+    }
+    let l = (128 - m.leading_zeros()) as i64;
+    let mut sig: u64;
+    let mut top_exp: i64;
+    if l > 64 {
+        let sh = (l - 64) as u32;
+        sig = (m >> sh) as u64;
+        let round = ((m >> (sh - 1)) & 1) != 0;
+        let low = if sh > 1 {
+            (m & ((1u128 << (sh - 1)) - 1)) != 0
+        } else {
+            false
+        };
+        if round && (low || sticky || (sig & 1) != 0) {
+            if sig == u64::MAX {
+                sig = 1u64 << 63;
+                top_exp = scale + l;
+            } else {
+                sig += 1;
+                top_exp = scale + l - 1;
+            }
+        } else {
+            top_exp = scale + l - 1;
+        }
+    } else if l < 64 {
+        sig = (m as u64) << (64 - l);
+        top_exp = scale + l - 1;
+    } else {
+        sig = m as u64;
+        top_exp = scale + l - 1;
+    }
+    if top_exp >= 16384 {
+        return (0, 0, true);
+    }
+    /* Long double halves the precision below 2^-16382: round the
+     * significand to the subnormal grid (step 2^-16445), then normalise the
+     * remaining bits so `%a` prints `0x1.8p-16444` rather than the
+     * `0x0.000...p-16382` form. */
+    if top_exp < -16382 {
+        let kk = -16382 - top_exp;
+        let q: u64;
+        if kk >= 64 {
+            if kk == 64 {
+                let low = (sig & 0x7fff_ffff_ffff_ffff) != 0;
+                q = if low { 1 } else { 0 };
+            } else {
+                q = 0;
+            }
+        } else {
+            let kku = kk as u32;
+            let mut qq = sig >> kku;
+            let round = ((sig >> (kku - 1)) & 1) != 0;
+            let low = if kku > 1 {
+                (sig & ((1u64 << (kku - 1)) - 1)) != 0
+            } else {
+                false
+            };
+            if round && (low || (qq & 1) != 0) {
+                qq += 1;
+            }
+            q = qq;
+        }
+        if q == 0 {
+            return (0, 0, false);
+        }
+        let h = 63 - q.leading_zeros();
+        top_exp = h as i64 - 16445;
+        sig = q << (63 - h);
+    }
+    (sig, top_exp as i32, false)
+}
+
+fn pf_a_nib(d: u8, upper: bool) -> u8 {
+    if d < 10 {
+        b'0' + d
+    } else if upper {
+        b'A' + (d - 10)
+    } else {
+        b'a' + (d - 10)
+    }
+}
+
+fn pf_a_exp_len(top: i32) -> usize {
+    let mut v: u64 = if top < 0 { -(top as i64) as u64 } else { top as u64 };
+    let mut n = 1usize;
+    while v >= 10 {
+        v /= 10;
+        n += 1;
+    }
+    n + 2
+}
+
+fn pf_a_exp(out: &mut dyn Sink, top: i32, upper: bool) {
+    putc(out, if upper { b'P' } else { b'p' });
+    putc(out, if top < 0 { b'-' } else { b'+' });
+    let mut v: u64 = if top < 0 { -(top as i64) as u64 } else { top as u64 };
+    let mut tmp = [0u8; 12];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        putc(out, tmp[n]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pf_a_body(
+    out: &mut dyn Sink,
+    lead: u8,
+    dot: bool,
+    digs: &[u8],
+    pad_zeros: usize,
+    top: i32,
+    upper: bool,
+) {
+    putc(out, lead);
+    if dot {
+        putc(out, b'.');
+    }
+    putb(out, digs);
+    for _ in 0..pad_zeros {
+        putc(out, b'0');
+    }
+    pf_a_exp(out, top, upper);
+}
+
+/// `%a` / `%A`: C99 hexadecimal float (`0x1.999999999999999ap-4`). The
+/// operand is parsed like `%f` (so `inf`/`nan` and hex inputs work), then
+/// converted to the 64-bit long double significand with integer scaling.
+/// Default precision prints the exact stored bits and trims trailing zeros;
+/// an explicit precision rounds half-to-even at that hex digit and keeps
+/// trailing zeros (with `#` forcing a point when precision is 0). Rounding
+/// can carry the leading digit to `2` without changing the exponent, matching
+/// glibc (`%.0a 1.5` -> `0x2p+0`, `%.1a 15.9` -> `0x2.0p+3`). The `0` flag
+/// pads after `0x`, not before it (`%012a 1.5` -> `0x00001.8p+0`).
+#[allow(clippy::too_many_arguments)]
+fn pf_hexfloat(
+    out: &mut dyn Sink,
+    arg: Option<&[u8]>,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+    upper: bool,
+    status: &mut i32,
+) {
+    let (neg, mant, exp10) = match pf_float_arg(out, arg, status) {
+        PfFloat::Num(n, m, e) => (n, m, e),
+        PfFloat::Inf(n) => {
+            pf_nonfinite(out, n, false, upper, plus, space, width, left);
+            return;
+        }
+        PfFloat::Nan(n) => {
+            pf_nonfinite(out, n, true, upper, plus, space, width, left);
+            return;
+        }
+    };
+    let (sig, top, over) = if mant == 0 {
+        (0u64, 0i32, false)
+    } else {
+        pf_dec_to_bin(mant, exp10)
+    };
+    if over {
+        pf_nonfinite(out, neg, false, upper, plus, space, width, left);
+        return;
+    }
+    let (prefix, plen) = pf_sign_prefix(neg, plus, space);
+    let xch = if upper { b'X' } else { b'x' };
+    let mut digs = [0u8; 16];
+    let mut ndigs = 0usize;
+    let mut pad_zeros = 0usize;
+    let mut lead = if sig == 0 { b'0' } else { b'1' };
+    let mut dot = false;
+    match prec {
+        None => {
+            if sig != 0 {
+                let frac64 = (sig & 0x7fff_ffff_ffff_ffff) << 1;
+                for j in 0..16 {
+                    digs[j] = pf_a_nib(((frac64 >> (60 - 4 * j)) & 15) as u8, upper);
+                }
+                ndigs = 16;
+                while ndigs > 0 && digs[ndigs - 1] == b'0' {
+                    ndigs -= 1;
+                }
+            }
+            dot = ndigs > 0 || alt;
+        }
+        Some(p) => {
+            dot = p > 0 || alt;
+            if p < 16 {
+                if sig != 0 {
+                    let k = 4 * p;
+                    let sh = 63 - k;
+                    let mut q = sig >> sh;
+                    let round = ((sig >> (sh - 1)) & 1) != 0;
+                    let low = if sh > 1 {
+                        (sig & ((1u64 << (sh - 1)) - 1)) != 0
+                    } else {
+                        false
+                    };
+                    if round && (low || (q & 1) != 0) {
+                        q += 1;
+                    }
+                    if q == (1u64 << (k + 1)) {
+                        lead = b'2';
+                        pad_zeros = p;
+                    } else if p > 0 {
+                        let kk = k as u32;
+                        for j in 0..p {
+                            digs[j] = pf_a_nib(((q >> (kk - 4 - 4 * j as u32)) & 15) as u8, upper);
+                        }
+                        ndigs = p;
+                    }
+                } else {
+                    pad_zeros = p;
+                }
+            } else if p >= 16 {
+                if sig != 0 {
+                    let frac64 = (sig & 0x7fff_ffff_ffff_ffff) << 1;
+                    for j in 0..16 {
+                        digs[j] = pf_a_nib(((frac64 >> (60 - 4 * j)) & 15) as u8, upper);
+                    }
+                    ndigs = 16;
+                    pad_zeros = p - 16;
+                } else {
+                    pad_zeros = p;
+                }
+            }
+        }
+    }
+    let body_len = 1 + if dot { 1 } else { 0 } + ndigs + pad_zeros + pf_a_exp_len(top);
+    let total = plen + 2 + body_len;
+    let pad = if width > total { width - total } else { 0 };
+    if left {
+        putb(out, &prefix[..plen]);
+        putc(out, b'0');
+        putc(out, xch);
+        pf_a_body(out, lead, dot, &digs[..ndigs], pad_zeros, top, upper);
+        for _ in 0..pad {
+            putc(out, b' ');
+        }
+    } else if zero {
+        putb(out, &prefix[..plen]);
+        putc(out, b'0');
+        putc(out, xch);
+        for _ in 0..pad {
+            putc(out, b'0');
+        }
+        pf_a_body(out, lead, dot, &digs[..ndigs], pad_zeros, top, upper);
+    } else {
+        for _ in 0..pad {
+            putc(out, b' ');
+        }
+        putb(out, &prefix[..plen]);
+        putc(out, b'0');
+        putc(out, xch);
+        pf_a_body(out, lead, dot, &digs[..ndigs], pad_zeros, top, upper);
+    }
+}
+
 /// `%e` / `%E`: scientific notation with `prec` digits after the point
 /// (default 6). The mantissa is rounded first so `9.999` with `%.2e`
 /// promotes to `1.00e+01`, and `#` keeps the point at precision 0.
@@ -2384,6 +2716,10 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                 b'g' | b'G' => {
                     let a = next_arg(args, &mut ai);
                     pf_general(out, a, plus, space, alt, width, left, zero, prec, conv == b'G', &mut status);
+                }
+                b'a' | b'A' => {
+                    let a = next_arg(args, &mut ai);
+                    pf_hexfloat(out, a, plus, space, alt, width, left, zero, prec, conv == b'A', &mut status);
                 }
                 _ => {
                     eputs(out, "printf: %");

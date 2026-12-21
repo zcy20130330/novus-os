@@ -1167,6 +1167,7 @@ fn main() {
     test_shell_posix_467(&mut h);
     test_shell_posix_468(&mut h);
     test_shell_posix_469(&mut h);
+    test_shell_posix_470(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4319,6 +4320,174 @@ fn test_shell_posix_469(h: &mut Harness) {
         "printf -v v '%f' 0x10g; echo \"rc=$? v=[$v]\"",
         0,
         "printf: 0x10g: invalid hex number\nrc=1 v=[16.000000]\n",
+    );
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_470(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- default %a hex-float rendering of decimal operands ---- */
+    h.expect("hexf470.zero", "printf '<%a>\\n' 0", 0, "<0x0p+0>\n");
+    h.expect("hexf470.negzero", "printf '<%a>\\n' -0", 0, "<-0x0p+0>\n");
+    h.expect("hexf470.one", "printf '<%a>\\n' 1", 0, "<0x1p+0>\n");
+    h.expect("hexf470.negone", "printf '<%a>\\n' -1", 0, "<-0x1p+0>\n");
+    h.expect("hexf470.two", "printf '<%a>\\n' 2", 0, "<0x1p+1>\n");
+    h.expect("hexf470.three", "printf '<%a>\\n' 3", 0, "<0x1.8p+1>\n");
+    h.expect("hexf470.half", "printf '<%a>\\n' 0.5", 0, "<0x1p-1>\n");
+    h.expect("hexf470.onehalf", "printf '<%a>\\n' 1.5", 0, "<0x1.8p+0>\n");
+    h.expect("hexf470.point1", "printf '<%a>\\n' 0.1", 0, "<0x1.999999999999999ap-4>\n");
+    h.expect("hexf470.ten", "printf '<%a>\\n' 10", 0, "<0x1.4p+3>\n");
+    h.expect("hexf470.hundred", "printf '<%a>\\n' 100", 0, "<0x1.9p+6>\n");
+    h.expect("hexf470.quarter", "printf '<%a>\\n' 0.25", 0, "<0x1p-2>\n");
+    h.expect("hexf470.eighth", "printf '<%a>\\n' 0.125", 0, "<0x1p-3>\n");
+    h.expect("hexf470.1e10", "printf '<%a>\\n' 1e10", 0, "<0x1.2a05f2p+33>\n");
+    h.expect("hexf470.1e-10", "printf '<%a>\\n' 1e-10", 0, "<0x1.b7cdfd9d7bdbab7ep-34>\n");
+    h.expect("hexf470.123.456", "printf '<%a>\\n' 123.456", 0, "<0x1.edd2f1a9fbe76c8cp+6>\n");
+    h.expect("hexf470.1e100", "printf '<%a>\\n' 1e100", 0, "<0x1.249ad2594c37cebp+332>\n");
+    h.expect("hexf470.1e1000", "printf '<%a>\\n' 1e1000", 0, "<0x1.e71b63f3ba7b580ap+3321>\n");
+    h.expect("hexf470.1e4930", "printf '<%a>\\n' 1e4930", 0, "<0x1.136c69ce8adff43ap+16377>\n");
+    h.expect("hexf470.1e-100", "printf '<%a>\\n' 1e-100", 0, "<0x1.bff2ee48e052fd7ap-333>\n");
+    h.expect("hexf470.1e-1000", "printf '<%a>\\n' 1e-1000", 0, "<0x1.0d152311513c28cep-3322>\n");
+    h.expect("hexf470.1e-4930", "printf '<%a>\\n' 1e-4930", 0, "<0x1.dbe4814fd831cb3ap-16378>\n");
+    h.expect("hexf470.15.9", "printf '<%a>\\n' 15.9", 0, "<0x1.fcccccccccccccccp+3>\n");
+    h.expect("hexf470.0.3", "printf '<%a>\\n' 0.3", 0, "<0x1.3333333333333334p-2>\n");
+    h.expect("hexf470.pi", "printf '<%a>\\n' 3.14159265358979323846", 0, "<0x1.921fb54442d1846ap+1>\n");
+    h.expect("hexf470.65535.999", "printf '<%a>\\n' 65535.999", 0, "<0x1.ffffff7ced916872p+15>\n");
+
+    /* ---- %A uppercase prefix, digits, point and exponent ---- */
+    h.expect("hexf470.A.zero", "printf '<%A>\\n' 0", 0, "<0X0P+0>\n");
+    h.expect("hexf470.A.one", "printf '<%A>\\n' 1", 0, "<0X1P+0>\n");
+    h.expect("hexf470.A.neg", "printf '<%A>\\n' -1", 0, "<-0X1P+0>\n");
+    h.expect("hexf470.A.point1", "printf '<%A>\\n' 0.1", 0, "<0X1.999999999999999AP-4>\n");
+    h.expect("hexf470.A.15.9", "printf '<%A>\\n' 15.9", 0, "<0X1.FCCCCCCCCCCCCCCCP+3>\n");
+    h.expect("hexf470.A.1e10", "printf '<%A>\\n' 1e10", 0, "<0X1.2A05F2P+33>\n");
+
+    /* ---- hex inputs, bounds and signed underflow ---- */
+    h.expect("hexf470.hex", "printf '<%a>\\n' 0x1.8p1", 0, "<0x1.8p+1>\n");
+    h.expect("hexf470.hex.100", "printf '<%a>\\n' 0x1p100", 0, "<0x1p+100>\n");
+    h.expect("hexf470.hex.long", "printf '<%a>\\n' 0x1.999999999999999ap-4", 0, "<0x1.999999999999999ap-4>\n");
+    h.expect("hexf470.hex.negzero", "printf '<%a>\\n' -0x0p0", 0, "<-0x0p+0>\n");
+    h.expect("hexf470.hex.Anegzero", "printf '<%A>\\n' -0x0p0", 0, "<-0X0P+0>\n");
+    h.expect("hexf470.hex.minsub", "printf '<%a>\\n' 0x1p-16445", 0, "<0x1p-16445>\n");
+    h.expect("hexf470.hex.belowsub", "printf '<%a>\\n' 0x1p-16446", 0, "<0x0p+0>\n");
+    h.expect("hexf470.hex.subnormal", "printf '<%a>\\n' 0x1p-16383", 0, "<0x1p-16383>\n");
+    h.expect("hexf470.hex.maxexp", "printf '<%a>\\n' 0x1p16383", 0, "<0x1p+16383>\n");
+    h.expect("hexf470.hex.overflow", "printf '<%a>\\n' 0x1p16384", 0, "<inf>\n");
+    h.expect("hexf470.dec.overflow", "printf '<%a>\\n' 1e4933", 0, "<inf>\n");
+    h.expect("hexf470.dec.underflow", "printf '<%a>\\n' -1e-5000", 0, "<-0x0p+0>\n");
+    h.expect("hexf470.dec.subnormal", "printf '<%a>\\n' 1e-4950", 0, "<0x1.8p-16444>\n");
+
+    /* ---- explicit precision: rounding, carry to 2, padding ---- */
+    h.expect("hexf470.p0.1", "printf '<%.0a>\\n' 1", 0, "<0x1p+0>\n");
+    h.expect("hexf470.p0.1.4", "printf '<%.0a>\\n' 1.4", 0, "<0x1p+0>\n");
+    h.expect("hexf470.p0.1.5", "printf '<%.0a>\\n' 1.5", 0, "<0x2p+0>\n");
+    h.expect("hexf470.p0.1.75", "printf '<%.0a>\\n' 1.75", 0, "<0x2p+0>\n");
+    h.expect("hexf470.p0.2.5", "printf '<%.0a>\\n' 2.5", 0, "<0x1p+1>\n");
+    h.expect("hexf470.p0.3.9", "printf '<%.0a>\\n' 3.9", 0, "<0x2p+1>\n");
+    h.expect("hexf470.p0.0.5", "printf '<%.0a>\\n' 0.5", 0, "<0x1p-1>\n");
+    h.expect("hexf470.p0.0.4", "printf '<%.0a>\\n' 0.4", 0, "<0x2p-2>\n");
+    h.expect("hexf470.p1.1.25", "printf '<%.1a>\\n' 1.25", 0, "<0x1.4p+0>\n");
+    h.expect("hexf470.p1.1.375", "printf '<%.1a>\\n' 1.375", 0, "<0x1.6p+0>\n");
+    h.expect("hexf470.p1.15.9", "printf '<%.1a>\\n' 15.9", 0, "<0x2.0p+3>\n");
+    h.expect("hexf470.p2.1", "printf '<%.2a>\\n' 1", 0, "<0x1.00p+0>\n");
+    h.expect("hexf470.p3.0.1", "printf '<%.3a>\\n' 0.1", 0, "<0x1.99ap-4>\n");
+    h.expect("hexf470.p10.0.1", "printf '<%.10a>\\n' 0.1", 0, "<0x1.999999999ap-4>\n");
+    h.expect("hexf470.p16.1", "printf '<%.16a>\\n' 1", 0, "<0x1.0000000000000000p+0>\n");
+    h.expect("hexf470.p20.1", "printf '<%.20a>\\n' 1", 0, "<0x1.00000000000000000000p+0>\n");
+    h.expect("hexf470.p0.zero", "printf '<%.0a>\\n' 0", 0, "<0x0p+0>\n");
+    h.expect("hexf470.p3.zero", "printf '<%.3a>\\n' 0", 0, "<0x0.000p+0>\n");
+    h.expect("hexf470.p1.sub", "printf '<%.1a>\\n' 0x1p-16445", 0, "<0x1.0p-16445>\n");
+    h.expect("hexf470.p4.sub", "printf '<%.4a>\\n' 0x1p-16445", 0, "<0x1.0000p-16445>\n");
+    h.expect("hexf470.p16.sub", "printf '<%.16a>\\n' 0x1p-16445", 0, "<0x1.0000000000000000p-16445>\n");
+
+    /* ---- # alternate form on nonzero and zero ---- */
+    h.expect("hexf470.alt.p0.1", "printf '<%#.0a>\\n' 1", 0, "<0x1.p+0>\n");
+    h.expect("hexf470.alt.1", "printf '<%#a>\\n' 1", 0, "<0x1.p+0>\n");
+    h.expect("hexf470.alt.neg1", "printf '<%#a>\\n' -1", 0, "<-0x1.p+0>\n");
+    h.expect("hexf470.alt.p0.zero", "printf '<%#.0a>\\n' 0", 0, "<0x0.p+0>\n");
+    h.expect("hexf470.alt.zero", "printf '<%#a>\\n' 0", 0, "<0x0.p+0>\n");
+    h.expect("hexf470.alt.negzero", "printf '<%#a>\\n' -0", 0, "<-0x0.p+0>\n");
+
+    /* ---- sign, width, left and zero padding after 0x ---- */
+    h.expect("hexf470.plus", "printf '<%+a>\\n' 1.5", 0, "<+0x1.8p+0>\n");
+    h.expect("hexf470.space", "printf '<% a>\\n' 1.5", 0, "< 0x1.8p+0>\n");
+    h.expect("hexf470.plusneg", "printf '<%+a>\\n' -1.5", 0, "<-0x1.8p+0>\n");
+    h.expect("hexf470.zero", "printf '<%012a>\\n' 1.5", 0, "<0x00001.8p+0>\n");
+    h.expect("hexf470.zero.neg", "printf '<%+012a>\\n' -1.5", 0, "<-0x0001.8p+0>\n");
+    h.expect("hexf470.zero.space", "printf '<% 012a>\\n' 1.5", 0, "< 0x0001.8p+0>\n");
+    h.expect("hexf470.zero.zero", "printf '<%012a>\\n' 0", 0, "<0x0000000p+0>\n");
+    h.expect("hexf470.left", "printf '<%-12a>\\n' 1.5", 0, "<0x1.8p+0    >\n");
+    h.expect("hexf470.width.p2", "printf '<%15.2a>\\n' 1.5", 0, "<      0x1.80p+0>\n");
+    h.expect("hexf470.left.p2", "printf '<%-15.2a>\\n' 1.5", 0, "<0x1.80p+0      >\n");
+    h.expect("hexf470.zero.p2", "printf '<%015.2a>\\n' 1.5", 0, "<0x0000001.80p+0>\n");
+
+    /* ---- non-finite operands ---- */
+    h.expect("hexf470.inf", "printf '<%a>\\n' inf", 0, "<inf>\n");
+    h.expect("hexf470.A.inf", "printf '<%A>\\n' inf", 0, "<INF>\n");
+    h.expect("hexf470.nan.neg", "printf '<%a>\\n' -nan", 0, "<-nan>\n");
+    h.expect("hexf470.A.nan.neg", "printf '<%A>\\n' -nan", 0, "<-NAN>\n");
+    h.expect("hexf470.inf.plus", "printf '<%+a>\\n' nan", 0, "<+nan>\n");
+    h.expect("hexf470.nan.space", "printf '<% a>\\n' nan", 0, "< nan>\n");
+    h.expect("hexf470.inf.width", "printf '<%10a>\\n' inf", 0, "<       inf>\n");
+    h.expect("hexf470.inf.zeropad", "printf '<%010a>\\n' inf", 0, "<       inf>\n");
+    h.expect("hexf470.inf.left", "printf '<%-10a>\\n' inf", 0, "<inf       >\n");
+    h.expect("hexf470.inf.prec", "printf '<%.2a>\\n' inf", 0, "<inf>\n");
+    h.expect("hexf470.A.inf.width", "printf '<%12.2A>\\n' -inf", 0, "<        -INF>\n");
+
+    /* ---- missing arg, trailing garbage and diagnostics ---- */
+    h.expect("hexf470.missing", "printf '<%a>\\n'", 0, "<0x0p+0>\n");
+    h.expect(
+        "hexf470.tail",
+        "printf '<%a>\\n' 1.5x",
+        1,
+        "<printf: 1.5x: invalid number\n0x1.8p+0>\n",
+    );
+    h.expect(
+        "hexf470.hextail",
+        "printf '<%a>\\n' 0x1.8p1z",
+        1,
+        "<printf: 0x1.8p1z: invalid hex number\n0x1.8p+1>\n",
+    );
+    h.expect(
+        "hexf470.bad",
+        "printf '<%a>\\n' foo",
+        1,
+        "<printf: foo: invalid number\n0x0p+0>\n",
+    );
+    h.expect(
+        "hexf470.empty",
+        "printf '<%a>\\n' ''",
+        1,
+        "<printf: : invalid number\n0x0p+0>\n",
+    );
+    h.expect(
+        "hexf470.spaces",
+        "printf '<%a>\\n' ' 1.5 '",
+        1,
+        "<printf:  1.5 : invalid number\n0x1.8p+0>\n",
+    );
+
+    /* ---- integration with -v ---- */
+    h.expect(
+        "hexf470.v",
+        "printf -v v '%a' 123.456; echo \"[$v]\"",
+        0,
+        "[0x1.edd2f1a9fbe76c8cp+6]\n",
+    );
+    h.expect(
+        "hexf470.v.A",
+        "printf -v v '%A' 0.1; echo \"[$v]\"",
+        0,
+        "[0X1.999999999999999AP-4]\n",
+    );
+    h.expect(
+        "hexf470.v.tail",
+        "printf -v v '%a' 1.5x; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: 1.5x: invalid number\nrc=1 v=[0x1.8p+0]\n",
     );
 
     /* Leave the shell in its default option state for any later test. */
