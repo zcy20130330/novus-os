@@ -1136,29 +1136,39 @@ fn pf_unsigned(n: &PfNum) -> u64 {
     }
 }
 
-/// Parse a decimal operand of `%f` into `(negative, mantissa, exp10)` with
-/// value = sign * mantissa * 10^exp10. Digits, an optional fraction and an
-/// optional `e±N` exponent are accepted; anything else is `None`.
-fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32)> {
+/// Parse a decimal operand of `%f`/`%e`/`%g` into `(negative, mantissa,
+/// exp10, trailing)` with value = sign * mantissa * 10^exp10. Leading
+/// blanks, a sign, digits, an optional fraction and a valid `e±N` exponent
+/// are accepted. Like C's `strtod` (and bash's `printf`), the number ends
+/// at the first byte that cannot continue it: `1.5x` yields 1.5 with
+/// `trailing = true` and `1e` yields 1 (the dangling exponent is not
+/// consumed). `None` means there were no digits at all, so the operand
+/// formats as zero and reports `invalid number`.
+fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32, bool)> {
     let arg = arg?;
-    let s = pf_trim(arg);
-    if s.is_empty() {
+    let mut i = 0usize;
+    while i < arg.len()
+        && (arg[i] == b' ' || arg[i] == b'\t' || arg[i] == b'\n' || arg[i] == b'\r'
+            || arg[i] == 0x0b || arg[i] == 0x0c)
+    {
+        i += 1;
+    }
+    if i >= arg.len() {
         return None;
     }
-    let mut i = 0usize;
     let mut neg = false;
-    if s[i] == b'-' {
+    if arg[i] == b'-' {
         neg = true;
         i += 1;
-    } else if s[i] == b'+' {
+    } else if arg[i] == b'+' {
         i += 1;
     }
     let mut mant: u128 = 0;
     let mut ndig = 0usize;
     let mut frac = 0i32;
     let mut dot = false;
-    while i < s.len() {
-        let c = s[i];
+    while i < arg.len() {
+        let c = arg[i];
         if c.is_ascii_digit() {
             mant = mant.checked_mul(10)?.checked_add((c - b'0') as u128)?;
             ndig += 1;
@@ -1177,37 +1187,37 @@ fn pf_decimal(arg: Option<&[u8]>) -> Option<(bool, u128, i32)> {
         return None;
     }
     let mut exp10: i32 = 0;
-    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
-        i += 1;
+    if i < arg.len() && (arg[i] == b'e' || arg[i] == b'E') {
+        let mut j = i + 1;
         let mut eneg = false;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            eneg = s[i] == b'-';
-            i += 1;
+        if j < arg.len() && (arg[j] == b'+' || arg[j] == b'-') {
+            eneg = arg[j] == b'-';
+            j += 1;
         }
+        let dstart = j;
         let mut ev: i32 = 0;
-        let mut ed = 0usize;
-        while i < s.len() && s[i].is_ascii_digit() {
-            ev = ev.saturating_mul(10).saturating_add((s[i] - b'0') as i32);
+        while j < arg.len() && arg[j].is_ascii_digit() {
+            ev = ev.saturating_mul(10).saturating_add((arg[j] - b'0') as i32);
             if ev > 100000 {
                 ev = 100000;
             }
-            i += 1;
-            ed += 1;
+            j += 1;
         }
-        if ed == 0 {
-            return None;
+        /* Only consume the exponent when at least one digit followed it;
+         * otherwise `e`/`e+` is trailing garbage and the mantissa stands. */
+        if j > dstart {
+            exp10 = if eneg { -ev } else { ev };
+            i = j;
         }
-        exp10 = if eneg { -ev } else { ev };
     }
-    if i != s.len() {
-        return None;
-    }
-    Some((neg, mant, exp10 - frac))
+    Some((neg, mant, exp10 - frac, i != arg.len()))
 }
 
 /// Parse a floating conversion operand (`%f`/`%e`/`%g`): a missing argument
-/// is zero, anything `pf_decimal` rejects reports `invalid number` and is
-/// formatted as zero with status 1, matching bash's C printf.
+/// is zero, no leading number reports `invalid number` and formats zero,
+/// and a valid numeric prefix with trailing bytes (`1.5x`) formats that
+/// prefix while still reporting `invalid number` and status 1, matching
+/// bash's C printf.
 fn pf_float_arg(
     out: &mut dyn Sink,
     arg: Option<&[u8]>,
@@ -1217,7 +1227,15 @@ fn pf_float_arg(
         /* Missing argument: zero with no error (`printf '%f %f' 1.5`). */
         None => (false, 0u128, 0i32),
         Some(a) => match pf_decimal(Some(a)) {
-            Some(v) => v,
+            Some((neg, mant, exp10, trailing)) => {
+                if trailing {
+                    eputs(out, "printf: ");
+                    eputb(out, a);
+                    eputs(out, ": invalid number\n");
+                    *status = 1;
+                }
+                (neg, mant, exp10)
+            }
             None => {
                 eputs(out, "printf: ");
                 eputb(out, a);
@@ -1700,6 +1718,183 @@ fn pf_str(out: &mut dyn Sink, s: &[u8], width: usize, left: bool, prec: Option<u
     }
 }
 
+/// Length of a well-formed UTF-8 sequence starting at `b[i]` (2-4 bytes),
+/// or 0 when the byte is ASCII, stray, overlong, surrogate or truncated.
+fn pf_utf8_len(b: &[u8], i: usize) -> usize {
+    let c = b[i];
+    let (len, lo, hi) = match c {
+        0xc2..=0xdf => (2usize, 0x80u8, 0xbfu8),
+        0xe0 => (3, 0xa0, 0xbf),
+        0xe1..=0xec => (3, 0x80, 0xbf),
+        0xed => (3, 0x80, 0x9f),
+        0xee..=0xef => (3, 0x80, 0xbf),
+        0xf0 => (4, 0x90, 0xbf),
+        0xf1..=0xf3 => (4, 0x80, 0xbf),
+        0xf4 => (4, 0x80, 0x8f),
+        _ => return 0,
+    };
+    if i + len > b.len() || b[i + 1] < lo || b[i + 1] > hi {
+        return 0;
+    }
+    for k in i + 2..i + len {
+        if b[k] & 0xc0 != 0x80 {
+            return 0;
+        }
+    }
+    len
+}
+
+/// `%q` needs the ANSI-C `$'...'` form when the operand contains a control
+/// byte or bytes that are not valid UTF-8; plain printable text uses
+/// backslashes (or single quotes for `%#q`).
+fn pf_q_needs_ansi(b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c < 0x20 || c == 0x7f {
+            return true;
+        }
+        if c < 0x80 {
+            i += 1;
+            continue;
+        }
+        let l = pf_utf8_len(b, i);
+        if l == 0 {
+            return true;
+        }
+        i += l;
+    }
+    false
+}
+
+fn pf_q_octal(out: &mut dyn Sink, c: u8) {
+    putc(out, b'\\');
+    putc(out, b'0' + (c >> 6));
+    putc(out, b'0' + ((c >> 3) & 7));
+    putc(out, b'0' + (c & 7));
+}
+
+/// Bash's `%q` ANSI-C quoting form: `$'...'` with the same short escapes
+/// (`\a \b \t \n \v \f \r \E`), `\'`/`\\`, three-digit octal for other
+/// control and malformed bytes, and valid UTF-8 left readable.
+fn pf_q_ansi(out: &mut dyn Sink, b: &[u8]) {
+    putb(out, b"$'");
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x80 {
+            let l = pf_utf8_len(b, i);
+            if l > 0 {
+                putb(out, &b[i..i + l]);
+                i += l;
+            } else {
+                pf_q_octal(out, c);
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            0x07 => putb(out, b"\\a"),
+            0x08 => putb(out, b"\\b"),
+            b'\t' => putb(out, b"\\t"),
+            b'\n' => putb(out, b"\\n"),
+            0x0b => putb(out, b"\\v"),
+            0x0c => putb(out, b"\\f"),
+            b'\r' => putb(out, b"\\r"),
+            0x1b => putb(out, b"\\E"),
+            b'\'' => putb(out, b"\\'"),
+            b'\\' => putb(out, b"\\\\"),
+            0x20..=0x7e => putc(out, c),
+            _ => pf_q_octal(out, c),
+        }
+        i += 1;
+    }
+    putc(out, b'\'');
+}
+
+/// Bash's default `%q` quoting for control-free text: backslash-escape the
+/// shell metacharacters, `#` only at the start of the word and `~` only
+/// where bash's tilde expansion can see it (word start, or right after
+/// `=`/`:`). Safe punctuation stays bare, and valid UTF-8 is emitted raw.
+fn pf_q_plain(out: &mut dyn Sink, b: &[u8]) {
+    if b.is_empty() {
+        putb(out, b"''");
+        return;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x80 {
+            let l = pf_utf8_len(b, i);
+            if l > 0 {
+                putb(out, &b[i..i + l]);
+                i += l;
+            } else {
+                pf_q_octal(out, c);
+                i += 1;
+            }
+            continue;
+        }
+        let prev = if i == 0 { 0 } else { b[i - 1] };
+        let safe = c.is_ascii_alphanumeric()
+            || matches!(c, b'@' | b'%' | b'+' | b'=' | b':' | b'/' | b'-' | b'_' | b'.')
+            || (c == b'#' && i > 0)
+            || (c == b'~' && i > 0 && prev != b'=' && prev != b':');
+        if safe {
+            putc(out, c);
+        } else {
+            putc(out, b'\\');
+            putc(out, c);
+        }
+        i += 1;
+    }
+}
+
+/// Bash's `%#q`: prefer single quotes (`'a b'`, embedding `'` as `'\''`)
+/// when the operand has no control/malformed bytes; anything that would be
+/// awkward inside single quotes still falls back to the `$'...'` form.
+fn pf_q_alt(out: &mut dyn Sink, b: &[u8]) {
+    if b.is_empty() {
+        putb(out, b"''");
+        return;
+    }
+    if pf_q_needs_ansi(b) {
+        pf_q_ansi(out, b);
+        return;
+    }
+    putc(out, b'\'');
+    for &c in b {
+        if c == b'\'' {
+            putb(out, b"'\\''");
+        } else {
+            putc(out, c);
+        }
+    }
+    putc(out, b'\'');
+}
+
+/// Format `%q`/`%#q`: quote the operand first, then apply precision and
+/// width to the quoted text (bash's `%.3q` on `a b` yields `a\ `, not a
+/// truncated operand re-quoted).
+fn pf_quote(
+    out: &mut dyn Sink,
+    arg: &[u8],
+    width: usize,
+    left: bool,
+    prec: Option<usize>,
+    alt: bool,
+) {
+    let mut cap = Capture::new();
+    if alt {
+        pf_q_alt(&mut cap, arg);
+    } else if pf_q_needs_ansi(arg) {
+        pf_q_ansi(&mut cap, arg);
+    } else {
+        pf_q_plain(&mut cap, arg);
+    }
+    pf_str(out, &cap.buf[..cap.len], width, left, prec);
+}
+
 fn next_arg<'a>(args: &[&'a [u8]], ai: &mut usize) -> Option<&'a [u8]> {
     if *ai < args.len() {
         let a = args[*ai];
@@ -1716,12 +1911,14 @@ fn next_arg<'a>(args: &[&'a [u8]], ai: &mut usize) -> Option<&'a [u8]> {
 ///
 /// Supported: backslash escapes in the format (`\n \t \r \a \b \e \f \v \\ \"
 /// \' \nnn` octal, `\xHH`, `\uHHHH`, `\UHHHHHHHH`); `%%` and the conversions
-/// `%s %b %c %d %i %u %o %x %X %f %F %e %E %g %G`; flags `- + space # 0`;
+/// `%s %b %c %q %d %i %u %o %x %X %f %F %e %E %g %G`; flags `- + space # 0`;
 /// field width and precision (literal or `*`); length modifiers are accepted
 /// and ignored (every integer is 64-bit). The format is reused until the
 /// arguments run out; `%b` interprets escapes in its argument and `\c` stops
-/// all output. A missing argument is empty / zero; an unknown conversion is
-/// reported as an invalid format character.
+/// all output; `%q` shell-quotes its operand (backslash escapes, `$'...'` for
+/// control/non-UTF-8 bytes) and `%#q` prefers single quotes. A missing
+/// argument is empty / zero; an unknown conversion is reported as an invalid
+/// format character.
 fn cmd_printf(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut var: Option<&[u8]> = None;
     let mut fi = 1usize;
@@ -1925,6 +2122,10 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                         }
                     }
                     pf_str(out, &cap.buf[..cap.len], width, left, prec);
+                }
+                b'q' => {
+                    let a = next_arg(args, &mut ai).unwrap_or(b"");
+                    pf_quote(out, a, width, left, prec, alt);
                 }
                 b'd' | b'i' => {
                     let n = pf_num(next_arg(args, &mut ai), out, &mut status);

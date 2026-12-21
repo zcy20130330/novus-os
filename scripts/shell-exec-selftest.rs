@@ -1165,6 +1165,7 @@ fn main() {
     test_shell_posix_465(&mut h);
     test_shell_posix_466(&mut h);
     test_shell_posix_467(&mut h);
+    test_shell_posix_468(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -3816,6 +3817,238 @@ fn test_shell_posix_467(h: &mut Harness) {
         "printf -v v 'x%f' abc; echo \"rc=$? v=[$v]\"",
         0,
         "printf: abc: invalid number\nrc=1 v=[x0.000000]\n",
+    );
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 468: `printf %q` / `%#q` shell quoting, plus C-`strtod`-style
+/// numeric-prefix parsing for `%f`/`%e`/`%g` operands with trailing bytes.
+/// Bash 5.3 C.utf8 (`probe468_q*.sh`, `probe468_f.sh`) is the oracle.
+fn test_shell_posix_468(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- %q: empty / missing / ordinary words ---- */
+    h.expect("q468.empty", "printf '<%q>\\n' ''", 0, "<''>\n");
+    h.expect("q468.missing", "printf '<%q>\\n'", 0, "<''>\n");
+    h.expect(
+        "q468.safe",
+        "printf '<%q>|<%q>|<%q>|<%q>\\n' abc 123 -x a_b.c/d:e@f%g+h=i",
+        0,
+        "<abc>|<123>|<-x>|<a_b.c/d:e@f%g+h=i>\n",
+    );
+    h.expect(
+        "q468.eq",
+        "printf '<%q><%q><%q><%q><%q><%q>\\n' a=b =x a:b a@b a+b a%b",
+        0,
+        "<a=b><=x><a:b><a@b><a+b><a%b>\n",
+    );
+    h.expect("q468.space", "printf '<%q>\\n' 'a b'", 0, "<a\\ b>\n");
+    h.expect("q468.spaces", "printf '<%q>\\n' 'a  b'", 0, "<a\\ \\ b>\n");
+    h.expect("q468.squote", "printf '<%q>\\n' \"a'b\"", 0, "<a\\'b>\n");
+    h.expect("q468.dquote", "printf '<%q>\\n' 'a\"b'", 0, "<a\\\"b>\n");
+    h.expect("q468.backslash", "printf '<%q>\\n' 'a\\b'", 0, "<a\\\\b>\n");
+    h.expect("q468.dollar", "printf '<%q>\\n' 'a$b'", 0, "<a\\$b>\n");
+    h.expect("q468.backtick", "printf '<%q>\\n' 'a`b'", 0, "<a\\`b>\n");
+    h.expect("q468.bang", "printf '<%q>\\n' 'a!b'", 0, "<a\\!b>\n");
+    h.expect("q468.glob", "printf '<%q>\\n' 'a*b?c[d]'", 0, "<a\\*b\\?c\\[d\\]>\n");
+    h.expect("q468.brace", "printf '<%q>\\n' '{a,b}'", 0, "<\\{a\\,b\\}>\n");
+    h.expect(
+        "q468.ops",
+        "printf '<%q>|<%q>|<%q>|<%q>|<%q>|<%q>|<%q>|<%q>\\n' ';' '&' '|' '<' '>' '(' ')' '^'",
+        0,
+        "<\\;>|<\\&>|<\\|>|<\\<>|<\\>>|<\\(>|<\\)>|<\\^>\n",
+    );
+    h.expect("q468.hash", "printf '<%q>|<%q>|<%q>\\n' '#' '#a' 'a#b'", 0, "<\\#>|<\\#a>|<a#b>\n");
+    h.expect(
+        "q468.tilde",
+        "printf '<%q>|<%q>|<%q>|<%q>\\n' '~' '~root' 'a~b' '~root/x'",
+        0,
+        "<\\~>|<\\~root>|<a~b>|<\\~root/x>\n",
+    );
+    h.expect(
+        "q468.tilde.ctx",
+        "printf '<%q>|<%q>|<%q>|<%q>\\n' 'a=~b' 'a:~b' 'a:.~' '~~~'",
+        0,
+        "<a=\\~b>|<a:\\~b>|<a:.~>|<\\~~~>\n",
+    );
+    h.expect("q468.url", "printf '<%q>\\n' 'http://x/y?a=1&b=2'", 0, "<http://x/y\\?a=1\\&b=2>\n");
+    h.expect("q468.utf8", "printf '<%q>|<%q>|<%q>\\n' '中文' 'é' 'a 中 b'", 0, "<中文>|<é>|<a\\ 中\\ b>\n");
+
+    /* ---- %q: control bytes and malformed UTF-8 switch to $'...' ---- */
+    h.expect("q468.tab", "printf '<%q>\\n' $'a\\tb'", 0, "<$'a\\tb'>\n");
+    h.expect("q468.newline", "printf '<%q>\\n' $'a\\nb'", 0, "<$'a\\nb'>\n");
+    h.expect("q468.cr", "printf '<%q>\\n' $'a\\rb'", 0, "<$'a\\rb'>\n");
+    h.expect("q468.esc", "printf '<%q>\\n' $'a\\033b'", 0, "<$'a\\Eb'>\n");
+    h.expect("q468.bell", "printf '<%q>\\n' $'\\a\\b'", 0, "<$'\\a\\b'>\n");
+    h.expect(
+        "q468.ctrl",
+        "printf '<%q>\\n' $'\\001\\002\\003\\033\\177'",
+        0,
+        "<$'\\001\\002\\003\\E\\177'>\n",
+    );
+    h.expect("q468.squote.ctrl", "printf '<%q>\\n' $'a\\'b\\nc'", 0, "<$'a\\'b\\nc'>\n");
+    h.expect("q468.utf8.ctrl", "printf '<%q>\\n' $'中\\nx'", 0, "<$'中\\nx'>\n");
+
+    /* ---- %q integrates with other conversions, -v and eval ---- */
+    h.expect("q468.mixed", "printf '%s=%q;' a 'b c'", 0, "a=b\\ c;");
+    h.expect("q468.v", "printf -v q '%q' 'a b'; printf '<%s>\\n' \"$q\"", 0, "<a\\ b>\n");
+    h.expect("q468.eval", "printf -v q '%q' 'a b'; eval \"x=$q\"; printf '<%s>\\n' \"$x\"", 0, "<a b>\n");
+    h.expect(
+        "q468.eval.squote",
+        "printf -v q '%q' \"a'b\"; eval \"x=$q\"; printf '<%s>\\n' \"$x\"",
+        0,
+        "<a'b>\n",
+    );
+    h.expect("q468.badconv", "printf '%Q' x", 1, "printf: %Q: invalid format character\n");
+
+    /* ---- %#q: single-quote form, ANSI-C fallback for control bytes ---- */
+    h.expect("q468.alt.empty", "printf '<%#q>\\n' ''", 0, "<''>\n");
+    h.expect("q468.alt.missing", "printf '<%#q>\\n'", 0, "<''>\n");
+    h.expect(
+        "q468.alt.basic",
+        "printf '<%#q>|<%#q>|<%#q>\\n' abc 'a b' \"a'b\"",
+        0,
+        "<'abc'>|<'a b'>|<'a'\\''b'>\n",
+    );
+    h.expect(
+        "q468.alt.special",
+        "printf '<%#q>|<%#q>|<%#q>\\n' 'a\"b' 'a$b' 'a\\b'",
+        0,
+        "<'a\"b'>|<'a$b'>|<'a\\b'>\n",
+    );
+    h.expect(
+        "q468.alt.meta",
+        "printf '<%#q>|<%#q>|<%#q>|<%#q>\\n' '~' '#a' 'a!b' 'a*b'",
+        0,
+        "<'~'>|<'#a'>|<'a!b'>|<'a*b'>\n",
+    );
+    h.expect("q468.alt.utf8", "printf '<%#q>\\n' '中文'", 0, "<'中文'>\n");
+    h.expect("q468.alt.newline", "printf '<%#q>\\n' $'line1\\nline2'", 0, "<$'line1\\nline2'>\n");
+    h.expect("q468.alt.squote.ctrl", "printf '<%#q>\\n' $'a\\'b\\nc'", 0, "<$'a\\'b\\nc'>\n");
+    h.expect("q468.alt.tab", "printf '<%#q>\\n' $'a\\tb'", 0, "<$'a\\tb'>\n");
+
+    /* ---- width and precision apply to the quoted result ---- */
+    h.expect("q468.width.right", "printf '[%10q]\\n' 'a b'", 0, "[      a\\ b]\n");
+    h.expect("q468.width.left", "printf '[%-10q]\\n' 'a b'", 0, "[a\\ b      ]\n");
+    h.expect("q468.prec.zero", "printf '[%.0q]\\n' abc", 0, "[]\n");
+    h.expect(
+        "q468.prec.abc",
+        "printf '[%.1q][%.2q][%.3q][%.4q]\\n' abc abc abc abc",
+        0,
+        "[a][ab][abc][abc]\n",
+    );
+    h.expect(
+        "q468.prec.quoted",
+        "printf '[%.2q][%.3q][%.4q]\\n' 'a b' 'a b' 'a b'",
+        0,
+        "[a\\][a\\ ][a\\ b]\n",
+    );
+    h.expect(
+        "q468.width.prec",
+        "printf '[%6.2q][%-6.2q]\\n' 'a b' 'a b'",
+        0,
+        "[    a\\][a\\    ]\n",
+    );
+    h.expect(
+        "q468.alt.prec",
+        "printf '[%#.2q][%#.4q][%#.5q]\\n' 'a b' 'a b' 'a b'",
+        0,
+        "['a]['a b]['a b']\n",
+    );
+    h.expect(
+        "q468.alt.width.prec",
+        "printf '[%#6.3q][%-#6.3q]\\n' abc abc",
+        0,
+        "[   'ab]['ab   ]\n",
+    );
+    h.expect(
+        "q468.flags",
+        "printf '[%+q][% q][%05q]\\n' 'a b' 'a b' 'a b'",
+        0,
+        "[a\\ b][a\\ b][ a\\ b]\n",
+    );
+
+    /* ---- %f/%e/%g: numeric prefix kept, trailing bytes report rc=1 ---- */
+    h.expect(
+        "f468.tail",
+        "printf '<%f>\\n' 1.5x",
+        1,
+        "<printf: 1.5x: invalid number\n1.500000>\n",
+    );
+    h.expect(
+        "f468.exp.tail",
+        "printf '<%f>\\n' 1.5e2abc",
+        1,
+        "<printf: 1.5e2abc: invalid number\n150.000000>\n",
+    );
+    h.expect(
+        "f468.dot.tail",
+        "printf '<%f>\\n' .5xyz",
+        1,
+        "<printf: .5xyz: invalid number\n0.500000>\n",
+    );
+    h.expect(
+        "f468.trailing.space",
+        "printf '<%f>\\n' '1.5 '",
+        1,
+        "<printf: 1.5 : invalid number\n1.500000>\n",
+    );
+    h.expect("f468.leading.space", "printf '<%f>\\n' ' 1.5'", 0, "<1.500000>\n");
+    h.expect(
+        "f468.e.bare",
+        "printf '<%f>\\n' 1e",
+        1,
+        "<printf: 1e: invalid number\n1.000000>\n",
+    );
+    h.expect(
+        "f468.e.plus",
+        "printf '<%f>\\n' 1e+",
+        1,
+        "<printf: 1e+: invalid number\n1.000000>\n",
+    );
+    h.expect(
+        "f468.dots",
+        "printf '<%f>\\n' 1..2",
+        1,
+        "<printf: 1..2: invalid number\n1.000000>\n",
+    );
+    h.expect(
+        "f468.dots2",
+        "printf '<%f>\\n' 1.2.3",
+        1,
+        "<printf: 1.2.3: invalid number\n1.200000>\n",
+    );
+    h.expect(
+        "f468.neg.tail",
+        "printf '<%f>\\n' -2.5px",
+        1,
+        "<printf: -2.5px: invalid number\n-2.500000>\n",
+    );
+    h.expect(
+        "f468.econv.tail",
+        "printf '<%e>\\n' 1.5x",
+        1,
+        "<printf: 1.5x: invalid number\n1.500000e+00>\n",
+    );
+    h.expect(
+        "f468.gconv.tail",
+        "printf '<%g>\\n' 0.5xyz",
+        1,
+        "<printf: 0.5xyz: invalid number\n0.5>\n",
+    );
+    h.expect(
+        "f468.reuse",
+        "printf '%f %f\\n' 1.5x 2",
+        1,
+        "printf: 1.5x: invalid number\n1.500000 2.000000\n",
+    );
+    h.expect(
+        "f468.pv",
+        "printf -v v 'x%f' 1.5x; echo \"rc=$? v=[$v]\"",
+        0,
+        "printf: 1.5x: invalid number\nrc=1 v=[x1.500000]\n",
     );
 
     /* Leave the shell in its default option state for any later test. */
