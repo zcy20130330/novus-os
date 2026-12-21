@@ -196,6 +196,104 @@ static int set_data_encoding(UINT32 rec, UINT16 flags, UINT16 comp_exp) {
   return -1;
 }
 
+/* Rewrite the non-resident $DATA run list as exactly `n` runs, given the VCN
+ * and LCN of each. The allocation size (header 0x28) is set from the run
+ * lengths, so the record stays self-consistent. This is how the fixture
+ * produces a compression unit whose clusters come from more than one extent -
+ * the layout a file gets when it is compressed on a volume that no longer has
+ * a free 16-cluster stretch. Returns 0 on success. */
+static int set_data_runs(UINT32 rec, const UINT64 *vcns, const UINT64 *lcns,
+                         const UINT64 *counts, UINT32 n) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT32 used;
+  UINT32 o;
+
+  if (ntfs_record_read(&fs, rec, buf) != 0) {
+    return -1;
+  }
+  used = ntf_le32(buf + 0x18);
+  o = ntf_rec_attr_off(buf);
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(buf + o);
+    UINT32 l = ntf_le32(buf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == NTFS_AT_DATA && buf[o + 9] == 0u) {
+      UINT32 ro = o + ntf_le16(buf + o + 0x20);
+      UINT32 cap = o + l; /* first byte past the attribute */
+      UINT64 prev = 0u;
+      UINT64 total = 0u;
+      UINT32 k;
+
+      if (ro < o + NTFS_ATTR_HDR || ro >= cap) {
+        fprintf(stderr, "fixture: bad run list offset in record %u\n", rec);
+        return -1;
+      }
+      for (k = 0u; k < n; k++) {
+        UINT64 len = counts[k];
+        int    sparse = (lcns[k] == ~(UINT64)0u); /* a hole inside the unit */
+        INT64  d = (INT64)lcns[k] - (INT64)prev;
+        UINT32 lb = 1u;
+        UINT32 ob = sparse ? 0u : 1u;
+
+        while (lb < 8u && (len >> (lb * 8u)) != 0u) {
+          lb++;
+        }
+        /* Seven bytes is the widest offset the fixture ever needs; a delta
+         * that does not fit means the test picked clusters absurdly far
+         * apart, which is a bug in the test, not in the driver. */
+        while (!sparse && ob < 7u) {
+          INT64 lim = ((INT64)1) << (ob * 8u - 1u);
+
+          if (d >= -lim && d <= lim - 1) {
+            break;
+          }
+          ob++;
+        }
+        if (!sparse) {
+          INT64 lim = ((INT64)1) << (ob * 8u - 1u);
+
+          if (d < -lim || d > lim - 1) {
+            fprintf(stderr, "fixture: run offset does not encode\n");
+            return -1;
+          }
+        }
+        if (ro + 1u + lb + ob > cap) {
+          fprintf(stderr, "fixture: run list does not fit in record %u\n", rec);
+          return -1;
+        }
+        buf[ro++] = (UINT8)((ob << 4) | lb);
+        {
+          UINT32 b;
+          for (b = 0u; b < lb; b++) {
+            buf[ro++] = (UINT8)((len >> (b * 8u)) & 0xFFu);
+          }
+          for (b = 0u; b < ob; b++) {
+            buf[ro++] = (UINT8)(((UINT64)d >> (b * 8u)) & 0xFFu);
+          }
+        }
+        if (!sparse) {
+          prev = (INT64)lcns[k];
+        }
+        total += len;
+        (void)vcns[k]; /* implied by the run lengths; documented at the call */
+      }
+      if (ro + 1u > cap) {
+        fprintf(stderr, "fixture: no room for the run list terminator\n");
+        return -1;
+      }
+      buf[ro] = 0u;
+      ntf_st64(buf + o + 0x28, total * fs.cluster_size);
+      return ntfs_record_write(&fs, rec, buf);
+    }
+    o += l;
+  }
+  fprintf(stderr, "fixture: no $DATA in record %u\n", rec);
+  return -1;
+}
+
 static UINT16 data_flags(UINT32 rec) {
   ntfs_attr_t at;
 
@@ -461,6 +559,111 @@ int main(void) {
     CHECK(set_data_encoding(rrec, 0u, 0u) == 0);
     free(big);
     free(got);
+  }
+
+  /* ---- N. a unit whose clusters are split across two runs still decodes ----
+   * Nothing in the format says a compression unit sits in one extent; a file
+   * compressed on a fragmented volume simply gets two runs inside its unit.
+   * The read path used to insist on one run covering the whole payload from
+   * the unit's first VCN and refused everything else as damage, which turned
+   * those files into "a compression unit does not decode".
+   *
+   * The stream here is two literal-only chunks of 300 groups each: 2700 bytes
+   * of payload apiece, 4800 bytes of output, and the second chunk starts at
+   * offset 2702 so its bytes straddle the 4096-byte cluster boundary. That is
+   * the smallest shape that can actually be fragmented, because a chunk is at
+   * most 4096 bytes and a payload shorter than one cluster never reaches a
+   * second extent. */
+  {
+    UINT32      cs = (UINT32)fs.cluster_size;
+    UINT8      *want = (UINT8 *)malloc(2u * cs);
+    UINT8      *got = (UINT8 *)malloc(2u * cs);
+    UINT8      *pad = (UINT8 *)malloc(cs);
+    UINT8      *enc = (UINT8 *)malloc(2u * cs);
+    ntfs_attr_t sat;
+    UINT32      zrec2;
+    UINT32      srec;
+    UINT64      lcn0 = 0u;
+    UINT64      lcn1 = 0u;
+    UINT64      vcn[2];
+    UINT64      lcn[2];
+    UINT64      cnt[2];
+    UINT32      o2 = 0u;
+    UINT32      g;
+
+    CHECK(want != NULL && got != NULL && pad != NULL && enc != NULL);
+    memset(want, 0, 2u * cs);
+    memset(enc, 0, 2u * cs);
+    for (g = 0u; g < 600u; g++) {
+      UINT32 c;
+
+      for (c = 0u; c < 8u; c++) {
+        want[g * 8u + c] = (UINT8)((g * 7u + c * 13u) & 0xFFu);
+      }
+    }
+    for (g = 0u; g < 2u; g++) {
+      UINT32 payload = 9u * 300u; /* 300 groups: one flags byte + 8 literals */
+      UINT16 hdr = (UINT16)(0xB000u | (payload - 1u));
+      UINT32 k;
+
+      enc[o2++] = (UINT8)(hdr & 0xFFu);
+      enc[o2++] = (UINT8)(hdr >> 8);
+      for (k = 0u; k < 300u; k++) {
+        enc[o2++] = 0x00u; /* every token in this group is a literal */
+        memcpy(enc + o2, want + (g * 2400u) + k * 8u, 8u);
+        o2 += 8u;
+      }
+    }
+    CHECK(o2 > cs); /* the stream really does cross the cluster boundary */
+    for (g = 0u; g < cs; g++) {
+      pad[g] = 0x11u;
+    }
+
+    zrec2 = ntfs_create_with_data(&fs, fs.root_record, "split.bin", want,
+                                  4800u);
+    CHECK(zrec2 != 0u);
+    CHECK(ntfs_attr_load(&fs, zrec2, NTFS_AT_DATA, &sat) == 0);
+    CHECK(sat.non_resident != 0u && sat.n_runs >= 1u);
+    lcn0 = sat.runs[0].lcn;
+    kfree(sat.value);
+    /* The second half of the unit has to live in an unrelated extent. */
+    srec = ntfs_create_with_data(&fs, fs.root_record, "spare.bin", pad, cs);
+    CHECK(srec != 0u);
+    CHECK(ntfs_attr_load(&fs, srec, NTFS_AT_DATA, &sat) == 0);
+    lcn1 = sat.runs[0].lcn;
+    kfree(sat.value);
+    CHECK(lcn1 != lcn0);
+
+    CHECK(blkdev_write(&dev, lcn0 * fs.sectors_per_cluster,
+                       (UINTN)fs.sectors_per_cluster, enc) == 0);
+    CHECK(blkdev_write(&dev, lcn1 * fs.sectors_per_cluster,
+                       (UINTN)fs.sectors_per_cluster, enc + cs) == 0);
+
+    vcn[0] = 0u;
+    vcn[1] = 1u;
+    lcn[0] = lcn0;
+    lcn[1] = lcn1;
+    cnt[0] = 1u;
+    cnt[1] = 1u;
+    CHECK(set_data_encoding(zrec2, NTFS_ATTR_F_COMPRESSED, 4u) == 0);
+    CHECK(set_data_runs(zrec2, vcn, lcn, cnt, 2u) == 0);
+    memset(got, 0, 4800u);
+    CHECK(ntfs_data_read(&fs, zrec2, 0u, got, 4800u) == 4800);
+    CHECK(memcmp(got, want, 4800u) == 0);
+
+    /* A hole inside the payload is damage, not a second extent: the bytes
+     * behind it would shift, so the read is refused whole. */
+    lcn[1] = ~(UINT64)0u; /* sparse run covering the rest of the payload */
+    cnt[1] = 1u;
+    CHECK(set_data_runs(zrec2, vcn, lcn, cnt, 2u) == 0);
+    memset(got, 0xEE, 2u * cs);
+    CHECK(ntfs_data_read(&fs, zrec2, 0u, got, 4800u) == -1);
+    CHECK(got[0] == 0xEEu && got[4799] == 0xEEu);
+
+    free(want);
+    free(got);
+    free(pad);
+    free(enc);
   }
 
   free(src);

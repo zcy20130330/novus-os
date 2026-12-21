@@ -725,7 +725,6 @@ static int ntf_data_read_lznt1(ntfs_fs_t *fs, UINT32 rec, const ntfs_attr_t *at,
     UINT64 ustart = pos - (pos % unit_bytes);
     UINT64 vcn0 = ustart / (UINT64)fs->cluster_size;
     UINT64 allocated = 0u;
-    UINT32 cover = NTFS_MAX_RUNS; /* run holding the unit's first cluster */
     UINT32 i;
     UINT64 in_unit;
     UINT32 chunk;
@@ -740,9 +739,6 @@ static int ntf_data_read_lznt1(ntfs_fs_t *fs, UINT32 rec, const ntfs_attr_t *at,
         continue;
       }
       allocated += hi - lo;
-      if (r0 <= vcn0) {
-        cover = i;
-      }
     }
     if (allocated == 0u) {
       /* Sparse unit: all-zero data is stored by not allocating it. */
@@ -755,14 +751,37 @@ static int ntf_data_read_lznt1(ntfs_fs_t *fs, UINT32 rec, const ntfs_attr_t *at,
       }
     } else {
       UINT32 got = 0u;
+      UINT64 expect = vcn0; /* next VCN the payload still has to cover */
+      UINT64 end = vcn0 + allocated;
+      int    tiled = 1;
 
-      if (cover == NTFS_MAX_RUNS || at->runs[cover].sparse != 0u ||
-          at->runs[cover].vcn != vcn0 ||
-          at->runs[cover].count < allocated) {
+      /* The compressed bytes of a unit are the clusters that *are* allocated
+       * in it, read in VCN order. Windows normally keeps a unit in one
+       * extent, but nothing in the format promises that: a file compressed on
+       * a fragmented volume, or extended after it was compressed, can have
+       * its unit split across several runs. Walking the run list instead of
+       * demanding one run means those files read too; the price is having to
+       * prove the payload is one contiguous stretch with no hole inside it,
+       * because a hole would shift every byte behind it. */
+      for (i = 0u; i < at->n_runs && expect < end; i++) {
+        UINT64 r0 = at->runs[i].vcn;
+        UINT64 r1 = r0 + at->runs[i].count;
+
+        if (r1 <= expect) {
+          continue; /* entirely before the payload */
+        }
+        if (r0 > expect || at->runs[i].sparse != 0u) {
+          tiled = 0; /* hole inside the payload */
+          break;
+        }
+        expect = (r1 < end) ? r1 : end;
+      }
+      if (tiled == 0 || expect != end) {
         ntf_data_lznt1_bad(rec);
         goto fail;
       }
-      if (ntf_read_clusters(fs, at->runs[cover].lcn, allocated, raw) != 0) {
+      if (ntf_run_read(fs, at->runs, at->n_runs, ustart, raw,
+                       (UINT32)(allocated * fs->cluster_size)) != 0) {
         goto fail;
       }
       if (lznt1_decompress(raw, (UINT32)(allocated * fs->cluster_size), dec,
