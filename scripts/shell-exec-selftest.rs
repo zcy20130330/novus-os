@@ -1243,6 +1243,7 @@ fn main() {
     test_shell_posix_545(&mut h);
     test_shell_posix_546(&mut h);
     test_shell_posix_547(&mut h);
+    test_shell_posix_548(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9435,6 +9436,52 @@ fn test_shell_posix_547(h: &mut Harness) {
         "sed: couldn't open file /swf547/nodir/x: No such file or directory\n");
     h.expect("sedwflag.bad_target_dir", "sed -n 's/a/X/w /swf547' /swf547/in", 4,
         "sed: couldn't open file /swf547: Is a directory\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_548(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- q/Q optional exit-code argument (GNU extension) ---- */
+    h.expect("sedq.bare_q", "printf 'a\\nb\\n' | sed '1q'", 0, "a\n");
+    h.expect("sedq.q3", "printf 'a\\nb\\n' | sed '1q3'", 3, "a\n");
+    h.expect("sedq.q_space3", "printf 'a\\nb\\n' | sed '1q 3'", 3, "a\n");
+    h.expect("sedq.q0", "printf 'a\\nb\\n' | sed '1q0'", 0, "a\n");
+    h.expect("sedq.q255", "printf 'a\\nb\\n' | sed '1q255'", 255, "a\n");
+    h.expect("sedq.q256_wrap", "printf 'a\\nb\\n' | sed '1q256'", 0, "a\n");
+    h.expect("sedq.q300_wrap", "printf 'a\\nb\\n' | sed '1q300'", 44, "a\n");
+    h.expect("sedq.q_huge_wrap", "printf 'a\\nb\\n' | sed '1q9999999999999999999'", 255, "a\n");
+    h.expect("sedq.q_second_line", "printf 'a\\nb\\nc\\n' | sed '2q9'", 9, "a\nb\n");
+    h.expect("sedq.q_quiet", "printf 'a\\nb\\n' | sed -n '1q5'", 5, "");
+    h.expect("sedq.q_after_subst", "printf 'a\\nb\\n' | sed 's/a/X/;q7'", 7, "X\n");
+    h.expect("sedq.Q7", "printf 'a\\nb\\n' | sed '1Q7'", 7, "");
+    h.expect("sedq.Q_space5", "printf 'a\\nb\\n' | sed '1Q 5'", 5, "");
+    h.expect("sedq.Q999_wrap", "printf 'a\\nb\\n' | sed '1Q999'", 231, "");
+
+    /* ---- separators and comments after exit-code ---- */
+    h.expect("sedq.q_semicolon", "printf 'a\\nb\\n' | sed 'q3;p'", 3, "a\n");
+    h.expect("sedq.q_space_semicolon", "printf 'a\\nb\\n' | sed 'q3 ;p'", 3, "a\n");
+    h.expect("sedq.q_comment", "printf 'a\\nb\\n' | sed 'q3#note'", 3, "a\n");
+    h.expect("sedq.q_space_comment", "printf 'a\\nb\\n' | sed 'q3 # note'", 3, "a\n");
+    h.expect("sedq.q_block", "printf 'a\\nb\\n' | sed '1{q3;}'", 3, "a\n");
+
+    /* ---- malformed exit-code tails are rejected ---- */
+    h.expect("sedq.bad_plus", "printf 'a\\n' | sed 'q+3'", 1, "sed: extra characters after command\n");
+    h.expect("sedq.bad_minus", "printf 'a\\n' | sed 'q-1'", 1, "sed: extra characters after command\n");
+    h.expect("sedq.bad_command_tail", "printf 'a\\n' | sed 'q3p'", 1, "sed: extra characters after command\n");
+    h.expect("sedq.bad_space_tail", "printf 'a\\n' | sed 'q3 p'", 1, "sed: extra characters after command\n");
+    h.expect("sedq.bad_Q_tail", "printf 'a\\n' | sed 'Q2x'", 1, "sed: extra characters after command\n");
+
+    /* ---- earlier input read error takes precedence over q/Q code ---- */
+    h.expect("sedq.setup", "printf 'a\\n' > /sq548_in; echo ok", 0, "ok\n");
+    h.expect(
+        "sedq.read_error_wins",
+        "sed '1q7' /sq548_missing /sq548_in",
+        2,
+        "sed: can't read /sq548_missing: No such file or directory\na\n",
+    );
 
     h.sh = Shell::new(0);
 }

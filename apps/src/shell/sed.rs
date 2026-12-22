@@ -1396,6 +1396,7 @@ struct SedCmd {
     target: u16,
     depth: u8,
     w_idx: u8,
+    exit_code: u8,
     line_len: u32,
 }
 
@@ -1419,6 +1420,7 @@ impl SedCmd {
             target: NONE16,
             depth: 0,
             w_idx: 0xFF,
+            exit_code: 0,
             line_len: u32::MAX,
         }
     }
@@ -2010,8 +2012,32 @@ impl<'a> ParseCtx<'a> {
                 b'n' => cmd.kind = C_NEXT,
                 b'N' => cmd.kind = C_APPEND_NEXT,
                 b'd' => cmd.kind = C_DELETE,
-                b'q' => cmd.kind = C_QUIT,
-                b'Q' => cmd.kind = C_QUITS,
+                b'q' | b'Q' => {
+                    cmd.kind = if c == b'q' { C_QUIT } else { C_QUITS };
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    let mut code: u32 = 0;
+                    while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
+                        code = (code * 10 + (self.buf[self.pos] - b'0') as u32) & 255;
+                        self.pos += 1;
+                    }
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos < self.buf.len() {
+                        let d = self.buf[self.pos];
+                        if d != b';' && d != b'\n' && d != b'\r' && d != b'#' && d != b'}' {
+                            self.fail("extra characters after command");
+                            return false;
+                        }
+                    }
+                    cmd.exit_code = code as u8;
+                }
                 b'=' => cmd.kind = C_NUM,
                 b'h' => cmd.kind = C_HOLD,
                 b'H' => cmd.kind = C_HOLD_APPEND,
@@ -3857,11 +3883,17 @@ fn run_script(
                             let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
                             emit_piece(out, &mut ost, cur, true);
                         }
+                        if runtime_rc == 0 && c.exit_code != 0 {
+                            runtime_rc = c.exit_code as i32;
+                        }
                         r.deleted = true;
                         r.quit = true;
                         *quit_all = true;
                     }
                     C_QUITS => {
+                        if runtime_rc == 0 && c.exit_code != 0 {
+                            runtime_rc = c.exit_code as i32;
+                        }
                         r.deleted = true;
                         r.quit = true;
                         *quit_all = true;
