@@ -1,0 +1,2305 @@
+//! `sed`: stream editor (core POSIX subset).
+//!
+//! nsh had no `sed` builtin, so `sed 's/a/b/g' file`, `sed -n '2p'` and
+//! similar pipelines failed with "sed: command not found". This implementation
+//! is allocator-free: input and script live in fixed static buffers, and a
+//! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`,
+//! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
+//! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
+//! `a`, `i`, `c`, `y`, with line, `$`, regex, range and `!` addresses,
+//! `-n/-E/-r/-e/-f/-z` and multiple files/stdin. Not supported: `-i`,
+//! hold-space/branch/read/write/e commands and POSIX collating locales.
+
+use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
+use crate::fs;
+use core::cell::UnsafeCell;
+
+const INPUT_MAX: usize = 96 * 1024;
+const MAX_LINES: usize = 2048;
+const SCRIPT_MAX: usize = 8192;
+const PAT_MAX: usize = 16384;
+const MAX_CMDS: usize = 64;
+const MAX_RE: usize = 12;
+const MAX_NODES: usize = 256;
+const MAX_ALTS: usize = 32;
+const MAX_CLASSES: usize = 8;
+const MAX_GROUPS: usize = 9;
+const MAX_MAPS: usize = 8;
+const NONE16: u16 = 0xFFFF;
+const INF: u32 = u32::MAX;
+
+/* node kinds */
+const K_LIT: u8 = 0;
+const K_ANY: u8 = 1;
+const K_CLASS: u8 = 2;
+const K_GROUP: u8 = 3;
+const K_BOL: u8 = 4;
+const K_EOL: u8 = 5;
+
+/* command kinds */
+const C_SUB: u8 = 1;
+const C_PRINT: u8 = 2;
+const C_DELETE: u8 = 3;
+const C_QUIT: u8 = 4;
+const C_QUITS: u8 = 5;
+const C_NUM: u8 = 6;
+const C_APPEND: u8 = 7;
+const C_INSERT: u8 = 8;
+const C_CHANGE: u8 = 9;
+const C_TRANS: u8 = 10;
+
+/* address kinds */
+const A_NONE: u8 = 0;
+const A_LINE: u8 = 1;
+const A_LAST: u8 = 2;
+const A_RE: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct SedLine {
+    off: u32,
+    len: u32,
+    nl: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ReNode {
+    kind: u8,
+    ch: u8,
+    cls: u8,
+    group: u8,
+    child_start: u16,
+    child_len: u8,
+    pad: u8,
+    next: u16,
+    min: u32,
+    max: u32,
+}
+
+impl ReNode {
+    const fn simple(kind: u8, ch: u8) -> ReNode {
+        ReNode {
+            kind,
+            ch,
+            cls: 0,
+            group: 0,
+            child_start: 0,
+            child_len: 0,
+            pad: 0,
+            next: NONE16,
+            min: 1,
+            max: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReProg {
+    nodes: [ReNode; MAX_NODES],
+    n_nodes: u16,
+    alt_first: [u16; MAX_ALTS],
+    n_alts: u8,
+    top_start: u8,
+    top_len: u8,
+    classes: [[u64; 4]; MAX_CLASSES],
+    n_classes: u8,
+    ngroups: u8,
+    extended: bool,
+    valid: bool,
+}
+
+impl ReProg {
+    const fn blank(extended: bool) -> ReProg {
+        ReProg {
+            nodes: [ReNode::simple(K_LIT, 0); MAX_NODES],
+            n_nodes: 0,
+            alt_first: [NONE16; MAX_ALTS],
+            n_alts: 0,
+            top_start: 0,
+            top_len: 0,
+            classes: [[0u64; 4]; MAX_CLASSES],
+            n_classes: 0,
+            ngroups: 0,
+            extended,
+            valid: true,
+        }
+    }
+}
+
+struct SedStore {
+    data: UnsafeCell<[u8; INPUT_MAX]>,
+    lines: UnsafeCell<[SedLine; MAX_LINES]>,
+    script: UnsafeCell<[u8; SCRIPT_MAX]>,
+    pat: UnsafeCell<[u8; PAT_MAX]>,
+    tmp: UnsafeCell<[u8; PAT_MAX]>,
+    re: UnsafeCell<[ReProg; MAX_RE]>,
+    maps: UnsafeCell<[[u8; 256]; MAX_MAPS]>,
+}
+
+unsafe impl Sync for SedStore {}
+
+static SED: SedStore = SedStore {
+    data: UnsafeCell::new([0u8; INPUT_MAX]),
+    lines: UnsafeCell::new([SedLine { off: 0, len: 0, nl: false }; MAX_LINES]),
+    script: UnsafeCell::new([0u8; SCRIPT_MAX]),
+    pat: UnsafeCell::new([0u8; PAT_MAX]),
+    tmp: UnsafeCell::new([0u8; PAT_MAX]),
+    re: UnsafeCell::new([ReProg::blank(false); MAX_RE]),
+    maps: UnsafeCell::new([[0u8; 256]; MAX_MAPS]),
+};
+
+fn data_ptr() -> *mut u8 {
+    SED.data.get() as *mut u8
+}
+fn lines_ptr() -> *mut SedLine {
+    SED.lines.get() as *mut SedLine
+}
+fn script_ptr() -> *mut u8 {
+    SED.script.get() as *mut u8
+}
+fn pat_ptr() -> *mut u8 {
+    SED.pat.get() as *mut u8
+}
+fn tmp_ptr() -> *mut u8 {
+    SED.tmp.get() as *mut u8
+}
+fn re_ptr(i: usize) -> *mut ReProg {
+    unsafe { (SED.re.get() as *mut ReProg).add(i) }
+}
+fn map_ptr(i: usize) -> *mut u8 {
+    unsafe { (SED.maps.get() as *mut u8).add(i * 256) }
+}
+
+fn get_line(i: usize) -> SedLine {
+    unsafe { *lines_ptr().add(i) }
+}
+fn set_line(i: usize, r: SedLine) {
+    unsafe {
+        *lines_ptr().add(i) = r;
+    }
+}
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+/* ---- small regex engine ------------------------------------------------ */
+
+fn bit_set(bits: &mut [u64; 4], b: u8) {
+    bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+}
+fn bit_get(bits: &[u64; 4], b: u8) -> bool {
+    (bits[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+}
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn add_posix_class(bits: &mut [u64; 4], name: &[u8]) -> bool {
+    let mut b = 0u16;
+    while b < 256 {
+        let c = b as u8;
+        let hit = if name == b"digit" {
+            c.is_ascii_digit()
+        } else if name == b"alpha" {
+            c.is_ascii_alphabetic()
+        } else if name == b"alnum" {
+            c.is_ascii_alphanumeric()
+        } else if name == b"lower" {
+            c.is_ascii_lowercase()
+        } else if name == b"upper" {
+            c.is_ascii_uppercase()
+        } else if name == b"space" {
+            c == b' ' || (c >= 9 && c <= 13)
+        } else if name == b"blank" {
+            c == b' ' || c == b'\t'
+        } else if name == b"xdigit" {
+            c.is_ascii_hexdigit()
+        } else if name == b"punct" {
+            c.is_ascii_punctuation()
+        } else if name == b"print" {
+            c >= 0x20 && c < 0x7f
+        } else if name == b"graph" {
+            c > 0x20 && c < 0x7f
+        } else if name == b"cntrl" {
+            c < 0x20 || c == 0x7f
+        } else if name == b"word" {
+            is_word(c)
+        } else {
+            return false;
+        };
+        if hit {
+            bit_set(bits, c);
+        }
+        b += 1;
+    }
+    true
+}
+
+struct ReParser<'a> {
+    pat: &'a [u8],
+    pos: usize,
+    prog: ReProg,
+    err: bool,
+}
+
+impl<'a> ReParser<'a> {
+    fn new(pat: &'a [u8], extended: bool) -> ReParser<'a> {
+        ReParser { pat, pos: 0, prog: ReProg::blank(extended), err: false }
+    }
+
+    fn add_node(&mut self, n: ReNode) -> Option<u16> {
+        if self.prog.n_nodes as usize >= MAX_NODES {
+            self.err = true;
+            return None;
+        }
+        let idx = self.prog.n_nodes;
+        self.prog.nodes[idx as usize] = n;
+        self.prog.n_nodes += 1;
+        Some(idx)
+    }
+
+    fn at_group_close(&self) -> bool {
+        if self.pos >= self.pat.len() {
+            return false;
+        }
+        if self.prog.extended {
+            self.pat[self.pos] == b')'
+        } else {
+            self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'\\' && self.pat[self.pos + 1] == b')'
+        }
+    }
+
+    fn skip_group_close(&mut self) -> bool {
+        if !self.at_group_close() {
+            return false;
+        }
+        if self.prog.extended {
+            self.pos += 1;
+        } else {
+            self.pos += 2;
+        }
+        true
+    }
+
+    fn is_alt_sep(&self) -> bool {
+        if self.pos >= self.pat.len() {
+            return false;
+        }
+        if self.prog.extended {
+            self.pat[self.pos] == b'|'
+        } else {
+            self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'\\' && self.pat[self.pos + 1] == b'|'
+        }
+    }
+
+    fn skip_alt_sep(&mut self) -> bool {
+        if !self.is_alt_sep() {
+            return false;
+        }
+        if self.prog.extended {
+            self.pos += 1;
+        } else {
+            self.pos += 2;
+        }
+        true
+    }
+
+    fn parse_alts(&mut self, in_group: bool) -> Option<(u16, u8)> {
+        let mut firsts = [NONE16; MAX_ALTS];
+        let mut count = 0usize;
+        loop {
+            let first = self.parse_seq(in_group)?;
+            if count >= MAX_ALTS {
+                self.err = true;
+                return None;
+            }
+            firsts[count] = first;
+            count += 1;
+            if self.is_alt_sep() {
+                self.skip_alt_sep();
+                continue;
+            }
+            break;
+        }
+        let start = self.prog.n_alts as usize;
+        if start + count > MAX_ALTS {
+            self.err = true;
+            return None;
+        }
+        let mut i = 0usize;
+        while i < count {
+            self.prog.alt_first[start + i] = firsts[i];
+            self.prog.n_alts += 1;
+            i += 1;
+        }
+        Some((start as u16, count as u8))
+    }
+
+    fn parse_seq(&mut self, in_group: bool) -> Option<u16> {
+        let mut first: u16 = NONE16;
+        let mut last: u16 = NONE16;
+        while self.pos < self.pat.len() {
+            if in_group && self.at_group_close() {
+                break;
+            }
+            if self.is_alt_sep() {
+                break;
+            }
+            let at_start = first == NONE16;
+            let node = self.parse_atom(in_group, at_start)?;
+            let quant = self.parse_quantifier(node);
+            if quant.is_none() {
+                return None;
+            }
+            if first == NONE16 {
+                first = node;
+            } else {
+                self.prog.nodes[last as usize].next = node;
+            }
+            last = node;
+        }
+        Some(first)
+    }
+
+    fn parse_quantifier(&mut self, node: u16) -> Option<()> {
+        if self.pos >= self.pat.len() {
+            return Some(());
+        }
+        let kind = self.prog.nodes[node as usize].kind;
+        if kind == K_BOL || kind == K_EOL {
+            return Some(());
+        }
+        let b = self.pat[self.pos];
+        let mut min: u32 = 1;
+        let mut max: u32 = 1;
+        let mut matched = false;
+        if b == b'*' {
+            self.pos += 1;
+            min = 0;
+            max = INF;
+            matched = true;
+        } else if self.prog.extended {
+            if b == b'+' {
+                self.pos += 1;
+                min = 1;
+                max = INF;
+                matched = true;
+            } else if b == b'?' {
+                self.pos += 1;
+                min = 0;
+                max = 1;
+                matched = true;
+            } else if b == b'{' {
+                if let Some((lo, hi, adv)) = self.parse_bounds(self.pos + 1, false) {
+                    self.pos += 1 + adv;
+                    let (mn, mx) = (lo, hi);
+                    if mn > mx {
+                        self.err = true;
+                        return None;
+                    }
+                    min = mn;
+                    max = mx;
+                    matched = true;
+                } else {
+                    /* literal '{' is handled as a normal atom next cycle */
+                    return Some(());
+                }
+            }
+        } else if b == b'\\' && self.pos + 1 < self.pat.len() {
+            let c = self.pat[self.pos + 1];
+            if c == b'+' {
+                self.pos += 2;
+                min = 1;
+                max = INF;
+                matched = true;
+            } else if c == b'?' {
+                self.pos += 2;
+                min = 0;
+                max = 1;
+                matched = true;
+            } else if c == b'{' {
+                if let Some((lo, hi, adv)) = self.parse_bounds(self.pos + 2, true) {
+                    self.pos += 2 + adv;
+                    if lo > hi {
+                        self.err = true;
+                        return None;
+                    }
+                    min = lo;
+                    max = hi;
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            self.prog.nodes[node as usize].min = min;
+            self.prog.nodes[node as usize].max = max;
+        }
+        Some(())
+    }
+
+    /* Parse `m`, `m,`, `,n`, `m,n` ending at `}` (or `\}` in BRE).
+       Returns (min,max,bytes_consumed_including_close). */
+    fn parse_bounds(&self, start: usize, bre: bool) -> Option<(u32, u32, usize)> {
+        let mut p = start;
+        let len = self.pat.len();
+        let mut nums = [0u32; 2];
+        let mut have = [false; 2];
+        let mut which = 0usize;
+        let mut saw_comma = false;
+        while p < len {
+            let b = self.pat[p];
+            if b == b'}' || (bre && b == b'\\' && p + 1 < len && self.pat[p + 1] == b'}') {
+                break;
+            }
+            if b == b',' && !saw_comma {
+                saw_comma = true;
+                which = 1;
+                p += 1;
+                continue;
+            }
+            if b.is_ascii_digit() {
+                have[which] = true;
+                nums[which] = nums[which].saturating_mul(10).saturating_add((b - b'0') as u32);
+                p += 1;
+                continue;
+            }
+            return None;
+        }
+        if p >= len || (!have[0] && !(saw_comma && have[1])) {
+            return None;
+        }
+        let lo = if have[0] { nums[0] } else { 0 };
+        let hi = if saw_comma {
+            if have[1] { nums[1] } else { INF }
+        } else {
+            lo
+        };
+        let adv = if bre { p + 2 - start } else { p + 1 - start };
+        Some((lo, hi, adv))
+    }
+
+    fn parse_class(&mut self) -> Option<u16> {
+        /* at '[' */
+        self.pos += 1;
+        if self.prog.n_classes as usize >= MAX_CLASSES {
+            self.err = true;
+            return None;
+        }
+        let ci = self.prog.n_classes as usize;
+        let mut bits = [0u64; 4];
+        let mut neg = false;
+        if self.pos < self.pat.len() && self.pat[self.pos] == b'^' {
+            neg = true;
+            self.pos += 1;
+        }
+        let mut first = true;
+        while self.pos < self.pat.len() {
+            let b = self.pat[self.pos];
+            if b == b']' && !first {
+                self.pos += 1;
+                if neg {
+                    let mut k = 0usize;
+                    while k < 4 {
+                        bits[k] = !bits[k];
+                        k += 1;
+                    }
+                }
+                self.prog.classes[ci] = bits;
+                self.prog.n_classes += 1;
+                let mut n = ReNode::simple(K_CLASS, 0);
+                n.cls = ci as u8;
+                return self.add_node(n);
+            }
+            first = false;
+            if b == b'[' && self.pos + 1 < self.pat.len() && self.pat[self.pos + 1] == b':' {
+                if let Some(endrel) = find_sub(&self.pat[self.pos + 2..], b":]") {
+                    let name = &self.pat[self.pos + 2..self.pos + 2 + endrel];
+                    if !add_posix_class(&mut bits, name) {
+                        self.err = true;
+                        return None;
+                    }
+                    self.pos += 2 + endrel + 2;
+                    continue;
+                }
+            }
+            let c1 = if b == b'\\' && self.pos + 1 < self.pat.len() {
+                self.pos += 2;
+                decode_escape(self.pat[self.pos - 1])
+            } else {
+                self.pos += 1;
+                b
+            };
+            if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'-' && self.pat[self.pos + 1] != b']' {
+                self.pos += 1;
+                let c2 = if self.pat[self.pos] == b'\\' && self.pos + 1 < self.pat.len() {
+                    self.pos += 2;
+                    decode_escape(self.pat[self.pos - 1])
+                } else {
+                    let v = self.pat[self.pos];
+                    self.pos += 1;
+                    v
+                };
+                if c1 <= c2 {
+                    let mut c = c1 as u16;
+                    while c <= c2 as u16 {
+                        bit_set(&mut bits, c as u8);
+                        c += 1;
+                    }
+                }
+            } else {
+                bit_set(&mut bits, c1);
+            }
+        }
+        self.err = true;
+        None
+    }
+
+    fn parse_atom(&mut self, in_group: bool, at_start: bool) -> Option<u16> {
+        let b = self.pat[self.pos];
+        if b == b'.' {
+            self.pos += 1;
+            return self.add_node(ReNode::simple(K_ANY, 0));
+        }
+        if b == b'^' && at_start {
+            self.pos += 1;
+            return self.add_node(ReNode::simple(K_BOL, 0));
+        }
+        if b == b'$' {
+            let mut end = self.pos + 1 >= self.pat.len();
+            if !end {
+                let p2 = self.pos + 1;
+                if self.prog.extended {
+                    end = self.pat[p2] == b')' || self.pat[p2] == b'|';
+                } else {
+                    end = self.pat[p2] == b'\\' && p2 + 1 < self.pat.len()
+                        && (self.pat[p2 + 1] == b')' || self.pat[p2 + 1] == b'|');
+                }
+            }
+            if end {
+                self.pos += 1;
+                return self.add_node(ReNode::simple(K_EOL, 0));
+            }
+        }
+        if b == b'[' {
+            return self.parse_class();
+        }
+        if b == b'\\' && self.pos + 1 < self.pat.len() {
+            let c = self.pat[self.pos + 1];
+            if !self.prog.extended && c == b'(' {
+                self.pos += 2;
+                if self.prog.ngroups as usize >= MAX_GROUPS {
+                    self.err = true;
+                    return None;
+                }
+                self.prog.ngroups += 1;
+                let gid = self.prog.ngroups;
+                let (cs, cl) = self.parse_alts(true)?;
+                if !self.skip_group_close() {
+                    self.err = true;
+                    return None;
+                }
+                let mut n = ReNode::simple(K_GROUP, 0);
+                n.group = gid;
+                n.child_start = cs;
+                n.child_len = cl;
+                return self.add_node(n);
+            }
+            self.pos += 2;
+            let lit = decode_escape(c);
+            return self.add_node(ReNode::simple(K_LIT, lit));
+        }
+        if self.prog.extended && b == b'(' {
+            self.pos += 1;
+            if self.prog.ngroups as usize >= MAX_GROUPS {
+                self.err = true;
+                return None;
+            }
+            self.prog.ngroups += 1;
+            let gid = self.prog.ngroups;
+            let (cs, cl) = self.parse_alts(true)?;
+            if !self.at_group_close() {
+                self.err = true;
+                return None;
+            }
+            self.skip_group_close();
+            let mut n = ReNode::simple(K_GROUP, 0);
+            n.group = gid;
+            n.child_start = cs;
+            n.child_len = cl;
+            return self.add_node(n);
+        }
+        /* Unescaped ')' or '\)' outside a group is treated literally here. */
+        self.pos += 1;
+        let _ = in_group;
+        self.add_node(ReNode::simple(K_LIT, b))
+    }
+}
+
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        let mut eq = true;
+        let mut k = 0usize;
+        while k < needle.len() {
+            if hay[i + k] != needle[k] {
+                eq = false;
+                break;
+            }
+            k += 1;
+        }
+        if eq {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_escape(c: u8) -> u8 {
+    match c {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        other => other,
+    }
+}
+
+fn compile_re(pat: &[u8], extended: bool, dst: *mut ReProg) -> bool {
+    let mut p = ReParser::new(pat, extended);
+    let res = p.parse_alts(false);
+    if p.err || p.pos < p.pat.len() || res.is_none() {
+        return false;
+    }
+    let (ts, tl) = res.unwrap();
+    p.prog.top_start = ts as u8;
+    p.prog.top_len = tl;
+    if p.prog.n_alts == 0 || tl == 0 {
+        return false;
+    }
+    unsafe {
+        *dst = p.prog;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct Caps {
+    sp: [u32; (MAX_GROUPS + 1) * 2],
+}
+
+impl Caps {
+    fn unset() -> Caps {
+        Caps { sp: [u32::MAX; (MAX_GROUPS + 1) * 2] }
+    }
+    fn pair(&self, g: usize) -> Option<(usize, usize)> {
+        let s = self.sp[g * 2];
+        let e = self.sp[g * 2 + 1];
+        if s == u32::MAX || e == u32::MAX {
+            None
+        } else {
+            Some((s as usize, e as usize))
+        }
+    }
+}
+
+/* Caps has 2 slots per group, so give it 20 u32 entries in practice. */
+struct MatchState {
+    steps: u32,
+    ic: bool,
+}
+
+fn lit_eq(a: u8, b: u8, ic: bool) -> bool {
+    if ic {
+        a.to_ascii_lowercase() == b.to_ascii_lowercase()
+    } else {
+        a == b
+    }
+}
+
+fn class_match(prog: &ReProg, cls: u8, b: u8, ic: bool) -> bool {
+    let bits = &prog.classes[cls as usize];
+    if bit_get(bits, b) {
+        return true;
+    }
+    if ic {
+        let other = if b.is_ascii_lowercase() {
+            b.to_ascii_uppercase()
+        } else if b.is_ascii_uppercase() {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        };
+        return bit_get(bits, other);
+    }
+    false
+}
+
+fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, st: &MatchState) -> Option<usize> {
+    match node.kind {
+        K_LIT => {
+            if pos < line.len() && lit_eq(line[pos], node.ch, st.ic) {
+                Some(pos + 1)
+            } else {
+                None
+            }
+        }
+        K_ANY => {
+            if pos < line.len() {
+                Some(pos + 1)
+            } else {
+                None
+            }
+        }
+        K_CLASS => {
+            if pos < line.len() && class_match(prog, node.cls, line[pos], st.ic) {
+                Some(pos + 1)
+            } else {
+                None
+            }
+        }
+        K_BOL => {
+            if pos == 0 {
+                Some(pos)
+            } else {
+                None
+            }
+        }
+        K_EOL => {
+            if pos == line.len() {
+                Some(pos)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_group_once(
+    prog: &ReProg,
+    node: &ReNode,
+    line: &[u8],
+    pos: usize,
+    caps: Caps,
+    st: &mut MatchState,
+    depth: u32,
+) -> Option<(usize, Caps)> {
+    if depth > 256 || st.steps == 0 {
+        return None;
+    }
+    let mut best: Option<(usize, Caps)> = None;
+    let start = node.child_start as usize;
+    let len = node.child_len as usize;
+    let mut ai = start;
+    while ai < start + len && ai < prog.n_alts as usize {
+        let first = prog.alt_first[ai];
+        let r = if first == NONE16 {
+            Some((pos, caps))
+        } else {
+            match_chain(prog, first, line, pos, caps, st, depth + 1)
+        };
+        if let Some((end, mut c)) = r {
+            let g = node.group as usize;
+            if g < 10 && g * 2 + 1 < c.sp.len() {
+                c.sp[g * 2] = pos as u32;
+                c.sp[g * 2 + 1] = end as u32;
+            }
+            let take = match best {
+                None => true,
+                Some((be, _)) => end > be,
+            };
+            if take {
+                best = Some((end, c));
+            }
+        }
+        ai += 1;
+    }
+    best
+}
+
+fn match_group_quant(
+    prog: &ReProg,
+    node: &ReNode,
+    next: u16,
+    line: &[u8],
+    pos: usize,
+    caps: Caps,
+    st: &mut MatchState,
+    depth: u32,
+) -> Option<(usize, Caps)> {
+    /* Quantified group: greedily collect up to 16 deterministic repeats. */
+    const MAX_REP: usize = 16;
+    let mut poses = [0usize; MAX_REP + 1];
+    let mut capl = [Caps::unset(); MAX_REP + 1];
+    poses[0] = pos;
+    capl[0] = caps;
+    let mut count = 0usize;
+    let limit = if node.max > MAX_REP as u32 { MAX_REP } else { node.max as usize };
+    while count < limit {
+        let c = capl[count];
+        match match_group_once(prog, node, line, poses[count], c, st, depth) {
+            Some((end, nc)) => {
+                if end == poses[count] {
+                    /* avoid a zero-width infinite loop */
+                    if (count + 1) as u32 >= node.min {
+                        poses[count + 1] = end;
+                        capl[count + 1] = nc;
+                        count += 1;
+                    }
+                    break;
+                }
+                poses[count + 1] = end;
+                capl[count + 1] = nc;
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    let mut c = count;
+    loop {
+        if (c as u32) >= node.min {
+            if let Some(r) = match_chain(prog, next, line, poses[c], capl[c], st, depth + 1) {
+                return Some(r);
+            }
+        }
+        if c == 0 || (c as u32) <= node.min {
+            break;
+        }
+        c -= 1;
+    }
+    None
+}
+
+fn match_chain(
+    prog: &ReProg,
+    term: u16,
+    line: &[u8],
+    pos: usize,
+    caps: Caps,
+    st: &mut MatchState,
+    depth: u32,
+) -> Option<(usize, Caps)> {
+    if term == NONE16 {
+        return Some((pos, caps));
+    }
+    if depth > 256 || st.steps == 0 {
+        return None;
+    }
+    st.steps -= 1;
+    let node = &prog.nodes[term as usize];
+    let next = node.next;
+    if node.kind == K_GROUP {
+        if node.min == 1 && node.max == 1 {
+            let (end, c2) = match_group_once(prog, node, line, pos, caps, st, depth)?;
+            return match_chain(prog, next, line, end, c2, st, depth + 1);
+        }
+        return match_group_quant(prog, node, next, line, pos, caps, st, depth);
+    }
+    /* Simple atom with min/max (each consuming match advances by 1). */
+    let is_anchor = node.kind == K_BOL || node.kind == K_EOL;
+    if is_anchor {
+        if node.min >= 1 && simple_match(prog, node, line, pos, st).is_none() {
+            return None;
+        }
+        return match_chain(prog, next, line, pos, caps, st, depth + 1);
+    }
+    let mut maxcnt = 0usize;
+    let lim = if node.max >= (line.len() - pos) as u32 {
+        line.len() - pos
+    } else {
+        node.max as usize
+    };
+    while maxcnt < lim {
+        if simple_match(prog, node, line, pos + maxcnt, st).is_some() {
+            maxcnt += 1;
+        } else {
+            break;
+        }
+    }
+    if (maxcnt as u32) < node.min {
+        return None;
+    }
+    let mut c = maxcnt;
+    loop {
+        if (c as u32) >= node.min {
+            if let Some(r) = match_chain(prog, next, line, pos + c, caps, st, depth + 1) {
+                return Some(r);
+            }
+        }
+        if c == 0 {
+            break;
+        }
+        c -= 1;
+        if (c as u32) < node.min {
+            break;
+        }
+    }
+    None
+}
+
+fn re_search(
+    prog: &ReProg,
+    line: &[u8],
+    start: usize,
+    ic: bool,
+) -> Option<(usize, usize, Caps)> {
+    if !prog.valid {
+        return None;
+    }
+    let mut st = MatchState { steps: 1000000, ic };
+    let mut s = start;
+    while s <= line.len() {
+        let mut best: Option<(usize, Caps)> = None;
+        let mut ai = prog.top_start as usize;
+        let aend = ai + prog.top_len as usize;
+        while ai < aend && ai < prog.n_alts as usize {
+            let first = prog.alt_first[ai];
+            let caps = Caps::unset();
+            let r = if first == NONE16 {
+                Some((s, caps))
+            } else {
+                match_chain(prog, first, line, s, caps, &mut st, 0)
+            };
+            if let Some((end, c)) = r {
+                let take = match best {
+                    None => true,
+                    Some((be, _)) => end > be,
+                };
+                if take {
+                    best = Some((end, c));
+                }
+            }
+            ai += 1;
+        }
+        if let Some((end, mut c)) = best {
+            c.sp[0] = s as u32;
+            c.sp[1] = end as u32;
+            return Some((s, end, c));
+        }
+        s += 1;
+    }
+    None
+}
+
+/* ---- script model ------------------------------------------------------ */
+
+#[derive(Clone, Copy)]
+struct Addr {
+    kind: u8,
+    num: u32,
+    re: u8,
+}
+
+impl Addr {
+    fn none() -> Addr {
+        Addr { kind: A_NONE, num: 0, re: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SedCmd {
+    kind: u8,
+    a1: Addr,
+    a2: Addr,
+    neg: bool,
+    re: u8,
+    flags: u8, /* bit0 g, bit1 p, bit2 i */
+    nth: u16,
+    repl_off: u16,
+    repl_len: u16,
+    text_off: u16,
+    text_len: u16,
+    map_idx: u8,
+}
+
+impl SedCmd {
+    fn none() -> SedCmd {
+        SedCmd {
+            kind: 0,
+            a1: Addr::none(),
+            a2: Addr::none(),
+            neg: false,
+            re: 0,
+            flags: 0,
+            nth: 0,
+            repl_off: 0,
+            repl_len: 0,
+            text_off: 0,
+            text_len: 0,
+            map_idx: 0,
+        }
+    }
+}
+
+struct Script {
+    cmds: [SedCmd; MAX_CMDS],
+    ncmd: usize,
+}
+
+impl Script {
+    fn new() -> Script {
+        Script { cmds: [SedCmd::none(); MAX_CMDS], ncmd: 0 }
+    }
+}
+
+struct ParseCtx<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    extended: bool,
+    nre: usize,
+    nmaps: usize,
+    script: Script,
+    err: bool,
+    err_msg: &'static str,
+}
+
+impl<'a> ParseCtx<'a> {
+    fn skip_blanks_seps(&mut self) {
+        while self.pos < self.buf.len() {
+            let b = self.buf[self.pos];
+            if b == b' ' || b == b'\t' || b == b'\r' || b == b';' || b == b'\n' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn fail(&mut self, msg: &'static str) -> bool {
+        self.err = true;
+        self.err_msg = msg;
+        false
+    }
+
+    fn alloc_re(&mut self, pat: &[u8]) -> Option<u8> {
+        if self.nre >= MAX_RE {
+            self.fail("too many regular expressions");
+            return None;
+        }
+        let idx = self.nre;
+        if !compile_re(pat, self.extended, re_ptr(idx)) {
+            self.fail("invalid regular expression");
+            return None;
+        }
+        self.nre += 1;
+        Some(idx as u8)
+    }
+
+    /* Read up to an unescaped delimiter; strip escapes of the delimiter.
+       Returns (raw_start, raw_len, pattern_decoded_len) using a scratch buffer. */
+    fn read_reg_segment(&mut self, delim: u8, scratch: &mut [u8]) -> Option<(usize, usize, usize)> {
+        let start = self.pos;
+        let mut sn = 0usize;
+        while self.pos < self.buf.len() {
+            let b = self.buf[self.pos];
+            if b == delim {
+                let raw_len = self.pos - start;
+                self.pos += 1;
+                return Some((start, raw_len, sn));
+            }
+            if b == b'\\' && self.pos + 1 < self.buf.len() {
+                let c = self.buf[self.pos + 1];
+                if c == delim {
+                    if sn >= scratch.len() {
+                        self.fail("regular expression too long");
+                        return None;
+                    }
+                    scratch[sn] = delim;
+                    sn += 1;
+                    self.pos += 2;
+                    continue;
+                }
+                if sn + 2 > scratch.len() {
+                    self.fail("regular expression too long");
+                    return None;
+                }
+                scratch[sn] = b'\\';
+                scratch[sn + 1] = c;
+                sn += 2;
+                self.pos += 2;
+                continue;
+            }
+            if sn >= scratch.len() {
+                self.fail("regular expression too long");
+                return None;
+            }
+            scratch[sn] = b;
+            sn += 1;
+            self.pos += 1;
+        }
+        self.fail("unterminated command");
+        None
+    }
+
+    /* Read replacement text raw until unescaped delimiter. */
+    fn read_repl_segment(&mut self, delim: u8) -> Option<(usize, usize)> {
+        let start = self.pos;
+        while self.pos < self.buf.len() {
+            let b = self.buf[self.pos];
+            if b == delim {
+                let len = self.pos - start;
+                self.pos += 1;
+                return Some((start, len));
+            }
+            if b == b'\\' && self.pos + 1 < self.buf.len() {
+                self.pos += 2;
+            } else {
+                self.pos += 1;
+            }
+        }
+        self.fail("unterminated command");
+        None
+    }
+
+    fn parse_addr(&mut self) -> Option<Addr> {
+        while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
+            self.pos += 1;
+        }
+        if self.pos >= self.buf.len() {
+            return None;
+        }
+        let b = self.buf[self.pos];
+        if b.is_ascii_digit() {
+            let mut v: u32 = 0;
+            while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
+                v = v.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
+                self.pos += 1;
+            }
+            if v == 0 {
+                self.fail("invalid line address 0");
+                return None;
+            }
+            return Some(Addr { kind: A_LINE, num: v, re: 0 });
+        }
+        if b == b'$' {
+            self.pos += 1;
+            return Some(Addr { kind: A_LAST, num: 0, re: 0 });
+        }
+        if b == b'/' {
+            self.pos += 1;
+            let mut pat = [0u8; 512];
+            let (raw_s, _raw_l, plen) = self.read_reg_segment(b'/', &mut pat)?;
+            let re = self.alloc_re(&pat[..plen])?;
+            let _ = raw_s;
+            return Some(Addr { kind: A_RE, num: 0, re });
+        }
+        None
+    }
+
+    fn parse_text_arg(&mut self) -> Option<(usize, usize)> {
+        if self.pos < self.buf.len() && self.buf[self.pos] == b'\\' {
+            self.pos += 1;
+            if self.pos < self.buf.len() && self.buf[self.pos] == b'\n' {
+                self.pos += 1;
+            }
+        } else if self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+            self.pos += 1;
+        }
+        Some((start, self.pos - start))
+    }
+
+    fn decode_y(&self, raw: &[u8], delim: u8, out: &mut [u8; 256]) -> Option<usize> {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'\\' && i + 1 < raw.len() {
+                let c = raw[i + 1];
+                if c == delim {
+                    out[n] = delim;
+                } else {
+                    out[n] = decode_escape(c);
+                }
+                i += 2;
+            } else {
+                out[n] = b;
+                i += 1;
+            }
+            n += 1;
+            if n > 255 {
+                return None;
+            }
+        }
+        Some(n)
+    }
+
+    fn parse_all(&mut self) -> bool {
+        while self.pos < self.buf.len() {
+            self.skip_blanks_seps();
+            if self.pos >= self.buf.len() {
+                break;
+            }
+            if self.buf[self.pos] == b'#' {
+                while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if self.script.ncmd >= MAX_CMDS {
+                self.fail("too many sed commands");
+                return false;
+            }
+            let mut cmd = SedCmd::none();
+            let a1 = self.parse_addr();
+            if self.err {
+                return false;
+            }
+            if let Some(a) = a1 {
+                cmd.a1 = a;
+                while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
+                    self.pos += 1;
+                }
+                if self.pos < self.buf.len() && self.buf[self.pos] == b',' {
+                    self.pos += 1;
+                    match self.parse_addr() {
+                        Some(a2) => cmd.a2 = a2,
+                        None => {
+                            if !self.err {
+                                self.fail("missing second address");
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+            while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
+                self.pos += 1;
+            }
+            if self.pos < self.buf.len() && self.buf[self.pos] == b'!' {
+                cmd.neg = true;
+                self.pos += 1;
+                while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
+                    self.pos += 1;
+                }
+            }
+            if self.pos >= self.buf.len() {
+                self.fail("missing command");
+                return false;
+            }
+            let c = self.buf[self.pos];
+            self.pos += 1;
+            match c {
+                b'p' => cmd.kind = C_PRINT,
+                b'd' => cmd.kind = C_DELETE,
+                b'q' => cmd.kind = C_QUIT,
+                b'Q' => cmd.kind = C_QUITS,
+                b'=' => cmd.kind = C_NUM,
+                b'a' | b'i' | b'c' => {
+                    cmd.kind = if c == b'a' {
+                        C_APPEND
+                    } else if c == b'i' {
+                        C_INSERT
+                    } else {
+                        C_CHANGE
+                    };
+                    let (so, sl) = match self.parse_text_arg() {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    if so > u16::MAX as usize || sl > u16::MAX as usize {
+                        self.fail("text too long");
+                        return false;
+                    }
+                    cmd.text_off = so as u16;
+                    cmd.text_len = sl as u16;
+                }
+                b's' => {
+                    cmd.kind = C_SUB;
+                    if self.pos >= self.buf.len() {
+                        self.fail("unterminated `s' command");
+                        return false;
+                    }
+                    let delim = self.buf[self.pos];
+                    if delim == b'\\' || delim == b'\n' {
+                        self.fail("unterminated `s' command");
+                        return false;
+                    }
+                    self.pos += 1;
+                    let mut pat = [0u8; 512];
+                    let (_, _, plen) = match self.read_reg_segment(delim, &mut pat) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    let (roff, rlen) = match self.read_repl_segment(delim) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    let re = match self.alloc_re(&pat[..plen]) {
+                        Some(r) => r,
+                        None => return false,
+                    };
+                    cmd.re = re;
+                    if roff > u16::MAX as usize || rlen > u16::MAX as usize {
+                        self.fail("replacement too long");
+                        return false;
+                    }
+                    cmd.repl_off = roff as u16;
+                    cmd.repl_len = rlen as u16;
+                    let mut nth: u32 = 0;
+                    while self.pos < self.buf.len() {
+                        let f = self.buf[self.pos];
+                        if f == b' ' || f == b'\t' {
+                            self.pos += 1;
+                            continue;
+                        }
+                        if f == b';' || f == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                        match f {
+                            b'g' => cmd.flags |= 1,
+                            b'p' => cmd.flags |= 2,
+                            b'i' | b'I' => cmd.flags |= 4,
+                            b'0'..=b'9' => {
+                                nth = nth.saturating_mul(10).saturating_add((f - b'0') as u32);
+                                if nth > 65535 {
+                                    self.fail("numeric flag too large");
+                                    return false;
+                                }
+                            }
+                            _ => {
+                                self.fail("unknown option to `s'");
+                                return false;
+                            }
+                        }
+                    }
+                    cmd.nth = nth as u16;
+                }
+                b'y' => {
+                    cmd.kind = C_TRANS;
+                    if self.pos >= self.buf.len() {
+                        self.fail("unterminated `y' command");
+                        return false;
+                    }
+                    let delim = self.buf[self.pos];
+                    self.pos += 1;
+                    let s_start = self.pos;
+                    let mut src_raw_end = 0usize;
+                    while self.pos < self.buf.len() {
+                        let b = self.buf[self.pos];
+                        if b == delim {
+                            src_raw_end = self.pos;
+                            self.pos += 1;
+                            break;
+                        }
+                        if b == b'\\' && self.pos + 1 < self.buf.len() {
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    if src_raw_end == 0 && (self.pos == 0 || self.buf[self.pos - 1] != delim) {
+                        self.fail("unterminated `y' command");
+                        return false;
+                    }
+                    let d_start = self.pos;
+                    let mut dst_raw_end = 0usize;
+                    while self.pos < self.buf.len() {
+                        let b = self.buf[self.pos];
+                        if b == delim {
+                            dst_raw_end = self.pos;
+                            self.pos += 1;
+                            break;
+                        }
+                        if b == b'\\' && self.pos + 1 < self.buf.len() {
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    if dst_raw_end == 0 && self.buf[self.pos - 1] != delim {
+                        self.fail("unterminated `y' command");
+                        return false;
+                    }
+                    let mut sb = [0u8; 256];
+                    let mut db = [0u8; 256];
+                    let sn = self.decode_y(&self.buf[s_start..src_raw_end], delim, &mut sb);
+                    let dn = self.decode_y(&self.buf[d_start..dst_raw_end], delim, &mut db);
+                    let sn = match sn {
+                        Some(v) => v,
+                        None => {
+                            self.fail("y source too long");
+                            return false;
+                        }
+                    };
+                    let dn = match dn {
+                        Some(v) => v,
+                        None => {
+                            self.fail("y target too long");
+                            return false;
+                        }
+                    };
+                    if sn != dn {
+                        self.fail("strings for `y' command are different lengths");
+                        return false;
+                    }
+                    if self.nmaps >= MAX_MAPS {
+                        self.fail("too many y commands");
+                        return false;
+                    }
+                    let mi = self.nmaps;
+                    self.nmaps += 1;
+                    let mp = map_ptr(mi);
+                    let mut k = 0usize;
+                    while k < 256 {
+                        unsafe {
+                            *mp.add(k) = k as u8;
+                        }
+                        k += 1;
+                    }
+                    k = 0;
+                    while k < sn {
+                        unsafe {
+                            *mp.add(sb[k] as usize) = db[k];
+                        }
+                        k += 1;
+                    }
+                    cmd.map_idx = mi as u8;
+                }
+                _ => {
+                    self.err = true;
+                    self.err_msg = "unsupported command";
+                    return false;
+                }
+            }
+            self.script.cmds[self.script.ncmd] = cmd;
+            self.script.ncmd += 1;
+        }
+        true
+    }
+}
+
+/* ---- input loading ----------------------------------------------------- */
+
+struct Loaded {
+    nlines: usize,
+    rc: i32,
+}
+
+fn load_input(
+    shell: &mut Shell,
+    cmd: &ShellCmd,
+    operands: &[usize],
+    stdin: &mut Stdin,
+    term: u8,
+    out: &mut dyn Sink,
+) -> Result<Loaded, i32> {
+    let mut dlen = 0usize;
+    let mut nlines = 0usize;
+    let mut rc = 0i32;
+    let mut overflow = false;
+
+    let mut oi = 0usize;
+    let single_stdin = operands.is_empty();
+    loop {
+        if !single_stdin && oi >= operands.len() {
+            break;
+        }
+        let name: &[u8] = if single_stdin { b"-" } else { cmd.argv[operands[oi]] };
+        oi += 1;
+        let from_stdin = name == b"-";
+        let mut fd: Option<u64> = None;
+        if !from_stdin {
+            let mut abs = [0u8; PATH_MAX];
+            let an = shell.abs_path(name, &mut abs);
+            if an == 0 {
+                puts(out, "sed: can't read ");
+                putb(out, name);
+                puts(out, ": Invalid argument\n");
+                rc = 2;
+                continue;
+            }
+            let ap = to_str(&abs[..an]);
+            match fs::stat(ap) {
+                None => {
+                    puts(out, "sed: can't read ");
+                    putb(out, name);
+                    puts(out, ": No such file or directory\n");
+                    rc = 2;
+                    continue;
+                }
+                Some(v) if v.mode == fs::MODE_DIR => {
+                    puts(out, "sed: read error on ");
+                    putb(out, name);
+                    puts(out, ": Is a directory\n");
+                    return Err(4);
+                }
+                Some(_) => {}
+            }
+            match fs::open(ap, false) {
+                Some(d) => fd = Some(d),
+                None => {
+                    puts(out, "sed: can't read ");
+                    putb(out, name);
+                    puts(out, ": Permission denied\n");
+                    rc = 2;
+                    continue;
+                }
+            }
+        }
+        let mut cur_off = dlen;
+        let mut cur_len = 0usize;
+        let mut has_any = false;
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = if from_stdin {
+                stdin.read(&mut buf)
+            } else {
+                let r = fs::read(fd.unwrap(), &mut buf);
+                if r < 0 {
+                    if let Some(d) = fd {
+                        fs::close(d);
+                    }
+                    puts(out, "sed: read error\n");
+                    return Err(4);
+                }
+                r as usize
+            };
+            if n == 0 {
+                break;
+            }
+            has_any = true;
+            let mut k = 0usize;
+            while k < n {
+                let b = buf[k];
+                k += 1;
+                if b == term {
+                    if nlines >= MAX_LINES || dlen >= INPUT_MAX {
+                        overflow = true;
+                    } else {
+                        set_line(nlines, SedLine { off: cur_off as u32, len: cur_len as u32, nl: true });
+                        nlines += 1;
+                    }
+                    cur_off = dlen;
+                    cur_len = 0;
+                } else if !overflow {
+                    if dlen >= INPUT_MAX {
+                        overflow = true;
+                    } else {
+                        unsafe {
+                            *data_ptr().add(dlen) = b;
+                        }
+                        dlen += 1;
+                        cur_len += 1;
+                    }
+                }
+            }
+        }
+        if let Some(d) = fd {
+            fs::close(d);
+        }
+        if cur_len > 0 || (has_any && cur_off < dlen) {
+            if nlines >= MAX_LINES || dlen + cur_len > INPUT_MAX {
+                overflow = true;
+            } else {
+                set_line(nlines, SedLine { off: cur_off as u32, len: cur_len as u32, nl: false });
+                nlines += 1;
+            }
+        }
+        if single_stdin {
+            break;
+        }
+    }
+    if overflow {
+        puts(out, "sed: input too large (limit 98304 bytes or 2048 lines)\n");
+        return Err(1);
+    }
+    /* sed inserts a newline between files when an earlier file lacked one. */
+    let mut i = 0usize;
+    while i + 1 < nlines {
+        let mut r = get_line(i);
+        if !r.nl {
+            r.nl = true;
+            set_line(i, r);
+        }
+        i += 1;
+    }
+    Ok(Loaded { nlines, rc })
+}
+
+/* ---- substitution and execution --------------------------------------- */
+
+struct RunCtx {
+    no_auto: bool,
+    term: u8,
+    lineno: usize,
+    is_last: bool,
+    nl: bool,
+    deleted: bool,
+    quit: bool,
+    error: bool,
+}
+
+fn append_bytes(dst: *mut u8, len: &mut usize, data: &[u8]) -> bool {
+    if *len + data.len() > PAT_MAX {
+        return false;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), dst.add(*len), data.len());
+    }
+    *len += data.len();
+    true
+}
+
+fn append_repl(
+    dst: *mut u8,
+    len: &mut usize,
+    repl: &[u8],
+    line: &[u8],
+    caps: &Caps,
+) -> bool {
+    let mut i = 0usize;
+    while i < repl.len() {
+        let b = repl[i];
+        if b == b'&' {
+            if let Some((ms, me)) = caps.pair(0) {
+                if ms <= line.len() && me <= line.len() && ms <= me {
+                    if !append_bytes(dst, len, &line[ms..me]) {
+                        return false;
+                    }
+                }
+            }
+            i += 1;
+        } else if b == b'\\' && i + 1 < repl.len() {
+            let c = repl[i + 1];
+            i += 2;
+            if c >= b'1' && c <= b'9' {
+                let g = (c - b'0') as usize;
+                if let Some((s, e)) = caps.pair(g) {
+                    if s <= line.len() && e <= line.len() && s <= e {
+                        if !append_bytes(dst, len, &line[s..e]) {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let outb = decode_escape(c);
+                if !append_bytes(dst, len, &[outb]) {
+                    return false;
+                }
+            }
+        } else {
+            if !append_bytes(dst, len, &[b]) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+fn do_substitute(
+    prog: &ReProg,
+    line: &[u8],
+    repl: &[u8],
+    cmd: &SedCmd,
+    out_len: &mut usize,
+) -> Option<bool> {
+    let global = (cmd.flags & 1) != 0;
+    let ic = (cmd.flags & 4) != 0;
+    let nth = cmd.nth as usize;
+    let dst = tmp_ptr();
+    let mut olen = 0usize;
+    let mut search = 0usize;
+    let mut copy_pos = 0usize;
+    let mut changed = false;
+    let mut occ = 0usize;
+    loop {
+        if search > line.len() {
+            break;
+        }
+        let m = re_search(prog, line, search, ic);
+        let (ms, me, caps) = match m {
+            Some(v) => v,
+            None => break,
+        };
+        let replace = if nth > 0 {
+            occ += 1;
+            if global {
+                occ >= nth
+            } else {
+                occ == nth
+            }
+        } else {
+            true
+        };
+        if olen + (ms - copy_pos) > PAT_MAX {
+            return None;
+        }
+        if ms > copy_pos && !append_bytes(dst, &mut olen, &line[copy_pos..ms]) {
+            return None;
+        }
+        if replace {
+            if !append_repl(dst, &mut olen, repl, line, &caps) {
+                return None;
+            }
+            copy_pos = me;
+            changed = true;
+        } else {
+            if me > ms && !append_bytes(dst, &mut olen, &line[ms..me]) {
+                return None;
+            }
+            copy_pos = me;
+        }
+        let empty = ms == me;
+        if nth > 0 && !global && occ >= nth {
+            break;
+        }
+        if empty {
+            if !global && nth == 0 {
+                break;
+            }
+            if me < line.len() {
+                if !append_bytes(dst, &mut olen, &line[me..me + 1]) {
+                    return None;
+                }
+                copy_pos = me + 1;
+                search = me + 1;
+            } else {
+                copy_pos = me;
+                break;
+            }
+        } else {
+            search = me;
+            if !global && nth == 0 {
+                break;
+            }
+        }
+    }
+    if copy_pos < line.len() {
+        if !append_bytes(dst, &mut olen, &line[copy_pos..]) {
+            return None;
+        }
+    }
+    *out_len = olen;
+    Some(changed)
+}
+
+fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
+    match a.kind {
+        A_LINE => lineno == a.num as usize,
+        A_LAST => is_last,
+        A_RE => {
+            let prog = unsafe { &*re_ptr(a.re as usize) };
+            re_search(prog, line, 0, false).is_some()
+        }
+        _ => true,
+    }
+}
+
+fn emit_line_text(out: &mut dyn Sink, buf: &[u8], with_term: bool, term: u8) {
+    if !buf.is_empty() {
+        out.write(buf);
+    }
+    if with_term {
+        out.write(&[term]);
+    }
+}
+
+struct OutState {
+    started: bool,
+    ended_term: bool,
+    term: u8,
+}
+
+fn emit_piece(out: &mut dyn Sink, st: &mut OutState, buf: &[u8], with_term: bool) {
+    if !buf.is_empty() || with_term {
+        if st.started && !st.ended_term {
+            out.write(&[st.term]);
+            st.ended_term = true;
+        }
+        if !buf.is_empty() {
+            out.write(buf);
+        }
+        if with_term {
+            out.write(&[st.term]);
+            st.ended_term = true;
+        } else {
+            st.ended_term = false;
+        }
+        st.started = true;
+    }
+}
+
+pub(super) fn cmd_sed(
+    shell: &mut Shell,
+    cmd: &ShellCmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut no_auto = false;
+    let mut extended = false;
+    let mut term = b'\n';
+    let mut script_entries = [0usize; 0]; /* placeholder to keep arrays simple */
+    let _ = &mut script_entries;
+    let mut expr_idx = [0usize; 32];
+    let mut expr_off = [0usize; 32];
+    let mut expr_kind = [0u8; 32]; /* 0 = -e inline, 1 = -f file */
+    let mut nexpr = 0usize;
+    let mut operands = [0usize; 32];
+    let mut nops = 0usize;
+    let mut i = 1usize;
+    let mut literal = false;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        i += 1;
+        if literal || a.len() == 0 || a[0] != b'-' || a == b"-" {
+            if nops < operands.len() {
+                operands[nops] = i - 1;
+            }
+            nops += 1;
+            continue;
+        }
+        if a == b"--" {
+            literal = true;
+            continue;
+        }
+        if a.len() > 2 && a[1] == b'-' {
+            let raw = &a[2..];
+            let mut eq: Option<usize> = None;
+            let mut k = 0usize;
+            while k < raw.len() {
+                if raw[k] == b'=' {
+                    eq = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(at) = eq {
+                let name = &raw[..at];
+                let val = &raw[at + 1..];
+                if name == b"expression" {
+                    if nexpr < expr_idx.len() {
+                        expr_idx[nexpr] = i - 1;
+                        expr_off[nexpr] = 2 + at + 1;
+                        expr_kind[nexpr] = 0;
+                        nexpr += 1;
+                    }
+                } else if name == b"file" {
+                    if nexpr < expr_idx.len() {
+                        expr_idx[nexpr] = i - 1;
+                        expr_off[nexpr] = 2 + at + 1;
+                        expr_kind[nexpr] = 1;
+                        nexpr += 1;
+                    }
+                } else {
+                    puts(out, "sed: unrecognized option '--");
+                    putb(out, raw);
+                    puts(out, "'\n");
+                    return 1;
+                }
+                let _ = val;
+                continue;
+            }
+            if raw == b"quiet" || raw == b"silent" {
+                no_auto = true;
+            } else if raw == b"regexp-extended" {
+                extended = true;
+            } else if raw == b"null-data" {
+                term = 0;
+            } else if raw == b"expression" || raw == b"file" {
+                if i >= cmd.argc {
+                    puts(out, "sed: option requires an argument\n");
+                    return 1;
+                }
+                if nexpr < expr_idx.len() {
+                    expr_idx[nexpr] = i;
+                    expr_off[nexpr] = 0;
+                    expr_kind[nexpr] = if raw == b"file" { 1 } else { 0 };
+                    nexpr += 1;
+                }
+                i += 1;
+            } else {
+                puts(out, "sed: unrecognized option '--");
+                putb(out, raw);
+                puts(out, "'\n");
+                return 1;
+            }
+            continue;
+        }
+        let mut j = 1usize;
+        while j < a.len() {
+            let c = a[j];
+            j += 1;
+            match c {
+                b'n' => no_auto = true,
+                b'E' | b'r' => extended = true,
+                b'z' => term = 0,
+                b'e' | b'f' => {
+                    let val_idx: usize;
+                    let val_off: usize;
+                    if j < a.len() {
+                        val_idx = i - 1;
+                        val_off = j;
+                        j = a.len();
+                    } else {
+                        if i >= cmd.argc {
+                            puts(out, "sed: option requires an argument -- '");
+                            out.write(&[c]);
+                            puts(out, "'\n");
+                            return 1;
+                        }
+                        val_idx = i;
+                        val_off = 0;
+                        i += 1;
+                    }
+                    if nexpr < expr_idx.len() {
+                        expr_idx[nexpr] = val_idx;
+                        expr_off[nexpr] = val_off;
+                        expr_kind[nexpr] = if c == b'f' { 1 } else { 0 };
+                        nexpr += 1;
+                    }
+                }
+                _ => {
+                    puts(out, "sed: invalid option -- '");
+                    out.write(&[c]);
+                    puts(out, "'\n");
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* If no -e/-f was given, the first operand is the inline script. */
+    let mut file_ops = [0usize; 32];
+    let mut nfile_ops = 0usize;
+    let mut op_start = 0usize;
+    if nexpr == 0 {
+        if nops == 0 {
+            puts(out, "sed: missing script\n");
+            puts(out, "usage: sed [-nErz] [-e SCRIPT] [-f FILE] [SCRIPT] [FILE...]\n");
+            return 1;
+        }
+        expr_idx[0] = operands[0];
+        expr_off[0] = 0;
+        expr_kind[0] = 0;
+        nexpr = 1;
+        op_start = 1;
+    }
+    if nops > op_start {
+        let mut k = op_start;
+        while k < nops && nfile_ops < file_ops.len() {
+            file_ops[nfile_ops] = operands[k];
+            nfile_ops += 1;
+            k += 1;
+        }
+    }
+
+    /* Assemble scripts into the static script buffer. */
+    let sp = script_ptr();
+    let mut slen = 0usize;
+    let mut ei = 0usize;
+    while ei < nexpr {
+        if expr_kind[ei] == 0 {
+            let arg = cmd.argv[expr_idx[ei]];
+            let text = &arg[expr_off[ei]..];
+            if slen + text.len() + 1 > SCRIPT_MAX {
+                puts(out, "sed: script too large (limit 8192 bytes)\n");
+                return 1;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(text.as_ptr(), sp.add(slen), text.len());
+            }
+            slen += text.len();
+            unsafe {
+                *sp.add(slen) = b'\n';
+            }
+            slen += 1;
+        } else {
+            let arg = cmd.argv[expr_idx[ei]];
+            let name = &arg[expr_off[ei]..];
+            let mut abs = [0u8; PATH_MAX];
+            let an = shell.abs_path(name, &mut abs);
+            let ap = if an > 0 { to_str(&abs[..an]) } else { "" };
+            let fd = if an > 0 { fs::open(ap, false) } else { None };
+            match fd {
+                None => {
+                    puts(out, "sed: couldn't open file ");
+                    putb(out, name);
+                    puts(out, ": No such file or directory\n");
+                    return 4;
+                }
+                Some(f) => {
+                    let mut tmpb = [0u8; 512];
+                    loop {
+                        let r = fs::read(f, &mut tmpb);
+                        if r < 0 {
+                            fs::close(f);
+                            puts(out, "sed: couldn't read script file\n");
+                            return 4;
+                        }
+                        if r == 0 {
+                            break;
+                        }
+                        let n = r as usize;
+                        if slen + n + 1 > SCRIPT_MAX {
+                            fs::close(f);
+                            puts(out, "sed: script too large (limit 8192 bytes)\n");
+                            return 1;
+                        }
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(tmpb.as_ptr(), sp.add(slen), n);
+                        }
+                        slen += n;
+                    }
+                    fs::close(f);
+                    if slen == 0 || unsafe { *sp.add(slen - 1) } != b'\n' {
+                        if slen >= SCRIPT_MAX {
+                            puts(out, "sed: script too large (limit 8192 bytes)\n");
+                            return 1;
+                        }
+                        unsafe {
+                            *sp.add(slen) = b'\n';
+                        }
+                        slen += 1;
+                    }
+                }
+            }
+        }
+        ei += 1;
+    }
+
+    let mut ctx = ParseCtx {
+        buf: unsafe { core::slice::from_raw_parts(sp, slen) },
+        pos: 0,
+        extended,
+        nre: 0,
+        nmaps: 0,
+        script: Script::new(),
+        err: false,
+        err_msg: "",
+    };
+    if !ctx.parse_all() {
+        puts(out, "sed: ");
+        puts(out, ctx.err_msg);
+        puts(out, "\n");
+        return 1;
+    }
+    let script = ctx.script;
+
+    let loaded = match load_input(shell, cmd, &file_ops[..nfile_ops], stdin, term, out) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let mut ost = OutState { started: false, ended_term: true, term };
+
+    /* Runtime per-command range state and pending append list. */
+    let mut in_range = [false; MAX_CMDS];
+    let mut pending = [0u16; MAX_CMDS];
+    let runtime_rc = loaded.rc;
+
+    let mut li = 0usize;
+    while li < loaded.nlines {
+        let rec = get_line(li);
+        let line_len = rec.len as usize;
+        let pat = pat_ptr();
+        unsafe {
+            if line_len > 0 {
+                core::ptr::copy_nonoverlapping(data_ptr().add(rec.off as usize), pat, line_len);
+            }
+        }
+        let mut plen = line_len;
+        let mut r = RunCtx {
+            no_auto,
+            term,
+            lineno: li + 1,
+            is_last: li + 1 == loaded.nlines,
+            nl: rec.nl,
+            deleted: false,
+            quit: false,
+            error: false,
+        };
+        let mut npending = 0usize;
+        let mut ci = 0usize;
+        while ci < script.ncmd && !r.deleted && !r.quit {
+            let c = script.cmds[ci];
+            let has_a1 = c.a1.kind != A_NONE;
+            let has_a2 = c.a2.kind != A_NONE;
+            let line_bytes = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+            let mut matched;
+            let mut range_end_now = true;
+            if has_a2 {
+                if !in_range[ci] {
+                    if has_a1 && addr_matches(&c.a1, line_bytes, r.lineno, r.is_last) {
+                        matched = true;
+                        let immediate = match c.a2.kind {
+                            A_LINE => r.lineno >= c.a2.num as usize,
+                            A_LAST => r.is_last,
+                            _ => false,
+                        };
+                        if immediate {
+                            in_range[ci] = false;
+                            range_end_now = true;
+                        } else {
+                            in_range[ci] = true;
+                            range_end_now = false;
+                        }
+                    } else {
+                        matched = false;
+                    }
+                } else {
+                    matched = true;
+                    let end = match c.a2.kind {
+                        A_LINE => r.lineno >= c.a2.num as usize,
+                        _ => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
+                    };
+                    range_end_now = end;
+                    if end {
+                        in_range[ci] = false;
+                    }
+                }
+            } else if has_a1 {
+                matched = addr_matches(&c.a1, line_bytes, r.lineno, r.is_last);
+            } else {
+                matched = true;
+            }
+            if c.neg {
+                matched = !matched;
+            }
+            if matched {
+                match c.kind {
+                    C_SUB => {
+                        let prog = unsafe { &*re_ptr(c.re as usize) };
+                        let repl = unsafe {
+                            core::slice::from_raw_parts(script_ptr().add(c.repl_off as usize), c.repl_len as usize)
+                        };
+                        let mut new_len = plen;
+                        let res = do_substitute(prog, line_bytes, repl, &c, &mut new_len);
+                        match res {
+                            None => {
+                                puts(out, "sed: output line too long (limit 16384 bytes)\n");
+                                return 1;
+                            }
+                            Some(true) => {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(tmp_ptr(), pat, new_len);
+                                }
+                                plen = new_len;
+                                if (c.flags & 2) != 0 {
+                                    let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                                    emit_piece(out, &mut ost, cur, r.nl);
+                                }
+                            }
+                            Some(false) => {}
+                        }
+                    }
+                    C_PRINT => {
+                        let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                        emit_piece(out, &mut ost, cur, r.nl);
+                    }
+                    C_DELETE => {
+                        r.deleted = true;
+                    }
+                    C_QUIT => {
+                        if !r.no_auto {
+                            let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                            emit_piece(out, &mut ost, cur, true);
+                        }
+                        r.deleted = true;
+                        r.quit = true;
+                    }
+                    C_QUITS => {
+                        r.deleted = true;
+                        r.quit = true;
+                    }
+                    C_NUM => {
+                        let mut nb = [0u8; 24];
+                        let nn = fmt_dec(r.lineno, &mut nb);
+                        emit_piece(out, &mut ost, &nb[nn..], true);
+                    }
+                    C_APPEND => {
+                        if npending < pending.len() {
+                            pending[npending] = ci as u16;
+                            npending += 1;
+                        }
+                    }
+                    C_INSERT => {
+                        if c.text_len > 0 {
+                            let tx = unsafe {
+                                core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                            };
+                            emit_piece(out, &mut ost, tx, true);
+                        } else {
+                            emit_piece(out, &mut ost, b"", true);
+                        }
+                    }
+                    C_CHANGE => {
+                        if range_end_now && c.text_len > 0 {
+                            let tx = unsafe {
+                                core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                            };
+                            emit_piece(out, &mut ost, tx, true);
+                        }
+                        r.deleted = true;
+                    }
+                    C_TRANS => {
+                        let mp = map_ptr(c.map_idx as usize);
+                        let cur = unsafe { core::slice::from_raw_parts_mut(pat_ptr(), plen) };
+                        let mut k = 0usize;
+                        while k < cur.len() {
+                            cur[k] = unsafe { *mp.add(cur[k] as usize) };
+                            k += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ci += 1;
+        }
+        let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+        if !r.deleted && !r.no_auto {
+            emit_piece(out, &mut ost, cur, r.nl);
+        }
+        let mut pi = 0usize;
+        while pi < npending {
+            let c = script.cmds[pending[pi] as usize];
+            if c.text_len > 0 {
+                let tx = unsafe {
+                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                };
+                emit_piece(out, &mut ost, tx, true);
+            } else {
+                emit_piece(out, &mut ost, b"", true);
+            }
+            pi += 1;
+        }
+        if r.quit {
+            break;
+        }
+        li += 1;
+    }
+    if runtime_rc == 0 {
+        runtime_rc
+    } else {
+        runtime_rc
+    }
+}
+
+fn pat_cast() -> *const u8 {
+    pat_ptr() as *const u8
+}
+
+fn fmt_dec(mut v: usize, b: &mut [u8; 24]) -> usize {
+    let mut at = b.len();
+    if v == 0 {
+        at -= 1;
+        b[at] = b'0';
+    } else {
+        while v > 0 {
+            at -= 1;
+            b[at] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    at
+}
