@@ -1197,6 +1197,7 @@ fn main() {
     test_shell_posix_499(&mut h);
     test_shell_posix_500(&mut h);
     test_shell_posix_501(&mut h);
+    test_shell_posix_502(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6524,6 +6525,101 @@ fn test_shell_posix_501(h: &mut Harness) {
     h.expect("sort.large_head", "seq 1 15 | sort | head -3", 0, "1\n10\n11\n");
     h.expect("sort.large_rev", "seq 1 20 | sort -nr | head -2", 0, "20\n19\n");
     h.expect("sort.overflow_guard", "seq 1 9000 | sort", 1, "sort: input too large (limit 262144 bytes or 8192 lines)\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 502: `od` builtin (default octal words, `-a/-b/-c/-d/-o/-x/-t`
+/// type formats, address radices, multi-type alignment, widths, `-j/-N`,
+/// duplicate suppression, multi-file streams and diagnostics).
+fn test_shell_posix_502(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const TRY: &str = "Try 'od --help' for more information.\n";
+
+    h.expect(
+        "od.setup",
+        "printf 'hello world\\n' > /odh502; printf 'abc' > /odf1_502; printf 'def' > /odf2_502; printf 'abc' > /od3_502; printf '' > /ode502; printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' > /odd502; printf '\\0' >> /odd502; printf '\\001\\377\\200\\177' > /odb502; printf '\\000\\007\\010\\011\\012\\013\\014\\015\\033\\177A \\377' > /ods502; printf '\\000\\007\\010\\011\\012\\015\\033 A\\177' > /oda502; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- default and basic formats ---------------------------------- */
+    h.expect("od.empty", "od /ode502", 0, "0000000\n");
+    h.expect("od.empty_an", "od -An /ode502", 0, "");
+    h.expect("od.stdin_empty", "printf '' | od", 0, "0000000\n");
+    h.expect("od.hello_default", "od /odh502", 0, "0000000 062550 066154 020157 067567 066162 005144\n0000014\n");
+    h.expect("od.hello_an", "od -An -tx1 /odh502", 0, " 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a\n");
+    h.expect("od.hello_c", "od -c /odh502", 0, "0000000   h   e   l   l   o       w   o   r   l   d  \\n\n0000014\n");
+    h.expect("od.hello_a", "od -a /odh502", 0, "0000000   h   e   l   l   o  sp   w   o   r   l   d  nl\n0000014\n");
+    h.expect("od.hello_b", "od -b /odh502", 0, "0000000 150 145 154 154 157 040 167 157 162 154 144 012\n0000014\n");
+    h.expect("od.hello_d", "od -d /odh502", 0, "0000000 25960 27756  8303 28535 27762  2660\n0000014\n");
+    h.expect("od.hello_o", "od -o /odh502", 0, "0000000 062550 066154 020157 067567 066162 005144\n0000014\n");
+    h.expect("od.hello_x", "od -x /odh502", 0, "0000000 6568 6c6c 206f 6f77 6c72 0a64\n0000014\n");
+    h.expect("od.abc_an", "od -An -tx1 /od3_502", 0, " 61 62 63\n");
+    h.expect("od.abc_o2_an", "od -An -o /od3_502", 0, " 061141 000143\n");
+
+    /* ---- special character / named representations ------------------ */
+    h.expect("od.c_controls", "od -An -tc /ods502", 0, "  \\0  \\a  \\b  \\t  \\n  \\v  \\f  \\r 033 177   A     377\n");
+    h.expect("od.a_ascii", "od -An -ta /oda502", 0, " nul bel  bs  ht  nl  cr esc  sp   A del\n");
+
+    /* ---- address radices -------------------------------------------- */
+    h.expect("od.addr_hex", "od -Ax -tx1 /odh502", 0, "000000 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a\n00000c\n");
+    h.expect("od.addr_dec", "od -Ad -tx1 /odh502", 0, "0000000 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a\n0000012\n");
+    h.expect("od.addr_oct", "od -Ao -tx1 /odh502", 0, "0000000 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a\n0000014\n");
+    h.expect("od.addr_bad", "od -Aq /odh502", 1, "od: invalid output address radix 'q'; it must be one character from [doxn]\n");
+    h.expect("od.addr_long", "od --address-radix=x --format=x1 --width=4 --skip-bytes=2 --read-bytes=3 --output-duplicates /odh502", 0, "000002 6c 6c 6f\n000005\n");
+
+    /* ---- widths and numeric types ----------------------------------- */
+    h.expect("od.w8", "od -An -tx1 -w8 /odh502", 0, " 68 65 6c 6c 6f 20 77 6f\n 72 6c 64 0a\n");
+    h.expect("od.w_optional_default", "od -An -tx1 -w /odh502", 0, " 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a\n");
+    h.expect("od.w4_x4", "od -An -tx4 -w8 /odh502", 0, " 6c6c6568 6f77206f\n 0a646c72\n");
+    h.expect("od.w1", "od -An -tx1 -w1 /od3_502", 0, " 61\n 62\n 63\n");
+    h.expect("od.t_separate", "od -An -t x1 /od3_502", 0, " 61 62 63\n");
+    h.expect("od.t_default_x4", "od -An -tx /od3_502", 0, " 00636261\n");
+    h.expect("od.t_default_o4", "od -An -to /od3_502", 0, " 00030661141\n");
+    h.expect("od.t_default_d4", "od -An -td /od3_502", 0, "     6513249\n");
+    h.expect("od.w3_x2_warn", "od -An -tx2 -w3 /odh502", 0, "od: warning: invalid width 3; using 2 instead\n 6568\n 6c6c\n 206f\n 6f77\n 6c72\n 0a64\n");
+    h.expect("od.w0_x1_warn", "od -w0 -An -tx1 /od3_502", 0, "od: warning: invalid width 0; using 1 instead\n 61\n 62\n 63\n");
+
+    /* ---- multiple types and alignment ------------------------------- */
+    h.expect("od.multi_x1_c_an", "od -An -tx1 -tc -w4 /odh502", 0, "  68  65  6c  6c\n   h   e   l   l\n  6f  20  77  6f\n   o       w   o\n  72  6c  64  0a\n   r   l   d  \\n\n");
+    h.expect("od.multi_x1_c_addr", "od -tx1 -tc -w4 /odh502", 0, "0000000  68  65  6c  6c\n          h   e   l   l\n0000004  6f  20  77  6f\n          o       w   o\n0000010  72  6c  64  0a\n          r   l   d  \\n\n0000014\n");
+    h.expect("od.multi_x1_x4_an", "od -An -tx1 -tx4 -w4 /odh502", 0, " 68 65 6c 6c\n    6c6c6568\n 6f 20 77 6f\n    6f77206f\n 72 6c 64 0a\n    0a646c72\n");
+    h.expect("od.multi_bc_an", "od -An -bc -w2 /od3_502", 0, " 141 142\n   a   b\n 143\n   c\n");
+
+    /* ---- skip / limit ----------------------------------------------- */
+    h.expect("od.skip_limit_an", "od -An -tx1 -j2 -N3 /odh502", 0, " 6c 6c 6f\n");
+    h.expect("od.skip_limit_addr", "od -tx1 -j2 -N3 /odh502", 0, "0000002 6c 6c 6f\n0000005\n");
+    h.expect("od.skip_octal", "od -j 010 -N1 /odh502", 0, "0000010 000162\n0000011\n");
+    h.expect("od.limit_zero", "od -N0 /odh502", 0, "0000000\n");
+    h.expect("od.skip_exact_eof", "od -j 12 -N1 /odh502", 0, "0000014\n");
+    h.expect("od.skip_past_end", "od -j 5 /od3_502", 1, "od: cannot skip past end of combined input\n");
+    h.expect("od.skip_invalid", "od -j x /odh502", 1, "od: invalid -j argument 'x'\n");
+    h.expect("od.limit_invalid", "od -N x /odh502", 1, "od: invalid -N argument 'x'\n");
+
+    /* ---- duplicate suppression -------------------------------------- */
+    h.expect("od.duplicates", "od -An -tx1 /odd502", 0, " 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61\n*\n 61 61 61 61 61 61 61 61 00\n");
+    h.expect("od.duplicates_v", "od -An -tx1 -v /odd502", 0, " 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61\n 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61\n 61 61 61 61 61 61 61 61 00\n");
+
+    /* ---- multiple files as one stream ------------------------------- */
+    h.expect("od.multi_file_stream", "od -An -tx1 -w4 /odf1_502 /odf2_502", 0, " 61 62 63 64\n 65 66\n");
+    h.expect("od.multi_file_skip", "od -An -tx1 -j2 /odf1_502 /odf2_502", 0, " 63 64 65 66\n");
+    h.expect("od.stdin_dash", "printf 'xy' | od -An -tx1 -", 0, " 78 79\n");
+    h.expect("od.missing_only", "od /nope502", 1, "od: /nope502: No such file or directory\n");
+    h.expect("od.missing_then_file", "od /nope502 /odf1_502", 1, "od: /nope502: No such file or directory\n0000000 061141 000143\n0000003\n");
+    h.expect("od.dir_only", "od /", 1, "od: /: read error: Is a directory\n0000000\n");
+
+    /* ---- option validation ------------------------------------------ */
+    h.expect("od.bad_short", "od -Z /odh502", 1, &format!("od: invalid option -- 'Z'\n{}", TRY));
+    h.expect("od.bad_long", "od --bogus", 1, &format!("od: unrecognized option '--bogus'\n{}", TRY));
+    h.expect("od.long_bool_arg", "od --output-duplicates=1 /odh502", 1, &format!("od: option '--output-duplicates' doesn't allow an argument\n{}", TRY));
+    h.expect("od.missing_t_arg", "od -t", 1, &format!("od: option requires an argument -- 't'\n{}", TRY));
+    h.expect("od.missing_format_arg", "od --format", 1, &format!("od: option '--format' requires an argument\n{}", TRY));
+    h.expect("od.bad_type_char", "od -tq /odh502", 1, "od: invalid character 'q' in type string 'q'\n");
+    h.expect("od.bad_type_size", "od -tx3 /odh502", 1, "od: invalid type string 'x3';\nthis system doesn't provide a 3-byte integral type\n");
+    h.expect("od.long_short_mix", "od -t x1 -Ax -j 2 -N 3 /odh502", 0, "000002 6c 6c 6f\n000005\n");
 
     h.sh = Shell::new(0);
 }

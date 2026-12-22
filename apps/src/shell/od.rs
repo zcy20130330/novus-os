@@ -1,0 +1,1105 @@
+//! `od`: dump files in octal and other formats.
+//!
+//! nsh had no `od` builtin, so inspecting binary data (`od -An -tx1 file`,
+//! `od -c`, `od -j 0x10 -N 32`) failed with "od: command not found". Input is
+//! streamed in fixed blocks with no heap allocation; multiple files are
+//! concatenated seamlessly and blocks may span file boundaries. Supported
+//! GNU-compatible options: `-A RADIX` (d/o/x/n), `-j SKIP`, `-N LIMIT`, `-v`,
+//! `-w[BYTES]`, `-t TYPE` (a/c/d/u/o/x with sizes 1/2/4/8 and default size
+//! 4 for numeric types), the traditional aliases `-a -b -c -d -o -x`, and
+//! matching long options. Multiple `-t` types print one aligned line per
+//! type for each block, like GNU od.
+
+use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
+use crate::fs;
+use core::cell::UnsafeCell;
+
+const OD_USAGE_ERR: &[u8] = b"Try 'od --help' for more information.\n";
+const DEFAULT_WIDTH: usize = 16;
+const OPTIONAL_WIDTH: usize = 32;
+const MAX_WIDTH: usize = 4096;
+const MAX_TYPES: usize = 16;
+
+/* Previous full block for `*` duplicate suppression. */
+struct PrevStore(UnsafeCell<[u8; MAX_WIDTH]>);
+unsafe impl Sync for PrevStore {}
+static PREV: PrevStore = PrevStore(UnsafeCell::new([0u8; MAX_WIDTH]));
+
+#[derive(Clone, Copy, PartialEq)]
+enum Radix {
+    Oct,
+    Dec,
+    Hex,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Named,   /* a */
+    Char,    /* c */
+    Signed,  /* d */
+    Unsigned,/* u */
+    Octal,   /* o */
+    Hex,     /* x */
+}
+
+#[derive(Clone, Copy)]
+struct TypeSpec {
+    kind: Kind,
+    size: usize,
+}
+
+impl TypeSpec {
+    fn none() -> TypeSpec {
+        TypeSpec { kind: Kind::Octal, size: 2 }
+    }
+    fn fw(&self) -> usize {
+        match self.kind {
+            Kind::Named => 4,
+            Kind::Char => 4,
+            Kind::Signed => match self.size {
+                1 => 5,
+                2 => 7,
+                4 => 12,
+                _ => 21,
+            },
+            Kind::Unsigned => match self.size {
+                1 => 4,
+                2 => 6,
+                4 => 11,
+                _ => 21,
+            },
+            Kind::Octal => match self.size {
+                1 => 4,
+                2 => 7,
+                4 => 12,
+                _ => 23,
+            },
+            Kind::Hex => match self.size {
+                1 => 3,
+                2 => 5,
+                4 => 9,
+                _ => 17,
+            },
+        }
+    }
+}
+
+struct Plan {
+    radix: Radix,
+    skip: u64,
+    limit: Option<u64>,
+    verbose: bool,
+    width: usize,
+    types: [TypeSpec; MAX_TYPES],
+    ntypes: usize,
+    ops: [usize; MAX_ARGS],
+    nops: usize,
+}
+
+impl Plan {
+    fn new() -> Plan {
+        Plan {
+            radix: Radix::Oct,
+            skip: 0,
+            limit: None,
+            verbose: false,
+            width: DEFAULT_WIDTH,
+            types: [TypeSpec::none(); MAX_TYPES],
+            ntypes: 0,
+            ops: [0; MAX_ARGS],
+            nops: 0,
+        }
+    }
+    fn add_type(&mut self, k: Kind, size: usize) -> bool {
+        if self.ntypes >= MAX_TYPES {
+            return false;
+        }
+        self.types[self.ntypes] = TypeSpec { kind: k, size };
+        self.ntypes += 1;
+        true
+    }
+}
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+fn try_help(out: &mut dyn Sink) {
+    putb(out, OD_USAGE_ERR);
+}
+
+fn bad_short(out: &mut dyn Sink, c: u8) {
+    puts(out, "od: invalid option -- '");
+    out.write(&[c]);
+    puts(out, "'\n");
+    try_help(out);
+}
+
+fn short_needs_arg(out: &mut dyn Sink, c: u8) {
+    puts(out, "od: option requires an argument -- '");
+    out.write(&[c]);
+    puts(out, "'\n");
+    try_help(out);
+}
+
+fn long_bool_arg(out: &mut dyn Sink, name: &[u8]) {
+    puts(out, "od: option '--");
+    putb(out, name);
+    puts(out, "' doesn't allow an argument\n");
+    try_help(out);
+}
+
+fn long_needs_arg(out: &mut dyn Sink, name: &[u8]) {
+    puts(out, "od: option '--");
+    putb(out, name);
+    puts(out, "' requires an argument\n");
+    try_help(out);
+}
+
+fn parse_count(arg: &[u8]) -> Option<u64> {
+    if arg.is_empty() {
+        return None;
+    }
+    let mut end = arg.len();
+    let mut mul: u64 = 1;
+    let last = arg[arg.len() - 1];
+    match last {
+        b'b' => {
+            mul = 512;
+            end -= 1;
+        }
+        b'K' | b'k' => {
+            mul = 1024;
+            end -= 1;
+        }
+        b'M' | b'm' => {
+            mul = 1024 * 1024;
+            end -= 1;
+        }
+        b'G' | b'g' => {
+            mul = 1024 * 1024 * 1024;
+            end -= 1;
+        }
+        b'T' | b't' => {
+            mul = 1024u64 * 1024 * 1024 * 1024;
+            end -= 1;
+        }
+        _ => {}
+    }
+    if end == 0 {
+        return None;
+    }
+    let s = &arg[..end];
+    let mut base: u64 = 10;
+    let mut i = 0usize;
+    if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        base = 16;
+        i = 2;
+        if i == s.len() {
+            return None;
+        }
+    } else if s.len() > 1 && s[0] == b'0' {
+        base = 8;
+        i = 1;
+    }
+    let mut v: u64 = 0;
+    while i < s.len() {
+        let b = s[i];
+        let d = if b >= b'0' && b <= b'9' {
+            (b - b'0') as u64
+        } else if b >= b'a' && b <= b'f' {
+            (b - b'a' + 10) as u64
+        } else if b >= b'A' && b <= b'F' {
+            (b - b'A' + 10) as u64
+        } else {
+            return None;
+        };
+        if d >= base {
+            return None;
+        }
+        v = v.checked_mul(base)?.checked_add(d)?;
+        i += 1;
+    }
+    v.checked_mul(mul)
+}
+
+fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
+    if arg.is_empty() {
+        puts(out, "od: invalid type string '';\nthis system doesn't provide a 0-byte integral type\n");
+        return false;
+    }
+    let mut i = 0usize;
+    while i < arg.len() {
+        if arg[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let c = arg[i];
+        i += 1;
+        let kind = match c {
+            b'a' => Kind::Named,
+            b'c' => Kind::Char,
+            b'd' => Kind::Signed,
+            b'u' => Kind::Unsigned,
+            b'o' => Kind::Octal,
+            b'x' => Kind::Hex,
+            _ => {
+                puts(out, "od: invalid character '");
+                out.write(&[c]);
+                puts(out, "' in type string '");
+                putb(out, arg);
+                puts(out, "'\n");
+                return false;
+            }
+        };
+        let mut size: usize = 0;
+        let mut has_size = false;
+        let mut first_digit = b'0';
+        while i < arg.len() && arg[i].is_ascii_digit() {
+            if !has_size {
+                first_digit = arg[i];
+            }
+            has_size = true;
+            size = size.saturating_mul(10).saturating_add((arg[i] - b'0') as usize);
+            i += 1;
+        }
+        if i < arg.len() && arg[i] != b',' {
+            let bad = arg[i];
+            puts(out, "od: invalid character '");
+            out.write(&[bad]);
+            puts(out, "' in type string '");
+            putb(out, arg);
+            puts(out, "'\n");
+            return false;
+        }
+        if kind == Kind::Named || kind == Kind::Char {
+            if has_size {
+                puts(out, "od: invalid character '");
+                out.write(&[first_digit]);
+                puts(out, "' in type string '");
+                putb(out, arg);
+                puts(out, "'\n");
+                return false;
+            }
+            size = 1;
+        } else if !has_size {
+            size = 4;
+        }
+        if size != 1 && size != 2 && size != 4 && size != 8 {
+            puts(out, "od: invalid type string '");
+            putb(out, arg);
+            puts(out, "';\nthis system doesn't provide a ");
+            let mut buf = [0u8; 32];
+            let n = fmt_uint(size as u64, 10, 1, &mut buf).len;
+            putb(out, &buf[..n]);
+            puts(out, "-byte integral type\n");
+            return false;
+        }
+        if !p.add_type(kind, size) {
+            puts(out, "od: too many output types (limit 16)\n");
+            return false;
+        }
+    }
+    true
+}
+
+fn set_radix(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
+    if arg.len() == 1 {
+        match arg[0] {
+            b'd' => {
+                p.radix = Radix::Dec;
+                return true;
+            }
+            b'o' => {
+                p.radix = Radix::Oct;
+                return true;
+            }
+            b'x' => {
+                p.radix = Radix::Hex;
+                return true;
+            }
+            b'n' => {
+                p.radix = Radix::None;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    puts(out, "od: invalid output address radix '");
+    putb(out, arg);
+    puts(out, "'; it must be one character from [doxn]\n");
+    false
+}
+
+fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
+    let mut p = Plan::new();
+    let mut i = 1usize;
+    let mut literal = false;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        i += 1;
+        if literal || a == b"-" || a.len() == 0 || a[0] != b'-' {
+            if p.nops >= MAX_ARGS {
+                puts(out, "od: too many operands\n");
+                return None;
+            }
+            p.ops[p.nops] = i - 1;
+            p.nops += 1;
+            continue;
+        }
+        if a == b"--" {
+            literal = true;
+            continue;
+        }
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let raw = &a[2..];
+            let mut eq_at: Option<usize> = None;
+            for k in 0..raw.len() {
+                if raw[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+            }
+            if let Some(eq) = eq_at {
+                let name = &raw[..eq];
+                let val = &raw[eq + 1..];
+                if name == b"address-radix" {
+                    if !set_radix(&mut p, val, out) {
+                        return None;
+                    }
+                } else if name == b"skip-bytes" {
+                    match parse_count(val) {
+                        Some(v) => p.skip = v,
+                        None => {
+                            puts(out, "od: invalid -j argument '");
+                            putb(out, val);
+                            puts(out, "'\n");
+                            return None;
+                        }
+                    }
+                } else if name == b"read-bytes" {
+                    match parse_count(val) {
+                        Some(v) => p.limit = Some(v),
+                        None => {
+                            puts(out, "od: invalid -N argument '");
+                            putb(out, val);
+                            puts(out, "'\n");
+                            return None;
+                        }
+                    }
+                } else if name == b"format" {
+                    if !parse_type_arg(val, &mut p, out) {
+                        return None;
+                    }
+                } else if name == b"width" {
+                    match parse_count(val) {
+                        Some(0) => p.width = 0,
+                        Some(v) if v <= MAX_WIDTH as u64 => p.width = v as usize,
+                        Some(_) => {
+                            puts(out, "od: width too large (limit 4096)\n");
+                            return None;
+                        }
+                        None => {
+                            puts(out, "od: invalid width '");
+                            putb(out, val);
+                            puts(out, "'\n");
+                            return None;
+                        }
+                    }
+                } else if name == b"output-duplicates" {
+                    long_bool_arg(out, name);
+                    return None;
+                } else {
+                    puts(out, "od: unrecognized option '--");
+                    putb(out, raw);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return None;
+                }
+                continue;
+            }
+            let name = raw;
+            let mut need_arg = false;
+            let mut matched = true;
+            if name == b"address-radix" {
+                need_arg = true;
+            } else if name == b"skip-bytes" {
+                need_arg = true;
+            } else if name == b"read-bytes" {
+                need_arg = true;
+            } else if name == b"format" {
+                need_arg = true;
+            } else if name == b"output-duplicates" {
+                p.verbose = true;
+            } else if name == b"width" {
+                p.width = OPTIONAL_WIDTH;
+            } else {
+                matched = false;
+            }
+            if !matched {
+                puts(out, "od: unrecognized option '--");
+                putb(out, raw);
+                puts(out, "'\n");
+                try_help(out);
+                return None;
+            }
+            if need_arg {
+                if i >= cmd.argc {
+                    long_needs_arg(out, raw);
+                    return None;
+                }
+                let val = cmd.argv[i];
+                i += 1;
+                if name == b"address-radix" {
+                    if !set_radix(&mut p, val, out) {
+                        return None;
+                    }
+                } else if name == b"skip-bytes" {
+                    match parse_count(val) {
+                        Some(v) => p.skip = v,
+                        None => {
+                            puts(out, "od: invalid -j argument '");
+                            putb(out, val);
+                            puts(out, "'\n");
+                            return None;
+                        }
+                    }
+                } else if name == b"read-bytes" {
+                    match parse_count(val) {
+                        Some(v) => p.limit = Some(v),
+                        None => {
+                            puts(out, "od: invalid -N argument '");
+                            putb(out, val);
+                            puts(out, "'\n");
+                            return None;
+                        }
+                    }
+                } else if !parse_type_arg(val, &mut p, out) {
+                    return None;
+                }
+            }
+            continue;
+        }
+        let mut j = 1usize;
+        while j < a.len() {
+            let c = a[j];
+            j += 1;
+            match c {
+                b'v' => p.verbose = true,
+                b'b' => {
+                    if !p.add_type(Kind::Octal, 1) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'c' => {
+                    if !p.add_type(Kind::Char, 1) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'd' => {
+                    if !p.add_type(Kind::Unsigned, 2) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'o' => {
+                    if !p.add_type(Kind::Octal, 2) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'x' => {
+                    if !p.add_type(Kind::Hex, 2) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'a' => {
+                    if !p.add_type(Kind::Named, 1) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'A' | b'j' | b'N' | b't' => {
+                    let val: &[u8];
+                    if j < a.len() {
+                        val = &a[j..];
+                        j = a.len();
+                    } else {
+                        if i >= cmd.argc {
+                            short_needs_arg(out, c);
+                            return None;
+                        }
+                        val = cmd.argv[i];
+                        i += 1;
+                    }
+                    if c == b'A' {
+                        if !set_radix(&mut p, val, out) {
+                            return None;
+                        }
+                    } else if c == b'j' {
+                        match parse_count(val) {
+                            Some(v) => p.skip = v,
+                            None => {
+                                puts(out, "od: invalid -j argument '");
+                                putb(out, val);
+                                puts(out, "'\n");
+                                return None;
+                            }
+                        }
+                    } else if c == b'N' {
+                        match parse_count(val) {
+                            Some(v) => p.limit = Some(v),
+                            None => {
+                                puts(out, "od: invalid -N argument '");
+                                putb(out, val);
+                                puts(out, "'\n");
+                                return None;
+                            }
+                        }
+                    } else if !parse_type_arg(val, &mut p, out) {
+                        return None;
+                    }
+                }
+                b'w' => {
+                    if j < a.len() {
+                        let rest = &a[j..];
+                        j = a.len();
+                        match parse_count(rest) {
+                            Some(0) => p.width = 0,
+                            Some(v) if v <= MAX_WIDTH as u64 => p.width = v as usize,
+                            Some(_) => {
+                                puts(out, "od: width too large (limit 4096)\n");
+                                return None;
+                            }
+                            None => {
+                                puts(out, "od: invalid width '");
+                                putb(out, rest);
+                                puts(out, "'\n");
+                                return None;
+                            }
+                        }
+                    } else {
+                        p.width = OPTIONAL_WIDTH;
+                    }
+                }
+                _ => {
+                    bad_short(out, c);
+                    return None;
+                }
+            }
+        }
+    }
+    if p.ntypes == 0 {
+        p.add_type(Kind::Octal, 2);
+    }
+    Some(p)
+}
+
+/* ---- formatting -------------------------------------------------------- */
+
+#[derive(Clone, Copy)]
+struct Repr {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl Repr {
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+fn fmt_uint(mut v: u64, base: u64, min_digits: usize, out: &mut [u8; 32]) -> Repr {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut tmp = [0u8; 32];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 {
+            tmp[n] = DIGITS[(v % base) as usize];
+            v /= base;
+            n += 1;
+        }
+    }
+    let width = min_digits.max(n);
+    let mut r = Repr { buf: [0u8; 32], len: width };
+    let pad = width - n;
+    let mut i = 0usize;
+    while i < pad {
+        out[i] = b'0';
+        i += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out[i] = tmp[n];
+        i += 1;
+    }
+    r.buf[..width].copy_from_slice(&out[..width]);
+    r
+}
+
+fn fmt_uint_buf(v: u64, base: u64, min_digits: usize) -> Repr {
+    let mut tmp = [0u8; 32];
+    let r = fmt_uint(v, base, min_digits, &mut tmp);
+    r
+}
+
+fn fmt_signed(v: i64) -> Repr {
+    let neg = v < 0;
+    let mag = v.unsigned_abs();
+    let mut tmp = [0u8; 32];
+    let u = fmt_uint(mag, 10, 1, &mut tmp);
+    let mut r = Repr { buf: [0u8; 32], len: 0 };
+    let mut at = 0usize;
+    if neg {
+        r.buf[0] = b'-';
+        at = 1;
+    }
+    r.buf[at..at + u.len].copy_from_slice(u.bytes());
+    r.len = at + u.len;
+    r
+}
+
+fn fmt_addr(off: u64, radix: Radix) -> Repr {
+    match radix {
+        Radix::Oct => fmt_uint_buf(off, 8, 7),
+        Radix::Dec => fmt_uint_buf(off, 10, 7),
+        Radix::Hex => fmt_uint_buf(off, 16, 6),
+        Radix::None => Repr { buf: [0u8; 32], len: 0 },
+    }
+}
+
+fn octal3(b: u8) -> Repr {
+    fmt_uint_buf(b as u64, 8, 3)
+}
+
+fn named_repr(b: u8) -> Repr {
+    const NAMES: [&[u8]; 32] = [
+        b"nul", b"soh", b"stx", b"etx", b"eot", b"enq", b"ack", b"bel",
+        b"bs", b"ht", b"nl", b"vt", b"ff", b"cr", b"so", b"si",
+        b"dle", b"dc1", b"dc2", b"dc3", b"dc4", b"nak", b"syn", b"etb",
+        b"can", b"em", b"sub", b"esc", b"fs", b"gs", b"rs", b"us",
+    ];
+    let mut r = Repr { buf: [0u8; 32], len: 0 };
+    if b < 32 {
+        let s = NAMES[b as usize];
+        r.buf[..s.len()].copy_from_slice(s);
+        r.len = s.len();
+    } else if b == 32 {
+        r.buf[..2].copy_from_slice(b"sp");
+        r.len = 2;
+    } else if b < 127 {
+        r.buf[0] = b;
+        r.len = 1;
+    } else if b == 127 {
+        r.buf[..3].copy_from_slice(b"del");
+        r.len = 3;
+    } else {
+        let o = octal3(b);
+        r.buf[..o.len].copy_from_slice(o.bytes());
+        r.len = o.len;
+    }
+    r
+}
+
+fn char_repr(b: u8) -> Repr {
+    let esc: &[u8] = match b {
+        0 => b"\\0",
+        7 => b"\\a",
+        8 => b"\\b",
+        9 => b"\\t",
+        10 => b"\\n",
+        11 => b"\\v",
+        12 => b"\\f",
+        13 => b"\\r",
+        _ => b"",
+    };
+    if !esc.is_empty() {
+        let mut r = Repr { buf: [0u8; 32], len: 0 };
+        r.buf[..esc.len()].copy_from_slice(esc);
+        r.len = esc.len();
+        return r;
+    }
+    if (0x20..=0x7e).contains(&b) {
+        let mut r = Repr { buf: [0u8; 32], len: 0 };
+        r.buf[0] = b;
+        r.len = 1;
+        return r;
+    }
+    octal3(b)
+}
+
+fn load_value(block: &[u8], start: usize, size: usize) -> u64 {
+    let mut v = 0u64;
+    let mut k = 0usize;
+    while k < size {
+        let b = if start + k < block.len() { block[start + k] } else { 0 };
+        v |= (b as u64) << (k * 8);
+        k += 1;
+    }
+    v
+}
+
+fn value_repr(t: &TypeSpec, block: &[u8], start: usize) -> Repr {
+    match t.kind {
+        Kind::Named => named_repr(if start < block.len() { block[start] } else { 0 }),
+        Kind::Char => char_repr(if start < block.len() { block[start] } else { 0 }),
+        Kind::Signed => {
+            let u = load_value(block, start, t.size);
+            let s: i64 = match t.size {
+                1 => (u as u8 as i8) as i64,
+                2 => (u as u16 as i16) as i64,
+                4 => (u as u32 as i32) as i64,
+                _ => u as i64,
+            };
+            fmt_signed(s)
+        }
+        Kind::Unsigned => fmt_uint_buf(load_value(block, start, t.size), 10, 1),
+        Kind::Octal => {
+            let digits = match t.size {
+                1 => 3,
+                2 => 6,
+                4 => 11,
+                _ => 22,
+            };
+            fmt_uint_buf(load_value(block, start, t.size), 8, digits)
+        }
+        Kind::Hex => fmt_uint_buf(load_value(block, start, t.size), 16, t.size * 2),
+    }
+}
+
+fn write_spaces(out: &mut dyn Sink, mut n: usize) {
+    const SP: [u8; 16] = *b"                ";
+    while n > 0 {
+        let k = n.min(SP.len());
+        out.write(&SP[..k]);
+        n -= k;
+    }
+}
+
+/* ---- input stream across operands -------------------------------------- */
+
+struct SourceState {
+    ops: [usize; MAX_ARGS],
+    nops: usize,
+    idx: usize,
+    cur_fd: Option<u64>,
+    stdin_active: bool,
+    had_readable: bool,
+    rc: i32,
+}
+
+impl SourceState {
+    fn new(p: &Plan) -> SourceState {
+        let mut s = SourceState {
+            ops: [0; MAX_ARGS],
+            nops: p.nops,
+            idx: 0,
+            cur_fd: None,
+            stdin_active: false,
+            had_readable: false,
+            rc: 0,
+        };
+        let mut k = 0usize;
+        while k < p.nops {
+            s.ops[k] = p.ops[k];
+            k += 1;
+        }
+        if s.nops == 0 {
+            /* default stdin */
+            s.ops[0] = usize::MAX;
+            s.nops = 1;
+        }
+        s
+    }
+}
+
+fn read_more(
+    st: &mut SourceState,
+    cmd: &Cmd,
+    shell: &mut Shell,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+    buf: &mut [u8],
+) -> usize {
+    loop {
+        if let Some(fd) = st.cur_fd {
+            let r = fs::read(fd, buf);
+            if r > 0 {
+                return r as usize;
+            }
+            if r < 0 {
+                /* Name is not retained with the fd; caller still gets a clear
+                   read-error diagnostic and continues with the next source. */
+                puts(out, "od: read error: Input/output error\n");
+                st.rc = 1;
+            }
+            fs::close(fd);
+            st.cur_fd = None;
+            st.idx += 1;
+            continue;
+        }
+        if st.stdin_active {
+            let n = stdin.read(buf);
+            if n > 0 {
+                return n;
+            }
+            st.stdin_active = false;
+            st.idx += 1;
+            continue;
+        }
+        if st.idx >= st.nops {
+            return 0;
+        }
+        let op = st.ops[st.idx];
+        let name: &[u8] = if op == usize::MAX { b"-" } else { cmd.argv[op] };
+        if name == b"-" {
+            st.stdin_active = true;
+            st.had_readable = true;
+            continue;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let an = shell.abs_path(name, &mut abs);
+        if an == 0 {
+            puts(out, "od: ");
+            putb(out, name);
+            puts(out, ": Invalid argument\n");
+            st.rc = 1;
+            st.idx += 1;
+            continue;
+        }
+        let ap = to_str(&abs[..an]);
+        match fs::stat(ap) {
+            None => {
+                puts(out, "od: ");
+                putb(out, name);
+                puts(out, ": No such file or directory\n");
+                st.rc = 1;
+                st.idx += 1;
+                continue;
+            }
+            Some(v) if v.mode == fs::MODE_DIR => {
+                puts(out, "od: ");
+                putb(out, name);
+                puts(out, ": read error: Is a directory\n");
+                st.rc = 1;
+                st.had_readable = true;
+                st.idx += 1;
+                continue;
+            }
+            Some(_) => {}
+        }
+        match fs::open(ap, false) {
+            Some(fd) => {
+                st.cur_fd = Some(fd);
+                st.had_readable = true;
+            }
+            None => {
+                puts(out, "od: ");
+                putb(out, name);
+                puts(out, ": Permission denied\n");
+                st.rc = 1;
+                st.idx += 1;
+            }
+        }
+    }
+}
+
+fn addr_len(off: u64, radix: Radix) -> usize {
+    fmt_addr(off, radix).len
+}
+
+pub(super) fn cmd_od(
+    shell: &mut Shell,
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let plan = match parse_opts(cmd, out) {
+        Some(p) => p,
+        None => return 1,
+    };
+    let mut src = SourceState::new(&plan);
+
+    /* Skip bytes across the combined input stream. */
+    let mut skip_left = plan.skip;
+    let mut skipbuf = [0u8; fs::IO_MAX];
+    while skip_left > 0 {
+        let want = skip_left.min(skipbuf.len() as u64) as usize;
+        let n = read_more(&mut src, cmd, shell, stdin, out, &mut skipbuf[..want]);
+        if n == 0 {
+            puts(out, "od: cannot skip past end of combined input\n");
+            if src.cur_fd.is_none() {
+                return 1;
+            }
+            return 1;
+        }
+        skip_left -= n as u64;
+    }
+
+    let mut width = plan.width;
+    let mut max_size = 1usize;
+    let mut wi = 0usize;
+    while wi < plan.ntypes {
+        if plan.types[wi].size > max_size {
+            max_size = plan.types[wi].size;
+        }
+        wi += 1;
+    }
+    if width == 0 || width % max_size != 0 {
+        let mut fixed = (width / max_size) * max_size;
+        if fixed == 0 {
+            fixed = max_size;
+        }
+        puts(out, "od: warning: invalid width ");
+        let mut wb = [0u8; 32];
+        let wu = fmt_uint(width as u64, 10, 1, &mut wb);
+        putb(out, wu.bytes());
+        puts(out, "; using ");
+        let fixedu = fmt_uint(fixed as u64, 10, 1, &mut wb);
+        putb(out, fixedu.bytes());
+        puts(out, " instead\n");
+        width = fixed;
+    }
+    let mut vpb = [0usize; MAX_TYPES];
+    let mut max_w = 0usize;
+    let mut ti = 0usize;
+    while ti < plan.ntypes {
+        let t = plan.types[ti];
+        let mut n = (width + t.size - 1) / t.size;
+        if n == 0 {
+            n = 1;
+        }
+        vpb[ti] = n;
+        let raw = n * t.fw();
+        if raw > max_w {
+            max_w = raw;
+        }
+        ti += 1;
+    }
+    let mut cellw = [0usize; MAX_TYPES];
+    ti = 0;
+    while ti < plan.ntypes {
+        cellw[ti] = max_w / vpb[ti];
+        if cellw[ti] == 0 {
+            cellw[ti] = 1;
+        }
+        ti += 1;
+    }
+
+    if plan.limit == Some(0) {
+        /* GNU od still opens the operands (and reports missing files) with
+           -N0, then prints the initial address line. A zero-length read lets
+           read_more walk the sources without consuming data. */
+        let mut empty: [u8; 0] = [];
+        let _ = read_more(&mut src, cmd, shell, stdin, out, &mut empty);
+    }
+
+    let mut offset = plan.skip;
+    let mut remaining = plan.limit;
+    let mut block = [0u8; MAX_WIDTH];
+    let mut have_prev = false;
+    let mut starred = false;
+    let prev = PREV.0.get() as *mut u8;
+
+    loop {
+        if let Some(0) = remaining {
+            break;
+        }
+        let want = if let Some(rem) = remaining {
+            width.min(if rem > usize::MAX as u64 { usize::MAX } else { rem as usize })
+        } else {
+            width
+        };
+        let mut got = 0usize;
+        while got < want {
+            let n = read_more(&mut src, cmd, shell, stdin, out, &mut block[got..want]);
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got == 0 {
+            break;
+        }
+        if let Some(rem) = remaining {
+            remaining = Some(rem - got as u64);
+        }
+        if !plan.verbose && got == width && have_prev {
+            let mut same = true;
+            let mut k = 0usize;
+            while k < got {
+                let old = unsafe { *prev.add(k) };
+                if old != block[k] {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if same {
+                if !starred {
+                    puts(out, "*\n");
+                    starred = true;
+                }
+                offset += got as u64;
+                continue;
+            }
+        }
+        starred = false;
+        ti = 0;
+        while ti < plan.ntypes {
+            let t = plan.types[ti];
+            if plan.radix != Radix::None {
+                if ti == 0 {
+                    let a = fmt_addr(offset, plan.radix);
+                    out.write(a.bytes());
+                } else {
+                    write_spaces(out, addr_len(offset, plan.radix));
+                }
+            }
+            let cw = cellw[ti];
+            let nvals = (got + t.size - 1) / t.size;
+            let mut vi = 0usize;
+            while vi < nvals {
+                let r = value_repr(&t, &block[..got], vi * t.size);
+                if cw > r.len {
+                    write_spaces(out, cw - r.len);
+                }
+                out.write(r.bytes());
+                vi += 1;
+            }
+            puts(out, "\n");
+            ti += 1;
+        }
+        offset += got as u64;
+        if got == width {
+            have_prev = true;
+            unsafe {
+                core::ptr::copy_nonoverlapping(block.as_ptr(), prev, got);
+            }
+        } else {
+            have_prev = false;
+        }
+    }
+
+    if plan.radix != Radix::None && src.had_readable {
+        let a = fmt_addr(offset, plan.radix);
+        out.write(a.bytes());
+        puts(out, "\n");
+    }
+    /* Close a partially consumed source. */
+    if let Some(fd) = src.cur_fd {
+        fs::close(fd);
+    }
+    src.rc
+}
