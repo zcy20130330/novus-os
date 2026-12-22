@@ -1239,6 +1239,7 @@ fn main() {
     test_shell_posix_541(&mut h);
     test_shell_posix_542(&mut h);
     test_shell_posix_543(&mut h);
+    test_shell_posix_544(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9211,6 +9212,74 @@ fn test_shell_posix_543(h: &mut Harness) {
     h.expect("sedwb.M_w", "printf 'a\\nb\\n' | sed -n 'N;s/a\\wb/X/Mp'", 0, "");
     h.expect("sedwb.inplace", "sed -i 's/\\bfoo\\b/X/' /swb543/ip; cat /swb543/ip", 0, "X foobar\n");
     h.expect("sedwb.repl_literal_b", "printf 'a\\n' | sed 's/a/\\b/'", 0, "b\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_544(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedref.setup",
+        "mkdir -p /sbr544; printf 'aa\\nabab\\na\\n' > /sbr544/ip; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- BRE/ERE pattern backreferences \1..\9 -------------------- */
+    h.expect("sedref.aa", "printf 'aa\\naba\\nabab\\na\\n' | sed 's/\\(a\\)\\1/X/g'", 0, "X\naba\nabab\na\n");
+    h.expect("sedref.multi_char", "printf 'abab abcabab cdcd xabab\\n' | sed 's/\\(ab\\)\\1/X/g'", 0, "X abcX cdcd xX\n");
+    h.expect("sedref.alt_capture", "printf 'abab cdcd abcd cdab\\n' | sed 's/\\(ab\\|cd\\)\\1/X/g'", 0, "X X abcd cdab\n");
+    h.expect("sedref.two_groups", "printf 'aba ab ba abab\\n' | sed 's/\\(a\\)\\(b\\)\\1/X/g'", 0, "X ab ba Xb\n");
+    h.expect("sedref.reverse_groups", "printf 'abba abab baab\\n' | sed 's/\\(a\\)\\(b\\)\\2\\1/X/g'", 0, "X abab baab\n");
+    h.expect("sedref.group_after", "printf 'aabb abab\\n' | sed 's/\\(a\\)\\1/X/g'", 0, "Xbb abab\n");
+    h.expect("sedref.nested_groups", "printf 'abbbab abbab abab\\n' | sed 's/\\(a\\(b\\)\\)\\2\\1/X/g'", 0, "abbbab X abab\n");
+    h.expect("sedref.inside_later_group", "printf 'aba abba ab\\n' | sed 's/\\(a\\)\\(b\\1\\)/X/g'", 0, "X abba ab\n");
+    h.expect("sedref.cre", "printf 'abab abbc cdcd\\n' | sed -E 's/(ab)\\1/X/g'", 0, "X abbc cdcd\n");
+    h.expect("sedref.r_option", "printf 'abab abbc cdcd\\n' | sed -r 's/(ab)\\1/X/g'", 0, "X abbc cdcd\n");
+    h.expect("sedref.ere_three", "printf 'abcabc ababc\\n' | sed -E 's/(abc)\\1/X/g'", 0, "X ababc\n");
+
+    /* ---- quantification of pattern backreferences ----------------- */
+    h.expect("sedref.star", "printf 'ababab abababab abx ab\\n' | sed 's/\\(ab\\)\\1*/X/g'", 0, "X X Xx X\n");
+    h.expect("sedref.plus", "printf 'aaaa aaa aa a\\n' | sed 's/\\(a\\)\\1\\+/X/g'", 0, "X X X a\n");
+    h.expect("sedref.opt", "printf 'aa aaa a\\n' | sed 's/\\(a\\)\\1\\?/X/g'", 0, "X XX X\n");
+    h.expect("sedref.ere_star", "printf 'ababab ab abx\\n' | sed -E 's/(ab)\\1*/X/g'", 0, "X X Xx\n");
+    h.expect("sedref.ere_bounds", "printf 'aaaaaaa aa a\\n' | sed -E 's/(a)\\1{2,3}/X/g'", 0, "XX aa a\n");
+
+    /* ---- zero-width assertions and anchors combined --------------- */
+    h.expect("sedref.boundary", "printf 'aa aab aa\\n' | sed 's/\\(a\\)\\1\\b/X/g'", 0, "X aab X\n");
+    h.expect("sedref.word_start", "printf 'aa baa aa\\n' | sed 's/\\<\\(a\\)\\1\\>/X/g'", 0, "X baa X\n");
+    h.expect("sedref.anchors", "printf 'aa\\naa aa\\naa\\n' | sed 's/^\\(a\\)\\1$/X/'", 0, "X\naa aa\nX\n");
+    h.expect("sedref.before_literal", "printf 'aab aa\\n' | sed 's/\\(a\\)\\1b/X/g'", 0, "X aa\n");
+    h.expect("sedref.after_literal", "printf 'baa aa\\n' | sed 's/b\\(a\\)\\1/X/g'", 0, "X aa\n");
+
+    /* ---- case-insensitive matching -------------------------------- */
+    h.expect("sedref.ic_flag", "printf 'aA aa Aa ab\\n' | sed 's/\\(a\\)\\1/X/Ig'", 0, "X X X ab\n");
+    h.expect("sedref.case_sensitive", "printf 'aA aa\\n' | sed 's/\\(a\\)\\1/X/'", 0, "aA X\n");
+    h.expect("sedref.ere_ic", "printf 'AbAB abAb\\n' | sed -E 's/(ab)\\1/X/Ig'", 0, "X X\n");
+
+    /* ---- addresses, multiline, NUL records, replace text ---------- */
+    h.expect("sedref.addr_match", "printf 'aa\\nabab\\nab\\n' | sed -n '/\\(ab\\)\\1/p'", 0, "abab\n");
+    h.expect("sedref.addr_ere", "printf 'aa\\nabab\\nab\\n' | sed -n -E '/(ab)\\1/p'", 0, "abab\n");
+    h.expect("sedref.addr_negate", "printf 'aa\\nabab\\nab\\n' | sed -n '/\\(a\\)\\1/!p'", 0, "abab\nab\n");
+    h.expect("sedref.M_newline", "printf 'a\\nb\\na\\nb\\n' | sed -n 'N;N;N;s/\\(a\\nb\\)\\n\\1/X/Mp'", 0, "X\n");
+    h.expect("sedref.nul_record", "printf 'aa\\0bb\\0' | sed -z 's/\\(a\\)\\1/X/g' | od -An -c", 0, "   X  \\0   b   b  \\0\n");
+    h.expect("sedref.repl_refs", "printf 'abba\\n' | sed 's/\\(a\\)\\(b\\)\\2\\1/[\\2\\1]/'", 0, "[ba]\n");
+    h.expect("sedref.repl_amp_ref", "printf 'abab\\n' | sed 's/\\(ab\\)\\1/[&|\\1]/'", 0, "[abab|ab]\n");
+    h.expect("sedref.repl_case", "printf 'abab\\n' | sed 's/\\(ab\\)\\1/\\u\\1/'", 0, "Ab\n");
+    h.expect("sedref.inplace", "sed -i 's/\\(a\\)\\1/X/g' /sbr544/ip; cat /sbr544/ip", 0, "X\nabab\na\n");
+
+    /* ---- invalid references are rejected -------------------------- */
+    h.expect("sedref.bad_nogroup", "printf 'a\\n' | sed 's/\\1/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_self", "printf 'a\\n' | sed 's/\\(a\\1\\)/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_forward", "printf 'a\\n' | sed 's/\\1\\(a\\)/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_second", "printf 'ab\\n' | sed 's/\\(a\\)\\2/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_ere", "printf 'a\\n' | sed -E 's/\\2(a)/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_cross_alt", "printf 'a\\n' | sed 's/\\(a\\)\\|\\1/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_cross_alt2", "printf 'a\\n' | sed 's/\\(a\\)\\|b\\1/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_other_branch", "printf 'a\\n' | sed 's/\\(a\\|\\(b\\)\\1\\)/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.ok_outer_ref", "printf 'aba\\n' | sed 's/\\(a\\)\\(b\\|\\1\\)/X/'", 0, "Xa\n");
+    h.expect("sedref.ok_nested_after", "printf 'bb aba aa\\n' | sed 's/\\(a\\|\\(b\\)\\)\\2/X/g'", 0, "X aba aa\n");
 
     h.sh = Shell::new(0);
 }

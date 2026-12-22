@@ -5,7 +5,7 @@
 //! is allocator-free: input and script live in fixed static buffers, and a
 //! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`, GNU word/space classes and boundaries `\b`/`\B`/`\<`/`\>`/`\w`/`\W`/`\s`/`\S`,
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
-//! in `s///` replacements (including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
+//! in both patterns `\1`..`\9` (BRE/ERE) and `s///` replacements (including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
@@ -50,6 +50,7 @@ const K_WORD: u8 = 10;
 const K_NWORD: u8 = 11;
 const K_SPACE: u8 = 12;
 const K_NSPACE: u8 = 13;
+const K_BACKREF: u8 = 14;
 
 /* command kinds */
 const C_SUB: u8 = 1;
@@ -297,12 +298,13 @@ struct ReParser<'a> {
     pat: &'a [u8],
     pos: usize,
     prog: ReProg,
+    closed_mask: u16,
     err: bool,
 }
 
 impl<'a> ReParser<'a> {
     fn new(pat: &'a [u8], extended: bool) -> ReParser<'a> {
-        ReParser { pat, pos: 0, prog: ReProg::blank(extended), err: false }
+        ReParser { pat, pos: 0, prog: ReProg::blank(extended), closed_mask: 0, err: false }
     }
 
     fn add_node(&mut self, n: ReNode) -> Option<u16> {
@@ -365,8 +367,12 @@ impl<'a> ReParser<'a> {
     fn parse_alts(&mut self, in_group: bool) -> Option<(u16, u8)> {
         let mut firsts = [NONE16; MAX_ALTS];
         let mut count = 0usize;
+        let base_mask = self.closed_mask;
+        let mut closed_union = base_mask;
         loop {
+            self.closed_mask = base_mask;
             let first = self.parse_seq(in_group)?;
+            closed_union |= self.closed_mask;
             if count >= MAX_ALTS {
                 self.err = true;
                 return None;
@@ -379,6 +385,7 @@ impl<'a> ReParser<'a> {
             }
             break;
         }
+        self.closed_mask = closed_union;
         let start = self.prog.n_alts as usize;
         if start + count > MAX_ALTS {
             self.err = true;
@@ -657,6 +664,7 @@ impl<'a> ReParser<'a> {
                     self.err = true;
                     return None;
                 }
+                self.closed_mask |= 1u16 << gid;
                 let mut n = ReNode::simple(K_GROUP, 0);
                 n.group = gid;
                 n.child_start = cs;
@@ -678,6 +686,16 @@ impl<'a> ReParser<'a> {
             if let Some(gk) = gnu_kind {
                 return self.add_node(ReNode::simple(gk, 0));
             }
+            if c >= b'1' && c <= b'9' {
+                let gid = (c - b'0') as u8;
+                if (self.closed_mask & (1u16 << gid)) == 0 {
+                    self.err = true;
+                    return None;
+                }
+                let mut n = ReNode::simple(K_BACKREF, 0);
+                n.group = gid;
+                return self.add_node(n);
+            }
             let lit = decode_escape(c);
             return self.add_node(ReNode::simple(K_LIT, lit));
         }
@@ -695,6 +713,7 @@ impl<'a> ReParser<'a> {
                 return None;
             }
             self.skip_group_close();
+            self.closed_mask |= 1u16 << gid;
             let mut n = ReNode::simple(K_GROUP, 0);
             n.group = gid;
             n.child_start = cs;
@@ -811,7 +830,7 @@ fn class_match(prog: &ReProg, cls: u8, b: u8, ic: bool) -> bool {
     false
 }
 
-fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, st: &MatchState) -> Option<usize> {
+fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Caps, st: &MatchState) -> Option<usize> {
     match node.kind {
         K_LIT => {
             if pos < line.len() && lit_eq(line[pos], node.ch, st.ic) {
@@ -882,6 +901,21 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, st: &Matc
         }
         K_NSPACE => {
             if pos < line.len() && !is_space_byte(line[pos]) { Some(pos + 1) } else { None }
+        }
+        K_BACKREF => {
+            let (cs, ce) = caps.pair(node.group as usize)?;
+            let len = ce - cs;
+            if cs > ce || ce > line.len() || pos + len > line.len() {
+                return None;
+            }
+            let mut i = 0usize;
+            while i < len {
+                if !lit_eq(line[pos + i], line[cs + i], st.ic) {
+                    return None;
+                }
+                i += 1;
+            }
+            Some(pos + len)
         }
         _ => None,
     }
@@ -1010,10 +1044,49 @@ fn match_chain(
     /* Simple atom with min/max (each consuming match advances by 1). */
     let is_anchor = is_boundary_kind(node.kind);
     if is_anchor {
-        if node.min >= 1 && simple_match(prog, node, line, pos, st).is_none() {
+        if node.min >= 1 && simple_match(prog, node, line, pos, &caps, st).is_none() {
             return None;
         }
         return match_chain(prog, next, line, pos, caps, st, depth + 1);
+    }
+    if node.kind == K_BACKREF {
+        let (cs, ce) = match caps.pair(node.group as usize) {
+            Some(v) => v,
+            None => return None,
+        };
+        let blen = ce.saturating_sub(cs);
+        if blen == 0 {
+            if node.min >= 1 && simple_match(prog, node, line, pos, &caps, st).is_none() {
+                return None;
+            }
+            return match_chain(prog, next, line, pos, caps, st, depth + 1);
+        }
+        let avail = (line.len().saturating_sub(pos)) / blen;
+        let lim = if node.max >= avail as u32 { avail } else { node.max as usize };
+        let mut maxcnt = 0usize;
+        while maxcnt < lim {
+            if simple_match(prog, node, line, pos + maxcnt * blen, &caps, st).is_some() {
+                maxcnt += 1;
+            } else {
+                break;
+            }
+        }
+        if (maxcnt as u32) < node.min {
+            return None;
+        }
+        let mut c = maxcnt;
+        loop {
+            if (c as u32) >= node.min {
+                if let Some(r) = match_chain(prog, next, line, pos + c * blen, caps, st, depth + 1) {
+                    return Some(r);
+                }
+            }
+            if c == 0 || (c as u32) <= node.min {
+                break;
+            }
+            c -= 1;
+        }
+        return None;
     }
     let mut maxcnt = 0usize;
     let lim = if node.max >= (line.len() - pos) as u32 {
@@ -1022,7 +1095,7 @@ fn match_chain(
         node.max as usize
     };
     while maxcnt < lim {
-        if simple_match(prog, node, line, pos + maxcnt, st).is_some() {
+        if simple_match(prog, node, line, pos + maxcnt, &caps, st).is_some() {
             maxcnt += 1;
         } else {
             break;
