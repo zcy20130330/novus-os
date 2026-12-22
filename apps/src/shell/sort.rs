@@ -3,20 +3,22 @@
 //! nsh had no `sort` builtin, so `sort file`, `sort -n`, `sort -k2 file` and
 //! `... | sort | uniq` all failed with "sort: command not found". Input is
 //! loaded into a fixed static arena and sorted in place with heapsort, so no
-//! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-u`,
-//! `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`, `-k
+//! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-h`,
+//! `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`, `-k
 //! F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE` (including sorting a
 //! file onto itself) and the matching long options. Numeric keys compare
 //! arbitrary-length decimal values exactly; `-g` parses decimal/exponential/
-//! hexadecimal floats, infinities and NaN like GNU general numeric sort. Capacity is bounded (256 KiB of
-//! line data and 8192 lines); exceeding it is diagnosed rather than truncating.
+//! hexadecimal floats, infinities and NaN like GNU general numeric sort; `-h`
+//! orders by unit magnitude (K/k M G T P E Z Y) then numeric value like GNU
+//! human-numeric sort. Capacity is bounded (256 KiB of line data and 8192
+//! lines); exceeding it is diagnosed rather than truncating.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 use core::cell::UnsafeCell;
 
 const SORT_USAGE: &[u8] =
-    b"usage: sort [-bcCdfgimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+    b"usage: sort [-bcCdfghimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 const TRY_HELP: &[u8] = b"Try 'sort --help' for more information.\n";
 
 const DATA_MAX: usize = 256 * 1024;
@@ -275,6 +277,7 @@ fn load_file(
 struct Flags {
     numeric: bool,
     general: bool,
+    human: bool,
     fold: bool,
     blanks: bool,
     dict: bool,
@@ -287,6 +290,7 @@ impl Flags {
         Flags {
             numeric: false,
             general: false,
+            human: false,
             fold: false,
             blanks: false,
             dict: false,
@@ -404,10 +408,17 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
             b'n' => {
                 f.numeric = true;
                 f.general = false;
+                f.human = false;
             }
             b'g' => {
                 f.general = true;
                 f.numeric = false;
+                f.human = false;
+            }
+            b'h' => {
+                f.human = true;
+                f.numeric = false;
+                f.general = false;
             }
             b'r' => f.reverse = true,
             b',' => return true,
@@ -587,6 +598,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 let bool_name = name == b"reverse"
                     || name == b"numeric-sort"
                     || name == b"general-numeric-sort"
+                    || name == b"human-numeric-sort"
                     || name == b"unique"
                     || name == b"ignore-case"
                     || name == b"ignore-leading-blanks"
@@ -652,9 +664,15 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
             } else if name == b"numeric-sort" {
                 p.global.numeric = true;
                 p.global.general = false;
+                p.global.human = false;
             } else if name == b"general-numeric-sort" {
                 p.global.general = true;
                 p.global.numeric = false;
+                p.global.human = false;
+            } else if name == b"human-numeric-sort" {
+                p.global.human = true;
+                p.global.numeric = false;
+                p.global.general = false;
             } else if name == b"unique" {
                 p.unique = true;
             } else if name == b"ignore-case" {
@@ -731,10 +749,17 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 b'n' => {
                     p.global.numeric = true;
                     p.global.general = false;
+                    p.global.human = false;
                 }
                 b'g' => {
                     p.global.general = true;
                     p.global.numeric = false;
+                    p.global.human = false;
+                }
+                b'h' => {
+                    p.global.human = true;
+                    p.global.numeric = false;
+                    p.global.general = false;
                 }
                 b'u' => p.unique = true,
                 b'f' => p.global.fold = true,
@@ -939,6 +964,75 @@ fn cmp_num(a: &[u8], b: &[u8]) -> i32 {
     } else {
         m
     }
+}
+
+/// GNU sort's `find_unit_order`: the magnitude of the K/M/G/T/P/E/Z/Y suffix
+/// immediately after a decimal number, negated when the number starts with
+/// `-`. Only a digit greater than `'0'` anywhere in the integer/fraction
+/// activates the suffix (`0K` has order 0, `0.5K` has order 1), and only
+/// `k`/`K` are case-insensitive; other lowercase suffixes are unknown.
+fn human_unit_order(s: &[u8]) -> i32 {
+    let mut i = 0usize;
+    let neg = !s.is_empty() && s[0] == b'-';
+    if neg {
+        i = 1;
+    }
+    let mut max_digit = 0u8;
+    while i < s.len() && s[i].is_ascii_digit() {
+        if s[i] > max_digit {
+            max_digit = s[i];
+        }
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            if s[i] > max_digit {
+                max_digit = s[i];
+            }
+            i += 1;
+        }
+    }
+    if max_digit <= b'0' || i >= s.len() {
+        return 0;
+    }
+    let order = match s[i] {
+        b'K' | b'k' => 1,
+        b'M' => 2,
+        b'G' => 3,
+        b'T' => 4,
+        b'P' => 5,
+        b'E' => 6,
+        b'Z' => 7,
+        b'Y' => 8,
+        _ => 0,
+    };
+    if neg {
+        -order
+    } else {
+        order
+    }
+}
+
+/// `sort -h`: unit magnitude first (with negative numbers getting negative
+/// orders), then the decimal value ignoring the suffix, exactly like GNU's
+/// `human_numcompare` (`diff = find_unit_order(a) - find_unit_order(b)`
+/// followed by `strnumcmp`). This means `1536K` sorts before `1.0001M`.
+fn cmp_human(a: &[u8], b: &[u8]) -> i32 {
+    let mut ia = 0usize;
+    while ia < a.len() && is_blank(a[ia]) {
+        ia += 1;
+    }
+    let mut ib = 0usize;
+    while ib < b.len() && is_blank(b[ib]) {
+        ib += 1;
+    }
+    let oa = human_unit_order(&a[ia..]);
+    let ob = human_unit_order(&b[ib..]);
+    if oa != ob {
+        return if oa < ob { -1 } else { 1 };
+    }
+    cmp_num(&a[ia..], &b[ib..])
 }
 
 #[derive(Clone, Copy)]
@@ -1188,6 +1282,9 @@ fn cmp_general(a: &[u8], b: &[u8]) -> i32 {
 }
 
 fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+    if f.human {
+        return cmp_human(a, b);
+    }
     if f.general {
         return cmp_general(a, b);
     }
@@ -1552,6 +1649,7 @@ pub(super) fn cmd_sort(
         puts(out, "  -d, --dictionary-order       consider only blanks and alphanumeric characters\n");
         puts(out, "  -f, --ignore-case            fold lower case to upper case characters\n");
         puts(out, "  -g, --general-numeric-sort   compare according to general numerical value\n");
+        puts(out, "  -h, --human-numeric-sort     compare human readable numbers (e.g., 2K 1G)\n");
         puts(out, "  -i, --ignore-nonprinting     consider only printable characters\n");
         puts(out, "  -k, --key=KEYDEF             sort via a key\n");
         puts(out, "  -m, --merge                  merge already sorted files\n");

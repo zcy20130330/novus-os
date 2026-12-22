@@ -1203,6 +1203,7 @@ fn main() {
     test_shell_posix_505(&mut h);
     test_shell_posix_506(&mut h);
     test_shell_posix_507(&mut h);
+    test_shell_posix_508(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7110,7 +7111,7 @@ fn test_shell_posix_506(h: &mut Harness) {
     const SHA_USAGE: &str =
         "usage: sha256sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
     const SORT_USAGE: &str =
-        "usage: sort [-bcCdfgimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+        "usage: sort [-bcCdfghimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 
     h.expect("r506.setup", "printf 'x' > /mx506; printf 'abc' > /mc506; mkdir -p /me506; cd /me506; printf 'x' > 'b\\name'; echo ok", 0, "ok\n");
 
@@ -7214,6 +7215,65 @@ fn test_shell_posix_507(h: &mut Harness) {
     h.expect("pf507.width_prec_int", "printf '<%12.5d>|<%-12.5d>|<%012.5d>\\n' 42 42 42", 0, "<       00042>|<00042       >|<       00042>\n");
     h.expect("pf507.width_prec_str", "printf '<%12.3s>|<%-12.3s>\\n' abcdef abcdef", 0, "<         abc>|<abc         >\n");
     h.expect("pf507.width_prec_alt", "printf '<%#12.5x>|<%#-12.5x>\\n' 255 255", 0, "<     0x000ff>|<0x000ff     >\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_508(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- unit magnitude order, then numeric value (GNU 8.32) -------- */
+    h.expect("sort.h_basic", "printf '1K\\n1024\\n999\\n2K\\n1.5K\\n0.5M\\n100K\\n1M\\n1536K\\n1.0001M\\n2M\\n0\\n0K\\n' | sort -h", 0,
+        "0\n0K\n999\n1024\n1K\n1.5K\n2K\n100K\n1536K\n0.5M\n1M\n1.0001M\n2M\n");
+    h.expect("sort.h_units", "printf '2G\\n3000M\\n1G\\n1000M\\n1P\\n1E\\n1Z\\n1Y\\n1m\\n1M\\n1k\\n1K\\n' | sort -h", 0,
+        "1m\n1K\n1k\n1M\n1000M\n3000M\n1G\n2G\n1P\n1E\n1Z\n1Y\n");
+    h.expect("sort.h_negative", "printf -- '-2M\\n-1K\\n-2\\n-1\\n-2.5M\\n-0.5K\\n-0K\\n0\\n1\\n' | sort -h", 0,
+        "-2.5M\n-2M\n-1K\n-0.5K\n-2\n-1\n-0K\n0\n1\n");
+    h.expect("sort.h_frac_suffix", "printf '1e3\\n1000\\n999\\n.5K\\n1K\\n1.5K\\n1KB\\n1Ki\\n1k\\n' | sort -h", 0,
+        "1e3\n999\n1000\n.5K\n1K\n1KB\n1Ki\n1k\n1.5K\n");
+    h.expect("sort.h_plus_invalid", "printf '+1\\n+1K\\n+2\\n+10\\n0\\n+0\\n-0\\n1\\n2\\n10\\n-1\\n-2\\n-1K\\n-2K\\n' | sort -h -s", 0,
+        "-2K\n-1K\n-2\n-1\n+1\n+1K\n+2\n+10\n0\n+0\n-0\n1\n2\n10\n");
+    h.expect("sort.h_lower_suffix", "printf '1m\\n2M\\n1g\\n1G\\n' | sort -h", 0,
+        "1g\n1m\n2M\n1G\n");
+
+    /* ---- long option, key modifier, reverse, check, unique ---------- */
+    h.expect("sort.h_long", "printf '100K\\n2M\\n3000\\n' | sort --human-numeric-sort", 0,
+        "3000\n100K\n2M\n");
+    h.expect("sort.h_long_output", "printf 'b 1M\\na 2K\\nc 100K\\nd 999K\\ne 1G\\n' | sort -k2,2h", 0,
+        "a 2K\nc 100K\nd 999K\nb 1M\ne 1G\n");
+    h.expect("sort.h_reverse", "printf '2K\\n100K\\n1M\\n' | sort -hr", 0,
+        "1M\n100K\n2K\n");
+    h.expect("sort.h_key_global_reverse", "printf 'a 2K\\nb 1M\\nc 100K\\nd 999K\\ne 1G\\n' | sort -k2,2h -r", 0,
+        "a 2K\nc 100K\nd 999K\nb 1M\ne 1G\n");
+    h.expect("sort.h_check_bad", "printf '1K\\n1023\\n' | sort -hc", 1,
+        "sort: -:2: disorder: 1023\n");
+    h.expect("sort.h_check_ok", "printf '999\\n1K\\n' | sort -hc", 0, "");
+    h.expect("sort.h_check_silent", "printf '1K\\n2M\\n1.5K\\n' | sort -hC", 1, "");
+    h.expect("sort.h_unique", "printf '1K\\n1024\\n1K\\n999\\n' | sort -hu", 0,
+        "999\n1024\n1K\n");
+    h.expect("sort.h_unique_suffix", "printf '1K\\n1k\\n' | sort -hu", 0, "1K\n");
+    h.expect("sort.h_unique_unknown_suffix", "printf '1K\\n1KB\\n' | sort -hu", 0, "1K\n");
+
+    /* ---- ordering-option precedence (nsh last option wins) ---------- */
+    h.expect("sort.h_conflict_n_h", "printf '100K\\n2M\\n3000\\n' | sort -n -h", 0,
+        "3000\n100K\n2M\n");
+    h.expect("sort.h_conflict_h_n", "printf '100K\\n2M\\n3000\\n' | sort -h -n", 0,
+        "2M\n100K\n3000\n");
+    h.expect("sort.h_conflict_h_g", "printf '100K\\n2M\\n3000\\n' | sort -h -g", 0,
+        "2M\n100K\n3000\n");
+    h.expect("sort.h_conflict_g_h", "printf '100K\\n2M\\n3000\\n' | sort -g -h", 0,
+        "3000\n100K\n2M\n");
+    h.expect("sort.h_key_conflict_hn", "printf 'x 100K\\nx 2M\\nx 3000\\n' | sort -k2,2hn", 0,
+        "x 2M\nx 100K\nx 3000\n");
+    h.expect("sort.h_key_conflict_nh", "printf 'x 100K\\nx 2M\\nx 3000\\n' | sort -k2,2nh", 0,
+        "x 3000\nx 100K\nx 2M\n");
+
+    /* ---- diagnostics, help, version -------------------------------- */
+    h.expect("sort.h_equals_arg", "sort --human-numeric-sort=1", 2,
+        "sort: option '--human-numeric-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+    h.expect("sort.h_help_line", "sort --help | grep -c 'human-numeric-sort'", 0, "1\n");
+    h.expect("sort.h_version_after_op", "sort -h --version", 0, "sort (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);
 }
