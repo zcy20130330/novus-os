@@ -1209,6 +1209,7 @@ fn main() {
     test_shell_posix_511(&mut h);
     test_shell_posix_512(&mut h);
     test_shell_posix_513(&mut h);
+    test_shell_posix_514(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7611,6 +7612,102 @@ fn test_shell_posix_513(h: &mut Harness) {
         "od: /nope513: No such file or directory\n0000000 abc\n");
     h.expect("od.s_dir", "od -S3 /oddir513", 1,
         "od: /oddir513: read error: Is a directory\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_514(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("od.e_setup",
+        "printf '\\001\\002\\003\\004\\005' > /ode514; printf '\\377\\377\\001\\000' > /odt514; printf '\\377\\200\\001\\177 ' > /oda514; printf 'hello\\000' > /odes514; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- --endian swaps multi-byte fields only --------------------- */
+    h.expect("od.e_big_x2", "od --endian=big -An -tx2 /ode514", 0,
+        " 0102 0304 0500\n");
+    h.expect("od.e_little_x2", "od --endian=little -An -tx2 /ode514", 0,
+        " 0201 0403 0005\n");
+    h.expect("od.e_big_x4", "od --endian=big -An -tx4 /ode514", 0,
+        " 01020304 05000000\n");
+    h.expect("od.e_big_x1_noop", "od --endian=big -An -tx1 /ode514", 0,
+        " 01 02 03 04 05\n");
+    h.expect("od.e_big_c_noop", "od --endian=big -An -tc /ode514", 0,
+        " 001 002 003 004 005\n");
+    h.expect("od.e_big_strings_noop", "od --endian=big -An -S3 /odes514", 0, "hello\n");
+    h.expect("od.e_big_uC_noop", "od --endian=big -An -t uC /odt514", 0,
+        " 255 255   1   0\n");
+    h.expect("od.e_big_xL", "od --endian=big -An -t xL /ode514", 0,
+        " 0102030405000000\n");
+    h.expect("od.e_big_with_skip", "od --endian=big -An -tx2 -j1 /ode514", 0,
+        " 0203 0405\n");
+    h.expect("od.e_big_with_limit", "od --endian=big -An -tx2 -N4 /ode514", 0,
+        " 0102 0304\n");
+    h.expect("od.e_big_multi_file", "od --endian=big -An -tx2 /ode514 /odt514", 0,
+        " 0102 0304 05ff ff01 0000\n");
+    h.expect("od.e_separate_arg", "od --endian big -An -tx2 /ode514", 0,
+        " 0102 0304 0500\n");
+    h.expect("od.e_prefix_b", "od --endian=b -An -tx2 /ode514", 0,
+        " 0102 0304 0500\n");
+    h.expect("od.e_prefix_l", "od --endian=l -An -tx2 /ode514", 0,
+        " 0201 0403 0005\n");
+    h.expect("od.e_last_wins", "od --endian=big --endian=little -An -tx2 /ode514", 0,
+        " 0201 0403 0005\n");
+
+    /* ---- --endian diagnostics -------------------------------------- */
+    h.expect("od.e_bad_arg", "od --endian=x /ode514", 1,
+        "od: invalid argument 'x' for '--endian'\nValid arguments are:\n  - 'little'\n  - 'big'\nTry 'od --help' for more information.\n");
+    h.expect("od.e_bad_upper", "od --endian=BIG /ode514", 1,
+        "od: invalid argument 'BIG' for '--endian'\nValid arguments are:\n  - 'little'\n  - 'big'\nTry 'od --help' for more information.\n");
+    h.expect("od.e_empty_ambiguous", "od --endian= /ode514", 1,
+        "od: ambiguous argument '' for '--endian'\nValid arguments are:\n  - 'little'\n  - 'big'\nTry 'od --help' for more information.\n");
+    h.expect("od.e_missing_arg", "od --endian", 1,
+        "od: option '--endian' requires an argument\nTry 'od --help' for more information.\n");
+
+    /* ---- type size letters and traditional signed aliases ---------- */
+    h.expect("od.t_dC", "od -An -t dC /odt514", 0, "   -1   -1    1    0\n");
+    h.expect("od.t_dS", "od -An -t dS /odt514", 0, "     -1      1\n");
+    h.expect("od.t_dI", "od -An -t dI /odt514", 0, "      131071\n");
+    h.expect("od.t_xC", "od -An -t xC /odt514", 0, " ff ff 01 00\n");
+    h.expect("od.t_xS", "od -An -t xS /odt514", 0, " ffff 0001\n");
+    h.expect("od.t_xI", "od -An -t xI /odt514", 0, " 0001ffff\n");
+    h.expect("od.t_xL", "od -An -t xL /odt514", 0, " 000000000001ffff\n");
+    h.expect("od.t_dC_mix_dS", "od -An -t dC -t dS /odt514", 0,
+        "   -1   -1    1    0\n        -1         1\n");
+    h.expect("od.t_dC_concat_dS", "od -An -t dCdS /odt514", 0,
+        "   -1   -1    1    0\n        -1         1\n");
+    h.expect("od.t_d2u2_concat", "od -An -t d2u2 /odt514", 0,
+        "     -1      1\n  65535      1\n");
+    h.expect("od.t_a_highbit", "od -An -ta /oda514", 0, " del nul soh del  sp\n");
+    h.expect("od.t_a_ff", "od -An -ta /odt514", 0, " del del soh nul\n");
+    h.expect("od.t_letter_bad_aC", "od -An -t aC /odt514", 1,
+        "od: invalid character 'C' in type string 'aC'\n");
+    h.expect("od.t_letter_bad_cS", "od -An -t cS /odt514", 1,
+        "od: invalid character 'S' in type string 'cS'\n");
+    h.expect("od.t_letter_bad_dQ", "od -An -t dQ /odt514", 1,
+        "od: invalid character 'Q' in type string 'dQ'\n");
+    h.expect("od.t_letter_bad_d9", "od -An -t d9 /odt514", 1,
+        "od: invalid type string 'd9';\nthis system doesn't provide a 9-byte integral type\n");
+    h.expect("od.t_s_alias", "od -An -s /odt514", 0, "     -1      1\n");
+    h.expect("od.t_i_alias", "od -An -i /odt514", 0, "      131071\n");
+    h.expect("od.t_l_alias", "od -An -l /odt514", 0, "               131071\n");
+
+    /* ---- --help / --version ---------------------------------------- */
+    h.expect("od.help_usage", "od --help | head -1", 0, "Usage: od [OPTION]... [FILE]...\n");
+    h.expect("od.help_endian_line", "od --help | grep -c 'endian={big|little}'", 0, "1\n");
+    h.expect("od.help_strings_line", "od --help | grep -c 'BYTES, --strings'", 0, "1\n");
+    h.expect("od.help_long_alias", "od --help | grep -c 'select decimal longs'", 0, "1\n");
+    h.expect("od.help_version_line", "od --help | grep -c 'output version information'", 0, "1\n");
+    h.expect("od.help_bypass_missing", "od /nope514 --help | head -1", 0,
+        "Usage: od [OPTION]... [FILE]...\n");
+    h.expect("od.version", "od --version", 0, "od (Novus OS nsh) 1.0\n");
+    h.expect("od.version_bypass_missing", "od /nope514 --version", 0,
+        "od (Novus OS nsh) 1.0\n");
+    h.expect("od.help_no_arg", "od --help=1", 1,
+        "od: option '--help' doesn't allow an argument\nTry 'od --help' for more information.\n");
+    h.expect("od.version_no_arg", "od --version=1", 1,
+        "od: option '--version' doesn't allow an argument\nTry 'od --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }

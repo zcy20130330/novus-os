@@ -17,6 +17,7 @@ use crate::fs;
 use core::cell::UnsafeCell;
 
 const OD_USAGE_ERR: &[u8] = b"Try 'od --help' for more information.\n";
+const OD_USAGE: &[u8] = b"Usage: od [OPTION]... [FILE]...\n";
 const DEFAULT_WIDTH: usize = 16;
 const OPTIONAL_WIDTH: usize = 32;
 const MAX_WIDTH: usize = 4096;
@@ -99,6 +100,9 @@ struct Plan {
     verbose: bool,
     width: usize,
     strings_min: Option<u64>,
+    swap: bool,
+    help: bool,
+    version: bool,
     types: [TypeSpec; MAX_TYPES],
     ntypes: usize,
     ops: [usize; MAX_ARGS],
@@ -114,6 +118,9 @@ impl Plan {
             verbose: false,
             width: DEFAULT_WIDTH,
             strings_min: None,
+            swap: false,
+            help: false,
+            version: false,
             types: [TypeSpec::none(); MAX_TYPES],
             ntypes: 0,
             ops: [0; MAX_ARGS],
@@ -277,7 +284,35 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             size = size.saturating_mul(10).saturating_add((arg[i] - b'0') as usize);
             i += 1;
         }
-        if i < arg.len() && arg[i] != b',' {
+        if !has_size && i < arg.len() && kind != Kind::Named && kind != Kind::Char {
+            match arg[i] {
+                b'C' => {
+                    size = 1;
+                    has_size = true;
+                    i += 1;
+                }
+                b'S' => {
+                    size = 2;
+                    has_size = true;
+                    i += 1;
+                }
+                b'I' => {
+                    size = 4;
+                    has_size = true;
+                    i += 1;
+                }
+                b'L' => {
+                    size = 8;
+                    has_size = true;
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        if i < arg.len()
+            && arg[i] != b','
+            && !matches!(arg[i], b'a' | b'c' | b'd' | b'u' | b'o' | b'x')
+        {
             let bad = arg[i];
             puts(out, "od: invalid character '");
             out.write(&[bad]);
@@ -461,6 +496,32 @@ fn parse_string_min(arg: &[u8], is_long: bool, out: &mut dyn Sink) -> Option<u64
     Some(v)
 }
 
+fn parse_endian(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
+    let print_valid = |out: &mut dyn Sink| {
+        puts(out, "Valid arguments are:\n  - 'little'\n  - 'big'\n");
+        try_help(out);
+    };
+    let is_big = b"big".starts_with(arg);
+    let is_little = b"little".starts_with(arg);
+    if arg.is_empty() || (is_big && is_little) {
+        puts(out, "od: ambiguous argument '");
+        putb(out, arg);
+        puts(out, "' for '--endian'\n");
+        print_valid(out);
+        return false;
+    }
+    if !is_big && !is_little {
+        puts(out, "od: invalid argument '");
+        putb(out, arg);
+        puts(out, "' for '--endian'\n");
+        print_valid(out);
+        return false;
+    }
+    let host_big = cfg!(target_endian = "big");
+    p.swap = if is_big { !host_big } else { host_big };
+    true
+}
+
 fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
     let mut p = Plan::new();
     let mut i = 1usize;
@@ -541,7 +602,11 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                         Some(v) => p.strings_min = Some(v),
                         None => return None,
                     }
-                } else if name == b"output-duplicates" {
+                } else if name == b"endian" {
+                    if !parse_endian(val, &mut p, out) {
+                        return None;
+                    }
+                } else if name == b"output-duplicates" || name == b"help" || name == b"version" {
                     long_bool_arg(out, name);
                     return None;
                 } else {
@@ -566,6 +631,12 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 need_arg = true;
             } else if name == b"strings" {
                 p.strings_min = Some(3);
+            } else if name == b"endian" {
+                need_arg = true;
+            } else if name == b"help" {
+                p.help = true;
+            } else if name == b"version" {
+                p.version = true;
             } else if name == b"output-duplicates" {
                 p.verbose = true;
             } else if name == b"width" {
@@ -611,6 +682,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                             return None;
                         }
                     }
+                } else if name == b"endian" {
+                    if !parse_endian(val, &mut p, out) {
+                        return None;
+                    }
                 } else if !parse_type_arg(val, &mut p, out) {
                     return None;
                 }
@@ -637,6 +712,24 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 }
                 b'd' => {
                     if !p.add_type(Kind::Unsigned, 2) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b's' => {
+                    if !p.add_type(Kind::Signed, 2) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'i' => {
+                    if !p.add_type(Kind::Signed, 4) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'l' => {
+                    if !p.add_type(Kind::Signed, 8) {
                         puts(out, "od: too many output types (limit 16)\n");
                         return None;
                     }
@@ -826,6 +919,7 @@ fn octal3(b: u8) -> Repr {
 }
 
 fn named_repr(b: u8) -> Repr {
+    let b = b & 0x7f;
     const NAMES: [&[u8]; 32] = [
         b"nul", b"soh", b"stx", b"etx", b"eot", b"enq", b"ack", b"bel",
         b"bs", b"ht", b"nl", b"vt", b"ff", b"cr", b"so", b"si",
@@ -881,23 +975,25 @@ fn char_repr(b: u8) -> Repr {
     octal3(b)
 }
 
-fn load_value(block: &[u8], start: usize, size: usize) -> u64 {
+fn load_value(block: &[u8], start: usize, size: usize, swap: bool) -> u64 {
     let mut v = 0u64;
     let mut k = 0usize;
     while k < size {
-        let b = if start + k < block.len() { block[start + k] } else { 0 };
+        let at = if swap { start + size - 1 - k } else { start + k };
+        let b = if at < block.len() { block[at] } else { 0 };
         v |= (b as u64) << (k * 8);
         k += 1;
     }
     v
 }
 
-fn value_repr(t: &TypeSpec, block: &[u8], start: usize) -> Repr {
+fn value_repr(t: &TypeSpec, block: &[u8], start: usize, swap: bool) -> Repr {
+    let swap = swap && t.size > 1;
     match t.kind {
         Kind::Named => named_repr(if start < block.len() { block[start] } else { 0 }),
         Kind::Char => char_repr(if start < block.len() { block[start] } else { 0 }),
         Kind::Signed => {
-            let u = load_value(block, start, t.size);
+            let u = load_value(block, start, t.size, swap);
             let s: i64 = match t.size {
                 1 => (u as u8 as i8) as i64,
                 2 => (u as u16 as i16) as i64,
@@ -906,7 +1002,7 @@ fn value_repr(t: &TypeSpec, block: &[u8], start: usize) -> Repr {
             };
             fmt_signed(s)
         }
-        Kind::Unsigned => fmt_uint_buf(load_value(block, start, t.size), 10, 1),
+        Kind::Unsigned => fmt_uint_buf(load_value(block, start, t.size, swap), 10, 1),
         Kind::Octal => {
             let digits = match t.size {
                 1 => 3,
@@ -914,9 +1010,9 @@ fn value_repr(t: &TypeSpec, block: &[u8], start: usize) -> Repr {
                 4 => 11,
                 _ => 22,
             };
-            fmt_uint_buf(load_value(block, start, t.size), 8, digits)
+            fmt_uint_buf(load_value(block, start, t.size, swap), 8, digits)
         }
-        Kind::Hex => fmt_uint_buf(load_value(block, start, t.size), 16, t.size * 2),
+        Kind::Hex => fmt_uint_buf(load_value(block, start, t.size, swap), 16, t.size * 2),
     }
 }
 
@@ -1256,6 +1352,50 @@ pub(super) fn cmd_od(
         Some(p) => p,
         None => return 1,
     };
+    if plan.help {
+        out.write(OD_USAGE);
+        puts(out, "Write an unambiguous representation, octal bytes by default,\n");
+        puts(out, "of FILE to standard output.  With more than one FILE argument,\n");
+        puts(out, "concatenate them in the listed order to form the input.\n\n");
+        puts(out, "With no FILE, or when FILE is -, read standard input.\n\n");
+        puts(out, "Mandatory arguments to long options are mandatory for short options too.\n");
+        puts(out, "  -A, --address-radix=RADIX   output format for file offsets; RADIX is one\n");
+        puts(out, "                                of [doxn], for Decimal, Octal, Hex or None\n");
+        puts(out, "      --endian={big|little}   swap input bytes according the specified order\n");
+        puts(out, "  -j, --skip-bytes=BYTES      skip BYTES input bytes first\n");
+        puts(out, "  -N, --read-bytes=BYTES      limit dump to BYTES input bytes\n");
+        puts(out, "  -S BYTES, --strings[=BYTES]  output strings of at least BYTES graphic chars;\n");
+        puts(out, "                                3 is implied when BYTES is not specified\n");
+        puts(out, "  -t, --format=TYPE           select output format or formats\n");
+        puts(out, "  -v, --output-duplicates     do not use * to mark line suppression\n");
+        puts(out, "  -w[BYTES], --width[=BYTES]  output BYTES bytes per output line;\n");
+        puts(out, "                                32 is implied when BYTES is not specified\n");
+        puts(out, "      --help     display this help and exit\n");
+        puts(out, "      --version  output version information and exit\n\n");
+        puts(out, "Traditional format specifications may be intermixed; they accumulate:\n");
+        puts(out, "  -a   same as -t a,  select named characters, ignoring high-order bit\n");
+        puts(out, "  -b   same as -t o1, select octal bytes\n");
+        puts(out, "  -c   same as -t c,  select printable characters or backslash escapes\n");
+        puts(out, "  -d   same as -t u2, select unsigned decimal 2-byte units\n");
+        puts(out, "  -i   same as -t d4, select decimal ints\n");
+        puts(out, "  -l   same as -t d8, select decimal longs\n");
+        puts(out, "  -o   same as -t o2, select octal 2-byte units\n");
+        puts(out, "  -s   same as -t d2, select decimal 2-byte units\n");
+        puts(out, "  -x   same as -t x2, select hexadecimal 2-byte units\n\n");
+        puts(out, "TYPE is made up of one or more of these specifications:\n");
+        puts(out, "  a          named character, ignoring high-order bit\n");
+        puts(out, "  c          printable character or backslash escape\n");
+        puts(out, "  d[SIZE]    signed decimal, SIZE bytes per integer\n");
+        puts(out, "  o[SIZE]    octal, SIZE bytes per integer\n");
+        puts(out, "  u[SIZE]    unsigned decimal, SIZE bytes per integer\n");
+        puts(out, "  x[SIZE]    hexadecimal, SIZE bytes per integer\n\n");
+        puts(out, "SIZE is 1, 2, 4 or 8, or C, S, I or L for sizeof(char/short/int/long).\n");
+        return 0;
+    }
+    if plan.version {
+        puts(out, "od (Novus OS nsh) 1.0\n");
+        return 0;
+    }
     let mut src = SourceState::new(&plan);
 
     /* Skip bytes across the combined input stream. */
@@ -1401,7 +1541,7 @@ pub(super) fn cmd_od(
             let nvals = (got + t.size - 1) / t.size;
             let mut vi = 0usize;
             while vi < nvals {
-                let r = value_repr(&t, &block[..got], vi * t.size);
+                let r = value_repr(&t, &block[..got], vi * t.size, plan.swap);
                 if cw > r.len {
                     write_spaces(out, cw - r.len);
                 }
