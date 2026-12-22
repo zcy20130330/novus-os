@@ -1182,6 +1182,7 @@ fn main() {
     test_shell_posix_482(&mut h);
     test_shell_posix_483(&mut h);
     test_shell_posix_485(&mut h);
+    test_shell_posix_486(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5295,6 +5296,32 @@ fn test_shell_posix_485(h: &mut Harness) {
              "read: 1bad: not a valid identifier\nrc=1\n");
     h.expect("readp.err.opt", "read -p 'BAD: ' -q x; echo rc=$?", 0,
              "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
+
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 486: `wc -m` counts UTF-8 characters.
+/// GNU wc's `-m` was rejected as an invalid option. Count decoded UTF-8
+/// scalars across feed() chunks (so a sequence split between two reads is one
+/// character), drop malformed bytes/truncated sequences like GNU wc under a
+/// UTF-8 locale, and print chars between words and bytes in `-cm`/`-mw`
+/// column order, including the multi-file total.
+fn test_shell_posix_486(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("wcm.file", "printf '中a\n' > /wcm1; wc -m /wcm1", 0, "3 /wcm1\n");
+    h.expect("wcm.pipe", "printf '你好世界\n' | wc -m", 0, "5\n");
+    h.expect("wcm.combo.cm", "wc -cm /wcm1", 0, "3 5 /wcm1\n");
+    h.expect("wcm.combo.mw", "wc -mw /wcm1", 0, "1 3 /wcm1\n");
+    h.expect("wcm.default.unchanged", "wc /wcm1", 0, "1 1 5 /wcm1\n");
+    h.expect("wcm.total", "printf 'ab中' > /wcm2; printf 'x' > /wcm3; wc -m /wcm2 /wcm3",
+             0, "3 /wcm2\n1 /wcm3\n4 total\n");
+    h.expect("wcm.stdin.dash", "printf 'éé' | wc -m -", 0, "2 -\n");
+    h.expect("wcm.invalid", "printf 'a\\377b' | wc -m", 0, "2\n");
+    h.expect("wcm.opt.err", "wc -q /wcm1", 2,
+             "wc: invalid option -- 'q'\nusage: wc [-l] [-w] [-m] [-c] [file...]\n");
 
     h.sh = Shell::new(0);
 }

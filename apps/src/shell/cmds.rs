@@ -5112,14 +5112,64 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
 struct WcCount {
     lines: u64,
     words: u64,
+    chars: u64,
     bytes: u64,
     in_word: bool,
+    /* UTF-8 sequence being assembled across feed() calls: bytes still
+     * expected, code point accumulated so far and the shortest value that
+     * sequence may encode (rejects overlongs/surrogates/out-of-range). */
+    utf8_rem: u8,
+    utf8_cp: u32,
+    utf8_min: u32,
 }
 
 impl WcCount {
+    fn wc_byte(&mut self, c: u8) {
+        if self.utf8_rem != 0 {
+            if c & 0xC0 != 0x80 {
+                /* A broken sequence is not a character (GNU wc -m under
+                 * UTF-8 drops it); restart at this byte. */
+                self.utf8_rem = 0;
+            } else {
+                self.utf8_cp = (self.utf8_cp << 6) | (c & 0x3F) as u32;
+                self.utf8_rem -= 1;
+                if self.utf8_rem == 0 {
+                    let cp = self.utf8_cp;
+                    if cp >= self.utf8_min && cp <= 0x10FFFF
+                        && !(0xD800..=0xDFFF).contains(&cp)
+                    {
+                        self.chars += 1;
+                    }
+                }
+                return;
+            }
+        }
+        match c {
+            0x00..=0x7F => self.chars += 1,
+            0xC2..=0xDF => {
+                self.utf8_rem = 1;
+                self.utf8_cp = (c & 0x1F) as u32;
+                self.utf8_min = 0x80;
+            }
+            0xE0..=0xEF => {
+                self.utf8_rem = 2;
+                self.utf8_cp = (c & 0x0F) as u32;
+                self.utf8_min = 0x800;
+            }
+            0xF0..=0xF4 => {
+                self.utf8_rem = 3;
+                self.utf8_cp = (c & 0x07) as u32;
+                self.utf8_min = 0x10000;
+            }
+            /* Stray continuation or 0xF5..0xFF: invalid byte, not counted. */
+            _ => {}
+        }
+    }
+
     fn feed(&mut self, b: &[u8]) {
         for &c in b.iter() {
             self.bytes += 1;
+            self.wc_byte(c);
             if c == b'\n' {
                 self.lines += 1;
             }
@@ -5137,6 +5187,7 @@ impl WcCount {
 struct WcSel {
     lines: bool,
     words: bool,
+    chars: bool,
     bytes: bool,
 }
 
@@ -5151,6 +5202,13 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
             putc(out, b' ');
         }
         put_dec(out, c.words);
+        first = false;
+    }
+    if sel.chars {
+        if !first {
+            putc(out, b' ');
+        }
+        put_dec(out, c.chars);
         first = false;
     }
     if sel.bytes {
@@ -5182,7 +5240,7 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
  * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
  * not a switch: it is the operand that names standard input. */
 fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
-    let mut sel = WcSel { lines: true, words: true, bytes: true };
+    let mut sel = WcSel { lines: true, words: true, chars: false, bytes: true };
     let mut mask = 0u64;
     let mut explicit = false;
     for k in 1..cmd.argc.min(64) {
@@ -5194,11 +5252,12 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
         if a.len() < 2 || a[0] != b'-' {
             continue;
         }
-        let (mut l, mut w, mut c) = (false, false, false);
+        let (mut l, mut w, mut m, mut c) = (false, false, false, false);
         for &ch in a[1..].iter() {
             match ch {
                 b'l' => l = true,
                 b'w' => w = true,
+                b'm' => m = true,
                 b'c' => c = true,
                 _ => {
                     bad_option(out, b"wc", ch, WC_USAGE);
@@ -5208,17 +5267,18 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
         }
         mask |= 1u64 << k;
         if !explicit {
-            sel = WcSel { lines: false, words: false, bytes: false };
+            sel = WcSel { lines: false, words: false, chars: false, bytes: false };
             explicit = true;
         }
         sel.lines |= l;
         sel.words |= w;
+        sel.chars |= m;
         sel.bytes |= c;
     }
     Ok((sel, mask))
 }
 
-const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-c] [file...]\n";
+const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-m] [-c] [file...]\n";
 
 /// `<cmd>: invalid option -- 'x'` followed by the usage line, which is how
 /// `grep` already answers a switch it does not know.
@@ -5284,6 +5344,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             files += 1;
             total.lines += c.lines;
             total.words += c.words;
+            total.chars += c.chars;
             total.bytes += c.bytes;
             print_wc_line(out, &c, sel, Some(b"-"));
             continue;
@@ -5344,6 +5405,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
         files += 1;
         total.lines += c.lines;
         total.words += c.words;
+        total.chars += c.chars;
         total.bytes += c.bytes;
         print_wc_line(out, &c, sel, Some(a));
     }
