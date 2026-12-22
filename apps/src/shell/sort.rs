@@ -1,0 +1,1304 @@
+//! `sort`: sort text lines.
+//!
+//! nsh had no `sort` builtin, so `sort file`, `sort -n`, `sort -k2 file` and
+//! `... | sort | uniq` all failed with "sort: command not found". Input is
+//! loaded into a fixed static arena and sorted in place with heapsort, so no
+//! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-u`,
+//! `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`, `-k
+//! F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE` (including sorting a
+//! file onto itself) and the matching long options. Numeric keys compare
+//! arbitrary-length decimal values exactly. Capacity is bounded (256 KiB of
+//! line data and 8192 lines); exceeding it is diagnosed rather than truncating.
+
+use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
+use crate::fs;
+use core::cell::UnsafeCell;
+
+const SORT_USAGE: &[u8] =
+    b"usage: sort [-bcCdfimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+const TRY_HELP: &[u8] = b"Try 'sort --help' for more information.\n";
+
+const DATA_MAX: usize = 256 * 1024;
+const MAX_LINES: usize = 8192;
+const MAX_KEYS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct LineRec {
+    off: u32,
+    len: u32,
+    src: u16,
+    ln: u32,
+}
+
+struct Store {
+    data: UnsafeCell<[u8; DATA_MAX]>,
+    lines: UnsafeCell<[LineRec; MAX_LINES]>,
+    order: UnsafeCell<[u16; MAX_LINES]>,
+}
+
+unsafe impl Sync for Store {}
+
+static STORE: Store = Store {
+    data: UnsafeCell::new([0u8; DATA_MAX]),
+    lines: UnsafeCell::new([LineRec { off: 0, len: 0, src: 0, ln: 0 }; MAX_LINES]),
+    order: UnsafeCell::new([0u16; MAX_LINES]),
+};
+
+fn line_rec(i: usize) -> LineRec {
+    unsafe { *((STORE.lines.get() as *const LineRec).add(i)) }
+}
+
+fn line_slice(i: usize) -> &'static [u8] {
+    let r = line_rec(i);
+    unsafe {
+        core::slice::from_raw_parts(
+            (STORE.data.get() as *const u8).add(r.off as usize),
+            r.len as usize,
+        )
+    }
+}
+
+fn order_get(i: usize) -> u16 {
+    unsafe { *((STORE.order.get() as *const u16).add(i)) }
+}
+
+fn order_set(i: usize, v: u16) {
+    unsafe {
+        *((STORE.order.get() as *mut u16).add(i)) = v;
+    }
+}
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+fn try_help(out: &mut dyn Sink) {
+    putb(out, TRY_HELP);
+}
+
+fn is_blank(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn write_uint(out: &mut dyn Sink, mut v: u32) {
+    let mut digits = [0u8; 16];
+    let mut at = digits.len();
+    if v == 0 {
+        at -= 1;
+        digits[at] = b'0';
+    } else {
+        while v > 0 {
+            at -= 1;
+            digits[at] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    out.write(&digits[at..]);
+}
+
+/* ---- line loading ------------------------------------------------------ */
+
+struct Loader {
+    dlen: usize,
+    cur_start: usize,
+    cur_len: usize,
+    n: usize,
+    overflow: bool,
+}
+
+impl Loader {
+    fn new() -> Loader {
+        Loader {
+            dlen: 0,
+            cur_start: 0,
+            cur_len: 0,
+            n: 0,
+            overflow: false,
+        }
+    }
+
+    fn begin_source(&mut self) {
+        self.cur_start = self.dlen;
+        self.cur_len = 0;
+    }
+
+    fn finish_line(&mut self, src: u16, ln: u32) {
+        if self.n >= MAX_LINES {
+            self.overflow = true;
+        } else {
+            let rec = LineRec {
+                off: self.cur_start as u32,
+                len: self.cur_len as u32,
+                src,
+                ln,
+            };
+            unsafe {
+                *((STORE.lines.get() as *mut LineRec).add(self.n)) = rec;
+            }
+            self.n += 1;
+        }
+        self.cur_start = self.dlen;
+        self.cur_len = 0;
+    }
+
+    fn feed(&mut self, chunk: &[u8], delim: u8, src: u16, lineno: &mut u32) {
+        let mut i = 0usize;
+        while i < chunk.len() {
+            let b = chunk[i];
+            i += 1;
+            if b == delim {
+                self.finish_line(src, *lineno);
+                *lineno = lineno.saturating_add(1);
+            } else if !self.overflow {
+                if self.dlen >= DATA_MAX {
+                    self.overflow = true;
+                } else {
+                    unsafe {
+                        *((STORE.data.get() as *mut u8).add(self.dlen)) = b;
+                    }
+                    self.dlen += 1;
+                    self.cur_len += 1;
+                }
+            }
+        }
+    }
+
+    fn end_source(&mut self, src: u16, lineno: u32) {
+        if self.cur_len > 0 && !self.overflow {
+            self.finish_line(src, lineno);
+        } else {
+            self.cur_start = self.dlen;
+            self.cur_len = 0;
+        }
+    }
+}
+
+fn load_stdin(
+    loader: &mut Loader,
+    stdin: &mut Stdin,
+    delim: u8,
+    src: u16,
+) {
+    loader.begin_source();
+    let mut lineno: u32 = 1;
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let n = stdin.read(&mut buf);
+        if n == 0 {
+            break;
+        }
+        loader.feed(&buf[..n], delim, src, &mut lineno);
+        if loader.overflow {
+            break;
+        }
+    }
+    loader.end_source(src, lineno);
+}
+
+fn load_file(
+    shell: &mut Shell,
+    arg: &[u8],
+    loader: &mut Loader,
+    delim: u8,
+    src: u16,
+    out: &mut dyn Sink,
+) -> bool {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(arg, &mut abs);
+    if n == 0 {
+        puts(out, "sort: cannot read: ");
+        putb(out, arg);
+        puts(out, ": Invalid argument\n");
+        return false;
+    }
+    let ap = to_str(&abs[..n]);
+    match fs::stat(ap) {
+        None => {
+            puts(out, "sort: cannot read: ");
+            putb(out, arg);
+            puts(out, ": No such file or directory\n");
+            return false;
+        }
+        Some(st) if st.mode == fs::MODE_DIR => {
+            puts(out, "sort: read failed: ");
+            putb(out, arg);
+            puts(out, ": Is a directory\n");
+            return false;
+        }
+        Some(_) => {}
+    }
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "sort: cannot read: ");
+            putb(out, arg);
+            puts(out, ": Permission denied\n");
+            return false;
+        }
+    };
+    loader.begin_source();
+    let mut lineno: u32 = 1;
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut ok = true;
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            puts(out, "sort: read failed: ");
+            putb(out, arg);
+            puts(out, ": Input/output error\n");
+            ok = false;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        loader.feed(&buf[..r as usize], delim, src, &mut lineno);
+        if loader.overflow {
+            break;
+        }
+    }
+    fs::close(fd);
+    if ok {
+        loader.end_source(src, lineno);
+    }
+    ok
+}
+
+/* ---- options and key specifications ------------------------------------ */
+
+#[derive(Clone, Copy)]
+struct Flags {
+    numeric: bool,
+    fold: bool,
+    blanks: bool,
+    dict: bool,
+    nonprint: bool,
+    reverse: bool,
+}
+
+impl Flags {
+    fn empty() -> Flags {
+        Flags {
+            numeric: false,
+            fold: false,
+            blanks: false,
+            dict: false,
+            nonprint: false,
+            reverse: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeySpec {
+    whole: bool,
+    sf: u32,
+    sc: u32,
+    ef: u32, /* 0 means no end field */
+    ec: u32, /* 0 means no end character */
+    local: Flags,
+    has_local: bool,
+}
+
+impl KeySpec {
+    fn default_key() -> KeySpec {
+        KeySpec {
+            whole: true,
+            sf: 1,
+            sc: 1,
+            ef: 0,
+            ec: 0,
+            local: Flags::empty(),
+            has_local: false,
+        }
+    }
+}
+
+struct Plan<'a> {
+    global: Flags,
+    keys: [KeySpec; MAX_KEYS],
+    nkeys: usize,
+    sep: Option<u8>,
+    unique: bool,
+    stable: bool,
+    check: bool,
+    silent_check: bool,
+    merge: bool,
+    zero: bool,
+    output: Option<&'a [u8]>,
+    ops: [usize; MAX_ARGS],
+    nops: usize,
+}
+
+impl<'a> Plan<'a> {
+    fn new() -> Plan<'a> {
+        Plan {
+            global: Flags::empty(),
+            keys: [KeySpec::default_key(); MAX_KEYS],
+            nkeys: 0,
+            sep: None,
+            unique: false,
+            stable: false,
+            check: false,
+            silent_check: false,
+            merge: false,
+            zero: false,
+            output: None,
+            ops: [0; MAX_ARGS],
+            nops: 0,
+        }
+    }
+
+    fn effective(&self, k: &KeySpec) -> Flags {
+        if k.has_local {
+            k.local
+        } else {
+            self.global
+        }
+    }
+}
+
+fn parse_decimal_u32(s: &[u8], i: &mut usize) -> Option<u32> {
+    let start = *i;
+    let mut v: u64 = 0;
+    while *i < s.len() && s[*i].is_ascii_digit() {
+        v = v * 10 + (s[*i] - b'0') as u64;
+        *i += 1;
+        if v > 1_000_000 {
+            return None;
+        }
+    }
+    if *i == start {
+        return None;
+    }
+    Some(v as u32)
+}
+
+fn key_err_spec(out: &mut dyn Sink, kind: &str, spec: &[u8]) {
+    puts(out, "sort: ");
+    puts(out, kind);
+    puts(out, ": invalid field specification '");
+    putb(out, spec);
+    puts(out, "'\n");
+}
+
+fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> bool {
+    while *i < s.len() {
+        let b = s[*i];
+        match b {
+            b'b' => f.blanks = true,
+            b'f' => f.fold = true,
+            b'd' => f.dict = true,
+            b'i' => f.nonprint = true,
+            b'n' => f.numeric = true,
+            b'r' => f.reverse = true,
+            b',' => return true,
+            _ => return false,
+        }
+        *any = true;
+        *i += 1;
+    }
+    true
+}
+
+fn parse_keydef(arg: &[u8], out: &mut dyn Sink) -> Option<KeySpec> {
+    let mut i = 0usize;
+    if i >= arg.len() || !arg[i].is_ascii_digit() {
+        puts(out, "sort: invalid number at field start: invalid count at start of '");
+        putb(out, arg);
+        puts(out, "'\n");
+        return None;
+    }
+    let sf = parse_decimal_u32(arg, &mut i)?;
+    if sf == 0 {
+        key_err_spec(out, "field number is zero", arg);
+        return None;
+    }
+    let mut sc: u32 = 1;
+    if i < arg.len() && arg[i] == b'.' {
+        i += 1;
+        let c = match parse_decimal_u32(arg, &mut i) {
+            Some(v) => v,
+            None => {
+                key_err_spec(out, "invalid number after '.'", arg);
+                return None;
+            }
+        };
+        if c == 0 {
+            key_err_spec(out, "character offset is zero", arg);
+            return None;
+        }
+        sc = c;
+    }
+    let mut local = Flags::empty();
+    let mut any = false;
+    if !parse_key_letters(arg, &mut i, &mut local, &mut any) {
+        key_err_spec(out, "stray character in field spec", arg);
+        return None;
+    }
+    let mut ef: u32 = 0;
+    let mut ec: u32 = 0;
+    if i < arg.len() && arg[i] == b',' {
+        i += 1;
+        if i >= arg.len() || !arg[i].is_ascii_digit() {
+            key_err_spec(out, "invalid number after ','", arg);
+            return None;
+        }
+        ef = parse_decimal_u32(arg, &mut i)?;
+        if ef == 0 {
+            key_err_spec(out, "field number is zero", arg);
+            return None;
+        }
+        if i < arg.len() && arg[i] == b'.' {
+            i += 1;
+            ec = match parse_decimal_u32(arg, &mut i) {
+                Some(v) => v,
+                None => {
+                    key_err_spec(out, "invalid number after '.'", arg);
+                    return None;
+                }
+            };
+            if ec == 0 {
+                key_err_spec(out, "character offset is zero", arg);
+                return None;
+            }
+        }
+        if !parse_key_letters(arg, &mut i, &mut local, &mut any) {
+            key_err_spec(out, "stray character in field spec", arg);
+            return None;
+        }
+    }
+    if i != arg.len() {
+        key_err_spec(out, "stray character in field spec", arg);
+        return None;
+    }
+    Some(KeySpec {
+        whole: false,
+        sf,
+        sc,
+        ef,
+        ec,
+        local,
+        has_local: any,
+    })
+}
+
+fn set_sep(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
+    if arg.is_empty() {
+        puts(out, "sort: empty tab\n");
+        return false;
+    }
+    if arg.len() != 1 {
+        puts(out, "sort: multi-character tab '");
+        putb(out, arg);
+        puts(out, "'\n");
+        return false;
+    }
+    p.sep = Some(arg[0]);
+    true
+}
+
+fn bad_short(out: &mut dyn Sink, c: u8) {
+    puts(out, "sort: invalid option -- '");
+    out.write(&[c]);
+    puts(out, "'\n");
+    try_help(out);
+}
+
+fn short_needs_arg(out: &mut dyn Sink, c: u8) {
+    puts(out, "sort: option requires an argument -- '");
+    out.write(&[c]);
+    puts(out, "'\n");
+    try_help(out);
+}
+
+fn long_bool_arg(out: &mut dyn Sink, raw: &[u8]) {
+    puts(out, "sort: option '--");
+    let mut end = raw.len();
+    for k in 0..raw.len() {
+        if raw[k] == b'=' {
+            end = k;
+            break;
+        }
+    }
+    putb(out, &raw[..end]);
+    puts(out, "' doesn't allow an argument\n");
+    try_help(out);
+}
+
+fn long_needs_arg(out: &mut dyn Sink, raw: &[u8]) {
+    puts(out, "sort: option '--");
+    putb(out, raw);
+    puts(out, "' requires an argument\n");
+    try_help(out);
+}
+
+fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
+    let mut p = Plan::new();
+    let mut i = 1usize;
+    let mut literal = false;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        i += 1;
+        if literal || a == b"-" || a.len() == 0 || a[0] != b'-' {
+            if p.nops >= MAX_ARGS {
+                puts(out, "sort: too many operands\n");
+                return None;
+            }
+            p.ops[p.nops] = i - 1;
+            p.nops += 1;
+            continue;
+        }
+        if a == b"--" {
+            literal = true;
+            continue;
+        }
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let raw = &a[2..];
+            let mut eq_at: Option<usize> = None;
+            for k in 0..raw.len() {
+                if raw[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+            }
+            if eq_at.is_some() {
+                let eq = eq_at.unwrap();
+                let name = &raw[..eq];
+                let val = &raw[eq + 1..];
+                let bool_name = name == b"reverse"
+                    || name == b"numeric-sort"
+                    || name == b"unique"
+                    || name == b"ignore-case"
+                    || name == b"ignore-leading-blanks"
+                    || name == b"dictionary-order"
+                    || name == b"ignore-nonprinting"
+                    || name == b"stable"
+                    || name == b"zero-terminated"
+                    || name == b"merge";
+                if bool_name {
+                    long_bool_arg(out, raw);
+                    return None;
+                }
+                if name == b"check" {
+                    if val == b"quiet" || val == b"silent" {
+                        p.check = true;
+                        p.silent_check = true;
+                    } else if val == b"diagnose-first" || val.is_empty() {
+                        p.check = true;
+                    } else {
+                        puts(out, "sort: invalid check type '");
+                        putb(out, val);
+                        puts(out, "'\n");
+                        return None;
+                    }
+                    continue;
+                }
+                if name == b"key" {
+                    if p.nkeys >= MAX_KEYS {
+                        puts(out, "sort: too many keys\n");
+                        return None;
+                    }
+                    let k = match parse_keydef(val, out) {
+                        Some(k) => k,
+                        None => return None,
+                    };
+                    p.keys[p.nkeys] = k;
+                    p.nkeys += 1;
+                    continue;
+                }
+                if name == b"field-separator" {
+                    if !set_sep(&mut p, val, out) {
+                        return None;
+                    }
+                    continue;
+                }
+                if name == b"output" {
+                    p.output = Some(val);
+                    continue;
+                }
+                puts(out, "sort: unrecognized option '--");
+                putb(out, raw);
+                puts(out, "'\n");
+                try_help(out);
+                return None;
+            }
+            let name = raw;
+            let mut need_arg = false;
+            let mut matched = true;
+            if name == b"reverse" {
+                p.global.reverse = true;
+            } else if name == b"numeric-sort" {
+                p.global.numeric = true;
+            } else if name == b"unique" {
+                p.unique = true;
+            } else if name == b"ignore-case" {
+                p.global.fold = true;
+            } else if name == b"ignore-leading-blanks" {
+                p.global.blanks = true;
+            } else if name == b"dictionary-order" {
+                p.global.dict = true;
+            } else if name == b"ignore-nonprinting" {
+                p.global.nonprint = true;
+            } else if name == b"stable" {
+                p.stable = true;
+            } else if name == b"zero-terminated" {
+                p.zero = true;
+            } else if name == b"merge" {
+                p.merge = true;
+            } else if name == b"check" {
+                p.check = true;
+            } else if name == b"key" {
+                need_arg = true;
+            } else if name == b"field-separator" {
+                need_arg = true;
+            } else if name == b"output" {
+                need_arg = true;
+            } else {
+                matched = false;
+            }
+            if !matched {
+                puts(out, "sort: unrecognized option '--");
+                putb(out, raw);
+                puts(out, "'\n");
+                try_help(out);
+                return None;
+            }
+            if need_arg {
+                if i >= cmd.argc {
+                    long_needs_arg(out, raw);
+                    return None;
+                }
+                let val = cmd.argv[i];
+                i += 1;
+                if name == b"key" {
+                    if p.nkeys >= MAX_KEYS {
+                        puts(out, "sort: too many keys\n");
+                        return None;
+                    }
+                    let k = match parse_keydef(val, out) {
+                        Some(k) => k,
+                        None => return None,
+                    };
+                    p.keys[p.nkeys] = k;
+                    p.nkeys += 1;
+                } else if name == b"field-separator" {
+                    if !set_sep(&mut p, val, out) {
+                        return None;
+                    }
+                } else {
+                    p.output = Some(val);
+                }
+            }
+            continue;
+        }
+        /* short option group */
+        let mut j = 1usize;
+        while j < a.len() {
+            let c = a[j];
+            j += 1;
+            match c {
+                b'r' => p.global.reverse = true,
+                b'n' => p.global.numeric = true,
+                b'u' => p.unique = true,
+                b'f' => p.global.fold = true,
+                b'b' => p.global.blanks = true,
+                b'd' => p.global.dict = true,
+                b'i' => p.global.nonprint = true,
+                b's' => p.stable = true,
+                b'z' => p.zero = true,
+                b'c' => p.check = true,
+                b'C' => {
+                    p.check = true;
+                    p.silent_check = true;
+                }
+                b'm' => p.merge = true,
+                b'k' | b't' | b'o' => {
+                    let val: &[u8];
+                    if j < a.len() {
+                        val = &a[j..];
+                        j = a.len();
+                    } else {
+                        if i >= cmd.argc {
+                            short_needs_arg(out, c);
+                            return None;
+                        }
+                        val = cmd.argv[i];
+                        i += 1;
+                    }
+                    if c == b'k' {
+                        if p.nkeys >= MAX_KEYS {
+                            puts(out, "sort: too many keys\n");
+                            return None;
+                        }
+                        let k = match parse_keydef(val, out) {
+                            Some(k) => k,
+                            None => return None,
+                        };
+                        p.keys[p.nkeys] = k;
+                        p.nkeys += 1;
+                    } else if c == b't' {
+                        if !set_sep(&mut p, val, out) {
+                            return None;
+                        }
+                    } else {
+                        p.output = Some(val);
+                    }
+                }
+                _ => {
+                    bad_short(out, c);
+                    return None;
+                }
+            }
+        }
+    }
+    Some(p)
+}
+
+/* ---- comparison -------------------------------------------------------- */
+
+struct KeyIter<'a> {
+    s: &'a [u8],
+    i: usize,
+    fold: bool,
+    dict: bool,
+    nonprint: bool,
+}
+
+impl<'a> KeyIter<'a> {
+    fn new(s: &'a [u8], f: &Flags) -> KeyIter<'a> {
+        KeyIter {
+            s,
+            i: 0,
+            fold: f.fold,
+            dict: f.dict,
+            nonprint: f.nonprint,
+        }
+    }
+    fn next(&mut self) -> Option<u8> {
+        while self.i < self.s.len() {
+            let mut b = self.s[self.i];
+            self.i += 1;
+            if self.nonprint && (b < 0x20 || b >= 0x7f) {
+                continue;
+            }
+            if self.dict {
+                let ok = b.is_ascii_alphanumeric() || b == b' ' || b == b'\t';
+                if !ok {
+                    continue;
+                }
+            }
+            if self.fold && b.is_ascii_uppercase() {
+                b += 32;
+            }
+            return Some(b);
+        }
+        None
+    }
+}
+
+fn cmp_text(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+    let mut ia = KeyIter::new(a, f);
+    let mut ib = KeyIter::new(b, f);
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return 0,
+            (None, Some(_)) => return -1,
+            (Some(_), None) => return 1,
+            (Some(x), Some(y)) => {
+                if x < y {
+                    return -1;
+                }
+                if x > y {
+                    return 1;
+                }
+            }
+        }
+    }
+}
+
+fn trim_leading_zeros(s: &[u8]) -> &[u8] {
+    let mut i = 0usize;
+    while i < s.len() && s[i] == b'0' {
+        i += 1;
+    }
+    &s[i..]
+}
+
+fn trim_trailing_zeros(s: &[u8]) -> &[u8] {
+    let mut n = s.len();
+    while n > 0 && s[n - 1] == b'0' {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+struct Num<'a> {
+    neg: bool,
+    int: &'a [u8],
+    frac: &'a [u8],
+}
+
+fn parse_num(s: &[u8]) -> Num<'_> {
+    let mut i = 0usize;
+    while i < s.len() && is_blank(s[i]) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < s.len() && s[i] == b'-' {
+        neg = true;
+        i += 1;
+    }
+    let int_start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_raw = &s[int_start..i];
+    let mut frac_raw: &[u8] = b"";
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_raw = &s[frac_start..i];
+    }
+    let int = trim_leading_zeros(int_raw);
+    let frac = trim_trailing_zeros(frac_raw);
+    if int.is_empty() && frac.is_empty() {
+        neg = false;
+    }
+    Num { neg, int, frac }
+}
+
+fn cmp_mag(a: &Num, b: &Num) -> i32 {
+    if a.int.len() != b.int.len() {
+        return if a.int.len() < b.int.len() { -1 } else { 1 };
+    }
+    for k in 0..a.int.len() {
+        if a.int[k] != b.int[k] {
+            return if a.int[k] < b.int[k] { -1 } else { 1 };
+        }
+    }
+    let n = a.frac.len().max(b.frac.len());
+    for k in 0..n {
+        let x = if k < a.frac.len() { a.frac[k] } else { b'0' };
+        let y = if k < b.frac.len() { b.frac[k] } else { b'0' };
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+fn cmp_num(a: &[u8], b: &[u8]) -> i32 {
+    let na = parse_num(a);
+    let nb = parse_num(b);
+    if na.neg != nb.neg {
+        return if na.neg { -1 } else { 1 };
+    }
+    let m = cmp_mag(&na, &nb);
+    if na.neg {
+        -m
+    } else {
+        m
+    }
+}
+
+fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+    if f.numeric {
+        cmp_num(a, b)
+    } else {
+        cmp_text(a, b, f)
+    }
+}
+
+/* Field bounds with `-t SEP`: fields are split on each separator (empty
+ * fields included) and never contain the separator. */
+fn t_field(line: &[u8], field: u32, sep: u8) -> Option<(usize, usize)> {
+    let mut start = 0usize;
+    let mut f: u32 = 1;
+    loop {
+        let mut end = start;
+        while end < line.len() && line[end] != sep {
+            end += 1;
+        }
+        if f == field {
+            return Some((start, end));
+        }
+        if end >= line.len() {
+            return None;
+        }
+        start = end + 1;
+        f += 1;
+    }
+}
+
+/* Default blank-separated fields: a field is the run of blanks (if any)
+ * followed by the non-blank run, matching GNU sort's default field rule.
+ * Returns (raw_start, content_start, raw_end). */
+fn blank_field(line: &[u8], field: u32) -> Option<(usize, usize, usize)> {
+    let mut pos = 0usize;
+    let mut f: u32 = 1;
+    loop {
+        let raw_start = pos;
+        while pos < line.len() && is_blank(line[pos]) {
+            pos += 1;
+        }
+        let content = pos;
+        while pos < line.len() && !is_blank(line[pos]) {
+            pos += 1;
+        }
+        let raw_end = pos;
+        if f == field {
+            if content == raw_end && raw_start == line.len() && field > 1 {
+                return None;
+            }
+            return Some((raw_start, content, raw_end));
+        }
+        if raw_end >= line.len() {
+            return None;
+        }
+        f += 1;
+    }
+}
+
+fn key_range(line: &[u8], k: &KeySpec, f: &Flags, sep: Option<u8>) -> (usize, usize) {
+    if k.whole {
+        let mut start = 0usize;
+        if f.blanks {
+            while start < line.len() && is_blank(line[start]) {
+                start += 1;
+            }
+        }
+        return (start, line.len());
+    }
+    let start;
+    let mut end;
+    if let Some(ch) = sep {
+        let (fs, fe) = match t_field(line, k.sf, ch) {
+            Some(v) => v,
+            None => return (line.len(), line.len()),
+        };
+        start = fs.saturating_add((k.sc - 1) as usize).min(fe);
+        if k.ef == 0 {
+            end = line.len();
+        } else {
+            end = match t_field(line, k.ef, ch) {
+                Some((efs, efe)) => {
+                    if k.ec != 0 {
+                        efs.saturating_add(k.ec as usize).min(efe)
+                    } else {
+                        efe
+                    }
+                }
+                None => line.len(),
+            };
+        }
+    } else {
+        let (fs, _cs, fe) = match blank_field(line, k.sf) {
+            Some(v) => v,
+            None => return (line.len(), line.len()),
+        };
+        start = fs.saturating_add((k.sc - 1) as usize).min(fe);
+        if k.ef == 0 {
+            end = line.len();
+        } else {
+            end = match blank_field(line, k.ef) {
+                Some((efs, _ecs, efe)) => {
+                    if k.ec != 0 {
+                        efs.saturating_add(k.ec as usize).min(efe)
+                    } else {
+                        efe
+                    }
+                }
+                None => line.len(),
+            };
+        }
+    }
+    let mut s = start.min(line.len());
+    if f.blanks {
+        while s < line.len() && is_blank(line[s]) {
+            s += 1;
+        }
+    }
+    if end < s {
+        end = s;
+    }
+    if end > line.len() {
+        end = line.len();
+    }
+    (s, end)
+}
+
+fn cmp_keys_bytes(a: &[u8], b: &[u8], plan: &Plan) -> i32 {
+    if plan.nkeys == 0 {
+        let k = KeySpec::default_key();
+        let f = plan.effective(&k);
+        let (sa, ea) = key_range(a, &k, &f, plan.sep);
+        let (sb, eb) = key_range(b, &k, &f, plan.sep);
+        let mut c = cmp_key_slice(&a[sa..ea], &b[sb..eb], &f);
+        if f.reverse {
+            c = -c;
+        }
+        return c;
+    }
+    let mut ki = 0usize;
+    while ki < plan.nkeys {
+        let k = plan.keys[ki];
+        let f = plan.effective(&k);
+        let (sa, ea) = key_range(a, &k, &f, plan.sep);
+        let (sb, eb) = key_range(b, &k, &f, plan.sep);
+        let mut c = cmp_key_slice(&a[sa..ea], &b[sb..eb], &f);
+        if f.reverse {
+            c = -c;
+        }
+        if c != 0 {
+            return c;
+        }
+        ki += 1;
+    }
+    0
+}
+
+fn cmp_raw(a: &[u8], b: &[u8]) -> i32 {
+    let n = a.len().min(b.len());
+    for k in 0..n {
+        if a[k] != b[k] {
+            return if a[k] < b[k] { -1 } else { 1 };
+        }
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmp_sort_lines(a: usize, b: usize, plan: &Plan) -> i32 {
+    let la = line_slice(a);
+    let lb = line_slice(b);
+    let mut c = cmp_keys_bytes(la, lb, plan);
+    if c != 0 {
+        return c;
+    }
+    if !plan.unique && !plan.stable {
+        c = cmp_raw(la, lb);
+        if plan.global.reverse {
+            c = -c;
+        }
+        if c != 0 {
+            return c;
+        }
+    }
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+/* ---- heapsort ---------------------------------------------------------- */
+
+fn sift_down(order: *mut u16, start: usize, end: usize, plan: &Plan) {
+    let mut root = start;
+    loop {
+        let mut child = root * 2 + 1;
+        if child >= end {
+            break;
+        }
+        unsafe {
+            if child + 1 < end
+                && cmp_sort_lines(*order.add(child) as usize, *order.add(child + 1) as usize, plan) < 0
+            {
+                child += 1;
+            }
+            if cmp_sort_lines(*order.add(root) as usize, *order.add(child) as usize, plan) < 0 {
+                let tmp = *order.add(root);
+                *order.add(root) = *order.add(child);
+                *order.add(child) = tmp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn sort_indices(n: usize, plan: &Plan) {
+    let order = STORE.order.get() as *mut u16;
+    for i in 0..n {
+        order_set(i, i as u16);
+    }
+    if n < 2 {
+        return;
+    }
+    let mut start = (n - 2) / 2;
+    loop {
+        sift_down(order, start, n, plan);
+        if start == 0 {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = n - 1;
+    while end > 0 {
+        unsafe {
+            let tmp = *order.add(0);
+            *order.add(0) = *order.add(end);
+            *order.add(end) = tmp;
+        }
+        end -= 1;
+        sift_down(order, 0, end + 1, plan);
+    }
+}
+
+/* ---- output and check mode --------------------------------------------- */
+
+fn write_delim(out: &mut dyn Sink, b: &[u8], delim: u8) {
+    out.write(b);
+    out.write(&[delim]);
+}
+
+fn write_sorted(n: usize, plan: &Plan, delim: u8, out: &mut dyn Sink) -> i32 {
+    let mut prev: Option<usize> = None;
+    for pos in 0..n {
+        let idx = order_get(pos) as usize;
+        if plan.unique {
+            if let Some(p) = prev {
+                if cmp_keys_bytes(line_slice(p), line_slice(idx), plan) == 0 {
+                    continue;
+                }
+            }
+            prev = Some(idx);
+        }
+        write_delim(out, line_slice(idx), delim);
+    }
+    0
+}
+
+fn run_check(n: usize, plan: &Plan, labels: &[&[u8]], out: &mut dyn Sink) -> i32 {
+    let mut i = 1usize;
+    while i < n {
+        let a = line_slice(i - 1);
+        let b = line_slice(i);
+        let c = cmp_keys_bytes(a, b, plan);
+        let disorder = c > 0 || (plan.unique && c == 0);
+        if disorder {
+            if !plan.silent_check {
+                let r = line_rec(i);
+                puts(out, "sort: ");
+                putb(out, labels[r.src as usize]);
+                puts(out, ":");
+                write_uint(out, r.ln);
+                puts(out, ": disorder: ");
+                putb(out, b);
+                puts(out, "\n");
+            }
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn write_file_output(path: &[u8], n: usize, plan: &Plan, delim: u8,
+                     shell: &mut Shell, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let an = shell.abs_path(path, &mut abs);
+    if an == 0 {
+        puts(out, "sort: open failed: ");
+        putb(out, path);
+        puts(out, ": Invalid argument\n");
+        return 2;
+    }
+    let ap = to_str(&abs[..an]);
+    let flags = fs::O_WRONLY | fs::O_CREAT | fs::O_TRUNC;
+    let fd = match fs::openat(fs::AT_FDCWD, ap, flags) {
+        Ok(f) => f,
+        Err(_) => {
+            puts(out, "sort: open failed: ");
+            putb(out, path);
+            puts(out, ": No such file or directory\n");
+            return 2;
+        }
+    };
+    let mut sink = super::FileSink::new(fd);
+    write_sorted(n, plan, delim, &mut sink);
+    let ok = sink.ok();
+    fs::close(fd);
+    if !ok {
+        puts(out, "sort: write failed: ");
+        putb(out, path);
+        puts(out, ": Input/output error\n");
+        return 2;
+    }
+    0
+}
+
+pub(super) fn cmd_sort(
+    shell: &mut Shell,
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let plan = match parse_opts(cmd, out) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let delim = if plan.zero { 0u8 } else { b'\n' };
+    let mut labels: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
+    let mut nlabels = 0usize;
+    let mut loader = Loader::new();
+    let mut io_err = false;
+
+    if plan.nops == 0 {
+        labels[0] = b"-";
+        nlabels = 1;
+        load_stdin(&mut loader, stdin, delim, 0);
+    } else {
+        let mut k = 0usize;
+        while k < plan.nops {
+            let name = cmd.argv[plan.ops[k]];
+            if name == b"-" {
+                labels[nlabels] = b"-";
+                load_stdin(&mut loader, stdin, delim, nlabels as u16);
+            } else {
+                labels[nlabels] = name;
+                if !load_file(shell, name, &mut loader, delim, nlabels as u16, out) {
+                    io_err = true;
+                    break;
+                }
+            }
+            nlabels += 1;
+            k += 1;
+        }
+    }
+    if io_err {
+        return 2;
+    }
+    if loader.overflow {
+        puts(out, "sort: input too large (limit 262144 bytes or 8192 lines)\n");
+        return 1;
+    }
+    let _ = nlabels;
+    let n = loader.n;
+
+    if plan.check {
+        return run_check(n, &plan, &labels, out);
+    }
+    sort_indices(n, &plan);
+    if let Some(path) = plan.output {
+        return write_file_output(path, n, &plan, delim, shell, out);
+    }
+    write_sorted(n, &plan, delim, out);
+    0
+}

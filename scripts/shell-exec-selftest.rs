@@ -1196,6 +1196,7 @@ fn main() {
     test_shell_posix_497(&mut h);
     test_shell_posix_499(&mut h);
     test_shell_posix_500(&mut h);
+    test_shell_posix_501(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6378,6 +6379,151 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha.check_badopt", "sha256sum -c -x", 2, &format!("sha256sum: invalid option -- 'x'\n{}", USAGE));
     h.expect("sha.tag_check_conflict", "sha256sum --tag -c /qlist", 1, "sha256sum: the --tag option is meaningless when verifying checksums\nTry 'sha256sum --help' for more information.\n");
     h.expect("sha.zero_check_conflict", "sha256sum -c -z /qlist", 1, "sha256sum: the --zero option is not supported when verifying checksums\nTry 'sha256sum --help' for more information.\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 501: `sort` builtin (basic/reverse/numeric/unique/casefold/blank/
+/// dictionary/nonprinting keys, field and character key specs, multiple keys,
+/// custom separator, zero termination, check modes, output file and errors).
+fn test_shell_posix_501(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const TRY: &str = "Try 'sort --help' for more information.\n";
+
+    /* ---- basic sorting, sources, input framing ---------------------- */
+    h.expect("sort.setup", "printf 'b\\na\\nc\\n' > /s501; printf '10\\n2\\n1\\n' > /sn501; printf '' > /se501; printf '\\n' > /snl501; echo ok", 0, "ok\n");
+    h.expect("sort.stdin", "printf 'b\\na\\nc\\n' | sort", 0, "a\nb\nc\n");
+    h.expect("sort.file", "sort /s501", 0, "a\nb\nc\n");
+    h.expect("sort.multi_file", "printf 'd\\n' > /sd501; sort /s501 /sd501", 0, "a\nb\nc\nd\n");
+    h.expect("sort.stdin_dash", "printf 'z\\na\\n' | sort -", 0, "a\nz\n");
+    h.expect("sort.option_after_operand", "sort /s501 -r", 0, "c\nb\na\n");
+    h.expect("sort.reverse", "printf 'b\\na\\nc\\n' | sort -r", 0, "c\nb\na\n");
+    h.expect("sort.reverse_long", "printf 'b\\na\\n' | sort --reverse", 0, "b\na\n");
+    h.expect("sort.combined_rn", "printf '10\\n2\\n1\\n' | sort -rn", 0, "10\n2\n1\n");
+    h.expect("sort.no_trailing_nl", "printf 'b\\na' | sort", 0, "a\nb\n");
+    h.expect("sort.empty", "sort /se501", 0, "");
+    h.expect("sort.empty_stdin", "printf '' | sort", 0, "");
+    h.expect("sort.single_newline", "sort /snl501", 0, "\n");
+    h.expect("sort.blank_lines", "printf '\\n\\nb\\n\\na\\n' | sort", 0, "\n\n\na\nb\n");
+    h.expect("sort.merge_two", "sort -m /s501 /s501", 0, "a\na\nb\nb\nc\nc\n");
+    h.expect("sort.stable_opt", "printf 'b\\na\\n' | sort --stable", 0, "a\nb\n");
+    h.expect("sort.dashdash", "mkdir -p /sd501x; cd /sd501x; printf 'b\\na\\n' > ./-r; sort -- -r", 0, "a\nb\n");
+    h.expect("sort.cd_root", "cd /", 0, "");
+
+    /* ---- unique ----------------------------------------------------- */
+    h.expect("sort.unique", "printf 'b\\na\\nb\\n' | sort -u", 0, "a\nb\n");
+    h.expect("sort.unique_long", "printf 'b\\na\\nb\\n' | sort --unique", 0, "a\nb\n");
+    h.expect("sort.unique_adjacent", "printf 'c\\nb\\nb\\na\\n' | sort -u", 0, "a\nb\nc\n");
+    h.expect("sort.unique_fold", "printf 'a\\nA\\nb\\n' | sort -fu", 0, "a\nb\n");
+    h.expect("sort.unique_numeric", "printf '1\\na1\\na01\\n' | sort -nu", 0, "a1\n1\n");
+    h.expect("sort.unique_reverse", "printf 'b\\na\\nb\\n' | sort -ru", 0, "b\na\n");
+    h.expect("sort.unique_stable", "printf 'a 1\\nb 1\\na 2\\n' | sort -us -k2,2", 0, "a 1\na 2\n");
+
+    /* ---- numeric sort ----------------------------------------------- */
+    h.expect("sort.numeric", "sort -n /sn501", 0, "1\n2\n10\n");
+    h.expect("sort.numeric_long", "sort --numeric-sort /sn501", 0, "1\n2\n10\n");
+    h.expect("sort.numeric_neg", "printf -- '-2\\n-10\\n-1\\n0\\nabc\\n' | sort -n", 0, "-10\n-2\n-1\n0\nabc\n");
+    h.expect("sort.numeric_decimal", "printf '2.9\\n2.1\\n.5\\n-.5\\n0.01\\n' | sort -n", 0, "-.5\n0.01\n.5\n2.1\n2.9\n");
+    h.expect("sort.numeric_trailing", "printf '3abc\\nabc\\n2.9\\n' | sort -n", 0, "abc\n2.9\n3abc\n");
+    h.expect("sort.numeric_plus", "printf '+2\\n2\\n0\\n' | sort -n", 0, "+2\n0\n2\n");
+    h.expect("sort.numeric_zero_sign", "printf -- '-0\\n0\\n' | sort -n", 0, "-0\n0\n");
+    h.expect("sort.numeric_big", "printf '999999999999999999999999\\n1000000000000000000000000\\n-999999999999999999999999\\n' | sort -n", 0, "-999999999999999999999999\n999999999999999999999999\n1000000000000000000000000\n");
+    h.expect("sort.numeric_tie", "printf 'a1\\na01\\n' | sort -n", 0, "a01\na1\n");
+    h.expect("sort.numeric_tie_stable", "printf 'a1\\na01\\n' | sort -ns", 0, "a1\na01\n");
+    h.expect("sort.numeric_tie_reverse", "printf 'a1\\na01\\n' | sort -nr", 0, "a1\na01\n");
+    h.expect("sort.numeric_blanks", "printf ' 2\\n10\\n 3\\n' | sort -n", 0, " 2\n 3\n10\n");
+    h.expect("sort.numeric_tab", "printf 'x\\t10\\nx 2\\n' | sort -k2,2n", 0, "x 2\nx\t10\n");
+
+    /* ---- casefold, blanks, dictionary, nonprinting ------------------ */
+    h.expect("sort.fold", "printf 'b\\nA\\na\\nB\\n' | sort -f", 0, "A\na\nB\nb\n");
+    h.expect("sort.fold_long", "printf 'a\\nB\\n' | sort --ignore-case", 0, "a\nB\n");
+    h.expect("sort.fold_rev", "printf 'b\\nA\\na\\nB\\n' | sort -fr", 0, "b\nB\na\nA\n");
+    h.expect("sort.blanks", "printf '  b\\n a\\n' | sort -b", 0, " a\n  b\n");
+    h.expect("sort.blanks_long", "printf '  b\\n a\\n' | sort --ignore-leading-blanks", 0, " a\n  b\n");
+    h.expect("sort.dict", "printf 'a-b\\na1b\\naab\\nab\\n' | sort -d", 0, "a1b\naab\na-b\nab\n");
+    h.expect("sort.nonprint", "printf 'ab\\na\\001b\\naab\\n' | sort -i", 0, "aab\na\x01b\nab\n");
+    h.expect("sort.nonprint_long", "printf 'ab\\na\\001b\\n' | sort --ignore-nonprinting", 0, "a\x01b\nab\n");
+
+    /* ---- key specifications ----------------------------------------- */
+    h.expect("sort.key_setup", "printf 'b 2\\na 3\\na 01\\nc\\n' > /sk501; printf 'a 2 c\\nb 10 d\\n' > /skn501; echo ok", 0, "ok\n");
+    h.expect("sort.key_default_field2", "sort -k2,2n /sk501", 0, "c\na 01\nb 2\na 3\n");
+    h.expect("sort.key_from_field2", "printf 'a 2 z\\na 2 a\\n' | sort -k2", 0, "a 2 a\na 2 z\n");
+    h.expect("sort.key_field_only", "printf 'a z\\na a\\n' | sort -k1,1", 0, "a a\na z\n");
+    h.expect("sort.key_blank_fields", "sort -k2,2n /skn501", 0, "a 2 c\nb 10 d\n");
+    h.expect("sort.key_path_second_n", "printf 'a 2 c\\nb 10 d\\n' | sort -k2,2n", 0, "a 2 c\nb 10 d\n");
+    h.expect("sort.key_char", "printf 'ac\\nab\\n' | sort -k1.2,1.2", 0, "ab\nac\n");
+    h.expect("sort.key_char_range", "printf 'xaz\\nxba\\n' | sort -k1.2,1.2", 0, "xaz\nxba\n");
+    h.expect("sort.key_char_num", "printf 'a 2\\nb 1\\n' | sort -k2.2,2.2n", 0, "b 1\na 2\n");
+    h.expect("sort.key_blank_flag", "printf 'x  b\\nx a\\n' | sort -k2b", 0, "x a\nx  b\n");
+    h.expect("sort.key_reverse", "printf 'a 1\\na 2\\n' | sort -k2,2nr", 0, "a 2\na 1\n");
+    h.expect("sort.key_local_overrides_global", "printf 'a 1\\nb 2\\n' | sort -r -k2,2n", 0, "a 1\nb 2\n");
+    h.expect("sort.key_global_reverse_last_resort", "printf 'a 1\\nb 1\\n' | sort -r -k2,2n", 0, "b 1\na 1\n");
+    h.expect("sort.key_global_fold_not_inherited", "printf 'a x\\nb X\\n' | sort -f -k2,2r", 0, "a x\nb X\n");
+    h.expect("sort.key_two", "printf 'b 1\\nc 1\\na 2\\na 1\\n' | sort -k2,2n -k1,1", 0, "a 1\nb 1\nc 1\na 2\n");
+    h.expect("sort.key_two_long", "printf 'b 1\\nc 1\\na 2\\na 1\\n' | sort --key=2,2n --key=1,1", 0, "a 1\nb 1\nc 1\na 2\n");
+    h.expect("sort.key_missing_field", "printf 'x\\ny 1\\nz 2\\n' | sort -k2,2n", 0, "x\ny 1\nz 2\n");
+    h.expect("sort.sep_setup", "printf 'a:10:z\\nb:2:y\\nc:2:a\\nd:10:a\\n' > /sc501; echo ok", 0, "ok\n");
+    h.expect("sort.sep_field2", "printf 'b:a\\nc:a\\n' | sort -t: -k2", 0, "b:a\nc:a\n");
+    h.expect("sort.sep_num", "sort -t: -k2,2n /sc501", 0, "b:2:y\nc:2:a\na:10:z\nd:10:a\n");
+    h.expect("sort.sep_field3", "sort -t: -k3,3 /sc501", 0, "c:2:a\nd:10:a\nb:2:y\na:10:z\n");
+    h.expect("sort.sep_long", "printf 'a:10\\nb:2\\n' | sort --field-separator=: -k2,2n", 0, "b:2\na:10\n");
+    h.expect("sort.sep_empty_field", "printf 'x::z\\na::a\\n' | sort -t: -k2,2", 0, "a::a\nx::z\n");
+    h.expect("sort.sep_colon_default_fields", "printf 'x: 2\\nx:1\\n' | sort -k2n", 0, "x:1\nx: 2\n");
+
+    /* ---- NUL-terminated lines --------------------------------------- */
+    h.expect("sort.zero", "printf 'b\\0a\\0' | sort -z", 0, "a\0b\0");
+    h.expect("sort.zero_long", "printf 'b\\0a\\0' | sort --zero-terminated", 0, "a\0b\0");
+    h.expect("sort.zero_no_final", "printf 'b\\0a' | sort -z", 0, "a\0b\0");
+    h.expect("sort.zero_unique", "printf 'b\\0a\\0b\\0' | sort -zu", 0, "a\0b\0");
+    h.expect("sort.zero_numeric", "printf '10\\0' > /sz501; printf '2\\0' >> /sz501; printf '1\\0' >> /sz501; sort -zn /sz501", 0, "1\02\010\0");
+
+    /* ---- check modes ------------------------------------------------ */
+    h.expect("sort.check_sorted", "printf 'a\\nb\\nc\\n' | sort -c", 0, "");
+    h.expect("sort.check_single", "printf 'a\\n' | sort -c", 0, "");
+    h.expect("sort.check_empty", "printf '' | sort -c", 0, "");
+    h.expect("sort.check_bad_stdin", "printf 'b\\na\\n' | sort -c", 1, "sort: -:2: disorder: a\n");
+    h.expect("sort.check_bad_long", "printf 'b\\na\\n' | sort --check", 1, "sort: -:2: disorder: a\n");
+    h.expect("sort.check_silent", "printf 'b\\na\\n' | sort -C", 1, "");
+    h.expect("sort.check_silent_long", "printf 'b\\na\\n' | sort --check=quiet", 1, "");
+    h.expect("sort.check_file", "printf 'b\\na\\n' > /sbad501; sort -c /sbad501", 1, "sort: /sbad501:2: disorder: a\n");
+    h.expect("sort.check_unique_bad", "printf 'a\\na\\n' | sort -uc", 1, "sort: -:2: disorder: a\n");
+    h.expect("sort.check_unique_ok", "printf 'a\\nb\\n' | sort -uc", 0, "");
+    h.expect("sort.check_fold_ok", "printf 'a\\nA\\n' | sort -fc", 0, "");
+    h.expect("sort.check_reverse", "printf 'c\\nb\\na\\n' | sort -rc", 0, "");
+    h.expect("sort.check_reverse_bad", "printf 'a\\nb\\n' | sort -rc", 1, "sort: -:2: disorder: b\n");
+    h.expect("sort.check_key_ok", "printf 'x 2\\nx 10\\n' > /schk501; sort -k2,2n -c /schk501", 0, "");
+    h.expect("sort.check_key_bad", "printf 'x 10\\nx 2\\n' | sort -k2,2n -c", 1, "sort: -:2: disorder: x 2\n");
+
+    /* ---- output file ------------------------------------------------ */
+    h.expect("sort.out_file", "sort -o /so501 /s501; cat /so501", 0, "a\nb\nc\n");
+    h.expect("sort.out_long", "sort --output=/so501 /s501; cat /so501", 0, "a\nb\nc\n");
+    h.expect("sort.out_in_place", "printf 'c\\na\\nb\\n' > /sin501; sort -o /sin501 /sin501; cat /sin501", 0, "a\nb\nc\n");
+    h.expect("sort.out_reverse", "sort -r -o/sout501 /s501; cat /sout501", 0, "c\nb\na\n");
+    h.expect("sort.out_error", "sort -o /nope501/out /s501", 2, "sort: open failed: /nope501/out: No such file or directory\n");
+
+    /* ---- diagnostics ------------------------------------------------ */
+    h.expect("sort.missing_file", "sort /nope501", 2, "sort: cannot read: /nope501: No such file or directory\n");
+    h.expect("sort.missing_abort", "sort /s501 /nope501", 2, "sort: cannot read: /nope501: No such file or directory\n");
+    h.expect("sort.dir_input", "sort /", 2, "sort: read failed: /: Is a directory\n");
+    h.expect("sort.bad_short", "sort -x", 2, &format!("sort: invalid option -- 'x'\n{}", TRY));
+    h.expect("sort.bad_long", "sort --bogus", 2, &format!("sort: unrecognized option '--bogus'\n{}", TRY));
+    h.expect("sort.bool_arg", "sort --reverse=1 /s501", 2, &format!("sort: option '--reverse' doesn't allow an argument\n{}", TRY));
+    h.expect("sort.missing_k_arg", "sort -k", 2, &format!("sort: option requires an argument -- 'k'\n{}", TRY));
+    h.expect("sort.missing_key_arg", "sort --key", 2, &format!("sort: option '--key' requires an argument\n{}", TRY));
+    h.expect("sort.key_zero_field", "sort -k0,1 /s501", 2, "sort: field number is zero: invalid field specification '0,1'\n");
+    h.expect("sort.key_zero_char", "sort -k1.0 /s501", 2, "sort: character offset is zero: invalid field specification '1.0'\n");
+    h.expect("sort.key_stray", "sort -k1x /s501", 2, "sort: stray character in field spec: invalid field specification '1x'\n");
+    h.expect("sort.key_empty", "sort --key= /s501", 2, "sort: invalid number at field start: invalid count at start of ''\n");
+    h.expect("sort.tab_multi", "sort -t:: /s501", 2, "sort: multi-character tab '::'\n");
+    h.expect("sort.tab_empty", "sort -t '' /s501", 2, "sort: empty tab\n");
+
+    /* ---- larger streams and capacity guard -------------------------- */
+    h.expect("sort.large_num", "seq 1 3000 | sort -n | tail -2", 0, "2999\n3000\n");
+    h.expect("sort.large_head", "seq 1 15 | sort | head -3", 0, "1\n10\n11\n");
+    h.expect("sort.large_rev", "seq 1 20 | sort -nr | head -2", 0, "20\n19\n");
+    h.expect("sort.overflow_guard", "seq 1 9000 | sort", 1, "sort: input too large (limit 262144 bytes or 8192 lines)\n");
 
     h.sh = Shell::new(0);
 }
