@@ -1191,6 +1191,7 @@ fn main() {
     test_shell_posix_492(&mut h);
     test_shell_posix_493(&mut h);
     test_shell_posix_494(&mut h);
+    test_shell_posix_495(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5827,6 +5828,80 @@ h.expect("tee.directory_file", "cat /t17", 0, "e\n");
     h.expect("tee.bad_cluster", "tee -ax", 2, "tee: invalid option -- 'x'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
     h.expect("tee.bad_long", "tee --bogus", 2, "tee: unrecognized option '--bogus'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
     h.expect("tee.long_arg_bool", "tee --append=1", 2, "tee: option '--append' doesn't allow an argument\nusage: tee [-a] [-i] [-p] [FILE...]\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 495: `comm` builtin.
+fn test_shell_posix_495(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("comm.setup", "printf 'a\\nb\\nc\\n' > /m1; printf 'b\\nc\\nd\\n' > /m2; printf 'b\\na\\n' > /m3; printf 'a\\nb\\n' > /m4; echo ok", 0, "ok\n");
+    /* Three columns: file1-only, TAB file2-only, TAB TAB common. */
+    h.expect("comm.basic", "comm /m1 /m2", 0, "a\n\t\tb\n\t\tc\n\td\n");
+    h.expect("comm.suppress12", "comm -12 /m1 /m2", 0, "b\nc\n");
+    h.expect("comm.suppress1", "comm -1 /m1 /m2", 0, "\tb\n\tc\nd\n");
+    h.expect("comm.suppress2", "comm -2 /m1 /m2", 0, "a\n\tb\n\tc\n");
+    h.expect("comm.suppress3", "comm -3 /m1 /m2", 0, "a\n\td\n");
+    h.expect("comm.suppress13", "comm -13 /m1 /m2", 0, "d\n");
+    h.expect("comm.suppress23", "comm -23 /m1 /m2", 0, "a\n");
+    h.expect("comm.suppress123", "comm -123 /m1 /m2", 0, "");
+    h.expect("comm.cluster", "comm -123 /m1 /m2", 0, "");
+
+    /* Output delimiter: one copy per preceding displayed column. */
+    h.expect("comm.delim_eq", "comm --output-delimiter=: /m1 /m2", 0, "a\n::b\n::c\n:d\n");
+    h.expect("comm.delim_sep", "comm --output-delimiter : /m1 /m2", 0, "a\n::b\n::c\n:d\n");
+    h.expect("comm.delim_empty", "comm --output-delimiter= /m1 /m2", 0, "a\nb\nc\nd\n");
+    h.expect("comm.delim_multi", "comm --output-delimiter=-- /m1 /m2", 0, "a\n----b\n----c\n--d\n");
+    h.expect("comm.delim_tab_escape", "comm --output-delimiter='\\t' /m1 /m2", 0, "a\n\t\tb\n\t\tc\n\td\n");
+    h.expect("comm.delim_suppressed", "comm -1 --output-delimiter=: /m1 /m2", 0, ":b\n:c\nd\n");
+
+    /* --total always reports all three counts, each followed by the delimiter. */
+    h.expect("comm.total", "comm --total /m1 /m2", 0, "a\n\t\tb\n\t\tc\n\td\n1\t1\t2\ttotal\n");
+    h.expect("comm.total_delim", "comm --output-delimiter=: --total /m1 /m2", 0, "a\n::b\n::c\n:d\n1:1:2:total\n");
+    h.expect("comm.total_suppressed", "comm -1 --total /m1 /m2", 0, "\tb\n\tc\nd\n1\t1\t2\ttotal\n");
+    h.expect("comm.total_empty", "printf '' > /m5; comm --total /m5 /m5", 0, "0\t0\t0\ttotal\n");
+
+    /* Empty, identical and disjoint inputs. */
+    h.expect("comm.both_empty", "comm /m5 /m5", 0, "");
+    h.expect("comm.identical", "comm /m1 /m1", 0, "\t\ta\n\t\tb\n\t\tc\n");
+    h.expect("comm.disjoint", "comm /m1 /m4", 0, "\t\ta\n\t\tb\nc\n");
+
+    /* Identical contents match even without a trailing newline. */
+    h.expect("comm.no_newline_mime", "printf 'a' > /m6; printf 'a\\n' > /m7; comm /m6 /m7", 0, "\t\ta\n");
+
+    /* Unsorted input is diagnosed by default; --nocheck-order accepts it. */
+    h.expect("comm.unsorted1", "comm /m3 /m4", 1, "\ta\n\t\tb\ncomm: file 1 is not in sorted order\n");
+    h.expect("comm.unsorted2", "comm /m4 /m3", 1, "a\n\t\tb\ncomm: file 2 is not in sorted order\n");
+    h.expect("comm.nocheck", "comm --nocheck-order /m3 /m4", 0, "\ta\n\t\tb\na\n");
+    h.expect("comm.check_explicit", "comm --check-order /m3 /m4", 1, "\ta\n\t\tb\ncomm: file 1 is not in sorted order\n");
+
+    /* Standard input on either side, and both sides rejected. */
+    h.expect("comm.stdin_left", "printf 'b\\nc\\n' | comm - /m1", 0, "\ta\n\t\tb\n\t\tc\n");
+    h.expect("comm.stdin_right", "printf 'b\\nc\\n' | comm /m1 -", 0, "a\n\t\tb\n\t\tc\n");
+    h.expect("comm.stdin_both", "printf 'a\\n' | comm - -", 1, "comm: both files cannot be standard input\n");
+
+    /* Options may follow operands; -- protects a leading-dash file name. */
+    h.expect("comm.options_after", "comm /m1 /m2 -12", 0, "b\nc\n");
+    h.expect("comm.dashdash", "mkdir -p /md; cd /md; printf 'b\\nc\\n' > ./-1; printf 'b\\nd\\n' > ./b; comm -- -1 b", 0, "\t\tb\nc\n\td\n");
+    h.expect("comm.dash_plain", "cd /; comm /m1 /m2 --", 0, "a\n\t\tb\n\t\tc\n\td\n");
+
+    /* Long lines (at the printf 4096-byte width limit) compare chunkwise. */
+    h.expect("comm.long_equal", "printf '%04096d\\n' 1 > /ml1; printf '%04096d\\n' 1 > /ml2; comm /ml1 /ml2 | wc -c", 0, "4099\n");
+    h.expect("comm.long_differ", "printf '%04096d\\n' 1 > /ml1; printf '%04096d\\n' 2 > /ml3; comm /ml1 /ml3 | wc -c", 0, "8195\n");
+
+    /* Operand and option errors. */
+    h.expect("comm.missing", "comm", 1, "comm: missing operand\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.missing_one", "comm /m1", 1, "comm: missing operand after '/m1'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.extra", "comm /m1 /m2 /m1", 1, "comm: extra operand '/m1'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.bad_short", "comm -x /m1 /m2", 2, "comm: invalid option -- 'x'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.bad_long", "comm --bogus /m1 /m2", 2, "comm: unrecognized option '--bogus'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.total_arg", "comm --total=1 /m1 /m2", 2, "comm: option '--total' doesn't allow an argument\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.delim_arg_missing", "comm --output-delimiter", 2, "comm: option '--output-delimiter' requires an argument\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.nofile", "comm /nope495 /m2", 1, "comm: /nope495: no such file\n");
+    h.expect("comm.directory", "comm / /m2", 1, "comm: /: is a directory\n");
+    h.expect("comm.second_nofile", "comm /m1 /nope495", 1, "comm: /nope495: no such file\n");
 
     h.sh = Shell::new(0);
 }
