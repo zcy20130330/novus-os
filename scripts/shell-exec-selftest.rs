@@ -1212,6 +1212,7 @@ fn main() {
     test_shell_posix_514(&mut h);
     test_shell_posix_515(&mut h);
     test_shell_posix_516(&mut h);
+    test_shell_posix_517(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7796,6 +7797,105 @@ fn test_shell_posix_516(h: &mut Harness) {
     h.expect("od.f8z_d4_align", "od -An -tf8z -td4 -w16 -N8 /odf4_516", 0, "                0.0078125                           >.......?<\n            0  1065353216\n");
     h.expect("od.f4z_d4_align", "od -An -tf4z -td4 -w8 -N4 /odf4_516", 0, "               0                  >....<\n               0\n");
     h.expect("od.f8_d4_partial", "od -An -tf8 -td4 -w16 -N8 /odf4_516", 0, "                0.0078125\n            0  1065353216\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_517(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("od.t_setup",
+        "printf '0123456789ABCDEF' > /odt517; printf '\\001\\002\\003\\004\\005\\006\\007\\010' > /odb517; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- --traditional: OFFSET and LABEL operands ---------------- */
+    h.expect("od.t_label_oct", "od --traditional /odt517 4 100 -N8 -tx1", 0,
+        "0000004 (0000100) 34 35 36 37 38 39 41 42\n0000014 (0000110)\n");
+    h.expect("od.t_label_hex", "od --traditional -Ax -tx1 -N8 /odt517 4 100", 0,
+        "000004 (000040) 34 35 36 37 38 39 41 42\n00000c (000048)\n");
+    h.expect("od.t_label_dec", "od --traditional -Ad -tx1 -N8 /odt517 4 100", 0,
+        "0000004 (0000064) 34 35 36 37 38 39 41 42\n0000012 (0000072)\n");
+    h.expect("od.t_an_paren", "od --traditional -An -tx1 -N8 /odt517 4 100", 0,
+        "(0000004) 34 35 36 37 38 39 41 42\n(0000014)\n");
+    h.expect("od.t_multi_pad", "od --traditional -Ax -tx1 -tc -N4 /odt517 4 100", 0,
+        "000004 (000040)  34  35  36  37\n         4   5   6   7\n000008 (000044)\n");
+    h.expect("od.t_label_zero", "od --traditional -N0 -tx1 /odt517 4 100", 0,
+        "0000004 (0000100)\n");
+    h.expect("od.t_label_big", "od --traditional -N4 -tx1 /odt517 +10 +200", 0,
+        "0000010 (0000200) 38 39 41 42\n0000014 (0000204)\n");
+    h.expect("od.t_label_small", "od --traditional -N4 -tx1 /odt517 20 4", 0,
+        "0000020 (0000004)\n");
+
+    /* ---- single OFFSET operand / obsolescent offsets --------------- */
+    h.expect("od.t_offset_oct", "od --traditional -N4 -tx1 /odt517 4", 0,
+        "0000004 34 35 36 37\n0000010\n");
+    h.expect("od.t_offset_plus", "od --traditional -N4 -tx1 /odt517 +4", 0,
+        "0000004 34 35 36 37\n0000010\n");
+    h.expect("od.t_offset_hex", "od --traditional -N4 -tx1 /odt517 0x4", 0,
+        "0000004 34 35 36 37\n0000010\n");
+    h.expect("od.t_offset_plus_hex", "od --traditional -N4 -tx1 /odt517 +0x4", 0,
+        "0000004 34 35 36 37\n0000010\n");
+    h.expect("od.t_offset_zero", "od --traditional -N4 -tx1 /odt517 00", 0,
+        "0000000 30 31 32 33\n0000004\n");
+    h.expect("od.t_offset_plus10", "od --traditional -N4 -tx1 /odt517 +10", 0,
+        "0000010 38 39 41 42\n0000014\n");
+    h.expect("od.t_offset_char_pad", "od --traditional -N4 -tc /odt517 4", 0,
+        "0000004   4   5   6   7\n0000010\n");
+    h.expect("od.t_stdin_label", "printf '0123456789ABCDEF' | od --traditional 4 100 -N4 -tx1", 0,
+        "0000004 (0000100) 34 35 36 37\n0000010 (0000104)\n");
+    h.expect("od.t_stdin_offset", "printf '0123456789ABCDEF' | od --traditional +4 -N4 -tx1", 0,
+        "0000004 34 35 36 37\n0000010\n");
+    h.expect("od.t_posix_file_offset", "od /odt517 4", 0,
+        "0000004 032464 033466 034470 041101 042103 043105\n0000020\n");
+    h.expect("od.t_posix_file_plus", "od /odt517 +4", 0,
+        "0000004 032464 033466 034470 041101 042103 043105\n0000020\n");
+
+    /* ---- traditional operand diagnostics --------------------------- */
+    h.expect("od.t_err_two_files", "od --traditional /odt517 extra", 1,
+        "od: extra operand 'extra'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_4ops", "od --traditional /odt517 4 100 extra", 1,
+        "od: extra operand '4'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_4ops2", "od --traditional /odt517 100 4 extra", 1,
+        "od: extra operand '100'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_bad_oct", "od --traditional /odt517 8", 1,
+        "od: extra operand '8'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_bad_0x", "od --traditional /odt517 0x", 1,
+        "od: extra operand '0x'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_bad_alpha", "od --traditional /odt517 abc", 1,
+        "od: extra operand 'abc'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_bad_dot", "od --traditional /odt517 4.", 1,
+        "od: extra operand '4.'\nod: compatibility mode supports at most one file\nTry 'od --help' for more information.\n");
+    h.expect("od.t_err_skip_past", "od --traditional /odt517 2b", 1,
+        "od: cannot skip past end of combined input\n");
+
+    /* ---- obsolescent format aliases -------------------------------- */
+    h.expect("od.t_alias_D", "od -An -D -N8 /odb517", 0,
+        "   67305985  134678021\n");
+    h.expect("od.t_alias_e", "od -An -e -N8 /odb517", 0,
+        "   5.447603722011605e-270\n");
+    h.expect("od.t_alias_F", "od -An -F -N8 /odb517", 0,
+        "   5.447603722011605e-270\n");
+    h.expect("od.t_alias_H", "od -An -H -N8 /odb517", 0,
+        " 04030201 08070605\n");
+    h.expect("od.t_alias_X", "od -An -X -N8 /odb517", 0,
+        " 04030201 08070605\n");
+    h.expect("od.t_alias_I", "od -An -I -N8 /odb517", 0,
+        "   578437695752307201\n");
+    h.expect("od.t_alias_L", "od -An -L -N8 /odb517", 0,
+        "   578437695752307201\n");
+    h.expect("od.t_alias_O", "od -An -O -N8 /odb517", 0,
+        " 00400601001 01001603005\n");
+    h.expect("od.t_alias_B", "od -An -B -N8 /odb517", 0,
+        " 001001 002003 003005 004007\n");
+    h.expect("od.t_alias_h", "od -An -h -N8 /odb517", 0,
+        " 0201 0403 0605 0807\n");
+
+    /* ---- help ------------------------------------------------------ */
+    h.expect("od.t_help_usage", "od --help | head -1", 0, "Usage: od [OPTION]... [FILE]...\n");
+    h.expect("od.t_help_line", "od --help | grep -c 'accept arguments in third form above'", 0, "1\n");
+    h.expect("od.t_help_offset", "od --help | grep -c 'An OFFSET operand means -j OFFSET'", 0, "1\n");
+    h.expect("od.t_help_label", "od --help | grep -c 'LABEL is the pseudo-address'", 0, "1\n");
 
     h.sh = Shell::new(0);
 }

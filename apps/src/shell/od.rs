@@ -9,7 +9,9 @@
 //! 4 for numeric types), the traditional aliases `-a -b -c -d -o -x`,
 //! `-S BYTES` / `--strings[=BYTES]` (dump NUL-terminated runs of printable
 //! characters at least BYTES long, default 3), a trailing `z` on any type
-//! (hexl-style printable trailer per line), and matching long options.
+//! (hexl-style printable trailer per line), GNU `-f`/`f4`/`f8` floating
+//! point, `--traditional` offset/label operands (plus the obsolescent short
+//! format aliases), and matching long options.
 //! Multiple `-t` types print one aligned line per type for each block, like
 //! GNU od.
 
@@ -41,6 +43,14 @@ enum Radix {
     Dec,
     Hex,
     None,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AddrStyle {
+    Std,
+    None,
+    Paren,
+    Label,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,12 +113,17 @@ impl TypeSpec {
 
 struct Plan {
     radix: Radix,
+    addr_style: AddrStyle,
+    pseudo_start: Option<u64>,
+    pseudo_offset: u64,
     skip: u64,
     limit: Option<u64>,
     verbose: bool,
     width: usize,
     strings_min: Option<u64>,
     swap: bool,
+    traditional: bool,
+    modern: bool,
     help: bool,
     version: bool,
     types: [TypeSpec; MAX_TYPES],
@@ -121,12 +136,17 @@ impl Plan {
     fn new() -> Plan {
         Plan {
             radix: Radix::Oct,
+            addr_style: AddrStyle::Std,
+            pseudo_start: None,
+            pseudo_offset: 0,
             skip: 0,
             limit: None,
             verbose: false,
             width: DEFAULT_WIDTH,
             strings_min: None,
             swap: false,
+            traditional: false,
+            modern: false,
             help: false,
             version: false,
             types: [TypeSpec::none(); MAX_TYPES],
@@ -406,18 +426,22 @@ fn set_radix(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
         match arg[0] {
             b'd' => {
                 p.radix = Radix::Dec;
+                p.addr_style = AddrStyle::Std;
                 return true;
             }
             b'o' => {
                 p.radix = Radix::Oct;
+                p.addr_style = AddrStyle::Std;
                 return true;
             }
             b'x' => {
                 p.radix = Radix::Hex;
+                p.addr_style = AddrStyle::Std;
                 return true;
             }
             b'n' => {
                 p.radix = Radix::None;
+                p.addr_style = AddrStyle::None;
                 return true;
             }
             _ => {}
@@ -571,6 +595,71 @@ fn parse_endian(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
     true
 }
 
+fn parse_old_offset(arg: &[u8]) -> Option<u64> {
+    if arg.is_empty() {
+        return None;
+    }
+    let mut s = arg;
+    if s[0] == b'+' {
+        s = &s[1..];
+        if s.is_empty() {
+            return None;
+        }
+    }
+    if s.iter().any(|&c| c == b'.') {
+        return None;
+    }
+    let radix: u64;
+    let mut k = 0usize;
+    if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        radix = 16;
+        k = 2;
+        if k >= s.len() {
+            return None;
+        }
+    } else {
+        radix = 8;
+    }
+    let start = k;
+    let mut v = 0u64;
+    while k < s.len() {
+        let c = s[k];
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u64
+        } else if radix == 16 && c >= b'a' && c <= b'f' {
+            10 + (c - b'a') as u64
+        } else if radix == 16 && c >= b'A' && c <= b'F' {
+            10 + (c - b'A') as u64
+        } else {
+            break;
+        };
+        if d >= radix {
+            break;
+        }
+        v = match v.checked_mul(radix).and_then(|x| x.checked_add(d)) {
+            Some(x) => x,
+            None => return None,
+        };
+        k += 1;
+    }
+    if k == start {
+        return None;
+    }
+    let mut mul = 1u64;
+    if k < s.len() {
+        match s[k] {
+            b'b' => mul = 512,
+            b'B' => mul = 1024,
+            _ => return None,
+        }
+        k += 1;
+        if k < s.len() {
+            return None;
+        }
+    }
+    v.checked_mul(mul)
+}
+
 fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
     let mut p = Plan::new();
     let mut i = 1usize;
@@ -604,10 +693,12 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 let name = &raw[..eq];
                 let val = &raw[eq + 1..];
                 if name == b"address-radix" {
+                    p.modern = true;
                     if !set_radix(&mut p, val, out) {
                         return None;
                     }
                 } else if name == b"skip-bytes" {
+                    p.modern = true;
                     match parse_count(val) {
                         Some(v) => p.skip = v,
                         None => {
@@ -618,6 +709,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                         }
                     }
                 } else if name == b"read-bytes" {
+                    p.modern = true;
                     match parse_count(val) {
                         Some(v) => p.limit = Some(v),
                         None => {
@@ -628,10 +720,12 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                         }
                     }
                 } else if name == b"format" {
+                    p.modern = true;
                     if !parse_type_arg(val, &mut p, out) {
                         return None;
                     }
                 } else if name == b"width" {
+                    p.modern = true;
                     match parse_count(val) {
                         Some(0) => p.width = 0,
                         Some(v) if v <= MAX_WIDTH as u64 => p.width = v as usize,
@@ -647,6 +741,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                         }
                     }
                 } else if name == b"strings" {
+                    p.modern = true;
                     match parse_string_min(val, true, out) {
                         Some(v) => p.strings_min = Some(v),
                         None => return None,
@@ -655,7 +750,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                     if !parse_endian(val, &mut p, out) {
                         return None;
                     }
-                } else if name == b"output-duplicates" || name == b"help" || name == b"version" {
+                } else if name == b"traditional" || name == b"output-duplicates" || name == b"help" || name == b"version" {
                     long_bool_arg(out, name);
                     return None;
                 } else {
@@ -671,14 +766,19 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
             let mut need_arg = false;
             let mut matched = true;
             if name == b"address-radix" {
+                p.modern = true;
                 need_arg = true;
             } else if name == b"skip-bytes" {
+                p.modern = true;
                 need_arg = true;
             } else if name == b"read-bytes" {
+                p.modern = true;
                 need_arg = true;
             } else if name == b"format" {
+                p.modern = true;
                 need_arg = true;
             } else if name == b"strings" {
+                p.modern = true;
                 p.strings_min = Some(3);
             } else if name == b"endian" {
                 need_arg = true;
@@ -686,9 +786,13 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 p.help = true;
             } else if name == b"version" {
                 p.version = true;
+            } else if name == b"traditional" {
+                p.traditional = true;
             } else if name == b"output-duplicates" {
+                p.modern = true;
                 p.verbose = true;
             } else if name == b"width" {
+                p.modern = true;
                 p.width = OPTIONAL_WIDTH;
             } else {
                 matched = false;
@@ -746,7 +850,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
             let c = a[j];
             j += 1;
             match c {
-                b'v' => p.verbose = true,
+                b'v' => {
+                    p.modern = true;
+                    p.verbose = true;
+                }
                 b'b' => {
                     if !p.add_type(Kind::Octal, 1) {
                         puts(out, "od: too many output types (limit 16)\n");
@@ -767,6 +874,54 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 }
                 b'f' => {
                     if !p.add_type(Kind::Float, 4) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'D' => {
+                    if !p.add_type(Kind::Unsigned, 4) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'e' => {
+                    if !p.add_type(Kind::Float, 8) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'F' => {
+                    if !p.add_type(Kind::Float, 8) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'H' | b'X' => {
+                    if !p.add_type(Kind::Hex, 4) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'I' | b'L' => {
+                    if !p.add_type(Kind::Signed, 8) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'O' => {
+                    if !p.add_type(Kind::Octal, 4) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'B' => {
+                    if !p.add_type(Kind::Octal, 2) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
+                b'h' => {
+                    if !p.add_type(Kind::Hex, 2) {
                         puts(out, "od: too many output types (limit 16)\n");
                         return None;
                     }
@@ -808,6 +963,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                     }
                 }
                 b'A' | b'j' | b'N' | b't' | b'S' => {
+                    p.modern = true;
                     let val: &[u8];
                     if j < a.len() {
                         val = &a[j..];
@@ -854,6 +1010,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                     }
                 }
                 b'w' => {
+                    p.modern = true;
                     if j < a.len() {
                         let rest = &a[j..];
                         j = a.len();
@@ -887,7 +1044,78 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
             puts(out, "od: no type may be specified when dumping strings\n");
             return None;
         }
-    } else if p.ntypes == 0 {
+    }
+    if !p.help && !p.version && (!p.modern || p.traditional) {
+        let n_files = p.nops;
+        let mut new_nops = n_files;
+        let mut keep_op0 = false;
+        if n_files == 1 {
+            let op0 = cmd.argv[p.ops[0]];
+            if p.traditional || op0.first() == Some(&b'+') {
+                if let Some(o1) = parse_old_offset(op0) {
+                    p.skip = o1;
+                    new_nops = 0;
+                }
+            }
+        } else if n_files == 2 {
+            let op0 = cmd.argv[p.ops[0]];
+            let op1 = cmd.argv[p.ops[1]];
+            let looks = p.traditional
+                || op1.first() == Some(&b'+')
+                || matches!(op1.first(), Some(b'0'..=b'9'));
+            if looks {
+                if let Some(o2) = parse_old_offset(op1) {
+                    if p.traditional {
+                        if let Some(o1) = parse_old_offset(op0) {
+                            p.skip = o1;
+                            p.pseudo_start = Some(o2);
+                            new_nops = 0;
+                        } else {
+                            p.skip = o2;
+                            keep_op0 = true;
+                            new_nops = 1;
+                        }
+                    } else {
+                        p.skip = o2;
+                        keep_op0 = true;
+                        new_nops = 1;
+                    }
+                }
+            }
+        } else if n_files == 3 && p.traditional {
+            let op1 = cmd.argv[p.ops[1]];
+            let op2 = cmd.argv[p.ops[2]];
+            if let (Some(o1), Some(o2)) = (parse_old_offset(op1), parse_old_offset(op2)) {
+                p.skip = o1;
+                p.pseudo_start = Some(o2);
+                keep_op0 = true;
+                new_nops = 1;
+            }
+        }
+        if p.traditional && new_nops > 1 {
+            puts(out, "od: extra operand '");
+            putb(out, cmd.argv[p.ops[1]]);
+            puts(out, "'\nod: compatibility mode supports at most one file\n");
+            try_help(out);
+            return None;
+        }
+        if new_nops != p.nops {
+            if keep_op0 && new_nops == 1 {
+                p.ops[0] = p.ops[0];
+            }
+            p.nops = new_nops;
+        }
+    }
+    if let Some(ps) = p.pseudo_start {
+        if p.radix == Radix::None {
+            p.radix = Radix::Oct;
+            p.addr_style = AddrStyle::Paren;
+        } else {
+            p.addr_style = AddrStyle::Label;
+        }
+        p.pseudo_offset = ps.wrapping_sub(p.skip);
+    }
+    if p.ntypes == 0 {
         p.add_type(Kind::Octal, 2);
     }
     Some(p)
@@ -966,6 +1194,40 @@ fn fmt_addr(off: u64, radix: Radix) -> Repr {
         Radix::Dec => fmt_uint_buf(off, 10, 7),
         Radix::Hex => fmt_uint_buf(off, 16, 6),
         Radix::None => Repr { buf: [0u8; 32], len: 0 },
+    }
+}
+
+fn fmt_addr_plan(off: u64, radix: Radix, style: AddrStyle, pseudo: u64) -> Repr {
+    match style {
+        AddrStyle::Std => fmt_addr(off, radix),
+        AddrStyle::None => Repr { buf: [0u8; 32], len: 0 },
+        AddrStyle::Paren => {
+            let a = fmt_addr(off, radix);
+            let mut r = Repr { buf: [0u8; 32], len: 0 };
+            r.buf[r.len] = b'(';
+            r.len += 1;
+            r.buf[r.len..r.len + a.len].copy_from_slice(a.bytes());
+            r.len += a.len;
+            r.buf[r.len] = b')';
+            r.len += 1;
+            r
+        }
+        AddrStyle::Label => {
+            let a = fmt_addr(off, radix);
+            let b = fmt_addr(off.wrapping_add(pseudo), radix);
+            let mut r = Repr { buf: [0u8; 32], len: 0 };
+            r.buf[r.len..r.len + a.len].copy_from_slice(a.bytes());
+            r.len += a.len;
+            r.buf[r.len] = b' ';
+            r.len += 1;
+            r.buf[r.len] = b'(';
+            r.len += 1;
+            r.buf[r.len..r.len + b.len].copy_from_slice(b.bytes());
+            r.len += b.len;
+            r.buf[r.len] = b')';
+            r.len += 1;
+            r
+        }
     }
 }
 
@@ -1635,8 +1897,8 @@ fn dump_strings(
                 break 'outer;
             }
             let start = address.wrapping_sub(len).wrapping_sub(1);
-            if plan.radix != Radix::None {
-                let a = fmt_addr(start, plan.radix);
+            if plan.addr_style != AddrStyle::None {
+                let a = fmt_addr_plan(start, plan.radix, plan.addr_style, plan.pseudo_offset);
                 out.write(a.bytes());
                 out.write(b" ");
             }
@@ -1667,10 +1929,16 @@ pub(super) fn cmd_od(
     };
     if plan.help {
         out.write(OD_USAGE);
+        puts(out, "  or:  od [-abcdfilosx]... [FILE] [[+]OFFSET[.][b]]\n");
+        puts(out, "  or:  od --traditional [OPTION]... [FILE] [[+]OFFSET[.][b] [+][LABEL][.][b]]\n\n");
         puts(out, "Write an unambiguous representation, octal bytes by default,\n");
         puts(out, "of FILE to standard output.  With more than one FILE argument,\n");
         puts(out, "concatenate them in the listed order to form the input.\n\n");
         puts(out, "With no FILE, or when FILE is -, read standard input.\n\n");
+        puts(out, "An OFFSET operand means -j OFFSET.  LABEL is the pseudo-address\n");
+        puts(out, "at first byte printed, incremented when dump is progressing.\n");
+        puts(out, "For OFFSET and LABEL, a 0x or 0X prefix indicates hexadecimal;\n");
+        puts(out, "a trailing b multiplies by 512.\n\n");
         puts(out, "Mandatory arguments to long options are mandatory for short options too.\n");
         puts(out, "  -A, --address-radix=RADIX   output format for file offsets; RADIX is one\n");
         puts(out, "                                of [doxn], for Decimal, Octal, Hex or None\n");
@@ -1683,6 +1951,7 @@ pub(super) fn cmd_od(
         puts(out, "  -v, --output-duplicates     do not use * to mark line suppression\n");
         puts(out, "  -w[BYTES], --width[=BYTES]  output BYTES bytes per output line;\n");
         puts(out, "                                32 is implied when BYTES is not specified\n");
+        puts(out, "      --traditional           accept arguments in third form above\n");
         puts(out, "      --help     display this help and exit\n");
         puts(out, "      --version  output version information and exit\n\n");
         puts(out, "Traditional format specifications may be intermixed; they accumulate:\n");
@@ -1845,9 +2114,9 @@ pub(super) fn cmd_od(
         ti = 0;
         while ti < plan.ntypes {
             let t = plan.types[ti];
-            if plan.radix != Radix::None {
+            if plan.addr_style != AddrStyle::None {
                 if ti == 0 {
-                    let a = fmt_addr(offset, plan.radix);
+                    let a = fmt_addr_plan(offset, plan.radix, plan.addr_style, plan.pseudo_offset);
                     out.write(a.bytes());
                 } else {
                     write_spaces(out, addr_len(offset, plan.radix));
@@ -1896,8 +2165,8 @@ pub(super) fn cmd_od(
         }
     }
 
-    if plan.radix != Radix::None && src.had_readable {
-        let a = fmt_addr(offset, plan.radix);
+    if plan.addr_style != AddrStyle::None && src.had_readable {
+        let a = fmt_addr_plan(offset, plan.radix, plan.addr_style, plan.pseudo_offset);
         out.write(a.bytes());
         puts(out, "\n");
     }
