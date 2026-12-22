@@ -1217,6 +1217,7 @@ fn main() {
     test_shell_posix_519(&mut h);
     test_shell_posix_520(&mut h);
     test_shell_posix_521(&mut h);
+    test_shell_posix_522(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8069,6 +8070,53 @@ fn test_shell_posix_521(h: &mut Harness) {
     h.expect("sedbr.missing_label_T", "printf 'a\\n' | sed 'T nope'", 4,
         "sed: can't find label for jump to `nope'\n");
     h.expect("sedbr.colon_no_label", "printf 'a\\n' | sed ':'", 1, "sed: missing label\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_522(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedgrp.setup",
+        "mkdir -p /sdg522; printf 'a\\nb\\nc\\n' > /sdg522/fi; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- basic command groups and address propagation -------------- */
+    h.expect("sedgrp.range", "printf 'a\\nb\\nc\\n' | sed -n '1,2{p}'", 0, "a\nb\n");
+    h.expect("sedgrp.range_neg", "printf 'a\\nb\\nc\\n' | sed -n '1,2!{p}'", 0, "c\n");
+    h.expect("sedgrp.line_addr", "printf 'a\\nb\\n' | sed -n '2{p}'", 0, "b\n");
+    h.expect("sedgrp.neg_addr", "printf 'a\\nb\\n' | sed -n '1!{p}'", 0, "b\n");
+    h.expect("sedgrp.regex_addr", "printf 'a\\nb\\nc\\n' | sed -n '/b/{p}'", 0, "b\n");
+    h.expect("sedgrp.regex_range", "printf 'a\\nb\\nc\\n' | sed -n '/a/,/b/{p}'", 0, "a\nb\n");
+    h.expect("sedgrp.neg_regex", "printf 'a\\nb\\n' | sed -n '/a/!{p}'", 0, "b\n");
+    h.expect("sedgrp.inner_s", "printf 'a\\nb\\nc\\nd\\n' | sed -n '2,3{ s/./X/; p }'", 0, "X\nX\n");
+    h.expect("sedgrp.delete", "printf 'a\\nb\\nc\\n' | sed '1,2{d}'", 0, "c\n");
+    h.expect("sedgrp.neg_after", "printf 'a\\nb\\n' | sed -n '1!{p};p'", 0, "a\nb\nb\n");
+
+    /* ---- nested groups and inner addresses -------------------------- */
+    h.expect("sedgrp.nested", "printf 'a\\nb\\n' | sed -n '1{/a/{p}}'", 0, "a\n");
+    h.expect("sedgrp.nested_neg", "printf 'a\\nb\\n' | sed -n '1,2{/a/!{p}}'", 0, "b\n");
+    h.expect("sedgrp.outer_range_inner_line", "printf 'a\\nb\\nc\\nd\\n' | sed -n '1,3{2p}'", 0, "b\n");
+    h.expect("sedgrp.outer_range_inner_range", "printf 'a\\nb\\nc\\nd\\n' | sed -n '2,3{2,3p}'", 0, "b\nc\n");
+    h.expect("sedgrp.multi_cmd_same_line", "printf 'a\\nb\\n' | sed '1{p;d}'", 0, "a\nb\n");
+
+    /* ---- groups mixed with branches and hold space ------------------ */
+    h.expect("sedgrp.branch_in", "printf 'a\\n' | sed -n 'b in; { :in; p; }'", 0, "a\n");
+    h.expect("sedgrp.branch_loop_in_group", "printf 'aa\\n' | sed -n '1{:loop;s/a/A/;t loop;p}'", 0, "AA\n");
+    h.expect("sedgrp.branch_out", "printf 'a\\nb\\n' | sed -n '1{1{b done};p};:done;p'", 0, "a\nb\n");
+    h.expect("sedgrp.t_out", "printf 'a\\nb\\n' | sed -n '1{ s/a/A/; t done; p }; :done; p'", 0, "A\nb\n");
+    h.expect("sedgrp.t_out_cond", "printf 'a\\nb\\n' | sed -n '1{s/a/A/;t hit};s/.*/no/;:hit;p'", 0, "A\nno\n");
+
+    /* ---- in-place editing with groups ------------------------------- */
+    h.expect("sedgrp.inplace", "sed -i '1,2{d}' /sdg522/fi; cat /sdg522/fi", 0, "c\n");
+    h.expect("sedgrp.inplace_groupfile", "printf 'x\\ny\\nz\\n' > /sdg522/g; sed -i '2{/y/{s/y/Y/;p}}' /sdg522/g; cat /sdg522/g", 0, "x\nY\nY\nz\n");
+
+    /* ---- diagnostics ------------------------------------------------ */
+    h.expect("sedgrp.unmatched_open", "printf 'a\\n' | sed -n '1{p'", 1, "sed: unmatched `{'\n");
+    h.expect("sedgrp.unexpected_close", "printf 'a\\n' | sed -n '1{p}}'", 1, "sed: unexpected `}'\n");
+    h.expect("sedgrp.close_only", "printf 'a\\n' | sed '}'", 1, "sed: unexpected `}'\n");
+    h.expect("sedgrp.close_addr", "printf 'a\\n' | sed '{p;1}'", 1, "sed: `}' doesn't want any addresses\n");
 
     h.sh = Shell::new(0);
 }

@@ -7,10 +7,11 @@
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
-//! (`:`, `b`, `t`, `T`) with line, `$`, regex, range and `!` addresses,
+//! (`:`, `b`, `t`, `T`), `{...}` command groups with line, `$`, regex, range
+//! and `!` addresses,
 //! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
 //! with optional backup and multiple files/stdin. Not supported: read/write/e
-//! commands, `{...}` command groups and POSIX collating locales.
+//! commands and POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -58,6 +59,8 @@ const C_LABEL: u8 = 16;
 const C_BRANCH: u8 = 17;
 const C_BRANCH_T: u8 = 18;
 const C_BRANCH_T_NOT: u8 = 19;
+const C_BLOCK_OPEN: u8 = 20;
+const C_BLOCK_CLOSE: u8 = 21;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1035,6 +1038,7 @@ struct SedCmd {
     label_off: u16,
     label_len: u16,
     target: u16,
+    depth: u8,
 }
 
 impl SedCmd {
@@ -1055,6 +1059,7 @@ impl SedCmd {
             label_off: 0,
             label_len: 0,
             target: NONE16,
+            depth: 0,
         }
     }
 }
@@ -1076,6 +1081,7 @@ struct ParseCtx<'a> {
     extended: bool,
     nre: usize,
     nmaps: usize,
+    group_depth: u8,
     script: Script,
     err: bool,
     err_msg: &'static str,
@@ -1310,6 +1316,7 @@ impl<'a> ParseCtx<'a> {
             }
             let c = self.buf[self.pos];
             self.pos += 1;
+            cmd.depth = self.group_depth;
             match c {
                 b':' | b'b' | b't' | b'T' => {
                     cmd.kind = if c == b':' {
@@ -1330,6 +1337,8 @@ impl<'a> ParseCtx<'a> {
                     while self.pos < self.buf.len()
                         && self.buf[self.pos] != b';'
                         && self.buf[self.pos] != b'\n'
+                        && self.buf[self.pos] != b'{'
+                        && self.buf[self.pos] != b'}'
                     {
                         self.pos += 1;
                     }
@@ -1349,6 +1358,22 @@ impl<'a> ParseCtx<'a> {
                     }
                     cmd.label_off = start as u16;
                     cmd.label_len = (end - start) as u16;
+                }
+                b'{' => {
+                    cmd.kind = C_BLOCK_OPEN;
+                    self.group_depth += 1;
+                }
+                b'}' => {
+                    if cmd.a1.kind != A_NONE || cmd.neg {
+                        self.fail("`}' doesn't want any addresses");
+                        return false;
+                    }
+                    if self.group_depth == 0 {
+                        self.fail("unexpected `}'");
+                        return false;
+                    }
+                    self.group_depth -= 1;
+                    cmd.kind = C_BLOCK_CLOSE;
                 }
                 b'p' => cmd.kind = C_PRINT,
                 b'd' => cmd.kind = C_DELETE,
@@ -1540,6 +1565,10 @@ impl<'a> ParseCtx<'a> {
             }
             self.script.cmds[self.script.ncmd] = cmd;
             self.script.ncmd += 1;
+        }
+        if self.group_depth != 0 {
+            self.fail("unmatched `{'");
+            return false;
         }
         true
     }
@@ -2206,6 +2235,7 @@ pub(super) fn cmd_sed(
         extended,
         nre: 0,
         nmaps: 0,
+        group_depth: 0,
         script: Script::new(),
         err: false,
         err_msg: "",
@@ -2238,6 +2268,26 @@ pub(super) fn cmd_sed(
         Err(rc) => return rc,
     };
     return run_script(&script, loaded, no_auto, term, out);
+}
+
+fn jump_group_stack(
+    script: &Script,
+    target: usize,
+    gdepth: &mut usize,
+    grp_active: &mut [bool; MAX_CMDS],
+) {
+    if target >= script.ncmd {
+        *gdepth = 0;
+        return;
+    }
+    let td = script.cmds[target].depth as usize;
+    while *gdepth > td {
+        *gdepth -= 1;
+    }
+    while *gdepth < td {
+        grp_active[*gdepth] = true;
+        *gdepth += 1;
+    }
 }
 
 fn run_script(
@@ -2279,52 +2329,70 @@ fn run_script(
         };
         let mut npending = 0usize;
         let mut subst_flag = false;
+        let mut grp_active = [false; MAX_CMDS];
+        let mut gdepth = 0usize;
         let mut ci = 0usize;
         while ci < script.ncmd && !r.deleted && !r.quit {
             let c = script.cmds[ci];
             let mut next_ci = ci + 1;
+            if c.kind == C_BLOCK_CLOSE {
+                if gdepth > 0 {
+                    gdepth -= 1;
+                }
+                ci += 1;
+                continue;
+            }
+            let parent_active = gdepth == 0 || grp_active[gdepth - 1];
             let has_a1 = c.a1.kind != A_NONE;
             let has_a2 = c.a2.kind != A_NONE;
             let line_bytes = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
-            let mut matched;
+            let mut matched = false;
             let mut range_end_now = true;
-            if has_a2 {
-                if !in_range[ci] {
-                    if has_a1 && addr_matches(&c.a1, line_bytes, r.lineno, r.is_last) {
-                        matched = true;
-                        let immediate = match c.a2.kind {
-                            A_LINE => r.lineno >= c.a2.num as usize,
-                            A_LAST => r.is_last,
-                            _ => false,
-                        };
-                        if immediate {
-                            in_range[ci] = false;
-                            range_end_now = true;
+            if parent_active {
+                if has_a2 {
+                    if !in_range[ci] {
+                        if has_a1 && addr_matches(&c.a1, line_bytes, r.lineno, r.is_last) {
+                            matched = true;
+                            let immediate = match c.a2.kind {
+                                A_LINE => r.lineno >= c.a2.num as usize,
+                                A_LAST => r.is_last,
+                                _ => false,
+                            };
+                            if immediate {
+                                in_range[ci] = false;
+                                range_end_now = true;
+                            } else {
+                                in_range[ci] = true;
+                                range_end_now = false;
+                            }
                         } else {
-                            in_range[ci] = true;
-                            range_end_now = false;
+                            matched = false;
                         }
                     } else {
-                        matched = false;
+                        matched = true;
+                        let end = match c.a2.kind {
+                            A_LINE => r.lineno >= c.a2.num as usize,
+                            _ => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
+                        };
+                        range_end_now = end;
+                        if end {
+                            in_range[ci] = false;
+                        }
                     }
+                } else if has_a1 {
+                    matched = addr_matches(&c.a1, line_bytes, r.lineno, r.is_last);
                 } else {
                     matched = true;
-                    let end = match c.a2.kind {
-                        A_LINE => r.lineno >= c.a2.num as usize,
-                        _ => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
-                    };
-                    range_end_now = end;
-                    if end {
-                        in_range[ci] = false;
-                    }
                 }
-            } else if has_a1 {
-                matched = addr_matches(&c.a1, line_bytes, r.lineno, r.is_last);
-            } else {
-                matched = true;
+                if c.neg {
+                    matched = !matched;
+                }
             }
-            if c.neg {
-                matched = !matched;
+            if c.kind == C_BLOCK_OPEN {
+                grp_active[gdepth] = matched;
+                gdepth += 1;
+                ci = next_ci;
+                continue;
             }
             if matched {
                 match c.kind {
@@ -2487,12 +2555,14 @@ fn run_script(
                     C_LABEL => {}
                     C_BRANCH => {
                         next_ci = c.target as usize;
+                        jump_group_stack(script, next_ci, &mut gdepth, &mut grp_active);
                     }
                     C_BRANCH_T => {
                         let take = subst_flag;
                         subst_flag = false;
                         if take {
                             next_ci = c.target as usize;
+                            jump_group_stack(script, next_ci, &mut gdepth, &mut grp_active);
                         }
                     }
                     C_BRANCH_T_NOT => {
@@ -2500,6 +2570,7 @@ fn run_script(
                         subst_flag = false;
                         if take {
                             next_ci = c.target as usize;
+                            jump_group_stack(script, next_ci, &mut gdepth, &mut grp_active);
                         }
                     }
                     _ => {}
