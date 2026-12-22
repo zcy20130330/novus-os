@@ -1210,6 +1210,7 @@ fn main() {
     test_shell_posix_512(&mut h);
     test_shell_posix_513(&mut h);
     test_shell_posix_514(&mut h);
+    test_shell_posix_515(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7708,6 +7709,44 @@ fn test_shell_posix_514(h: &mut Harness) {
         "od: option '--help' doesn't allow an argument\nTry 'od --help' for more information.\n");
     h.expect("od.version_no_arg", "od --version=1", 1,
         "od: option '--version' doesn't allow an argument\nTry 'od --help' for more information.\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_515(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("od.z_setup",
+        "printf 'ABC\\000\\377 \\176\\177' > /odz515; printf 'ABC' > /odz3_515; printf '\\001\\002' > /odz2_515; printf '\\000\\001\\002\\003\\004\\005\\006\\007' > /odzmix515; printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > /odzdup515; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- TYPE z suffix: hexl-style printable trailer --------------- */
+    h.expect("od.z_basic", "od -An -tx1z /odz515", 0, " 41 42 43 00 ff 20 7e 7f                          >ABC.. ~.<\n");
+    h.expect("od.z_w4", "od -An -tx1z -w4 /odz515", 0, " 41 42 43 00  >ABC.<\n ff 20 7e 7f  >. ~.<\n");
+    h.expect("od.z_partial_w3", "od -An -tx1z -w3 /odz3_515", 0, " 41 42 43  >ABC<\n");
+    h.expect("od.z_partial_w2", "od -An -tx1z -w2 /odz2_515", 0, " 01 02  >..<\n");
+    h.expect("od.z_width1", "od -An -tx1z -w1 /odz3_515", 0, " 41  >A<\n 42  >B<\n 43  >C<\n");
+    h.expect("od.z_limit", "od -An -tx1z -N3 /odz515", 0, " 41 42 43                                         >ABC<\n");
+    h.expect("od.z_skip", "od -An -tx1z -j2 /odz515", 0, " 43 00 ff 20 7e 7f                                >C.. ~.<\n");
+    h.expect("od.z_x2", "od -An -tx2z /odzmix515", 0, " 0100 0302 0504 0706                      >........<\n");
+    h.expect("od.z_x4_w4", "od -An -tx4z -w4 /odzmix515", 0, " 03020100  >....<\n 07060504  >....<\n");
+    h.expect("od.z_az", "od -An -taz /odz515", 0, "   A   B   C nul del  sp   ~ del                                  >ABC.. ~.<\n");
+    h.expect("od.z_cz", "od -An -tcz /odz515", 0, "   A   B   C  \\0 377       ~ 177                                  >ABC.. ~.<\n");
+    h.expect("od.z_dz", "od -An -tdz /odz515", 0, "     4407873  2138972415                          >ABC.. ~.<\n");
+    h.expect("od.z_d2z", "od -An -t d2z /odzmix515", 0, "    256    770   1284   1798                              >........<\n");
+    h.expect("od.z_xLz", "od -An -t xLz /odzmix515", 0, " 0706050403020100                   >........<\n");
+    h.expect("od.z_x1zc", "od -An -t x1zc /odzmix515", 0, "  00  01  02  03  04  05  06  07                                  >........<\n  \\0 001 002 003 004 005 006  \\a\n");
+    h.expect("od.z_d2zu2", "od -An -t d2zu2 /odzmix515", 0, "    256    770   1284   1798                              >........<\n    256    770   1284   1798\n");
+    h.expect("od.z_multi_w4", "od -An -tx2z -tc -w4 /odzmix515", 0, "    0100    0302  >....<\n  \\0 001 002 003\n    0504    0706  >....<\n 004 005 006  \\a\n");
+    h.expect("od.z_endian_big", "od -An --endian=big -tx2z /odz2_515", 0, " 0102                                     >..<\n");
+    h.expect("od.z_dup_star", "od -An -tx1z /odzdup515", 0, " 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41  >AAAAAAAAAAAAAAAA<\n*\n");
+    h.expect("od.z_dup_v", "od -An -tx1z -v /odzdup515", 0, " 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41  >AAAAAAAAAAAAAAAA<\n 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41  >AAAAAAAAAAAAAAAA<\n");
+    h.expect("od.z_addr_oct", "od -tx1z /odz2_515", 0, "0000000 01 02                                            >..<\n0000002\n");
+    h.expect("od.z_addr_hex", "od -Ax -tx1z /odz2_515", 0, "000000 01 02                                            >..<\n000002\n");
+    h.expect("od.z_bad_zz", "od -An -t xzz /odz2_515", 1, "od: invalid character 'z' in type string 'xzz'\n");
+    h.expect("od.z_bad_x1zz", "od -An -t x1zz /odz2_515", 1, "od: invalid character 'z' in type string 'x1zz'\n");
+    h.expect("od.z_help_line", "od --help | grep -c 'z suffix'", 0, "1\n");
 
     h.sh = Shell::new(0);
 }

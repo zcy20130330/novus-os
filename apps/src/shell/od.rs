@@ -8,7 +8,8 @@
 //! `-w[BYTES]`, `-t TYPE` (a/c/d/u/o/x with sizes 1/2/4/8 and default size
 //! 4 for numeric types), the traditional aliases `-a -b -c -d -o -x`,
 //! `-S BYTES` / `--strings[=BYTES]` (dump NUL-terminated runs of printable
-//! characters at least BYTES long, default 3), and matching long options.
+//! characters at least BYTES long, default 3), a trailing `z` on any type
+//! (hexl-style printable trailer per line), and matching long options.
 //! Multiple `-t` types print one aligned line per type for each block, like
 //! GNU od.
 
@@ -55,11 +56,12 @@ enum Kind {
 struct TypeSpec {
     kind: Kind,
     size: usize,
+    trailer: bool,
 }
 
 impl TypeSpec {
     fn none() -> TypeSpec {
-        TypeSpec { kind: Kind::Octal, size: 2 }
+        TypeSpec { kind: Kind::Octal, size: 2, trailer: false }
     }
     fn fw(&self) -> usize {
         match self.kind {
@@ -128,10 +130,13 @@ impl Plan {
         }
     }
     fn add_type(&mut self, k: Kind, size: usize) -> bool {
+        self.add_type_z(k, size, false)
+    }
+    fn add_type_z(&mut self, k: Kind, size: usize, trailer: bool) -> bool {
         if self.ntypes >= MAX_TYPES {
             return false;
         }
-        self.types[self.ntypes] = TypeSpec { kind: k, size };
+        self.types[self.ntypes] = TypeSpec { kind: k, size, trailer };
         self.ntypes += 1;
         true
     }
@@ -309,6 +314,11 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
                 _ => {}
             }
         }
+        let mut trailer = false;
+        if i < arg.len() && arg[i] == b'z' {
+            trailer = true;
+            i += 1;
+        }
         if i < arg.len()
             && arg[i] != b','
             && !matches!(arg[i], b'a' | b'c' | b'd' | b'u' | b'o' | b'x')
@@ -344,7 +354,7 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             puts(out, "-byte integral type\n");
             return false;
         }
-        if !p.add_type(kind, size) {
+        if !p.add_type_z(kind, size, trailer) {
             puts(out, "od: too many output types (limit 16)\n");
             return false;
         }
@@ -1390,6 +1400,8 @@ pub(super) fn cmd_od(
         puts(out, "  u[SIZE]    unsigned decimal, SIZE bytes per integer\n");
         puts(out, "  x[SIZE]    hexadecimal, SIZE bytes per integer\n\n");
         puts(out, "SIZE is 1, 2, 4 or 8, or C, S, I or L for sizeof(char/short/int/long).\n");
+        puts(out, "Adding a z suffix to any type displays printable characters at the end of\n");
+        puts(out, "each output line.\n");
         return 0;
     }
     if plan.version {
@@ -1547,6 +1559,18 @@ pub(super) fn cmd_od(
                 }
                 out.write(r.bytes());
                 vi += 1;
+            }
+            if t.trailer {
+                let blank = vpb[ti].saturating_sub(nvals);
+                write_spaces(out, blank * cw);
+                puts(out, "  >");
+                let mut bk = 0usize;
+                while bk < got {
+                    let c = block[bk];
+                    out.write(&[if is_print_ascii(c) { c } else { b'.' }]);
+                    bk += 1;
+                }
+                puts(out, "<");
             }
             puts(out, "\n");
             ti += 1;
