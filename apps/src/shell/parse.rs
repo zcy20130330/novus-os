@@ -2767,30 +2767,11 @@ fn eval_int(shell: &mut Shell, expr: &[u8]) -> Result<i64, &'static str> {
 }
 
 /// Index of the `}` that closes a braced parameter expansion whose body
-/// starts at `start`; nested `${...}` pairs are balanced. `None` when the
+/// starts at `start`; nested `${...}` pairs are balanced and a `}` inside
+/// quotes, `$'...'`, `$(...)` or a backslash escape does not close it.
+/// Shares the scanner's rule so `echo ${x:-'a}b'}` keeps the quoted `}` in
+/// the default word instead of ending the expansion there. `None` when the
 /// brace is never closed (the caller then leaves the text literal).
 fn find_brace_close(seg: &[u8], start: usize) -> Option<usize> {
-    let len = seg.len();
-    let mut p = start;
-    let mut depth = 0usize;
-    while p < len {
-        let c = seg[p];
-        if c == b'\\' && p + 1 < len {
-            p += 2;
-            continue;
-        }
-        if c == b'$' && p + 1 < len && seg[p + 1] == b'{' {
-            depth += 1;
-            p += 2;
-            continue;
-        }
-        if c == b'}' {
-            if depth == 0 {
-                return Some(p);
-            }
-            depth -= 1;
-        }
-        p += 1;
-    }
-    None
+    super::scan::skip_param_body(seg, start)
 }

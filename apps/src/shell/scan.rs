@@ -4,7 +4,8 @@
 //!
 //! Every cut shares one quoting rule, [`skip_unit`]: a `'...'` run, a `"..."`
 //! run (where a backslash escapes the next byte), a backslash escape outside
-//! quotes and a whole `$( ... )` substitution each count as one opaque unit.
+//! quotes, a whole `$( ... )` substitution and a whole `${ ... }` parameter
+//! expansion each count as one opaque unit.
 //! [`skip_subst`] is the bracket matcher itself; `parse.rs` uses it too, so
 //! the line splitter and the tokeniser agree on where a substitution ends.
 //!
@@ -125,15 +126,127 @@ pub fn skip_ansi_c(line: &[u8], pos: usize) -> Option<usize> {
     None
 }
 
+/// If `line[start..]` is the body of a braced parameter expansion (just
+/// after `${`), return the index of the `}` that closes it; `None` when it
+/// is never closed. A nested `${...}` opens another level (so
+/// `${x:-${y:-a;b}}` closes at the outer brace); a `}` inside quotes,
+/// `$'...'`, `$(...)` or escaped with a backslash does not close it. A
+/// literal `{` is not a nesting level: bash closes `${x:-{}` at the first
+/// `}`, leaving the trailing `}` as text.
+///
+/// `parse.rs` shares this through [`skip_param_body`] so the line splitter
+/// and the word expander agree on where an expansion ends.
+pub fn skip_param_body(line: &[u8], start: usize) -> Option<usize> {
+    let len = line.len();
+    let mut depth = 0usize;
+    let mut p = start;
+    while p < len {
+        let d = line[p];
+        if is_ansi_c(line, p) {
+            match skip_ansi_c(line, p) {
+                Some(close) => {
+                    p = close;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        match d {
+            b'\\' => {
+                p += if p + 1 < len { 2 } else { 1 };
+            }
+            b'\'' => {
+                p += 1;
+                while p < len && line[p] != b'\'' {
+                    p += 1;
+                }
+                if p >= len {
+                    return None;
+                }
+                p += 1;
+            }
+            b'"' => {
+                p += 1;
+                let mut closed = false;
+                while p < len {
+                    if line[p] == b'\\' && p + 1 < len {
+                        p += 2;
+                        continue;
+                    }
+                    if line[p] == b'$' && p + 1 < len && line[p + 1] == b'(' {
+                        match skip_subst(line, p) {
+                            Some(close) => {
+                                p = close + 1;
+                                continue;
+                            }
+                            None => return None,
+                        }
+                    }
+                    if line[p] == b'$' && p + 1 < len && line[p + 1] == b'{' {
+                        match skip_param_body(line, p + 2) {
+                            Some(close) => {
+                                p = close + 1;
+                                continue;
+                            }
+                            None => return None,
+                        }
+                    }
+                    if line[p] == b'"' {
+                        closed = true;
+                        p += 1;
+                        break;
+                    }
+                    p += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'$' if p + 1 < len && line[p + 1] == b'(' => match skip_subst(line, p) {
+                Some(close) => p = close + 1,
+                None => return None,
+            },
+            b'$' if p + 1 < len && line[p + 1] == b'{' => {
+                depth += 1;
+                p += 2;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return Some(p);
+                }
+                depth -= 1;
+                p += 1;
+            }
+            _ => p += 1,
+        }
+    }
+    None
+}
+
+/// If `line[pos..]` starts with `${`, return the index just past the `}`
+/// that closes it; `None` when it is not a parameter expansion or is never
+/// closed.
+///
+/// Top-level scanners treat the whole expansion as one opaque unit so a
+/// `;`, `|`, `&` or `#` inside `${x:-a;b}` / `${x//a/&}` stays an operand
+/// byte instead of splitting the statement or looking like a background job.
+pub fn skip_param(line: &[u8], pos: usize) -> Option<usize> {
+    let len = line.len();
+    if pos + 1 >= len || line[pos] != b'$' || line[pos + 1] != b'{' {
+        return None;
+    }
+    skip_param_body(line, pos + 2).map(|p| p + 1)
+}
+
 /// True when `line[pos..]` opens a `$'...'` ANSI-C quote.
 fn is_ansi_c(line: &[u8], pos: usize) -> bool {
     pos + 1 < line.len() && line[pos] == b'$' && line[pos + 1] == b'\''
 }
 
 /// Skip one lexical unit that starts at `pos`: a quoted run, a backslash
-/// escape, a `$'...'` ANSI-C string or a `$( ... )` substitution. Returns the
-/// index just past it, or `line.len()` when an unterminated quote or
-/// substitution runs to the end.
+/// escape, a `$'...'` ANSI-C string, a `$( ... )` substitution or a
+/// `${ ... }` parameter expansion. Returns the index just past it, or
+/// `line.len()` when an unterminated quote or substitution runs to the end.
 pub fn skip_unit(line: &[u8], pos: usize) -> usize {
     let len = line.len();
     if pos >= len {
@@ -179,6 +292,10 @@ pub fn skip_unit(line: &[u8], pos: usize) -> usize {
             Some(close) => close + 1,
             None => len,
         },
+        b'$' if pos + 1 < len && line[pos + 1] == b'{' => match skip_param(line, pos) {
+            Some(end) => end,
+            None => len,
+        },
         _ => pos + 1,
     }
 }
@@ -195,7 +312,7 @@ pub fn has_bg_amp(stmt: &[u8]) -> bool {
             || c == b'"'
             || c == b'\\'
             || is_ansi_c(stmt, pos)
-            || (c == b'$' && pos + 1 < stmt.len() && stmt[pos + 1] == b'(')
+            || (c == b'$' && pos + 1 < stmt.len() && (stmt[pos + 1] == b'(' || stmt[pos + 1] == b'{'))
         {
             pos = skip_unit(stmt, pos);
             continue;
@@ -239,7 +356,7 @@ pub fn comment_start(line: &[u8]) -> usize {
             || c == b'"'
             || c == b'\\'
             || is_ansi_c(line, pos)
-            || (c == b'$' && pos + 1 < len && line[pos + 1] == b'(')
+            || (c == b'$' && pos + 1 < len && (line[pos + 1] == b'(' || line[pos + 1] == b'{'))
         {
             pos = skip_unit(line, pos);
             in_word = true;
@@ -280,7 +397,7 @@ pub fn scan_sep(line: &[u8], mut pos: usize) -> (usize, usize) {
             || c == b'"'
             || c == b'\\'
             || is_ansi_c(line, pos)
-            || (c == b'$' && pos + 1 < len && line[pos + 1] == b'(')
+            || (c == b'$' && pos + 1 < len && (line[pos + 1] == b'(' || line[pos + 1] == b'{'))
         {
             pos = skip_unit(line, pos);
             continue;
@@ -421,6 +538,15 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                         None => return Some("unterminated $("),
                     }
                 }
+                if line[p] == b'$' && p + 1 < len && line[p + 1] == b'{' {
+                    match skip_param(line, p) {
+                        Some(end) => {
+                            p = end;
+                            continue;
+                        }
+                        None => return Some("unterminated ${"),
+                    }
+                }
                 if line[p] == b'"' {
                     closed = true;
                     p += 1;
@@ -460,6 +586,22 @@ pub fn check_syntax(line: &[u8]) -> Option<&'static str> {
                     continue;
                 }
                 None => return Some("unterminated $("),
+            }
+        }
+        if c == b'$' && i + 1 < len && line[i + 1] == b'{' {
+            /* `${ ... }` is one opaque word: a `;`, `|`, `&`, `#` or a quote
+             * inside `${x:-a;b}` / `${x//a/&}` belongs to the expansion. */
+            match skip_param(line, i) {
+                Some(end) => {
+                    i = end;
+                    empty = false;
+                    after_op = false;
+                    missing = false;
+                    after_pipe = false;
+                    bang_only = false;
+                    continue;
+                }
+                None => return Some("unterminated ${"),
             }
         }
         if c == b'(' || c == b')' {
@@ -583,7 +725,7 @@ pub fn scan_pipe(stmt: &[u8], ranges: &mut [(usize, usize); 8]) -> usize {
                 || c == b'"'
                 || c == b'\\'
                 || is_ansi_c(stmt, pos)
-                || (c == b'$' && pos + 1 < len && stmt[pos + 1] == b'(')
+                || (c == b'$' && pos + 1 < len && (stmt[pos + 1] == b'(' || stmt[pos + 1] == b'{'))
             {
                 /* Quotes, escapes and `$( ... )` are opaque: a pipe inside
                  * `$(cat f | head -1)` belongs to the substitution, not to

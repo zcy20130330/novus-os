@@ -18,7 +18,7 @@
 #[allow(dead_code)]
 mod scan;
 
-use scan::{check_syntax, comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind, skip_subst, trim};
+use scan::{check_syntax, comment_start, has_bg_amp, scan_pipe, scan_sep, sep_kind, skip_param, skip_subst, trim};
 
 fn split_stmts(line: &[u8]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -88,6 +88,16 @@ fn main() {
         ("echo $'it\\'s; still'; echo c", "echo $'it\\'s; still'\u{241f}echo c"),
         ("echo $'a\\\\'; echo c", "echo $'a\\\\'\u{241f}echo c"),
         ("echo $'a&&b' || echo c", "echo $'a&&b'\u{241f}echo c"),
+        // Round 474: `${ ... }` is one opaque unit; `;` / `&&` / `||` inside
+        // an expansion word are bytes of that word, not statement separators.
+        ("echo ${x:-a;b}", "echo ${x:-a;b}"),
+        ("echo ${x:-a;b}; echo c", "echo ${x:-a;b}\u{241f}echo c"),
+        ("echo ${x:-${y:-a;b}}", "echo ${x:-${y:-a;b}}"),
+        ("echo ${x:-${y:-a;b}} && echo c", "echo ${x:-${y:-a;b}}\u{241f}echo c"),
+        ("echo ${x:-'a;b'}; echo c", "echo ${x:-'a;b'}\u{241f}echo c"),
+        ("echo ${x/\\;/_}; echo c", "echo ${x/\\;/_}\u{241f}echo c"),
+        ("echo ${x:-a&&b}; echo c", "echo ${x:-a&&b}\u{241f}echo c"),
+        ("echo pre${x:-a;b}post; echo c", "echo pre${x:-a;b}post\u{241f}echo c"),
     ];
     for &(input, want) in sep_cases {
         checks += 1;
@@ -122,6 +132,11 @@ fn main() {
         ("cat f | grep -E 'a|b' | wc -l", "cat f\u{241f}grep -E 'a|b'\u{241f}wc -l"),
         ("echo $'a|b' | cat", "echo $'a|b'\u{241f}cat"),
         ("echo $'a\\'|b' | cat", "echo $'a\\'|b'\u{241f}cat"),
+        // Round 474: `|` inside `${ ... }` is part of the expansion word.
+        ("echo ${x:-a|b} | cat", "echo ${x:-a|b}\u{241f}cat"),
+        ("echo ${x:-${y:-a|b}} | cat", "echo ${x:-${y:-a|b}}\u{241f}cat"),
+        ("cat ${f:-a|b}; echo c", "cat ${f:-a|b}; echo c"),
+        ("echo ${x//a/b|c} | wc -c", "echo ${x//a/b|c}\u{241f}wc -c"),
     ];
     for &(input, want) in pipe_cases {
         checks += 1;
@@ -153,6 +168,16 @@ fn main() {
         ("echo $'a&b'", false),
         ("echo $'&'", false),
         ("echo $'a\\'&b'", false),
+        // Round 474: `&` inside `${ ... }` is an operand byte (pattern /
+        // replacement / default word), never a background job.
+        ("echo ${x:-a&b}", false),
+        ("echo ${x//a/&}", false),
+        ("echo ${x//a/\\&}", false),
+        ("echo ${x:-${y:-a&b}}", false),
+        ("echo pre${x:-a&b}post", false),
+        ("echo \"${x:-a&b}\"", false),
+        ("echo ${x:-'&'}", false),
+        ("echo a & echo ${x:-b&c}", true),
     ];
     for &(input, want) in amp_cases {
         checks += 1;
@@ -198,6 +223,43 @@ fn main() {
         }
     }
 
+    /* ---- 4b. 配对花括号（skip_param，round 474）---- */
+    let param_cases: &[(&str, i32)] = &[
+        ("${x}", -1),
+        ("${x:-a;b} tail", 9),
+        ("${x:-${y:-a;b}}", -1),
+        ("${x:-${y:-a}} tail", 13),
+        ("${x:-'a}b'}", -1),
+        ("${x:-\"a}b\"}", -1),
+        ("${x:-a\\}b}", -1),
+        ("${x:-{}}", 7),
+        ("${x:-$(echo })}", -1),
+        ("${x/}/X}", 5),
+        ("${x", -2),
+        ("${x:-'a}", -2),
+        ("${x:-\"a}", -2),
+        ("${x:-${y}", -2),
+        ("$(x)", -2),
+        ("$x}", -2),
+    ];
+    for &(input, want) in param_cases {
+        checks += 1;
+        let got = match skip_param(input.as_bytes(), 0) {
+            Some(idx) => {
+                if idx == input.len() {
+                    -1
+                } else {
+                    idx as i32
+                }
+            }
+            None => -2,
+        };
+        if got != want {
+            fails += 1;
+            println!("FAIL skip_param input={:?} got={} want={}", input, got, want);
+        }
+    }
+
     /* ---- 5. 注释起点（comment_start）---- */
     /* 只有位于「词首」的未引用 `#` 才是注释（POSIX 2.3）：行首、空白后、
        未引用的运算符之后；`a#b`、引号内、反斜杠转义、`$#` 都保持字面。
@@ -221,6 +283,10 @@ fn main() {
         ("echo a #", 7),
         ("echo a >#f", 8),
         ("echo \"x\" # c", 9),
+        // Round 474: `#` inside `${ ... }` is part of the expansion word.
+        ("echo ${x:-a #b}", -1),
+        ("echo ${x#*#}", -1),
+        ("echo ${x:-a #b} # note", 16),
     ];
     for &(input, want) in cmt_cases {
         checks += 1;
@@ -300,6 +366,20 @@ fn main() {
         ("echo $'abc", Some("unterminated single quote")),
         ("echo $'a; echo b", Some("unterminated single quote")),
         ("echo $'a\\'", Some("unterminated single quote")),
+        /* Round 474: `${ ... }` is one opaque word for the syntax checker. */
+        ("echo ${x:-a;b}", None),
+        ("echo ${x:-a|b}", None),
+        ("echo ${x:-a&b}", None),
+        ("echo ${x//a/&}", None),
+        ("echo ${x/\\;/_}", None),
+        ("echo ${x:-${y:-a;b}}", None),
+        ("echo ${x:-a}; echo b", None),
+        ("echo \"${x:-a;b}\"", None),
+        ("echo ${x:-'a;b'}", None),
+        ("echo ${x", Some("unterminated ${")),
+        ("echo \"a ${b\"", Some("unterminated ${")),
+        ("echo ${x:-${y}", Some("unterminated ${")),
+        ("echo ${x:-'a}", Some("unterminated ${")),
     ];
     for &(input, want) in syn_cases {
         checks += 1;

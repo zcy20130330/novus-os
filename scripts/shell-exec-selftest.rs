@@ -1171,6 +1171,7 @@ fn main() {
     test_shell_posix_471(&mut h);
     test_shell_posix_472(&mut h);
     test_shell_posix_473(&mut h);
+    test_shell_posix_474(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1631,7 +1632,7 @@ fn test_shell_syntax(h: &mut Harness) {
     h.expect_out("brace.quoted", "echo \"${USER}!\"", "user!\n");
     h.expect_out("brace.adjacent", "export BX=1; echo ${BX}2 $BX2", "12\n");
     h.expect_out("brace.status", "false; echo ${?}", "1\n");
-    h.expect_out("brace.unclosed", "echo ${NOPE", "${NOPE\n");
+    h.expect("brace.unclosed", "echo ${NOPE", 2, "nsh: syntax error: unterminated ${\n");
 
     /* ---- `NAME=value` assignments ---- */
     h.expect_out("assign.bare", "FOO=bar; echo $FOO", "bar\n");
@@ -4768,6 +4769,53 @@ fn test_shell_posix_473(h: &mut Harness) {
     );
     h.expect("subiso.opt.posix", "set -e; x=1; y=$(x=2; false; echo in); echo \"$?|$x|$y\"", 0, "0|1|in\n");
     h.expect("subiso.opt.u", "set -u; x=1; y=$(x=2; echo $x); echo \"$x|$y\"", 0, "1|2\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_474(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- `${...}` is one opaque unit for the line splitters ---- */
+    h.expect("parop.semi", "unset x; echo ${x:-a;b}", 0, "a;b\n");
+    h.expect("parop.pipe", "unset x; echo ${x:-a|b}", 0, "a|b\n");
+    h.expect("parop.amp", "unset x; echo ${x:-a&b}", 0, "a&b\n");
+    h.expect("parop.semi.then", "unset x; echo ${x:-a;b}; echo c", 0, "a;b\nc\n");
+    h.expect("parop.set.semi", "x=1; echo ${x:-a;b}; echo $x", 0, "1\n1\n");
+    h.expect("parop.nested", "unset x; echo ${x:-${y:-a;b}}", 0, "a;b\n");
+    h.expect("parop.embedded", "unset x; echo pre${x:-a;b}post", 0, "prea;bpost\n");
+    h.expect("parop.hash", "unset x; echo ${x:-a #b}", 0, "a #b\n");
+    h.expect("parop.mixed", "unset x; echo ${x:-a|b} ${y:-c&d}", 0, "a|b c&d\n");
+    h.expect("parop.squote", "unset x; echo ${x:-'a;b'}", 0, "a;b\n");
+    h.expect("parop.dquoted.semi", "unset x; echo \"${x:-a;b}\"", 0, "a;b\n");
+    h.expect("parop.dquoted.pipe", "unset x; echo \"${x:-a|b}\"", 0, "a|b\n");
+    h.expect("parop.andand", "unset x; echo ${x:-a&&b}", 0, "a&&b\n");
+    h.expect("parop.andand.set", "x=1; echo ${x:-a&&b}", 0, "1\n");
+    h.expect("parop.pipe.after", "unset x; echo ${x:-a|b} | cat", 0, "a|b\n");
+
+    /* ---- replacement `&` inside `${x/pat/rep}` ---- */
+    h.expect("parop.amp.anchor", "x=abab; echo ${x/ab/X&Y}", 0, "XabYab\n");
+    h.expect("parop.amp.global", "x=abab; echo ${x//ab/[&]}", 0, "[ab][ab]\n");
+    h.expect("parop.amp.self", "x=abab; echo ${x//a/&}", 0, "abab\n");
+    h.expect("parop.amp.escaped", "x=abab; echo ${x//a/\\&}", 0, "&b&b\n");
+    h.expect("parop.rep.semi", "x=ab; echo ${x/a/b;c}", 0, "b;cb\n");
+    h.expect("parop.rep.pipe", "x=ab; echo ${x/a/b|c}", 0, "b|cb\n");
+    h.expect("parop.rep.amp", "x=ab; echo ${x/a/b&c}", 0, "bacb\n");
+    h.expect("parop.amp.then", "x=abc; echo ${x//b/&}; echo ok", 0, "abc\nok\n");
+
+    /* ---- quoted / escaped `}` stays inside the expansion word ---- */
+    h.expect("parop.squote.brace", "unset x; echo ${x:-'a}b'}", 0, "a}b\n");
+    h.expect("parop.dquote.brace", "unset x; echo ${x:-\"a}b\"}", 0, "a}b\n");
+    h.expect("parop.esc.brace", "unset x; echo ${x:-a\\}b}", 0, "a}b\n");
+    h.expect("parop.subst.brace", "unset x; echo ${x:-$(echo })}", 0, "}\n");
+    h.expect("parop.value.brace", "x='a}b'; echo ${x:-$x}", 0, "a}b\n");
+    h.expect("parop.value.semi", "x='a;b'; echo ${x}", 0, "a;b\n");
+    h.expect("parop.value.semi.default", "x='a;b'; echo ${x:-z}", 0, "a;b\n");
+    h.expect("parop.trim.embedded", "x=abc; echo pre${x%c}post", 0, "preabpost\n");
+    h.expect("parop.trim.pattern", "x='a#b'; echo ${x#*#}", 0, "b\n");
+    h.expect("parop.positional", "set -- p1 p2; echo ${1:-a;b}", 0, "p1\n");
+    h.expect("parop.unterminated", "echo ${x", 2, "nsh: syntax error: unterminated ${\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
