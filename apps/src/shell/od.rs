@@ -16,6 +16,7 @@
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 use core::cell::UnsafeCell;
+use core::fmt::Write as _;
 
 const OD_USAGE_ERR: &[u8] = b"Try 'od --help' for more information.\n";
 const OD_USAGE: &[u8] = b"Usage: od [OPTION]... [FILE]...\n";
@@ -50,6 +51,7 @@ enum Kind {
     Unsigned,/* u */
     Octal,   /* o */
     Hex,     /* x */
+    Float,   /* f */
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +92,10 @@ impl TypeSpec {
                 2 => 5,
                 4 => 9,
                 _ => 17,
+            },
+            Kind::Float => match self.size {
+                4 => 16,
+                _ => 25,
             },
         }
     }
@@ -269,6 +275,7 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             b'u' => Kind::Unsigned,
             b'o' => Kind::Octal,
             b'x' => Kind::Hex,
+            b'f' => Kind::Float,
             _ => {
                 puts(out, "od: invalid character '");
                 out.write(&[c]);
@@ -290,28 +297,49 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             i += 1;
         }
         if !has_size && i < arg.len() && kind != Kind::Named && kind != Kind::Char {
-            match arg[i] {
-                b'C' => {
-                    size = 1;
-                    has_size = true;
-                    i += 1;
+            if kind == Kind::Float {
+                match arg[i] {
+                    b'F' => {
+                        size = 4;
+                        has_size = true;
+                        i += 1;
+                    }
+                    b'D' => {
+                        size = 8;
+                        has_size = true;
+                        i += 1;
+                    }
+                    b'L' => {
+                        size = 16;
+                        has_size = true;
+                        i += 1;
+                    }
+                    _ => {}
                 }
-                b'S' => {
-                    size = 2;
-                    has_size = true;
-                    i += 1;
+            } else {
+                match arg[i] {
+                    b'C' => {
+                        size = 1;
+                        has_size = true;
+                        i += 1;
+                    }
+                    b'S' => {
+                        size = 2;
+                        has_size = true;
+                        i += 1;
+                    }
+                    b'I' => {
+                        size = 4;
+                        has_size = true;
+                        i += 1;
+                    }
+                    b'L' => {
+                        size = 8;
+                        has_size = true;
+                        i += 1;
+                    }
+                    _ => {}
                 }
-                b'I' => {
-                    size = 4;
-                    has_size = true;
-                    i += 1;
-                }
-                b'L' => {
-                    size = 8;
-                    has_size = true;
-                    i += 1;
-                }
-                _ => {}
             }
         }
         let mut trailer = false;
@@ -321,7 +349,7 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
         }
         if i < arg.len()
             && arg[i] != b','
-            && !matches!(arg[i], b'a' | b'c' | b'd' | b'u' | b'o' | b'x')
+            && !matches!(arg[i], b'a' | b'c' | b'd' | b'u' | b'o' | b'x' | b'f')
         {
             let bad = arg[i];
             puts(out, "od: invalid character '");
@@ -342,9 +370,20 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             }
             size = 1;
         } else if !has_size {
-            size = 4;
+            size = if kind == Kind::Float { 8 } else { 4 };
         }
-        if size != 1 && size != 2 && size != 4 && size != 8 {
+        if kind == Kind::Float {
+            if size != 4 && size != 8 {
+                puts(out, "od: invalid type string '");
+                putb(out, arg);
+                puts(out, "';\nthis system doesn't provide a ");
+                let mut buf = [0u8; 32];
+                let n = fmt_uint(size as u64, 10, 1, &mut buf).len;
+                putb(out, &buf[..n]);
+                puts(out, "-byte floating point type\n");
+                return false;
+            }
+        } else if size != 1 && size != 2 && size != 4 && size != 8 {
             puts(out, "od: invalid type string '");
             putb(out, arg);
             puts(out, "';\nthis system doesn't provide a ");
@@ -726,6 +765,12 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                         return None;
                     }
                 }
+                b'f' => {
+                    if !p.add_type(Kind::Float, 4) {
+                        puts(out, "od: too many output types (limit 16)\n");
+                        return None;
+                    }
+                }
                 b's' => {
                     if !p.add_type(Kind::Signed, 2) {
                         puts(out, "od: too many output types (limit 16)\n");
@@ -985,6 +1030,256 @@ fn char_repr(b: u8) -> Repr {
     octal3(b)
 }
 
+struct FmtBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl FmtBuf {
+    fn new() -> FmtBuf {
+        FmtBuf { buf: [0u8; 64], len: 0 }
+    }
+}
+
+impl core::fmt::Write for FmtBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &c in s.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = c;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn exp_to_g(src: &[u8], prec: usize, out: &mut [u8; 32]) -> usize {
+    let mut sign = false;
+    let mut sp = 0usize;
+    if sp < src.len() && src[sp] == b'-' {
+        sign = true;
+        sp += 1;
+    }
+    let mut epos = src.len();
+    let mut ii = sp;
+    while ii < src.len() {
+        if src[ii] == b'e' || src[ii] == b'E' {
+            epos = ii;
+            break;
+        }
+        ii += 1;
+    }
+    let mut exp: i32 = 0;
+    let mut eneg = false;
+    let mut ep = epos + 1;
+    if ep < src.len() && (src[ep] == b'+' || src[ep] == b'-') {
+        eneg = src[ep] == b'-';
+        ep += 1;
+    }
+    while ep < src.len() {
+        if src[ep] >= b'0' && src[ep] <= b'9' {
+            exp = exp * 10 + (src[ep] - b'0') as i32;
+        }
+        ep += 1;
+    }
+    if eneg {
+        exp = -exp;
+    }
+    let mut digits = [0u8; 64];
+    let mut n = 0usize;
+    let mut k = sp;
+    while k < epos {
+        if src[k] != b'.' {
+            digits[n] = src[k];
+            n += 1;
+        }
+        k += 1;
+    }
+    while n < prec && n < digits.len() {
+        digits[n] = b'0';
+        n += 1;
+    }
+    let mut o = 0usize;
+    if sign {
+        out[o] = b'-';
+        o += 1;
+    }
+    let p = prec as i32;
+    if exp < -4 || exp >= p {
+        out[o] = digits[0];
+        o += 1;
+        let mut end = n;
+        while end > 1 && digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > 1 {
+            out[o] = b'.';
+            o += 1;
+            let mut j = 1usize;
+            while j < end {
+                out[o] = digits[j];
+                o += 1;
+                j += 1;
+            }
+        }
+        out[o] = b'e';
+        o += 1;
+        if exp < 0 {
+            out[o] = b'-';
+            o += 1;
+        } else {
+            out[o] = b'+';
+            o += 1;
+        }
+        let ae = if exp < 0 { -exp } else { exp };
+        if ae < 10 {
+            out[o] = b'0';
+            o += 1;
+            out[o] = b'0' + ae as u8;
+            o += 1;
+        } else if ae < 100 {
+            out[o] = b'0' + (ae / 10) as u8;
+            o += 1;
+            out[o] = b'0' + (ae % 10) as u8;
+            o += 1;
+        } else {
+            let mut db = [0u8; 32];
+            let dn = fmt_uint(ae as u64, 10, 1, &mut db).len;
+            let mut j = 0usize;
+            while j < dn {
+                out[o] = db[j];
+                o += 1;
+                j += 1;
+            }
+        }
+    } else if exp >= 0 {
+        let ip = exp as usize + 1;
+        let mut j = 0usize;
+        while j < ip {
+            out[o] = if j < n { digits[j] } else { b'0' };
+            o += 1;
+            j += 1;
+        }
+        let mut end = n;
+        while end > ip && digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > ip {
+            out[o] = b'.';
+            o += 1;
+            let mut q = ip;
+            while q < end {
+                out[o] = digits[q];
+                o += 1;
+                q += 1;
+            }
+        }
+    } else {
+        out[o] = b'0';
+        o += 1;
+        out[o] = b'.';
+        o += 1;
+        let zeros = (-exp - 1) as usize;
+        let mut j = 0usize;
+        while j < zeros {
+            out[o] = b'0';
+            o += 1;
+            j += 1;
+        }
+        let mut end = n;
+        while end > 0 && digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        let mut q = 0usize;
+        while q < end {
+            out[o] = digits[q];
+            o += 1;
+            q += 1;
+        }
+    }
+    o
+}
+
+fn copy_repr(out: &[u8; 32], n: usize) -> Repr {
+    let mut r = Repr { buf: [0u8; 32], len: n };
+    r.buf[..n].copy_from_slice(&out[..n]);
+    r
+}
+
+fn ftoastr32(bits: u32) -> Repr {
+    let x = f32::from_bits(bits);
+    if x.is_nan() {
+        let s: &[u8] = if (bits >> 31) != 0 { b"-nan" } else { b"nan" };
+        let mut r = Repr { buf: [0u8; 32], len: s.len() };
+        r.buf[..s.len()].copy_from_slice(s);
+        return r;
+    }
+    if x.is_infinite() {
+        let s: &[u8] = if x.is_sign_negative() { b"-inf" } else { b"inf" };
+        let mut r = Repr { buf: [0u8; 32], len: s.len() };
+        r.buf[..s.len()].copy_from_slice(s);
+        return r;
+    }
+    let abs = if x.is_sign_negative() { -x } else { x };
+    let mut prec: usize = if abs < f32::MIN_POSITIVE { 1 } else { 6 };
+    let mut tmp = FmtBuf::new();
+    let mut out = [0u8; 32];
+    loop {
+        tmp.len = 0;
+        let _ = write!(&mut tmp, "{:.*e}", prec - 1, x);
+        let n = exp_to_g(&tmp.buf[..tmp.len], prec, &mut out);
+        if prec >= 9 {
+            return copy_repr(&out, n);
+        }
+        let s = unsafe { core::str::from_utf8_unchecked(&out[..n]) };
+        let ok = match s.parse::<f32>() {
+            Ok(y) => y.to_bits() == bits,
+            Err(_) => false,
+        };
+        if ok {
+            return copy_repr(&out, n);
+        }
+        prec += 1;
+    }
+}
+
+fn ftoastr64(bits: u64) -> Repr {
+    let x = f64::from_bits(bits);
+    if x.is_nan() {
+        let s: &[u8] = if (bits >> 63) != 0 { b"-nan" } else { b"nan" };
+        let mut r = Repr { buf: [0u8; 32], len: s.len() };
+        r.buf[..s.len()].copy_from_slice(s);
+        return r;
+    }
+    if x.is_infinite() {
+        let s: &[u8] = if x.is_sign_negative() { b"-inf" } else { b"inf" };
+        let mut r = Repr { buf: [0u8; 32], len: s.len() };
+        r.buf[..s.len()].copy_from_slice(s);
+        return r;
+    }
+    let abs = if x.is_sign_negative() { -x } else { x };
+    let mut prec: usize = if abs < f64::MIN_POSITIVE { 1 } else { 15 };
+    let mut tmp = FmtBuf::new();
+    let mut out = [0u8; 32];
+    loop {
+        tmp.len = 0;
+        let _ = write!(&mut tmp, "{:.*e}", prec - 1, x);
+        let n = exp_to_g(&tmp.buf[..tmp.len], prec, &mut out);
+        if prec >= 17 {
+            return copy_repr(&out, n);
+        }
+        let s = unsafe { core::str::from_utf8_unchecked(&out[..n]) };
+        let ok = match s.parse::<f64>() {
+            Ok(y) => y.to_bits() == bits,
+            Err(_) => false,
+        };
+        if ok {
+            return copy_repr(&out, n);
+        }
+        prec += 1;
+    }
+}
+
 fn load_value(block: &[u8], start: usize, size: usize, swap: bool) -> u64 {
     let mut v = 0u64;
     let mut k = 0usize;
@@ -1023,6 +1318,14 @@ fn value_repr(t: &TypeSpec, block: &[u8], start: usize, swap: bool) -> Repr {
             fmt_uint_buf(load_value(block, start, t.size, swap), 8, digits)
         }
         Kind::Hex => fmt_uint_buf(load_value(block, start, t.size, swap), 16, t.size * 2),
+        Kind::Float => {
+            let v = load_value(block, start, t.size, swap);
+            if t.size == 4 {
+                ftoastr32(v as u32)
+            } else {
+                ftoastr64(v)
+            }
+        }
     }
 }
 
@@ -1387,6 +1690,7 @@ pub(super) fn cmd_od(
         puts(out, "  -b   same as -t o1, select octal bytes\n");
         puts(out, "  -c   same as -t c,  select printable characters or backslash escapes\n");
         puts(out, "  -d   same as -t u2, select unsigned decimal 2-byte units\n");
+        puts(out, "  -f   same as -t f4, select floats\n");
         puts(out, "  -i   same as -t d4, select decimal ints\n");
         puts(out, "  -l   same as -t d8, select decimal longs\n");
         puts(out, "  -o   same as -t o2, select octal 2-byte units\n");
@@ -1396,10 +1700,12 @@ pub(super) fn cmd_od(
         puts(out, "  a          named character, ignoring high-order bit\n");
         puts(out, "  c          printable character or backslash escape\n");
         puts(out, "  d[SIZE]    signed decimal, SIZE bytes per integer\n");
+        puts(out, "  f[SIZE]    floating point, SIZE bytes per float\n");
         puts(out, "  o[SIZE]    octal, SIZE bytes per integer\n");
         puts(out, "  u[SIZE]    unsigned decimal, SIZE bytes per integer\n");
         puts(out, "  x[SIZE]    hexadecimal, SIZE bytes per integer\n\n");
-        puts(out, "SIZE is 1, 2, 4 or 8, or C, S, I or L for sizeof(char/short/int/long).\n");
+        puts(out, "SIZE is 1, 2, 4 or 8, or C, S, I or L for sizeof(char/short/int/long);\n");
+        puts(out, "for f, SIZE is 4 or 8, or F or D for sizeof(float/double).\n");
         puts(out, "Adding a z suffix to any type displays printable characters at the end of\n");
         puts(out, "each output line.\n");
         return 0;
@@ -1469,13 +1775,11 @@ pub(super) fn cmd_od(
         }
         ti += 1;
     }
-    let mut cellw = [0usize; MAX_TYPES];
+    let mut padw = [0usize; MAX_TYPES];
     ti = 0;
     while ti < plan.ntypes {
-        cellw[ti] = max_w / vpb[ti];
-        if cellw[ti] == 0 {
-            cellw[ti] = 1;
-        }
+        let field_w = plan.types[ti].fw() - 1;
+        padw[ti] = max_w - field_w * vpb[ti];
         ti += 1;
     }
 
@@ -1549,10 +1853,15 @@ pub(super) fn cmd_od(
                     write_spaces(out, addr_len(offset, plan.radix));
                 }
             }
-            let cw = cellw[ti];
+            let fields = vpb[ti];
+            let field_w = t.fw() - 1;
+            let pad = padw[ti];
             let nvals = (got + t.size - 1) / t.size;
             let mut vi = 0usize;
             while vi < nvals {
+                let rem_k = pad * (fields - vi) / fields;
+                let rem_next = pad * (fields - vi - 1) / fields;
+                let cw = field_w + rem_k - rem_next;
                 let r = value_repr(&t, &block[..got], vi * t.size, plan.swap);
                 if cw > r.len {
                     write_spaces(out, cw - r.len);
@@ -1561,8 +1870,9 @@ pub(super) fn cmd_od(
                 vi += 1;
             }
             if t.trailer {
-                let blank = vpb[ti].saturating_sub(nvals);
-                write_spaces(out, blank * cw);
+                let blank = fields.saturating_sub(nvals);
+                let pad_blank = pad * blank / fields;
+                write_spaces(out, blank * field_w + pad_blank);
                 puts(out, "  >");
                 let mut bk = 0usize;
                 while bk < got {

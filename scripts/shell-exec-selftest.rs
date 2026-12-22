@@ -1211,6 +1211,7 @@ fn main() {
     test_shell_posix_513(&mut h);
     test_shell_posix_514(&mut h);
     test_shell_posix_515(&mut h);
+    test_shell_posix_516(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7747,6 +7748,54 @@ fn test_shell_posix_515(h: &mut Harness) {
     h.expect("od.z_bad_zz", "od -An -t xzz /odz2_515", 1, "od: invalid character 'z' in type string 'xzz'\n");
     h.expect("od.z_bad_x1zz", "od -An -t x1zz /odz2_515", 1, "od: invalid character 'z' in type string 'x1zz'\n");
     h.expect("od.z_help_line", "od --help | grep -c 'z suffix'", 0, "1\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_516(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("od.f_setup",
+        "printf '\\000\\000\\000\\000\\000\\000\\200?\\000\\000\\300?\\253\\252\\252>\\000\\000\\000\\200\\000\\000\\200\\177\\000\\000\\200\\377Na<K\\027\\267\\3218\\254\\305' > /odf4_516; printf '\\0477\\000P\\303G\\000$tI\\000\\000\\300\\177\\000\\000\\300\\377\\001\\000\\000\\000\\377\\377\\177\\177\\000\\000\\200\\000' >> /odf4_516; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\360?\\000\\000\\000\\000\\000\\000\\370?UUUUUU\\325?\\000\\000\\000\\000\\000\\000\\000' > /odf8_516; printf '\\200\\000\\000\\000\\000\\000\\000\\360\\177\\000\\000\\000\\000\\000\\000\\360\\377@\\214\\265x\\035\\257\\025D\\361h\\343\\210\\265\\370\\344>-C\\034\\353\\342' >> /odf8_516; printf '6\\032?\\000\\353*\\362T\\213\\021C\\000\\000\\000\\000\\000\\000\\370\\177\\000\\000\\000\\000\\000\\000\\370\\377\\001\\000\\000\\000\\000\\000\\000\\000\\377' >> /odf8_516; printf '\\377\\377\\377\\377\\377\\357\\177\\000\\000\\000\\000\\000\\000\\020\\000' >> /odf8_516; printf '?\\300\\000\\000' > /odf4be_516; cd /; echo ok",
+        0, "ok\n");
+
+    h.expect("od.f4_w8", "od -An -tf4 -w8 /odf4_516", 0, "               0               1\n             1.5      0.33333334\n              -0             inf\n            -inf        12345678\n          0.0001           1e-05\n          100000           1e+06\n             nan            -nan\n           1e-45   3.4028235e+38\n   1.1754944e-38\n");
+    h.expect("od.f4_default", "od -An -tf4 /odf4_516", 0, "               0               1             1.5      0.33333334\n              -0             inf            -inf        12345678\n          0.0001           1e-05          100000           1e+06\n             nan            -nan           1e-45   3.4028235e+38\n   1.1754944e-38\n");
+    h.expect("od.f4_trailer_w8", "od -An -tf4z -w8 /odf4_516", 0, "               0               1  >.......?<\n             1.5      0.33333334  >...?...><\n              -0             inf  >........<\n            -inf        12345678  >....Na<K<\n          0.0001           1e-05  >...8..'7<\n          100000           1e+06  >.P.G.$tI<\n             nan            -nan  >........<\n           1e-45   3.4028235e+38  >........<\n   1.1754944e-38                  >....<\n");
+    h.expect("od.f4_trailer_partial", "od -An -tf4z -w8 -N4 /odf4_516", 0, "               0                  >....<\n");
+    h.expect("od.f4_limit1", "od -An -tf4 -N1 /odf4_516", 0, "               0\n");
+    h.expect("od.f4_limit6", "od -An -tf4 -N6 /odf4_516", 0, "               0               0\n");
+    h.expect("od.f4_skip_limit", "od -An -tf4 -j4 -N4 /odf4_516", 0, "               1\n");
+    h.expect("od.f_short_option", "od -An -f -N8 /odf4_516", 0, "               0               1\n");
+    h.expect("od.f_default8", "od -An -tf -N8 /odf4_516", 0, "                0.0078125\n");
+    h.expect("od.fF_size_letter", "od -An -t fF -N8 /odf4_516", 0, "               0               1\n");
+    h.expect("od.fD_size_letter", "od -An -t fD -N16 /odf8_516", 0, "                        0                        1\n");
+    h.expect("od.f_endian_big", "od -An --endian=big -tf4 /odf4be_516", 0, "             1.5\n");
+    h.expect("od.f_endian_little", "od -An --endian=little -tf4 /odf4be_516", 0, "      6.8965e-41\n");
+    h.expect("od.f4_multi_x1", "od -An -tf4x1 -w4 -N16 /odf4_516", 0, "               0\n  00  00  00  00\n               1\n  00  00  80  3f\n             1.5\n  00  00  c0  3f\n      0.33333334\n  ab  aa  aa  3e\n");
+    h.expect("od.f4_multi_mixed", "od -tx1 -tf4 -w4 -N16 /odf4_516", 0, "0000000  00  00  00  00\n                      0\n0000004  00  00  80  3f\n                      1\n0000010  00  00  c0  3f\n                    1.5\n0000014  ab  aa  aa  3e\n             0.33333334\n0000020\n");
+    h.expect("od.f8_w32", "od -An -tf8 -w32 /odf8_516", 0, "                        0                        1                      1.5       0.3333333333333333\n                       -0                      inf                     -inf                    1e+20\n                    1e-05                   0.0001         1234567890123456                      nan\n                     -nan                   5e-324  1.7976931348623157e+308  2.2250738585072014e-308\n");
+    h.expect("od.f8_w16", "od -An -tf8 -w16 /odf8_516", 0, "                        0                        1\n                      1.5       0.3333333333333333\n                       -0                      inf\n                     -inf                    1e+20\n                    1e-05                   0.0001\n         1234567890123456                      nan\n                     -nan                   5e-324\n  1.7976931348623157e+308  2.2250738585072014e-308\n");
+    h.expect("od.f8_limit8", "od -An -tf8 -N8 /odf8_516", 0, "                        0\n");
+    h.expect("od.f8_skip_limit", "od -An -tf8 -j8 -N8 /odf8_516", 0, "                        1\n");
+    h.expect("od.f8_trailer", "od -An -tf8z -w16 -N32 /odf8_516", 0, "                        0                        1  >...............?<\n                      1.5       0.3333333333333333  >.......?UUUUUU.?<\n");
+    h.expect("od.fd_combo", "od -An -tfd -N8 /odf4_516", 0, "                0.0078125\n            0  1065353216\n");
+    h.expect("od.f_help_short", "od --help | grep -c 'select floats'", 0, "1\n");
+    h.expect("od.f_help_type", "od --help | grep -c 'floating point, SIZE'", 0, "1\n");
+    h.expect("od.f_help_size", "od --help | grep -c 'for f, SIZE is 4 or 8'", 0, "1\n");
+    h.expect("od.f_err_1", "od -An -tf1 /odf4_516", 1, "od: invalid type string 'f1';\nthis system doesn't provide a 1-byte floating point type\n");
+    h.expect("od.f_err_0", "od -An -tf0 /odf4_516", 1, "od: invalid type string 'f0';\nthis system doesn't provide a 0-byte floating point type\n");
+    h.expect("od.f_err_3", "od -An -tf3 /odf4_516", 1, "od: invalid type string 'f3';\nthis system doesn't provide a 3-byte floating point type\n");
+    h.expect("od.f_err_L", "od -An -tfL /odf4_516", 1, "od: invalid type string 'fL';\nthis system doesn't provide a 16-byte floating point type\n");
+    h.expect("od.f_err_C", "od -An -tfC /odf4_516", 1, "od: invalid character 'C' in type string 'fC'\n");
+    h.expect("od.f_err_S", "od -An -tfS /odf4_516", 1, "od: invalid character 'S' in type string 'fS'\n");
+    h.expect("od.f_err_I", "od -An -tfI /odf4_516", 1, "od: invalid character 'I' in type string 'fI'\n");
+    h.expect("od.f_err_Q", "od -An -tfQ /odf4_516", 1, "od: invalid character 'Q' in type string 'fQ'\n");
+    h.expect("od.f_err_zz", "od -An -tf4zz /odf4_516", 1, "od: invalid character 'z' in type string 'f4zz'\n");
+    h.expect("od.f8z_d4_align", "od -An -tf8z -td4 -w16 -N8 /odf4_516", 0, "                0.0078125                           >.......?<\n            0  1065353216\n");
+    h.expect("od.f4z_d4_align", "od -An -tf4z -td4 -w8 -N4 /odf4_516", 0, "               0                  >....<\n               0\n");
+    h.expect("od.f8_d4_partial", "od -An -tf8 -td4 -w16 -N8 /odf4_516", 0, "                0.0078125\n            0  1065353216\n");
 
     h.sh = Shell::new(0);
 }
