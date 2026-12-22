@@ -1229,6 +1229,7 @@ fn main() {
     test_shell_posix_531(&mut h);
     test_shell_posix_532(&mut h);
     test_shell_posix_533(&mut h);
+    test_shell_posix_534(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8679,5 +8680,44 @@ fn test_shell_posix_533(h: &mut Harness) {
     h.expect("sedl.file_script", "printf 'ab\\n' | sed -n -f /sl533/sc", 0, "a\\\nb$\n");
     h.expect("sedl.missing_short_arg", "printf 'a\\n' | sed -n -l", 1, "sed: option requires an argument -- 'l'\n");
     h.expect("sedl.missing_long_arg", "printf 'a\\n' | sed -n --line-length", 1, "sed: option requires an argument\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_534(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedstar.setup",
+        "mkdir -p /sl534/sub /sl534/sub2 /sl534/pre_sub; printf 'a\\n' > /sl534/f1; printf 'b\\n' > /sl534/f2; printf 'c\\n' > /sl534/sub/f3; printf 'd\\n' > /sl534/sub/f4; printf 'e\\n' > /sl534/f5; printf 'q\\n' > /sl534/f7; printf '1\\n' > /sl534/m1; printf '2\\n' > /sl534/m2; printf 'z\\n' > /sl534/sub2/f6; cd /sl534; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU -i suffix '*' is replaced by the input filename -------- */
+    h.expect("sedstar.prefix_rel", "sed '-ibak_*' 's/a/A/' f1; cat f1; cat bak_f1", 0, "A\na\n");
+    h.expect("sedstar.long_prefix", "sed --in-place='pre_*' 's/b/B/' f2; cat f2; cat pre_f2", 0, "B\nb\n");
+    h.expect("sedstar.subdir_suffix", "sed '-i*.bk' 's/c/C/' sub/f3; cat sub/f3; cat sub/f3.bk", 0, "C\nc\n");
+    h.expect("sedstar.multi_star", "sed '-ipre_*_*_suf' 's/e/E/' f5; cat f5; cat pre_f5_f5_suf", 0, "E\ne\n");
+    h.expect("sedstar.existing_dir", "sed '-ipre_*' 's/d/D/' sub/f4; cat sub/f4; cat pre_sub/f4", 0, "D\nd\n");
+    h.expect(
+        "sedstar.missing_dir",
+        "sed '-ipre2_*' 's/z/Z/' sub2/f6; echo rc=$?; cat sub2/f6",
+        0,
+        "sed: cannot rename sub2/f6\nrc=4\nz\n",
+    );
+    h.expect("sedstar.plain_suffix", "sed -i.bak 's/q/Q/' f7; cat f7; cat f7.bak", 0, "Q\nq\n");
+    h.expect(
+        "sedstar.multi_file",
+        "sed '-ibak_*' 's/1/one/; s/2/two/' m1 m2; cat m1; cat bak_m1; cat m2; cat bak_m2",
+        0,
+        "one\n1\ntwo\n2\n",
+    );
+    h.expect(
+        "sedstar.abs_operand",
+        "printf 'p\\n' > f8; sed --in-place='*.orig' 's/p/P/' /sl534/f8; cat /sl534/f8; cat /sl534/f8.orig",
+        0,
+        "P\np\n",
+    );
+
     h.sh = Shell::new(0);
 }

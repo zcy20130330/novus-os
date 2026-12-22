@@ -14,7 +14,8 @@
 //! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
-//! and multiple files/stdin. Not supported: POSIX collating locales.
+//! (including GNU `*` filename substitution in the backup suffix) and multiple
+//! files/stdin. Not supported: POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -3642,6 +3643,26 @@ fn build_appended(base: &[u8], extra: &[u8], buf: &mut [u8; PATH_MAX]) -> Option
     Some(base.len() + extra.len())
 }
 
+fn expand_star_suffix(name: &[u8], sfx: &[u8], buf: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let mut len = 0usize;
+    for &b in sfx {
+        if b == b'*' {
+            if len + name.len() > buf.len() {
+                return None;
+            }
+            buf[len..len + name.len()].copy_from_slice(name);
+            len += name.len();
+        } else {
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    Some(len)
+}
+
 fn run_in_place(
     shell: &mut Shell,
     cmd: &ShellCmd,
@@ -3802,7 +3823,19 @@ fn run_in_place(
         let mut has_backup = false;
         if let Some(sfx) = suffix {
             if !sfx.is_empty() {
-                match build_appended(abs_bytes, sfx, &mut backup) {
+                let mut bl_opt: Option<usize> = None;
+                if sfx.contains(&b'*') {
+                    let mut expanded = [0u8; PATH_MAX];
+                    if let Some(el) = expand_star_suffix(name, sfx, &mut expanded) {
+                        let al = shell.abs_path(&expanded[..el], &mut backup);
+                        if al != 0 {
+                            bl_opt = Some(al);
+                        }
+                    }
+                } else {
+                    bl_opt = build_appended(abs_bytes, sfx, &mut backup);
+                }
+                match bl_opt {
                     Some(bl) => {
                         backup_len = bl;
                         let bp = to_str(&backup[..backup_len]);
