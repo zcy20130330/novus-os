@@ -11,8 +11,9 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `s///e`, `$`, regex,
-//! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s`, `--separate` per-file
-//! streams, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
+//! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! streams, `--sandbox` disabling e/r/w commands and `s///e`,
+//! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! and multiple files/stdin. Not supported: POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
@@ -1143,6 +1144,7 @@ struct ParseCtx<'a> {
     buf: &'a [u8],
     pos: usize,
     extended: bool,
+    sandbox: bool,
     nre: usize,
     nmaps: usize,
     group_depth: u8,
@@ -1440,6 +1442,10 @@ impl<'a> ParseCtx<'a> {
                     cmd.kind = C_BLOCK_CLOSE;
                 }
                 b'r' | b'w' | b'R' | b'W' => {
+                    if self.sandbox {
+                        self.fail("e/r/w commands disabled in sandbox mode");
+                        return false;
+                    }
                     cmd.kind = if c == b'r' {
                         C_READ
                     } else if c == b'w' {
@@ -1474,6 +1480,10 @@ impl<'a> ParseCtx<'a> {
                     cmd.text_len = (end - start) as u16;
                 }
                 b'e' => {
+                    if self.sandbox {
+                        self.fail("e/r/w commands disabled in sandbox mode");
+                        return false;
+                    }
                     cmd.kind = C_EXEC;
                     while self.pos < self.buf.len()
                         && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
@@ -1603,7 +1613,13 @@ impl<'a> ParseCtx<'a> {
                             b'g' => cmd.flags |= 1,
                             b'p' => cmd.flags |= 2,
                             b'i' | b'I' => cmd.flags |= 4,
-                            b'e' => cmd.flags |= 8,
+                            b'e' => {
+                                if self.sandbox {
+                                    self.fail("e/r/w commands disabled in sandbox mode");
+                                    return false;
+                                }
+                                cmd.flags |= 8;
+                            }
                             b'0'..=b'9' => {
                                 nth = nth.saturating_mul(10).saturating_add((f - b'0') as u32);
                                 if nth > 65535 {
@@ -2141,6 +2157,7 @@ pub(super) fn cmd_sed(
     let mut term = b'\n';
     let mut in_place = false;
     let mut separate = false;
+    let mut sandbox = false;
     let mut in_suffix: Option<&[u8]> = None;
     let mut script_entries = [0usize; 0]; /* placeholder to keep arrays simple */
     let _ = &mut script_entries;
@@ -2214,6 +2231,10 @@ pub(super) fn cmd_sed(
                 term = 0;
             } else if raw == b"separate" {
                 separate = true;
+            } else if raw == b"sandbox" {
+                sandbox = true;
+            } else if raw == b"unbuffered" {
+                /* output is unbuffered in nsh; accept for compatibility */
             } else if raw == b"in-place" {
                 in_place = true;
                 in_suffix = None;
@@ -2246,6 +2267,7 @@ pub(super) fn cmd_sed(
                 b'E' | b'r' => extended = true,
                 b'z' => term = 0,
                 b's' => separate = true,
+                b'u' => { /* unbuffered is already the nsh default */ }
                 b'i' => {
                     in_place = true;
                     if j < a.len() {
@@ -2393,6 +2415,7 @@ pub(super) fn cmd_sed(
         buf: unsafe { core::slice::from_raw_parts(sp, slen) },
         pos: 0,
         extended,
+        sandbox,
         nre: 0,
         nmaps: 0,
         group_depth: 0,

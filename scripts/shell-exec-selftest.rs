@@ -1227,6 +1227,7 @@ fn main() {
     test_shell_posix_529(&mut h);
     test_shell_posix_530(&mut h);
     test_shell_posix_531(&mut h);
+    test_shell_posix_532(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8557,6 +8558,57 @@ fn test_shell_posix_531(h: &mut Harness) {
     h.expect("sedv.second_expr_err", "printf 'a\\n' | sed -e p -e 'v 4.9'", 1, verr);
     h.expect("sedv.semi_err", "printf 'a\\n' | sed 'v 4.9; p'", 1, verr);
     h.expect("sedv.file_new_err", "sed -f /sv531/new /sv531/in", 1, verr);
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_532(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedsb.setup",
+        "mkdir -p /sbox532; printf 'a\\nb\\n' > /sbox532/in; cp /sbox532/in /sbox532/ip; printf 'a\\nb\\n' > /sbox532/f1; printf 'c\\nd\\n' > /sbox532/f2; printf 'X\\nY\\n' > /sbox532/rf; printf 'x\\n' > /sbox532/pre; printf 'p\\n' > /sbox532/ok; printf '1r /sbox532/rf\\n' > /sbox532/bad; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- sandbox allows pure editing commands ---------------------- */
+    h.expect("sedsb.s_ok", "printf 'a\\nb\\n' | sed --sandbox 's/a/A/'", 0, "A\nb\n");
+    h.expect("sedsb.n_p_ok", "sed --sandbox -n 'p' /sbox532/in", 0, "a\nb\n");
+    h.expect("sedsb.a_ok", "printf 'a\\n' | sed --sandbox 'a X'", 0, "a\nX\n");
+    h.expect("sedsb.F_ok", "printf 'a\\n' | sed --sandbox 'F'", 0, "-\na\n");
+    h.expect("sedsb.z_ok", "printf 'a\\n' | sed --sandbox 'z'", 0, "\n");
+    h.expect("sedsb.v_ok", "printf 'a\\n' | sed --sandbox 'v 4.8'", 0, "a\n");
+    h.expect("sedsb.i_flag_ok", "printf 'a\\n' | sed --sandbox 's/A/x/I'", 0, "x\n");
+    h.expect("sedsb.i_ok", "sed --sandbox -i 's/a/A/' /sbox532/ip; cat /sbox532/ip", 0, "A\nb\n");
+    h.expect("sedsb.file_ok", "sed --sandbox -n -f /sbox532/ok /sbox532/in", 0, "a\nb\n");
+
+    /* ---- sandbox rejects e/r/R/w/W and s///e ----------------------- */
+    let serr = "sed: e/r/w commands disabled in sandbox mode\n";
+    h.expect("sedsb.e_arg", "printf 'a\\n' | sed --sandbox 'e echo hi'", 1, serr);
+    h.expect("sedsb.e_bare", "printf 'echo hi\\n' | sed --sandbox 'e'", 1, serr);
+    h.expect("sedsb.s_e", "printf 'a\\n' | sed --sandbox 's/a/A/e'", 1, serr);
+    h.expect("sedsb.s_eI", "printf 'a\\n' | sed --sandbox 's/a/A/eI'", 1, serr);
+    h.expect("sedsb.s_Ie", "printf 'a\\n' | sed --sandbox 's/a/A/Ie'", 1, serr);
+    h.expect("sedsb.r", "sed --sandbox 'r /sbox532/rf' /sbox532/in", 1, serr);
+    h.expect("sedsb.R", "sed --sandbox 'R /sbox532/rf' /sbox532/in", 1, serr);
+    h.expect("sedsb.w", "sed --sandbox 'w /sbox532/w1' /sbox532/in", 1, serr);
+    h.expect("sedsb.W", "sed --sandbox 'W /sbox532/w2' /sbox532/in", 1, serr);
+    h.expect("sedsb.group_w", "sed --sandbox -n -e '1{' -e 'w /sbox532/w3' -e '}' /sbox532/in", 1, serr);
+    h.expect("sedsb.file_r", "sed --sandbox -f /sbox532/bad /sbox532/in", 1, serr);
+    h.expect("sedsb.parse_before_run", "printf 'a\\n' | sed --sandbox 's/a/A/; e echo hi'", 1, serr);
+    h.expect("sedsb.no_w_truncate",
+        "printf 'x\\n' > /sbox532/pre; sed --sandbox 'w /sbox532/pre' /sbox532/in; echo $?; cat /sbox532/pre",
+        0, &format!("{}1\nx\n", serr));
+
+    /* ---- -u / --unbuffered compatibility -------------------------- */
+    h.expect("sedsb.u_short", "printf 'a\\nb\\n' | sed -u 's/a/A/'", 0, "A\nb\n");
+    h.expect("sedsb.u_long", "printf 'a\\nb\\n' | sed --unbuffered -n '$p'", 0, "b\n");
+    h.expect("sedsb.u_cluster", "printf 'a\\nb\\n' | sed -nu '$p'", 0, "b\n");
+    h.expect("sedsb.u_sandbox", "printf 'a\\n' | sed -u --sandbox 's/a/A/'", 0, "A\n");
+    h.expect("sedsb.u_exec_allowed", "printf 'x\\n' | sed -u 'e echo hi'", 0, "hi\nx\n");
+    h.expect("sedsb.u_sandbox_reject", "printf 'a\\n' | sed -u --sandbox 'e'", 1, serr);
+    h.expect("sedsb.u_separate", "sed -u --separate -n '$p' /sbox532/f1 /sbox532/f2", 0, "b\nd\n");
 
     h.sh = Shell::new(0);
 }
