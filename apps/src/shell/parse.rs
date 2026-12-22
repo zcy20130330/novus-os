@@ -552,17 +552,21 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 finish_subst(shell, seg, &mut i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
                 continue;
-            } else if c == b'$' && redir_mode == 0 && quoted_at_len(seg, i) > 0 {
-                /* `"$@"` / `"${@}"` produces one word per positional
-                 * parameter, not one space-joined word: `set -- a 'b c';
-                 * printf '<%s>' "$@"` printed `<a b c>` (one argument) while
-                 * every POSIX shell passes `<a><b c>`. The parameters go
-                 * between the prefix already in `w` and whatever follows
-                 * the quote: `pre"$@"post` is `pre`+`$1`, `$2`..., last+`post`.
-                 * With no parameters the expansion adds no word at all
-                 * (`"$@"` alone vanishes, `pre"$@"post` stays one word).
-                 * A redirection target keeps the joined form below. */
+            } else if c == b'$' && redir_mode == 0
+                && (quoted_at_len(seg, i) > 0 || quoted_at_slice_len(seg, i) > 0)
+            {
+                /* `"$@"` / `"${@}"` and the positional slice `"${@:off[:len]}"`
+                 * each produce one word per selected parameter, not one
+                 * space-joined word: `set -- a 'b c'; printf '<%s>' "$@"`
+                 * printed `<a b c>` (one argument) while every POSIX shell
+                 * passes `<a><b c>`. The parameters go between the prefix
+                 * already in `w` and whatever follows the quote: `pre"$@"post`
+                 * is `pre`+`$1`, `$2`..., last+`post`. With no parameters the
+                 * expansion adds no word at all (`"$@"` alone vanishes,
+                 * `pre"$@"post` stays one word). A redirection target keeps
+                 * the joined form below. */
                 let atlen = quoted_at_len(seg, i);
+                let slen = if atlen == 0 { quoted_at_slice_len(seg, i) } else { 0 };
                 /* A leading assignment (`x="$@"`) is one field whatever the
                  * parameter count: bash joins `"$@"` with spaces there
                  * (`x=pre"$@"post` is `prea b cpost`), while the same text as
@@ -584,6 +588,49 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 if assignment_form {
                     i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
                     in_word = true;
+                    continue;
+                }
+                if slen > 0 {
+                    let close = i + slen - 1;
+                    let body = &seg[i + 4..close];
+                    match eval_pos_slice(shell, body) {
+                        Ok((start, end)) => {
+                            if start >= end {
+                                if wlen == 0 && !dq_prev_quote {
+                                    saw_quote = false;
+                                }
+                            } else {
+                                let mut idx = start;
+                                while idx < end {
+                                    let item: &[u8] = if idx == 0 {
+                                        b"nsh"
+                                    } else {
+                                        shell.positional(idx as usize).unwrap_or(b"")
+                                    };
+                                    for &b in item {
+                                        push_char(&mut w, &mut q, &mut wlen, b, true);
+                                    }
+                                    saw_quote = true;
+                                    if idx + 1 < end {
+                                        finish_word(
+                                            &mut w, &mut wlen, &mut q, &mut saw_quote,
+                                            &mut redir_mode, shell, scratch, &mut spos,
+                                            &mut offs, &mut argc, &mut in_off, &mut out_off,
+                                            &mut append_flag, &mut too_long,
+                                        );
+                                    }
+                                    idx += 1;
+                                }
+                                in_word = true;
+                            }
+                        }
+                        Err(e) => {
+                            if !shell.has_xerr() {
+                                shell.set_arith_err(e);
+                            }
+                        }
+                    }
+                    i += slen;
                     continue;
                 }
                 let n = shell.positional_count();
@@ -904,6 +951,20 @@ fn quoted_at_len(seg: &[u8], i: usize) -> usize {
         && seg[i + 3] == b'}'
     {
         return 4;
+    }
+    0
+}
+
+fn quoted_at_slice_len(seg: &[u8], i: usize) -> usize {
+    if i + 4 < seg.len()
+        && seg[i] == b'$'
+        && seg[i + 1] == b'{'
+        && seg[i + 2] == b'@'
+        && seg[i + 3] == b':'
+    {
+        if let Some(close) = find_brace_close(seg, i + 2) {
+            return close + 1 - i;
+        }
     }
     0
 }
@@ -2838,6 +2899,39 @@ fn append_rep(
         }
         k += 1;
     }
+}
+
+/// Index range [start, end) selected by a positional slice `${@:off[:len]}`.
+/// `body` is the text after `${@:`. Index 0 is `$0`, 1..n are the positional
+/// parameters. Out-of-range offsets select nothing; a negative length ending
+/// before the start is an arithmetic error, as in the scalar substring path.
+fn eval_pos_slice(shell: &mut Shell, body: &[u8]) -> Result<(i64, i64), &'static str> {
+    let (off_s, len_s) = match find_top_colon(body) {
+        Some(c) => (&body[..c], Some(&body[c + 1..])),
+        None => (body, None),
+    };
+    let off = eval_int(shell, off_s)?;
+    let lopt = match len_s {
+        Some(ls) => Some(eval_int(shell, ls)?),
+        None => None,
+    };
+    let total = 1 + shell.positional_count() as i64;
+    let start = if off < 0 { total.saturating_add(off) } else { off };
+    if start < 0 || start >= total {
+        return Ok((0, 0));
+    }
+    let end = match lopt {
+        None => total,
+        Some(l) if l >= 0 => start.saturating_add(l).min(total),
+        Some(l) => {
+            let e = total.saturating_add(l);
+            if e < start {
+                return Err("substring expression < 0");
+            }
+            e.min(total)
+        }
+    };
+    Ok((start, end))
 }
 
 fn find_top_colon(body: &[u8]) -> Option<usize> {

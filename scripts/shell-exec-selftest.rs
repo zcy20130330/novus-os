@@ -1173,6 +1173,7 @@ fn main() {
     test_shell_posix_473(&mut h);
     test_shell_posix_474(&mut h);
     test_shell_posix_475(&mut h);
+    test_shell_posix_476(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4866,6 +4867,52 @@ fn test_shell_posix_475(h: &mut Harness) {
     h.expect("at475.arg.like", "set -- a b; printf '<%s>' x=\"$@\"; echo", 0, "<x=a><b>\n");
     h.expect("at475.shift", "set -- a b c; shift; printf '<%s>' \"$@\"; echo", 0, "<b><c>\n");
     h.expect("at475.subst", "set -- a b; x=$(printf '<%s>' \"$@\"); echo \"$x\"", 0, "<a><b>\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_476(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- quoted positional slices split into one word per element ---- */
+    h.expect("atsl.basic", "set -- a 'b c' d; printf '<%s>' \"${@:2}\"; echo", 0, "<b c><d>\n");
+    h.expect("atsl.len2", "set -- a 'b c' d; printf '<%s>' \"${@:2:2}\"; echo", 0, "<b c><d>\n");
+    h.expect("atsl.len1", "set -- a 'b c' d; printf '<%s>' \"${@:2:1}\"; echo", 0, "<b c>\n");
+    h.expect("atsl.from1", "set -- a 'b c' d; printf '<%s>' \"${@:1}\"; echo", 0, "<a><b c><d>\n");
+    h.expect("atsl.empty.mid", "set -- a '' c ''; printf '<%s>' \"${@:2}\"; echo", 0, "<><c><>\n");
+    h.expect("atsl.empty.last", "set -- a ''; printf '<%s>' \"${@:2}\"; echo", 0, "<>\n");
+    h.expect("atsl.zero.idx", "set -- aa bb cc; printf '<%s>' \"${@:0:2}\"; echo", 0, "<nsh><aa>\n");
+    h.expect("atsl.neg.off", "set -- aa bb cc; printf '<%s>' \"${@: -1}\"; echo", 0, "<cc>\n");
+    h.expect("atsl.neg.off2", "set -- aa bb cc; printf '<%s>' \"${@: -2:1}\"; echo", 0, "<bb>\n");
+    h.expect("atsl.neg.len", "set -- aa bb cc; printf '<%s>' \"${@:1: -1}\"; echo", 0, "<aa><bb>\n");
+    h.expect("atsl.out.range", "set -- a b; printf '<%s>' A \"${@:5}\"; echo", 0, "<A>\n");
+    h.expect("atsl.neg.way", "set -- a; printf '<%s>' A \"${@: -5}\"; echo", 0, "<A>\n");
+    h.expect("atsl.len0", "set -- a b; printf '<%s>' A \"${@:2:0}\"; echo", 0, "<A>\n");
+    h.expect("atsl.zero.params", "set --; printf '<%s>' A \"${@:1}\"; echo", 0, "<A>\n");
+    h.expect("atsl.zero.affix", "set --; printf '<%s>' pre\"${@:1}\"post; echo", 0, "<prepost>\n");
+    h.expect("atsl.zero.adjquote", "set --; printf '<%s>' A \"${@:1}\"\"\"; echo", 0, "<A><>\n");
+    h.expect("atsl.zero.emptyvar", "set --; e=; printf '<%s>' A \"$e${@:1}\"; echo", 0, "<A>\n");
+
+    /* ---- prefix/suffix and embedded text stay attached to first/last ---- */
+    h.expect("atsl.affix", "set -- a 'b c'; printf '<%s>' pre\"${@:1}\"post; echo", 0, "<prea><b cpost>\n");
+    h.expect("atsl.embed", "set -- a 'b c'; printf '<%s>' \"x${@:1}y\"; echo", 0, "<xa><b cy>\n");
+    h.expect("atsl.assign.prefix", "set -- aa bb cc; printf '<%s>' x=\"${@:2}\"; echo", 0, "<x=bb><cc>\n");
+    h.expect("atsl.trailing", "set -- a b; printf '<%s>' start \"${@:2}\" end; echo", 0, "<start><b><end>\n");
+    h.expect("atsl.mixed", "set -- a b; printf '<%s>' \"${@:1}\" \"$@\"; echo", 0, "<a><b><a><b>\n");
+
+    /* ---- arithmetic bounds, IFS, globbing, assignment, shift, subst ---- */
+    h.expect("atsl.arith", "set -- aa bb cc; k=2; printf '<%s>' \"${@:k+0}\"; echo", 0, "<bb><cc>\n");
+    h.expect("atsl.ifs", "IFS=:; set -- a 'b c'; printf '<%s>' \"${@:1}\"; echo; unset IFS", 0, "<a><b c>\n");
+    h.expect("atsl.glob", "set -- '*' '?'; printf '<%s>' \"${@:1}\"; echo", 0, "<*><?>\n");
+    h.expect("atsl.assign", "set -- a 'b c'; x=\"${@:1}\"; printf '<%s>|' \"$x\"; echo", 0, "<a b c>|\n");
+    h.expect("atsl.shift", "set -- a b c; shift; printf '<%s>' \"${@:1}\"; echo", 0, "<b><c>\n");
+    h.expect("atsl.subst", "set -- a b c; x=$(printf '<%s>' \"${@:2}\"); echo \"$x\"", 0, "<b><c>\n");
+    h.expect("atsl.err.neg", "set -- a b c; echo \"${@:2: -5}\"", 1,
+             "nsh: arithmetic error: substring expression < 0\n");
+    h.expect("atsl.err.expr", "set -- a b c; echo \"${@:1+}\"", 1,
+             "nsh: arithmetic error: operand expected\n");
+    h.expect("atsl.recover", "echo ok", 0, "ok\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
