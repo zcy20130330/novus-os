@@ -19,7 +19,8 @@
 //! * `$( ... )` command substitution inside the expression (`$(echo 3) + 1`)
 //!   and nested `$(( ... ))`;
 //! * prefix `+ - ! ~`; power `**` (right associative, binds tighter than
-//!   prefix `-`, so `-2**2` is -4);
+//!   prefix `-`, so `-2**2` is -4); prefix and postfix `++`/`--` on
+//!   a variable (`x++` yields the old value, `++x` the new one);
 //! * `* / %`, `+ -`, `<< >>`, `< <= > >=`, `== !=`, `&`, `^`, `|`, `&&`,
 //!   `||`, the conditional `c ? a : b` (only the chosen arm is evaluated),
 //!   assignment `= += -= *= /= %= <<= >>= &= ^= |=` and the comma operator;
@@ -259,6 +260,16 @@ fn parse_comma(
     }
 }
 
+/// Store one arithmetic result into a shell variable. Names longer than the
+/// shell's 16-byte identifier slot cannot exist in the table anyway.
+fn store_arith_var(sh: &mut Shell, name: &[u8], v: i64) {
+    if name.len() <= 16 {
+        let mut buf = [0u8; 24];
+        let n = fmt_i64(v, &mut buf);
+        sh.set_var(name, &buf[..n]);
+    }
+}
+
 fn parse_assign(
     sh: &mut Shell,
     s: &[u8],
@@ -306,11 +317,18 @@ fn parse_assign(
         if op != 0 {
             let name = &s[start..q];
             *p = r + oplen;
+            /* Bash reads the left operand before evaluating the right side
+             * of a compound assignment: `x=2; x += ++x` is 2+3=5, not
+             * 3+3=6. Capture it before the recursive parse can change x. */
+            let cur = if op == b'=' || !live {
+                0
+            } else {
+                var_value(sh, name, depth + 1)?
+            };
             let rhs = parse_assign(sh, s, p, depth, live)?;
             if !live {
                 return Ok(0);
             }
-            let cur = if op == b'=' { 0 } else { var_value(sh, name, depth + 1)? };
             let v = match op {
                 b'=' => rhs,
                 b'+' => cur.wrapping_add(rhs),
@@ -335,11 +353,7 @@ fn parse_assign(
                 b'>' => cur.wrapping_shr((rhs & 63) as u32),
                 _ => rhs,
             };
-            if name.len() <= 16 {
-                let mut buf = [0u8; 24];
-                let n = fmt_i64(v, &mut buf);
-                sh.set_var(name, &buf[..n]);
-            }
+            store_arith_var(sh, name, v);
             return Ok(v);
         }
     }
@@ -660,6 +674,91 @@ fn parse_mul(
     }
 }
 
+/// Read the variable token at `p` without moving past it.
+fn peek_name<'a>(s: &'a [u8], p: usize) -> Option<&'a [u8]> {
+    if p >= s.len() || !is_name_start(s[p]) {
+        return None;
+    }
+    let mut q = p + 1;
+    while q < s.len() && is_name_char(s[q]) {
+        q += 1;
+    }
+    Some(&s[p..q])
+}
+
+/// Parse a primary with the increment/decrement forms Bash allows:
+/// `x++` / `x--` yield the old value and then store the new one, while
+/// `++x` / `--x` store first and yield the new value. Both attach only to a
+/// bare variable token: `++$x` and `++(x)` stay two unary `+` operators and
+/// `(x)++` is a syntax error, exactly as bash 5.3.20 parses them (probe472.sh,
+/// prob472b.sh). Prefix forms bind as tightly as a primary so `++x**2` is
+/// `(++x)**2`; postfix forms do the same for `x++**2`. A dead short-circuit
+/// arm parses the lvalue but neither reads nor writes it. Wrapping follows the
+/// rest of nsh's i64 arithmetic.
+fn parse_inc_base(
+    sh: &mut Shell,
+    s: &[u8],
+    p: &mut usize,
+    depth: usize,
+    live: bool,
+) -> Result<i64, &'static str> {
+    skip_ws(s, p);
+    if *p + 1 < s.len() {
+        let c = s[*p];
+        if (c == b'+' || c == b'-') && s[*p + 1] == c {
+            let save = *p;
+            let mut q = *p + 2;
+            skip_ws(s, &mut q);
+            if let Some(name) = peek_name(s, q) {
+                *p = q + name.len();
+                if !live {
+                    return Ok(0);
+                }
+                let cur = var_value(sh, name, depth + 1)?;
+                let v = if c == b'+' {
+                    cur.wrapping_add(1)
+                } else {
+                    cur.wrapping_sub(1)
+                };
+                store_arith_var(sh, name, v);
+                return Ok(v);
+            }
+            *p = save;
+        }
+    }
+    skip_ws(s, p);
+    if let Some(name) = peek_name(s, *p) {
+        let q = *p + name.len();
+        let mut r = q;
+        while r < s.len() && is_ws(s[r]) {
+            r += 1;
+        }
+        if r + 1 < s.len()
+            && ((s[r] == b'+' && s[r + 1] == b'+')
+                || (s[r] == b'-' && s[r + 1] == b'-'))
+        {
+            *p = r + 2;
+            if !live {
+                return Ok(0);
+            }
+            let old = var_value(sh, name, depth + 1)?;
+            let v = if s[r] == b'+' {
+                old.wrapping_add(1)
+            } else {
+                old.wrapping_sub(1)
+            };
+            store_arith_var(sh, name, v);
+            return Ok(old);
+        }
+        *p = q;
+        if !live {
+            return Ok(0);
+        }
+        return var_value(sh, name, depth + 1);
+    }
+    parse_primary(sh, s, p, depth, live)
+}
+
 fn parse_pow(
     sh: &mut Shell,
     s: &[u8],
@@ -667,7 +766,7 @@ fn parse_pow(
     depth: usize,
     live: bool,
 ) -> Result<i64, &'static str> {
-    let base = parse_primary(sh, s, p, depth, live)?;
+    let base = parse_inc_base(sh, s, p, depth, live)?;
     skip_ws(s, p);
     if *p + 1 < s.len() && s[*p] == b'*' && s[*p + 1] == b'*' {
         *p += 2;
@@ -705,6 +804,15 @@ fn parse_unary(
     skip_ws(s, p);
     if *p < s.len() {
         let c = s[*p];
+        /* Only `++name`/`--name` are prefix increments. `++$x`, `++1` and
+         * `++(x)` keep bash's meaning of two ordinary unary signs. */
+        if (c == b'+' || c == b'-') && *p + 1 < s.len() && s[*p + 1] == c {
+            let mut q = *p + 2;
+            skip_ws(s, &mut q);
+            if peek_name(s, q).is_some() {
+                return parse_pow(sh, s, p, depth, live);
+            }
+        }
         if c == b'+' || c == b'-' || c == b'!' || c == b'~' {
             /* `+`/`-` directly in front of `=` is not a unary operator; let the
              * primary parser report the syntax error. */

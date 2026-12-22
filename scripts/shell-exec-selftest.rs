@@ -1169,6 +1169,7 @@ fn main() {
     test_shell_posix_469(&mut h);
     test_shell_posix_470(&mut h);
     test_shell_posix_471(&mut h);
+    test_shell_posix_472(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4560,6 +4561,127 @@ fn test_shell_posix_471(h: &mut Harness) {
     h.expect("prompt471.D.percent", "v='\\D{%%}'; echo \"${v@P}\"", 0, "%\n");
     h.expect("prompt471.D.unknown", "v='\\D{%Q}'; echo \"${v@P}\"", 0, "%Q\n");
     h.expect("prompt471.D.bare", "v='\\D'; echo \"${v@P}\"", 0, "\\D\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 472: arithmetic `x++`/`x--`/`++x`/`--x` on variables, their
+/// precedence against `**` and the unary signs, short-circuit dead arms, and
+/// compound-assignment evaluation order (`x += ++x` reads x before the RHS).
+/// Expected values were checked against msys bash 5.3.20 arithmetic
+/// expansion (probe472.sh, prob472b.sh, prob472d.sh, prob472e.sh).
+fn test_shell_posix_472(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- basic postfix / prefix on both signs ---- */
+    h.expect("inc.post.plus", "x=5; echo $((x++)); echo $x", 0, "5\n6\n");
+    h.expect("inc.pre.plus", "x=5; echo $((++x)); echo $x", 0, "6\n6\n");
+    h.expect("inc.post.minus", "x=5; echo $((x--)); echo $x", 0, "5\n4\n");
+    h.expect("inc.pre.minus", "x=5; echo $((--x)); echo $x", 0, "4\n4\n");
+    h.expect("inc.unset.post", "unset x; echo $((x++)); echo $x", 0, "0\n1\n");
+    h.expect("inc.unset.pre", "unset x; echo $((++x)); echo $x", 0, "1\n1\n");
+    h.expect("inc.empty", "x=; echo $((++x)); echo $x", 0, "1\n1\n");
+    h.expect("inc.abc", "x=abc; echo $((x++)); echo $x", 0, "0\n1\n");
+    h.expect("inc.expr", "x=1+2; echo $((x++)); echo $x", 0, "3\n4\n");
+    h.expect("inc.octal", "x=010; echo $((x++)); echo $x", 0, "8\n9\n");
+    h.expect(
+        "inc.big",
+        "x=9223372036854775807; echo $((x++)); echo $x",
+        0,
+        "9223372036854775807\n-9223372036854775808\n",
+    );
+    h.expect(
+        "inc.min",
+        "x=-9223372036854775808; echo $((--x)); echo $x",
+        0,
+        "9223372036854775807\n9223372036854775807\n",
+    );
+    h.expect("inc.underscore", "_c2=9; echo $((_c2--)); echo $_c2", 0, "9\n8\n");
+    h.expect("inc.spaces", "x=5; echo $(( x ++ )); echo $x", 0, "5\n6\n");
+    h.expect("inc.pre.spaces", "x=5; echo $(( ++ x )); echo $x", 0, "6\n6\n");
+
+    /* ---- two increments in one expression and side-effect ordering ---- */
+    h.expect("inc.multi", "x=5; echo $((x++ + x++)); echo $x", 0, "11\n7\n");
+    h.expect("inc.pre.multi", "x=5; echo $((++x + ++x)); echo $x", 0, "13\n7\n");
+    h.expect("inc.mixed", "x=5; echo $((x++ + ++x)); echo $x", 0, "12\n7\n");
+    h.expect("inc.rhs", "x=5; echo $((x++ * 2)); echo $x", 0, "10\n6\n");
+    h.expect("inc.lhs", "x=5; echo $((2 * x++)); echo $x", 0, "10\n6\n");
+    h.expect("inc.addvar", "x=2; echo $((x++ + x)); echo $x", 0, "5\n3\n");
+    h.expect("inc.varadd", "x=2; echo $((x + x++)); echo $x", 0, "4\n3\n");
+    h.expect("inc.preadd", "x=2; echo $((++x + x)); echo $x", 0, "6\n3\n");
+    h.expect("inc.submix", "x=2; echo $((x-- - --x)); echo $x", 0, "2\n0\n");
+    h.expect("inc.cross", "x=2; y=3; echo $((++x + y--)); echo $x $y", 0, "6\n3 2\n");
+    h.expect("inc.twice", "x=0; echo $((x--)); echo $x; echo $((--x)); echo $x", 0, "0\n-1\n-2\n-2\n");
+    h.expect("inc.comma", "x=1; echo $(( (x++, x++) )); echo $x", 0, "2\n3\n");
+
+    /* ---- precedence with **, unary signs, comparisons and ?: ---- */
+    h.expect("inc.pow.post", "x=2; echo $((x++ ** 2)); echo $x", 0, "4\n3\n");
+    h.expect("inc.pow.pre", "x=2; echo $((++x ** 2)); echo $x", 0, "9\n3\n");
+    h.expect("inc.pow.rhs", "x=2; echo $((2 ** x++)); echo $x", 0, "4\n3\n");
+    h.expect("inc.greedy", "x=1; echo $((x+++2)); echo $x", 0, "3\n2\n");
+    h.expect("inc.greedy2", "x=1; echo $((x+++++2)); echo $x", 0, "3\n2\n");
+    h.expect("inc.cmp", "x=5; echo $((x++==5)); echo $x", 0, "1\n6\n");
+    h.expect("inc.tern.t", "x=2; echo $((x++ ? 1 : 2)); echo $x", 0, "1\n3\n");
+    h.expect("inc.tern.f", "x=0; echo $((x++ ? 1 : 2)); echo $x", 0, "2\n1\n");
+    h.expect("inc.unary.not", "x=1; echo $((!x++)); echo $x", 0, "0\n2\n");
+    h.expect("inc.unary.neg", "x=1; echo $((-x++)); echo $x", 0, "-1\n2\n");
+    h.expect("inc.unary.bitnot", "x=1; echo $((~x++)); echo $x", 0, "-2\n2\n");
+    h.expect("inc.unary.pos", "x=1; echo $((+x++)); echo $x", 0, "1\n2\n");
+
+    /* ---- lvalue restrictions: $x, ${x}, parentheses ---- */
+    h.expect("inc.dollar.pre", "x=2; echo $((++$x)); echo $x", 0, "2\n2\n");
+    h.expect("inc.brace.pre", "x=2; echo $((++${x})); echo $x", 0, "2\n2\n");
+    h.expect("inc.paren.pre", "x=2; echo $((++(x))); echo $x", 0, "2\n2\n");
+    h.expect(
+        "inc.dollar.post",
+        "x=2; echo $(($x++)); echo after",
+        1,
+        "nsh: arithmetic error: operand expected\n",
+    );
+    h.expect(
+        "inc.paren.post",
+        "x=2; echo $(((x)++)); echo after",
+        1,
+        "nsh: arithmetic error: operand expected\n",
+    );
+    h.expect(
+        "inc.bad.lit",
+        "echo $((0 && 1++))",
+        1,
+        "nsh: arithmetic error: operand expected\n",
+    );
+
+    /* ---- short-circuit arms parse but do not touch the variable ---- */
+    h.expect("inc.dead.and", "x=2; echo $((0 && x++)); echo $x", 0, "0\n2\n");
+    h.expect("inc.dead.or", "x=2; echo $((1 || x++)); echo $x", 0, "1\n2\n");
+    h.expect("inc.dead.tern", "x=2; echo $((0 ? x++ : 9)); echo $x", 0, "9\n2\n");
+    h.expect("inc.dead.tern2", "x=2; echo $((1 ? 8 : ++x)); echo $x", 0, "8\n2\n");
+    h.expect("inc.dead.pre", "x=2; echo $((0 && ++x)); echo $x", 0, "0\n2\n");
+
+    /* ---- compound assignments read the old left side before the RHS ---- */
+    h.expect("inc.comp.add", "x=2; echo $((x += ++x)); echo $x", 0, "5\n5\n");
+    h.expect("inc.comp.post", "x=2; echo $((x += x++)); echo $x", 0, "4\n4\n");
+    h.expect("inc.comp.sub", "x=2; echo $((x -= ++x)); echo $x", 0, "-1\n-1\n");
+    h.expect("inc.comp.mul", "x=2; echo $((x *= ++x)); echo $x", 0, "6\n6\n");
+    h.expect("inc.comp.assign", "x=2; echo $((x = x++ + 1)); echo $x", 0, "3\n3\n");
+    h.expect("inc.comp.other", "x=2; y=3; echo $((x += y++)); echo $x $y", 0, "5\n5 4\n");
+
+    /* ---- set -u: live ++ on an unset name errors, dead arm stays quiet ---- */
+    h.expect(
+        "inc.nounset.live",
+        "set -u; unset x; echo $((x++)); echo after",
+        1,
+        "nsh: x: unbound variable\n",
+    );
+    h.expect(
+        "inc.nounset.pre",
+        "set -u; unset x; echo $((++x)); echo after",
+        1,
+        "nsh: x: unbound variable\n",
+    );
+    h.expect("inc.nounset.defined", "set -u; x=; echo $((x++)); echo $x", 0, "0\n1\n");
+    h.expect("inc.nounset.dead", "set -u; unset x; echo $((0 && x++)); echo after", 0, "0\nafter\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
