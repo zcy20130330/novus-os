@@ -1546,6 +1546,231 @@ static int ext_flag_run(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
   return 1;
 }
 
+/* ---- splitting a preallocated run for a partial write --------------------
+ * A write that covers only some blocks of an unwritten run turns each block
+ * it lands in into an initialised one-block extent, leaving the blocks on
+ * either side unwritten. The leaf is rebuilt in sorted order and adjacent
+ * extents of the same kind are merged, so a sequential write into blocks
+ * 2..4 ends with the single extent it started with rather than three runs.
+ *
+ * The leaf has to have room for the two extra entries a middle-block split
+ * needs. The dry call (apply == 0) runs before the data block is written so
+ * a full inode root or leaf refuses without touching the medium; the apply
+ * call then rewrites the leaf (or the inode root) once the bytes are safely
+ * stored. A failed leaf write is put back from the untouched copy in g_blk,
+ * so the caller can fall back to the unwritten extent it started with. */
+static int ext_split_append(UINT8 *leaf, UINT32 *count, UINT32 max,
+                            UINT32 lblk, UINT32 raw, UINT64 phys) {
+  if (*count > 0u) {
+    UINT8  *pe = leaf + 12u + (*count - 1u) * 12u;
+    UINT32  pfirst = ext4_rd32(pe);
+    UINT32  praw = ext4_rd16(pe + 4);
+    UINT32  plen = (praw > 32768u) ? (praw & 0x7FFFu) : praw;
+    UINT32  nlen = (raw > 32768u) ? (raw & 0x7FFFu) : raw;
+    UINT64  pphys = ((UINT64)ext4_rd16(pe + 6) << 32) |
+                    (UINT64)ext4_rd32(pe + 8);
+    int     p_unwritten = (praw > 32768u);
+    int     n_unwritten = (raw > 32768u);
+    UINT32  merged = plen + nlen;
+    UINT32  limit = p_unwritten ? 0x7FFFu : 0x8000u;
+
+    if (p_unwritten == n_unwritten &&
+        (UINT64)pfirst + plen == (UINT64)lblk &&
+        pphys + plen == phys && merged <= limit) {
+      ext4_wr16(pe + 4, (UINT16)(p_unwritten ? (merged | 0x8000u) : merged));
+      return 0;
+    }
+  }
+  if (*count >= max) {
+    return 1;
+  }
+  {
+    UINT8 *e = leaf + 12u + (*count) * 12u;
+
+    ext4_wr32(e + 0, lblk);
+    ext4_wr16(e + 4, (UINT16)raw);
+    ext4_wr16(e + 6, (UINT16)(phys >> 32));
+    ext4_wr32(e + 8, (UINT32)(phys & 0xFFFFFFFFu));
+  }
+  (*count)++;
+  return 0;
+}
+
+/* Make logical block `lblk` a written extent inside an unwritten run. Returns
+ * 0 on success, 1 when the tree has no room for the split (nothing changed)
+ * and -1 on an I/O failure. */
+static int ext_unwritten_split_block(ext4_fs_t *fs, UINT32 ino,
+                                     ext4_inode_t *in, UINT32 lblk,
+                                     int apply) {
+  UINT8 *node = in->i_block;
+  UINT32 depth, entries, i, node_max = EXT4_EXTENTS_PER_LEAF;
+  UINT32 blk_max = (fs->block_size - 12u) / 12u;
+  UINT64 node_blk = 0;
+  int    in_root = 1;
+  UINT32 idx = 0xFFFFFFFFu;
+  UINT32 first = 0u, real = 0u, out = 0u;
+  UINT64 phys = 0u;
+  UINT8 *tmp;
+
+  if (ext4_rd16(in->i_block) != EXT4_EXTENT_MAGIC) {
+    return 1;
+  }
+  depth = ext4_rd16(in->i_block + 6);
+  entries = ext4_rd16(in->i_block + 2);
+  if (depth > EXT4_EXTENT_DEPTH_MAX || entries > EXT4_EXTENTS_PER_LEAF) {
+    return 1;
+  }
+  if (depth > 0u) {
+    UINT32 chosen = 0u;
+    int    found = 0;
+    UINT64 child;
+
+    for (i = 0u; i < entries; i++) {
+      if (ext4_rd32(in->i_block + 12u + i * 12u) <= lblk) {
+        chosen = i;
+        found = 1;
+      }
+    }
+    if (found == 0) {
+      return 1;
+    }
+    child = ((UINT64)ext4_rd16(in->i_block + 12u + chosen * 12u + 8) << 32) |
+            ext4_rd32(in->i_block + 12u + chosen * 12u + 4);
+    if (child == 0u) {
+      return 1;
+    }
+    if (depth == 1u) {
+      if (ext4_blk_read(fs, child, g_blk) != 0) {
+        return -1;
+      }
+      node_blk = child;
+      node = g_blk;
+      in_root = 0;
+      node_max = blk_max;
+    } else {
+      UINT32 me;
+      UINT64 leaf_blk;
+
+      if (ext4_blk_read(fs, child, g_blk3) != 0) {
+        return -1;
+      }
+      if (ext4_rd16(g_blk3) != EXT4_EXTENT_MAGIC ||
+          ext4_rd16(g_blk3 + 6) != 1u ||
+          ext4_rd16(g_blk3 + 2) > blk_max) {
+        return 1;
+      }
+      if (!ext4_csum_extent_block_ok(fs, ino, in->gen, g_blk3)) {
+        return 1;
+      }
+      me = ext4_rd16(g_blk3 + 2);
+      chosen = 0u;
+      found = 0;
+      for (i = 0u; i < me; i++) {
+        if (ext4_rd32(g_blk3 + 12u + i * 12u) <= lblk) {
+          chosen = i;
+          found = 1;
+        }
+      }
+      if (found == 0) {
+        return 1;
+      }
+      leaf_blk = ((UINT64)ext4_rd16(g_blk3 + 12u + chosen * 12u + 8) << 32) |
+                 ext4_rd32(g_blk3 + 12u + chosen * 12u + 4);
+      if (leaf_blk == 0u || ext4_blk_read(fs, leaf_blk, g_blk) != 0) {
+        return -1;
+      }
+      node_blk = leaf_blk;
+      node = g_blk;
+      in_root = 0;
+      node_max = blk_max;
+    }
+  }
+  if (ext4_rd16(node) != EXT4_EXTENT_MAGIC || ext4_rd16(node + 6) != 0u) {
+    return 1;
+  }
+  entries = ext4_rd16(node + 2);
+  if (entries > node_max) {
+    return 1;
+  }
+  if (!in_root && !ext4_csum_extent_block_ok(fs, ino, in->gen, node)) {
+    return 1;
+  }
+  for (i = 0u; i < entries; i++) {
+    const UINT8 *e = node + 12u + i * 12u;
+    UINT32 f = ext4_rd32(e);
+    UINT32 r = ext4_rd16(e + 4);
+    UINT32 l;
+
+    if (r <= 32768u) {
+      continue;
+    }
+    l = r & 0x7FFFu;
+    if (l == 0u || lblk < f || (UINT64)lblk >= (UINT64)f + l) {
+      continue;
+    }
+    idx = i;
+    first = f;
+    real = l;
+    phys = ((UINT64)ext4_rd16(e + 6) << 32) | (UINT64)ext4_rd32(e + 8);
+    break;
+  }
+  if (idx == 0xFFFFFFFFu) {
+    return 1;
+  }
+  tmp = g_blk3;
+  memset(tmp, 0, in_root ? (12u + node_max * 12u) : fs->block_size);
+  memcpy(tmp, node, 12u);
+  for (i = 0u; i < entries; i++) {
+    const UINT8 *e = node + 12u + i * 12u;
+    UINT32 f = ext4_rd32(e);
+    UINT32 r = ext4_rd16(e + 4);
+    UINT64 p = ((UINT64)ext4_rd16(e + 6) << 32) | (UINT64)ext4_rd32(e + 8);
+
+    if (i != idx) {
+      if (r != 0u && ext_split_append(tmp, &out, node_max, f, r, p) != 0) {
+        return 1;
+      }
+      continue;
+    }
+    if (lblk > first) {
+      if (ext_split_append(tmp, &out, node_max, first,
+                           (lblk - first) | 0x8000u, phys) != 0) {
+        return 1;
+      }
+    }
+    if (ext_split_append(tmp, &out, node_max, lblk, 1u,
+                         phys + (UINT64)(lblk - first)) != 0) {
+      return 1;
+    }
+    if ((UINT64)lblk + 1u < (UINT64)first + real) {
+      UINT32 sfirst = lblk + 1u;
+      UINT32 slen = (UINT32)((UINT64)first + real - sfirst);
+
+      if (ext_split_append(tmp, &out, node_max, sfirst, slen | 0x8000u,
+                           phys + (UINT64)(sfirst - first)) != 0) {
+        return 1;
+      }
+    }
+  }
+  if (out > node_max) {
+    return 1;
+  }
+  ext4_wr16(tmp + 2, (UINT16)out);
+  if (!apply) {
+    return 0;
+  }
+  if (in_root != 0) {
+    memcpy(in->i_block, tmp, sizeof(in->i_block));
+    return 0;
+  }
+  ext4_csum_extent_block(fs, ino, in->gen, tmp);
+  if (ext4_blk_write(fs, node_blk, tmp) != 0) {
+    (void)ext4_blk_write(fs, node_blk, node);
+    return -1;
+  }
+  return 0;
+}
+
 INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                  UINT32 len) {
   ext4_inode_t    in;
@@ -1619,6 +1844,7 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     int    rc;
     int    fresh_here = 0;
     int    unwritten = 0;
+    int    partial_unwritten = 0;
 
     if (n > len - done) {
       n = len - done;
@@ -1645,16 +1871,27 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
        * an extent insert is, so a failed inode write puts the old tree back. */
       wr_snap_extent_leaf(fs, &in, lblk);
       fr = ext_flag_run(fs, ino, &in, lblk, last, 0, &run_first, &run_len);
-      if (fr != 0) {
-        kputs("[EXT4] write into an unwritten extent is not supported; refused\n");
+      if (fr < 0) {
+        kputs("[EXT4] write: unwritten run flag update failed\n");
         goto partial;
       }
-      flipped = 1;
-      flip_first = run_first;
-      flip_len = run_len;
-      flip_off = (UINT64)run_first * fs->block_size;
-      zero_run_end = run_first + run_len;
-      changed = 1;
+      if (fr == 0) {
+        flipped = 1;
+        flip_first = run_first;
+        flip_len = run_len;
+        flip_off = (UINT64)run_first * fs->block_size;
+        zero_run_end = run_first + run_len;
+        changed = 1;
+      } else {
+        /* A write into part of the run splits one block out of it after the
+         * data is stored. Check the tree has room before writing anything so
+         * a full inode root or leaf refuses with the medium untouched. */
+        if (ext_unwritten_split_block(fs, ino, &in, lblk, 0) != 0) {
+          kputs("[EXT4] unwritten extent leaf full; write refused\n");
+          goto partial;
+        }
+        partial_unwritten = 1;
+      }
     }
     if (rc == 0) {
       /* The block has no space yet: give it one. Whichever layout the inode
@@ -1669,11 +1906,11 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
       }
       fresh_here = 1;
       memset(g_blk, 0, fs->block_size);
-    } else if (lblk < zero_run_end) {
-      /* A run released by this call: whatever the medium still holds in these
-       * blocks was never the file's data, so the part of the block this write
-       * does not cover has to read as zeros - exactly what it read as before
-       * the release. */
+    } else if (lblk < zero_run_end || unwritten != 0) {
+      /* A run released by this call, or a block about to be split out of an
+       * unwritten one: whatever the medium still holds in these blocks was
+       * never the file's data, so the part of the block this write does not
+       * cover has to read as zeros - exactly what it read as before. */
       memset(g_blk, 0, fs->block_size);
     } else if (ext4_blk_read(fs, phys, g_blk) != 0) {
       goto partial;
@@ -1684,6 +1921,13 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
         (void)ext4_free_block(fs, phys);
       }
       goto partial;
+    }
+    if (partial_unwritten != 0) {
+      if (ext_unwritten_split_block(fs, ino, &in, lblk, 1) != 0) {
+        kputs("[EXT4] write: unwritten extent split failed; refused\n");
+        goto partial;
+      }
+      changed = 1;
     }
     if (fresh_here != 0) {
       if (blockmap != 0) {
