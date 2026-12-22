@@ -1224,6 +1224,7 @@ fn main() {
     test_shell_posix_526(&mut h);
     test_shell_posix_527(&mut h);
     test_shell_posix_528(&mut h);
+    test_shell_posix_529(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6947,7 +6948,7 @@ fn test_shell_posix_504(h: &mut Harness) {
     h.expect("sed.missing_f_arg", "sed -f", 1, "sed: option requires an argument -- 'f'\n");
     h.expect("sed.unterminated_s", "sed 's/a/b' /sd5_504", 1, "sed: unterminated command\n");
     h.expect("sed.bad_s_flag", "sed 's/a/b/q' /sd5_504", 1, "sed: unknown option to `s'\n");
-    h.expect("sed.unsupported_cmd", "sed 'z' /sd5_504", 1, "sed: unsupported command\n");
+    h.expect("sed.unsupported_cmd", "sed 'u' /sd5_504", 1, "sed: unsupported command\n");
     h.expect("sed.y_len", "sed 'y/ab/c/' /sd5_504", 1, "sed: strings for `y' command are different lengths\n");
     h.expect("sed.bad_regex", "sed 's/[a/b/' /sd5_504", 1, "sed: invalid regular expression\n");
     h.expect("sed.missing_input", "sed '' /nope504", 2, "sed: can't read /nope504: No such file or directory\n");
@@ -8389,6 +8390,58 @@ fn test_shell_posix_528(h: &mut Harness) {
     h.expect("od.ld_skip16", "od -An -tfL -j16 -N16 /odfL_528", 0, "                             1\n");
     h.expect("od.ld_w17_warn", "od -An -tfL -w17 /odfL_528", 0, &format!("od: warning: invalid width 17; using 16 instead\n{}", ld_all));
     h.expect("od.ld_err17", "od -An -tf17 /odfL_528", 1, "od: invalid type string 'f17';\nthis system doesn't provide a 17-byte floating point type\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_529(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedfz.setup",
+        "mkdir -p /sfz529; printf 'a\\nb\\n' > /sfz529/f1; printf 'c\\n' > /sfz529/f2; printf 'z' > /sfz529/nonl; cp /sfz529/f1 /sfz529/edit; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- z: zap pattern space -------------------------------------- */
+    h.expect("sedfz.z_basic", "printf 'abc\\ndef\\n' | sed 'z'", 0, "\n\n");
+    h.expect("sedfz.z_p", "printf 'abc\\n' | sed -n 'z;p'", 0, "\n");
+    h.expect("sedfz.z_addr", "sed '2z' /sfz529/f1", 0, "a\n\n");
+    h.expect("sedfz.z_neg", "sed '1!z' /sfz529/f1", 0, "a\n\n");
+    h.expect("sedfz.z_last", "sed '$z' /sfz529/f1", 0, "a\n\n");
+    h.expect("sedfz.z_then_s", "printf 'abc\\n' | sed 'z; t; s/^$/NO/'", 0, "NO\n");
+    h.expect("sedfz.z_keeps_subflag", "printf 'abc\\n' | sed 's/a/x/; z; t; s/^$/NO/'", 0, "\n");
+    h.expect("sedfz.z_replace", "printf 'abc\\n' | sed 'z;s/^$/EMPTY/'", 0, "EMPTY\n");
+    h.expect("sedfz.z_group", "sed -n '1{z;p}' /sfz529/f1", 0, "\n");
+    h.expect("sedfz.z_append", "sed -e '1z' -e '1a X' /sfz529/f1", 0, "\nX\nb\n");
+    h.expect("sedfz.z_term", "printf 'ab\\0cd\\0' | sed -z 'z' | od -An -tx1", 0, " 00 00\n");
+    h.expect("sedfz.z_no_nl", "sed 'z' /sfz529/nonl", 0, "");
+
+    /* ---- F: print current input filename --------------------------- */
+    h.expect("sedfz.F_stdin", "printf 'abc\\n' | sed F", 0, "-\nabc\n");
+    h.expect("sedfz.F_stdin_n", "printf 'abc\\n' | sed -n F", 0, "-\n");
+    h.expect("sedfz.F_file", "sed F /sfz529/f1", 0, "/sfz529/f1\na\n/sfz529/f1\nb\n");
+    h.expect("sedfz.F_files", "sed F /sfz529/f1 /sfz529/f2", 0,
+        "/sfz529/f1\na\n/sfz529/f1\nb\n/sfz529/f2\nc\n");
+    h.expect("sedfz.F_mixed_stdin", "printf 'S\\n' | sed F /sfz529/f2 - /sfz529/f2", 0,
+        "/sfz529/f2\nc\n-\nS\n/sfz529/f2\nc\n");
+    h.expect("sedfz.F_explicit_dash", "printf 'X\\n' | sed F -", 0, "-\nX\n");
+    h.expect("sedfz.F_n_p", "sed -n 'F;p' /sfz529/f1", 0, "/sfz529/f1\na\n/sfz529/f1\nb\n");
+    h.expect("sedfz.F_addr", "sed -n '1F; p' /sfz529/f2", 0, "/sfz529/f2\nc\n");
+    h.expect("sedfz.F_neg", "sed -n '1!F; p' /sfz529/f1", 0, "a\n/sfz529/f1\nb\n");
+    h.expect("sedfz.F_sub", "sed -n 'F; 1s/a/A/; p' /sfz529/f1", 0,
+        "/sfz529/f1\nA\n/sfz529/f1\nb\n");
+    h.expect("sedfz.F_group", "sed -n '1{F;p}' /sfz529/f2", 0, "/sfz529/f2\nc\n");
+    h.expect("sedfz.F_N_same_file", "sed -n 'N;F;p' /sfz529/f1", 0, "/sfz529/f1\na\nb\n");
+    h.expect("sedfz.F_N_cross_file", "printf 'X\\n' | sed -n 'N;F;p' /sfz529/f2 -", 0, "-\nc\nX\n");
+    h.expect("sedfz.F_n_cross_file", "printf 'X\\n' | sed 'n;F' /sfz529/f2 -", 0, "c\n-\nX\n");
+    h.expect("sedfz.F_no_nl", "sed F /sfz529/nonl", 0, "/sfz529/nonl\nz");
+    h.expect("sedfz.F_term", "printf 'a\\0b\\0' | sed -z F | od -An -tx1", 0, " 2d 00 61 00 2d 00 62 00\n");
+    h.expect("sedfz.F_inplace", "sed -i F /sfz529/edit; cat /sfz529/edit", 0,
+        "/sfz529/edit\na\n/sfz529/edit\nb\n");
+    h.expect("sedfz.F_relative", "cd /sfz529; sed -n '1F' f1; cd /", 0, "f1\n");
+    h.expect("sedfz.F_and_z", "printf 'abc\\n' | sed -n 'F; z; p'", 0, "-\n\n");
 
     h.sh = Shell::new(0);
 }

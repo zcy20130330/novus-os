@@ -9,7 +9,8 @@
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
-//! `s///e`, `$`, regex, range and `!` addresses, `-n/-E/-r/-e/-f/-z`,
+//! `z` clear pattern, `F` print current input filename, `s///e`, `$`, regex,
+//! range and `!` addresses, `-n/-E/-r/-e/-f/-z`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! and multiple files/stdin. Not supported: POSIX collating locales.
 
@@ -70,6 +71,8 @@ const C_DELETE_FIRST: u8 = 27;
 const C_NEXT: u8 = 28;
 const C_APPEND_NEXT: u8 = 29;
 const C_EXEC: u8 = 30;
+const C_ZAP: u8 = 31;
+const C_FILENAME: u8 = 32;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -82,6 +85,7 @@ struct SedLine {
     off: u32,
     len: u32,
     nl: bool,
+    src: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -163,7 +167,7 @@ unsafe impl Sync for SedStore {}
 
 static SED: SedStore = SedStore {
     data: UnsafeCell::new([0u8; INPUT_MAX]),
-    lines: UnsafeCell::new([SedLine { off: 0, len: 0, nl: false }; MAX_LINES]),
+    lines: UnsafeCell::new([SedLine { off: 0, len: 0, nl: false, src: NONE16 }; MAX_LINES]),
     script: UnsafeCell::new([0u8; SCRIPT_MAX]),
     pat: UnsafeCell::new([0u8; PAT_MAX]),
     tmp: UnsafeCell::new([0u8; PAT_MAX]),
@@ -1446,6 +1450,8 @@ impl<'a> ParseCtx<'a> {
                     cmd.text_off = start as u16;
                     cmd.text_len = (end - start) as u16;
                 }
+                b'z' => cmd.kind = C_ZAP,
+                b'F' => cmd.kind = C_FILENAME,
                 b'p' => cmd.kind = C_PRINT,
                 b'P' => cmd.kind = C_PRINT_FIRST,
                 b'D' => cmd.kind = C_DELETE_FIRST,
@@ -1727,6 +1733,7 @@ fn load_input(
         let name: &[u8] = if single_stdin { b"-" } else { cmd.argv[operands[oi]] };
         oi += 1;
         let from_stdin = !no_stdin && name == b"-";
+        let src: u16 = if single_stdin { NONE16 } else { operands[oi - 1] as u16 };
         let mut fd: Option<u64> = None;
         if !from_stdin {
             let mut abs = [0u8; PATH_MAX];
@@ -1796,7 +1803,7 @@ fn load_input(
                     if nlines >= MAX_LINES || dlen >= INPUT_MAX {
                         overflow = true;
                     } else {
-                        set_line(nlines, SedLine { off: cur_off as u32, len: cur_len as u32, nl: true });
+                        set_line(nlines, SedLine { off: cur_off as u32, len: cur_len as u32, nl: true, src });
                         nlines += 1;
                     }
                     cur_off = dlen;
@@ -1821,7 +1828,7 @@ fn load_input(
             if nlines >= MAX_LINES || dlen + cur_len > INPUT_MAX {
                 overflow = true;
             } else {
-                set_line(nlines, SedLine { off: cur_off as u32, len: cur_len as u32, nl: false });
+                set_line(nlines, SedLine { off: cur_off as u32, len: cur_len as u32, nl: false, src });
                 nlines += 1;
             }
         }
@@ -1854,6 +1861,7 @@ struct RunCtx {
     lineno: usize,
     is_last: bool,
     nl: bool,
+    src: u16,
     deleted: bool,
     quit: bool,
     error: bool,
@@ -2350,7 +2358,7 @@ pub(super) fn cmd_sed(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    return run_script(shell, &script, loaded, no_auto, term, out, &mut wt, &mut rt);
+    return run_script(shell, &script, loaded, no_auto, term, out, &mut wt, &mut rt, cmd);
 }
 
 fn text_bytes(c: &SedCmd) -> &'static [u8] {
@@ -2782,6 +2790,7 @@ fn run_script(
     out: &mut dyn Sink,
     wt: &mut WTable,
     rt: &mut RTable,
+    cmd: &ShellCmd,
 ) -> i32 {
     let mut ost = OutState { started: false, ended_term: true, term };
 
@@ -2809,6 +2818,7 @@ fn run_script(
             lineno: li + 1,
             is_last: li + 1 == loaded.nlines,
             nl: rec.nl,
+            src: rec.src,
             deleted: false,
             quit: false,
             error: false,
@@ -2920,6 +2930,17 @@ fn run_script(
                             }
                             Some(false) => {}
                         }
+                    }
+                    C_ZAP => {
+                        plen = 0;
+                    }
+                    C_FILENAME => {
+                        let name: &[u8] = if r.src == NONE16 {
+                            b"-"
+                        } else {
+                            cmd.argv[r.src as usize]
+                        };
+                        emit_piece(out, &mut ost, name, true);
                     }
                     C_PRINT => {
                         let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
@@ -3196,6 +3217,7 @@ fn run_script(
                             r.lineno = li + 1;
                             r.is_last = li + 1 == loaded.nlines;
                             r.nl = rec2.nl;
+                            r.src = rec2.src;
                             subst_flag = false;
                         } else {
                             r.deleted = true;
@@ -3226,6 +3248,7 @@ fn run_script(
                             r.lineno = li + 1;
                             r.is_last = li + 1 == loaded.nlines;
                             r.nl = rec2.nl;
+                            r.src = rec2.src;
                             subst_flag = false;
                         } else {
                             r.quit = true;
@@ -3431,7 +3454,7 @@ fn run_in_place(
         {
             rt.rewind();
             let mut fsink = FdSink { fd, failed: false, err: &mut *out };
-            status = run_script(shell, script, loaded, no_auto, term, &mut fsink, wt, rt);
+            status = run_script(shell, script, loaded, no_auto, term, &mut fsink, wt, rt, cmd);
             write_failed = fsink.failed;
         }
         let _ = fs::close(fd);
