@@ -6,10 +6,10 @@
 //! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`,
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
-//! `a`, `i`, `c`, `y`, with line, `$`, regex, range and `!` addresses,
-//! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
-//! with optional backup and multiple files/stdin. Not supported: hold-space,
-//! branch/read/write/e commands and POSIX collating locales.
+//! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x` with line, `$`, regex, range
+//! and `!` addresses, `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]`
+//! in-place editing with optional backup and multiple files/stdin. Not
+//! supported: branch/read/write/e commands and POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -48,6 +48,11 @@ const C_APPEND: u8 = 7;
 const C_INSERT: u8 = 8;
 const C_CHANGE: u8 = 9;
 const C_TRANS: u8 = 10;
+const C_HOLD: u8 = 11;
+const C_HOLD_APPEND: u8 = 12;
+const C_GET_HOLD: u8 = 13;
+const C_GET_HOLD_APPEND: u8 = 14;
+const C_EXCHANGE: u8 = 15;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -132,6 +137,7 @@ struct SedStore {
     script: UnsafeCell<[u8; SCRIPT_MAX]>,
     pat: UnsafeCell<[u8; PAT_MAX]>,
     tmp: UnsafeCell<[u8; PAT_MAX]>,
+    hold: UnsafeCell<[u8; PAT_MAX]>,
     re: UnsafeCell<[ReProg; MAX_RE]>,
     maps: UnsafeCell<[[u8; 256]; MAX_MAPS]>,
 }
@@ -144,6 +150,7 @@ static SED: SedStore = SedStore {
     script: UnsafeCell::new([0u8; SCRIPT_MAX]),
     pat: UnsafeCell::new([0u8; PAT_MAX]),
     tmp: UnsafeCell::new([0u8; PAT_MAX]),
+    hold: UnsafeCell::new([0u8; PAT_MAX]),
     re: UnsafeCell::new([ReProg::blank(false); MAX_RE]),
     maps: UnsafeCell::new([[0u8; 256]; MAX_MAPS]),
 };
@@ -162,6 +169,9 @@ fn pat_ptr() -> *mut u8 {
 }
 fn tmp_ptr() -> *mut u8 {
     SED.tmp.get() as *mut u8
+}
+fn hold_ptr() -> *mut u8 {
+    SED.hold.get() as *mut u8
 }
 fn re_ptr(i: usize) -> *mut ReProg {
     unsafe { (SED.re.get() as *mut ReProg).add(i) }
@@ -1295,6 +1305,11 @@ impl<'a> ParseCtx<'a> {
                 b'q' => cmd.kind = C_QUIT,
                 b'Q' => cmd.kind = C_QUITS,
                 b'=' => cmd.kind = C_NUM,
+                b'h' => cmd.kind = C_HOLD,
+                b'H' => cmd.kind = C_HOLD_APPEND,
+                b'g' => cmd.kind = C_GET_HOLD,
+                b'G' => cmd.kind = C_GET_HOLD_APPEND,
+                b'x' => cmd.kind = C_EXCHANGE,
                 b'a' | b'i' | b'c' => {
                     cmd.kind = if c == b'a' {
                         C_APPEND
@@ -2137,6 +2152,8 @@ fn run_script(
     /* Runtime per-command range state and pending append list. */
     let mut in_range = [false; MAX_CMDS];
     let mut pending = [0u16; MAX_CMDS];
+    let hp = hold_ptr();
+    let mut hlen = 0usize;
     let runtime_rc = loaded.rc;
 
     let mut li = 0usize;
@@ -2290,6 +2307,78 @@ fn run_script(
                         while k < cur.len() {
                             cur[k] = unsafe { *mp.add(cur[k] as usize) };
                             k += 1;
+                        }
+                    }
+                    C_HOLD | C_HOLD_APPEND | C_GET_HOLD | C_GET_HOLD_APPEND | C_EXCHANGE => {
+                        match c.kind {
+                            C_HOLD => {
+                                if plen > PAT_MAX {
+                                    out.write_err(b"sed: hold space too long (limit 16384 bytes)\n");
+                                    return 1;
+                                }
+                                unsafe {
+                                    if plen > 0 {
+                                        core::ptr::copy_nonoverlapping(pat, hp, plen);
+                                    }
+                                }
+                                hlen = plen;
+                            }
+                            C_HOLD_APPEND => {
+                                if hlen + 1 + plen > PAT_MAX {
+                                    out.write_err(b"sed: hold space too long (limit 16384 bytes)\n");
+                                    return 1;
+                                }
+                                unsafe {
+                                    *hp.add(hlen) = b'\n';
+                                    if plen > 0 {
+                                        core::ptr::copy_nonoverlapping(pat, hp.add(hlen + 1), plen);
+                                    }
+                                }
+                                hlen += 1 + plen;
+                            }
+                            C_GET_HOLD => {
+                                unsafe {
+                                    if hlen > 0 {
+                                        core::ptr::copy_nonoverlapping(hp, pat, hlen);
+                                    }
+                                }
+                                plen = hlen;
+                            }
+                            C_GET_HOLD_APPEND => {
+                                if plen + 1 + hlen > PAT_MAX {
+                                    out.write_err(b"sed: pattern space too long (limit 16384 bytes)\n");
+                                    return 1;
+                                }
+                                unsafe {
+                                    *pat.add(plen) = b'\n';
+                                    if hlen > 0 {
+                                        core::ptr::copy_nonoverlapping(hp, pat.add(plen + 1), hlen);
+                                    }
+                                }
+                                plen += 1 + hlen;
+                            }
+                            C_EXCHANGE => {
+                                if plen > PAT_MAX || hlen > PAT_MAX {
+                                    out.write_err(b"sed: hold space too long (limit 16384 bytes)\n");
+                                    return 1;
+                                }
+                                let tp = tmp_ptr();
+                                unsafe {
+                                    if plen > 0 {
+                                        core::ptr::copy_nonoverlapping(pat, tp, plen);
+                                    }
+                                    if hlen > 0 {
+                                        core::ptr::copy_nonoverlapping(hp, pat, hlen);
+                                    }
+                                    if plen > 0 {
+                                        core::ptr::copy_nonoverlapping(tp, hp, plen);
+                                    }
+                                }
+                                let old_plen = plen;
+                                plen = hlen;
+                                hlen = old_plen;
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}

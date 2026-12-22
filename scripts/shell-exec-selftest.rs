@@ -1215,6 +1215,7 @@ fn main() {
     test_shell_posix_517(&mut h);
     test_shell_posix_518(&mut h);
     test_shell_posix_519(&mut h);
+    test_shell_posix_520(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7987,6 +7988,39 @@ fn test_shell_posix_519(h: &mut Harness) {
     h.expect("sedi.dir_untouched", "cat /sdi519/ff", 0, "a\n");
     h.expect("sedi.dir", "sed -i 's/a/b/' /sdi519", 4, "sed: read error on /sdi519: Is a directory\n");
     h.expect("sedi.bad_option", "sed --bogus 's/a/b/' /sdi519/f1", 1, "sed: unrecognized option '--bogus'\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_520(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedh.setup",
+        "mkdir -p /sdc520; printf 'a\\nb\\n' > /sdc520/fi; printf 'a\\n' > /sdc520/fa; printf 'b\\n' > /sdc520/fb; printf 'a\\n' > /sdc520/fga; printf 'b\\n' > /sdc520/fgb; printf 'a\\nb\\nc\\n' > /sdc520/fabc; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- hold-space h/H/g/G/x --------------------------------------- */
+    h.expect("sedh.h_H_x_p", "printf 'a\\nb\\nc\\n' | sed -n '1h;2H;3x;3p'", 0, "a\nb\n");
+    h.expect("sedh.H_leading_nl", "printf 'a\\nb\\n' | sed -n 'H;$x;$p'", 0, "\na\nb\n");
+    h.expect("sedh.H_three", "printf 'a\\nb\\nc\\n' | sed -n 'H;$x;$p'", 0, "\na\nb\nc\n");
+    h.expect("sedh.h_G_multi", "printf 'a\\nb\\n' | sed -n '1h;2G;p'", 0, "a\nb\na\n");
+    h.expect("sedh.h_g_replace", "printf 'a\\nb\\n' | sed -n '1h;2g;p'", 0, "a\na\n");
+    h.expect("sedh.x_cycle", "printf 'a\\nb\\n' | sed -n '1x;2x;p'", 0, "\na\n");
+    h.expect("sedh.x_chain", "printf 'a\\nb\\nc\\n' | sed -n '1h;2x;3x;3p'", 0, "b\n");
+    h.expect("sedh.x_then_g", "printf 'a\\nb\\n' | sed -n '1h;2x;2g;2p'", 0, "b\n");
+    h.expect("sedh.g_clears", "printf 'a\\nb\\n' | sed '2g'", 0, "a\n\n");
+    h.expect("sedh.hg_same", "printf 'x\\n' | sed -n 'h;g;p'", 0, "x\n");
+    h.expect("sedh.auto_G_last", "printf 'one\\ntwo\\n' | sed '1h;$G'", 0, "one\ntwo\none\n");
+    h.expect("sedh.g_then_s", "printf 'a\\nb\\n' | sed -n '1h;2g;2s/a/A/;2p'", 0, "A\n");
+    h.expect("sedh.H_on_2", "printf 'one\\ntwo\\n' | sed -n '2h;3H;3g;p'", 0, "one\ntwo\n");
+    h.expect("sedh.file_G", "sed '1h;$G' /sdc520/fabc", 0, "a\nb\nc\na\n");
+    h.expect("sedh.multi_hold_persist", "sed '1h;$G' /sdc520/fga /sdc520/fgb", 0, "a\nb\na\n");
+
+    /* ---- hold space with in-place editing -------------------------- */
+    h.expect("sedh.inplace_hold", "sed -i '1h;$G' /sdc520/fi; cat /sdc520/fi", 0, "a\nb\na\n");
+    h.expect("sedh.inplace_reset", "sed -i '1h;$G' /sdc520/fa /sdc520/fb; cat /sdc520/fa; printf '|'; cat /sdc520/fb", 0,
+        "a\na\n|b\nb\n");
 
     h.sh = Shell::new(0);
 }
