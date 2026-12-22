@@ -1,0 +1,672 @@
+//! `uniq`: filter adjacent matching lines.
+//!
+//! nsh had no `uniq` builtin, so the standard `sort | uniq -c` pipeline
+//! failed with "uniq: command not found". Implementation is allocator-free:
+//! memory pipeline input is sliced directly, while descriptor input is scanned
+//! to line bounds and rewound through `lseek`, so arbitrarily long lines are
+//! not truncated by a fixed line buffer. Comparison keys can skip leading
+//! fields (`-f`), characters (`-s`) and limit the checked width (`-w`), with
+//! optional ASCII case folding (`-i`) and NUL-terminated lines (`-z`).
+
+use super::{to_str, Cmd, FileSink, Sink, Stdin, Shell, PATH_MAX};
+use crate::fs;
+
+const UNIQ_USAGE: &[u8] =
+    b"usage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n";
+
+#[derive(Clone, Copy)]
+struct UniqOpts {
+    count: bool,
+    repeated: bool,
+    unique: bool,
+    ignore_case: bool,
+    skip_fields: u64,
+    skip_chars: u64,
+    max_chars: Option<u64>,
+    term: u8,
+}
+
+impl UniqOpts {
+    fn new() -> UniqOpts {
+        UniqOpts {
+            count: false,
+            repeated: false,
+            unique: false,
+            ignore_case: false,
+            skip_fields: 0,
+            skip_chars: 0,
+            max_chars: None,
+            term: b'\n',
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LineRef {
+    start: u64,
+    len: u64,
+    key_off: u64,
+    key_len: u64,
+}
+
+enum Input<'a> {
+    Mem(&'a [u8]),
+    Fd(u64),
+}
+
+impl<'a> Input<'a> {
+    /// Read up to `buf.len()` bytes at absolute offset `off`.
+    /// Returns a negative kernel errno on descriptor read failure.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> i64 {
+        match self {
+            Input::Mem(data) => {
+                if off >= data.len() as u64 {
+                    return 0;
+                }
+                let at = off as usize;
+                let n = buf.len().min(data.len() - at);
+                buf[..n].copy_from_slice(&data[at..at + n]);
+                n as i64
+            }
+            Input::Fd(fd) => {
+                if fs::lseek(*fd, off as i64, fs::SEEK_SET) < 0 {
+                    return -1;
+                }
+                fs::read(*fd, buf)
+            }
+        }
+    }
+}
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+fn is_blank(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn fold(b: u8, ignore_case: bool) -> u8 {
+    if ignore_case && b.is_ascii_uppercase() {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn parse_u64(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &b in s.iter() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+    }
+    Some(v)
+}
+
+fn scan_line(input: &Input<'_>, start: u64, term: u8) -> Result<(u64, bool), ()> {
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut off: u64 = 0;
+    loop {
+        let r = input.read_at(start.saturating_add(off), &mut buf);
+        if r < 0 {
+            return Err(());
+        }
+        if r == 0 {
+            return Ok((off, false));
+        }
+        let n = r as usize;
+        for k in 0..n {
+            if buf[k] == term {
+                return Ok((off + k as u64, true));
+            }
+        }
+        off += n as u64;
+    }
+}
+
+/// Compute the comparison key offset/length inside one line.
+///
+/// `-f N` skips N fields following GNU uniq: leading blanks are skipped before
+/// each field, then non-blank bytes are skipped; the blank terminating the Nth
+/// field stays in the key (so `a b` and `a  b` remain distinct after `-f1`).
+fn key_range(
+    input: &Input<'_>,
+    start: u64,
+    len: u64,
+    o: &UniqOpts,
+) -> Result<(u64, u64), ()> {
+    let mut off: u64 = 0;
+    let mut fields_done: u64 = 0;
+    let mut in_field = false;
+    let mut buf = [0u8; 256];
+    'outer: while off < len && fields_done < o.skip_fields {
+        let want = (len - off).min(buf.len() as u64) as usize;
+        let r = input.read_at(start.saturating_add(off), &mut buf[..want]);
+        if r < 0 {
+            return Err(());
+        }
+        if r == 0 {
+            break;
+        }
+        for &b in buf[..r as usize].iter() {
+            if in_field {
+                if is_blank(b) {
+                    fields_done += 1;
+                    in_field = false;
+                    if fields_done >= o.skip_fields {
+                        /* Leave the delimiter blank in the key. */
+                        break 'outer;
+                    }
+                    /* Consumed as leading blank before the next field. */
+                    off += 1;
+                } else {
+                    off += 1;
+                }
+            } else if is_blank(b) {
+                off += 1;
+            } else {
+                in_field = true;
+                off += 1;
+            }
+        }
+    }
+    off = off.saturating_add(o.skip_chars).min(len);
+    let mut key_len = len - off;
+    if let Some(w) = o.max_chars {
+        if w < key_len {
+            key_len = w;
+        }
+    }
+    Ok((start.saturating_add(off), key_len))
+}
+
+fn same_line(
+    input: &Input<'_>,
+    a: &LineRef,
+    b: &LineRef,
+    o: &UniqOpts,
+) -> Result<bool, ()> {
+    let mut ia: u64 = 0;
+    let mut ib: u64 = 0;
+    let mut ba = [0u8; 512];
+    let mut bb = [0u8; 512];
+    while ia < a.key_len && ib < b.key_len {
+        let wa = (a.key_len - ia).min(ba.len() as u64) as usize;
+        let wb = (b.key_len - ib).min(bb.len() as u64) as usize;
+        let ra = input.read_at(a.key_off.saturating_add(ia), &mut ba[..wa]);
+        if ra < 0 {
+            return Err(());
+        }
+        let rb = input.read_at(b.key_off.saturating_add(ib), &mut bb[..wb]);
+        if rb < 0 {
+            return Err(());
+        }
+        if ra == 0 || rb == 0 {
+            break;
+        }
+        let n = (ra as usize).min(rb as usize);
+        for k in 0..n {
+            if fold(ba[k], o.ignore_case) != fold(bb[k], o.ignore_case) {
+                return Ok(false);
+            }
+        }
+        ia += n as u64;
+        ib += n as u64;
+    }
+    Ok(ia == a.key_len && ib == b.key_len)
+}
+
+fn emit_raw(input: &Input<'_>, line: &LineRef, o: &UniqOpts, out: &mut dyn Sink) -> bool {
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut off: u64 = 0;
+    while off < line.len {
+        let want = (line.len - off).min(buf.len() as u64) as usize;
+        let r = input.read_at(line.start.saturating_add(off), &mut buf[..want]);
+        if r <= 0 {
+            return false;
+        }
+        out.write(&buf[..r as usize]);
+        off += r as u64;
+    }
+    out.write(&[o.term]);
+    true
+}
+
+fn write_count(out: &mut dyn Sink, n: u64) {
+    let mut digits = [0u8; 24];
+    let mut at = digits.len();
+    let mut v = n;
+    if v == 0 {
+        at -= 1;
+        digits[at] = b'0';
+    } else {
+        while v > 0 {
+            at -= 1;
+            digits[at] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let nd = digits.len() - at;
+    let mut pad = 7usize.saturating_sub(nd);
+    while pad > 0 {
+        out.write(b" ");
+        pad -= 1;
+    }
+    out.write(&digits[at..]);
+    out.write(b" ");
+}
+
+fn group_selected(o: &UniqOpts, count: u64) -> bool {
+    match (o.repeated, o.unique) {
+        (true, true) => false,
+        (true, false) => count > 1,
+        (false, true) => count == 1,
+        (false, false) => true,
+    }
+}
+
+fn emit_group(
+    input: &Input<'_>,
+    line: &LineRef,
+    count: u64,
+    o: &UniqOpts,
+    out: &mut dyn Sink,
+) -> i32 {
+    if !group_selected(o, count) {
+        return 0;
+    }
+    if o.count {
+        write_count(out, count);
+    }
+    if emit_raw(input, line, o, out) {
+        0
+    } else {
+        puts(out, "uniq: read error\n");
+        1
+    }
+}
+
+fn run_uniq(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
+    let mut prev: Option<LineRef> = None;
+    let mut prev_count: u64 = 0;
+    let mut next_start: u64 = 0;
+    loop {
+        let (len, has_term) = match scan_line(input, next_start, o.term) {
+            Ok(v) => v,
+            Err(()) => {
+                puts(out, "uniq: read error\n");
+                return 1;
+            }
+        };
+        if len == 0 && !has_term {
+            break;
+        }
+        let (key_off, key_len) = match key_range(input, next_start, len, o) {
+            Ok(v) => v,
+            Err(()) => {
+                puts(out, "uniq: read error\n");
+                return 1;
+            }
+        };
+        let cur = LineRef {
+            start: next_start,
+            len,
+            key_off,
+            key_len,
+        };
+        match prev {
+            None => {
+                prev = Some(cur);
+                prev_count = 1;
+            }
+            Some(p) => {
+                let same = match same_line(input, &p, &cur, o) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        puts(out, "uniq: read error\n");
+                        return 1;
+                    }
+                };
+                if same {
+                    prev_count += 1;
+                } else {
+                    if emit_group(input, &p, prev_count, o, out) != 0 {
+                        return 1;
+                    }
+                    prev = Some(cur);
+                    prev_count = 1;
+                }
+            }
+        }
+        if has_term {
+            next_start = next_start.saturating_add(len).saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if let Some(p) = prev {
+        if emit_group(input, &p, prev_count, o, out) != 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+pub(super) fn cmd_uniq(
+    shell: &mut Shell,
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut o = UniqOpts::new();
+    let mut operands: [&[u8]; 3] = [b""; 3];
+    let mut nops = 0usize;
+    let mut i = 1usize;
+    while i < cmd.argc && i < 64 {
+        let a = cmd.argv[i];
+        if a == b"--" {
+            i += 1;
+            while i < cmd.argc {
+                if nops >= 3 {
+                    puts(out, "uniq: extra operand '");
+                    putb(out, cmd.argv[i]);
+                    puts(out, "'\n");
+                    out.write(UNIQ_USAGE);
+                    return 1;
+                }
+                operands[nops] = cmd.argv[i];
+                nops += 1;
+                i += 1;
+            }
+            break;
+        }
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            for k in 0..body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+            }
+            let name: &[u8] = match eq_at {
+                Some(k) => &body[..k],
+                None => body,
+            };
+            let eq: Option<&[u8]> = match eq_at {
+                Some(k) => Some(&body[k + 1..]),
+                None => None,
+            };
+            let noarg = name == b"count"
+                || name == b"repeated"
+                || name == b"unique"
+                || name == b"ignore-case"
+                || name == b"zero-terminated";
+            let arg = name == b"skip-fields"
+                || name == b"skip-chars"
+                || name == b"check-chars";
+            if (!noarg && !arg) || (noarg && eq.is_some()) {
+                puts(out, "uniq: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(UNIQ_USAGE);
+                return 2;
+            }
+            if name == b"count" {
+                o.count = true;
+            } else if name == b"repeated" {
+                o.repeated = true;
+            } else if name == b"unique" {
+                o.unique = true;
+            } else if name == b"ignore-case" {
+                o.ignore_case = true;
+            } else if name == b"zero-terminated" {
+                o.term = 0;
+            } else {
+                let val: &[u8];
+                if let Some(v) = eq {
+                    val = v;
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    val = cmd.argv[i];
+                } else {
+                    puts(out, "uniq: option '--");
+                    putb(out, name);
+                    puts(out, "' requires an argument\n");
+                    out.write(UNIQ_USAGE);
+                    return 2;
+                }
+                let num = match parse_u64(val) {
+                    Some(v) => v,
+                    None => {
+                        puts(out, "uniq: invalid number: ");
+                        putb(out, val);
+                        puts(out, "\n");
+                        return 1;
+                    }
+                };
+                if name == b"skip-fields" {
+                    o.skip_fields = num;
+                } else if name == b"skip-chars" {
+                    o.skip_chars = num;
+                } else {
+                    o.max_chars = Some(num);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a.len() >= 2 && a[0] == b'-' {
+            let mut j = 1usize;
+            while j < a.len() {
+                let ch = a[j];
+                match ch {
+                    b'c' => {
+                        o.count = true;
+                        j += 1;
+                    }
+                    b'd' => {
+                        o.repeated = true;
+                        j += 1;
+                    }
+                    b'u' => {
+                        o.unique = true;
+                        j += 1;
+                    }
+                    b'i' => {
+                        o.ignore_case = true;
+                        j += 1;
+                    }
+                    b'z' => {
+                        o.term = 0;
+                        j += 1;
+                    }
+                    b'f' | b's' | b'w' => {
+                        let val: &[u8];
+                        if j + 1 < a.len() {
+                            val = &a[j + 1..];
+                        } else if i + 1 < cmd.argc {
+                            i += 1;
+                            val = cmd.argv[i];
+                        } else {
+                            puts(out, "uniq: option requires an argument -- '");
+                            out.write(&[ch]);
+                            puts(out, "'\n");
+                            out.write(UNIQ_USAGE);
+                            return 2;
+                        }
+                        let num = match parse_u64(val) {
+                            Some(v) => v,
+                            None => {
+                                puts(out, "uniq: invalid number: ");
+                                putb(out, val);
+                                puts(out, "\n");
+                                return 1;
+                            }
+                        };
+                        if ch == b'f' {
+                            o.skip_fields = num;
+                        } else if ch == b's' {
+                            o.skip_chars = num;
+                        } else {
+                            o.max_chars = Some(num);
+                        }
+                        j = a.len();
+                    }
+                    _ => {
+                        puts(out, "uniq: invalid option -- '");
+                        out.write(&[ch]);
+                        puts(out, "'\n");
+                        out.write(UNIQ_USAGE);
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if nops >= 3 {
+            puts(out, "uniq: extra operand '");
+            putb(out, a);
+            puts(out, "'\n");
+            out.write(UNIQ_USAGE);
+            return 1;
+        }
+        operands[nops] = a;
+        nops += 1;
+        i += 1;
+    }
+    if nops > 2 {
+        puts(out, "uniq: extra operand '");
+        putb(out, operands[2]);
+        puts(out, "'\n");
+        out.write(UNIQ_USAGE);
+        return 1;
+    }
+
+    /* Open input first: a missing input must not truncate the output file. */
+    let mut in_mem: [u8; super::SPILL_RAM] = [0u8; super::SPILL_RAM];
+    let mut in_fd: Option<u64> = None;
+    let mut in_stdin = false;
+    let input_operand: Option<&[u8]> = if nops >= 1 { Some(operands[0]) } else { None };
+    let use_stdin = match input_operand {
+        None => true,
+        Some(p) => p == b"-",
+    };
+    if use_stdin {
+        in_stdin = true;
+    } else {
+        let path = input_operand.unwrap();
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(path, &mut abs);
+        if n == 0 {
+            puts(out, "uniq: bad path\n");
+            return 1;
+        }
+        let ap = to_str(&abs[..n]);
+        match fs::stat(ap) {
+            Some(st) if st.mode == fs::MODE_DIR => {
+                puts(out, "uniq: ");
+                putb(out, path);
+                puts(out, ": is a directory\n");
+                return 1;
+            }
+            None => {
+                puts(out, "uniq: ");
+                putb(out, path);
+                puts(out, ": no such file\n");
+                return 1;
+            }
+            Some(_) => {}
+        }
+        match fs::open(ap, false) {
+            Some(f) => in_fd = Some(f),
+            None => {
+                puts(out, "uniq: ");
+                putb(out, path);
+                puts(out, ": no such file\n");
+                return 1;
+            }
+        }
+    }
+
+    let status;
+    if nops >= 2 {
+        let path = operands[1];
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(path, &mut abs);
+        if n == 0 {
+            puts(out, "uniq: bad path\n");
+            status = 1;
+        } else {
+            let ap = to_str(&abs[..n]);
+            match fs::open_flags(ap, fs::CREATE | fs::TRUNC) {
+                Some(f) => {
+                    let mut fsink = FileSink::new(f);
+                    let mut st =
+                        run_input(&mut in_mem, &mut in_fd, in_stdin, stdin, &o, &mut fsink);
+                    if !fsink.ok() {
+                        puts(out, "uniq: write error\n");
+                        st = 1;
+                    }
+                    fs::close(f);
+                    status = st;
+                }
+                None => {
+                    puts(out, "uniq: ");
+                    putb(out, path);
+                    puts(out, ": cannot write\n");
+                    status = 1;
+                }
+            }
+        }
+    } else {
+        status = run_input(&mut in_mem, &mut in_fd, in_stdin, stdin, &o, out);
+    }
+    if let Some(f) = in_fd {
+        fs::close(f);
+    }
+    status
+}
+
+fn run_input(
+    in_mem: &mut [u8; super::SPILL_RAM],
+    in_fd: &mut Option<u64>,
+    in_stdin: bool,
+    stdin: &mut Stdin,
+    o: &UniqOpts,
+    out: &mut dyn Sink,
+) -> i32 {
+    if in_stdin {
+        if let Some(fd) = stdin.fd() {
+            let input = Input::Fd(fd);
+            return run_uniq(&input, o, out);
+        }
+        let mut n = 0usize;
+        while n < in_mem.len() {
+            let r = stdin.read(&mut in_mem[n..]);
+            if r == 0 {
+                break;
+            }
+            n += r;
+        }
+        let input = Input::Mem(&in_mem[..n]);
+        return run_uniq(&input, o, out);
+    }
+    match *in_fd {
+        Some(fd) => {
+            let input = Input::Fd(fd);
+            run_uniq(&input, o, out)
+        }
+        None => 1,
+    }
+}

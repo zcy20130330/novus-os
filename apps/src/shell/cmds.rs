@@ -9,6 +9,7 @@
 
 use super::{to_str, Capture, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
 use super::cut::cmd_cut;
+use super::uniq::cmd_uniq;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -8308,6 +8309,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("head", cmd_head),
     ("tail", cmd_tail),
     ("cut", cmd_cut),
+    ("uniq", cmd_uniq),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("unalias", cmd_unalias),

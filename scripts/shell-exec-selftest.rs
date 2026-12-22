@@ -1186,6 +1186,7 @@ fn main() {
     test_shell_posix_487(&mut h);
     test_shell_posix_488(&mut h);
     test_shell_posix_489(&mut h);
+    test_shell_posix_490(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5439,6 +5440,95 @@ fn test_shell_posix_489(h: &mut Harness) {
              "cut: only one type of list may be specified\n");
     h.expect("cut489.long_bad_delim", "printf 'a:b\\n' | cut --delimiter=:: --fields=1", 1,
              "cut: the delimiter must be a single character\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 490: `uniq` builtin (counts, duplicate/unique filters, key skips, -z).
+fn test_shell_posix_490(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("uniq.basic", "printf 'a\\na\\nb\\nc\\nc\\nc\\n' | uniq", 0, "a\nb\nc\n");
+    h.expect("uniq.count", "printf 'a\\na\\nb\\nc\\nc\\nc\\n' | uniq -c", 0,
+             "      2 a\n      1 b\n      3 c\n");
+    h.expect("uniq.dup", "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -d", 0, "a\nc\n");
+    h.expect("uniq.unique", "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -u", 0, "b\n");
+    h.expect("uniq.dup_unique", "printf 'a\\na\\nb\\n' | uniq -d -u", 0, "");
+    h.expect("uniq.count_dup", "printf 'a\\na\\nb\\nc\\nc\\nc\\n' | uniq -cd", 0,
+             "      2 a\n      3 c\n");
+    h.expect("uniq.count_unique", "printf 'a\\na\\nb\\nc\\n' | uniq -cu", 0,
+             "      1 b\n      1 c\n");
+    h.expect("uniq.ignore_case", "printf 'A\\na\\nB\\nb\\n' | uniq -i", 0, "A\nB\n");
+    h.expect("uniq.ignore_case_count", "printf 'A\\na\\nB\\n' | uniq -ci", 0,
+             "      2 A\n      1 B\n");
+    h.expect("uniq.skip_fields", "printf 'a x\\na x\\nb y\\na y\\n' | uniq -f1", 0,
+             "a x\nb y\n");
+    h.expect("uniq.skip_two_fields",
+             "printf 'a b c\\na b d\\na b d\\n' | uniq -f2 -c", 0,
+             "      1 a b c\n      2 a b d\n");
+    h.expect("uniq.skip_fields_leading",
+             "printf 'a b c\\n  a b c\\n' | uniq -f1 -c", 0, "      2 a b c\n");
+    h.expect("uniq.skip_fields_spacing",
+             "printf 'a b c\\na  b c\\n' | uniq -f1 -c", 0,
+             "      1 a b c\n      1 a  b c\n");
+    h.expect("uniq.skip_fields_chars",
+             "printf 'a b c\\na  b c\\n' | uniq -f1 -s1 -c", 0,
+             "      1 a b c\n      1 a  b c\n");
+    h.expect("uniq.skip_fields_chars_equal",
+             "printf ' a b c\\na b c\\n' | uniq -f1 -s1 -c", 0, "      2  a b c\n");
+    h.expect("uniq.skip_chars", "printf 'xab\\nyab\\nzcd\\n' | uniq -s1", 0, "xab\nzcd\n");
+    h.expect("uniq.width", "printf 'abcdef\\nabcxyz\\nabc\\n' | uniq -w3 -c", 0,
+             "      3 abcdef\n");
+    h.expect("uniq.width_zero", "printf 'a\\nb\\nb\\n' | uniq -w0 -c", 0,
+             "      3 a\n");
+    h.expect("uniq.width_distinct", "printf 'abcd\\nabce\\n' | uniq -w3", 0, "abcd\n");
+    h.expect("uniq.combo_key", "printf 'a x123\\na x124\\na x199\\n' | uniq -f1 -s1 -w2", 0,
+             "a x123\n");
+    h.expect("uniq.empty_input", "printf '' | uniq", 0, "");
+    h.expect("uniq.empty_count", "printf '' | uniq -c", 0, "");
+    h.expect("uniq.blank_lines", "printf '\\n\\n\\na\\n\\n' | uniq -c", 0,
+             "      3 \n      1 a\n      1 \n");
+    h.expect("uniq.no_trailing_newline", "printf 'a\\na' | uniq -c", 0,
+             "      2 a\n");
+    h.expect("uniq.file", "printf 'x\\nx\\ny\\n' > /uf; uniq -c /uf", 0,
+             "      2 x\n      1 y\n");
+    h.expect("uniq.stdin_dash", "printf 'a\\na\\n' | uniq -c -", 0, "      2 a\n");
+    h.expect("uniq.double_dash_stdin", "printf 'a\\na\\nb\\n' | uniq -c -- -", 0,
+             "      2 a\n      1 b\n");
+    h.expect("uniq.output_file", "printf 'a\\na\\nb\\n' > /uin; uniq -c /uin /uout; cat /uout", 0,
+             "      2 a\n      1 b\n");
+    h.expect("uniq.zero_bytes", "printf 'a\\0a\\0b\\0' | uniq -z", 0, "a\0b\0");
+    h.expect("uniq.zero_count", "printf 'a\\0a\\0b\\0' | uniq -z -c", 0,
+             "      2 a\0      1 b\0");
+    h.expect("uniq.zero_unterminated", "printf 'a\\0a' | uniq -z", 0, "a\0");
+    h.expect("uniq.long_count_dup", "printf 'a\\na\\nb\\n' | uniq --count --repeated", 0,
+             "      2 a\n");
+    h.expect("uniq.long_fields_eq",
+             "printf 'a x\\na x\\nb y\\n' | uniq --skip-fields=1 --count", 0,
+             "      2 a x\n      1 b y\n");
+    h.expect("uniq.long_fields_sep",
+             "printf 'a x\\na x\\nb y\\n' | uniq --skip-fields 1 --count", 0,
+             "      2 a x\n      1 b y\n");
+    h.expect("uniq.long_chars_width",
+             "printf 'xabcd\\nxabce\\nyzzzz\\n' | uniq --skip-chars=1 --check-chars=3", 0,
+             "xabcd\nyzzzz\n");
+    h.expect("uniq.long_check_only", "printf 'xabcd\\nxabce\\n' | uniq --check-chars=3", 0,
+             "xabcd\n");
+    h.expect("uniq.long_case_unique", "printf 'A\\na\\nB\\n' | uniq --ignore-case --unique", 0,
+             "B\n");
+    h.expect("uniq.long_zero", "printf 'a\\0a\\0b\\0' | uniq --zero-terminated", 0, "a\0b\0");
+    h.expect("uniq.invalid_num", "printf 'a\\n' | uniq -f x", 1, "uniq: invalid number: x\n");
+    h.expect("uniq.missing_arg", "uniq -f", 2,
+             "uniq: option requires an argument -- 'f'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
+    h.expect("uniq.bad_short", "uniq -q", 2,
+             "uniq: invalid option -- 'q'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
+    h.expect("uniq.bad_long", "uniq --bogus", 2,
+             "uniq: unrecognized option '--bogus'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
+    h.expect("uniq.missing_file", "uniq /nope_uniq", 1, "uniq: /nope_uniq: no such file\n");
+    h.expect("uniq.dir", "uniq /", 1, "uniq: /: is a directory\n");
+    h.expect("uniq.extra_operand", "uniq a b c", 1,
+             "uniq: extra operand 'c'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
 
     h.sh = Shell::new(0);
 }
