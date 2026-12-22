@@ -7,11 +7,11 @@
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
-//! (`:`, `b`, `t`, `T`), `{...}` command groups with line, `$`, regex, range
-//! and `!` addresses,
-//! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
-//! with optional backup and multiple files/stdin. Not supported: read/write/e
-//! commands and POSIX collating locales.
+//! (`:`, `b`, `t`, `T`), `{...}` command groups, `r` file append with line,
+//! `$`, regex, range and `!` addresses, `-n/-E/-r/-e/-f/-z`,
+//! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
+//! and multiple files/stdin. Not supported: write/e commands and POSIX
+//! collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -61,6 +61,7 @@ const C_BRANCH_T: u8 = 18;
 const C_BRANCH_T_NOT: u8 = 19;
 const C_BLOCK_OPEN: u8 = 20;
 const C_BLOCK_CLOSE: u8 = 21;
+const C_READ: u8 = 22;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1375,6 +1376,32 @@ impl<'a> ParseCtx<'a> {
                     self.group_depth -= 1;
                     cmd.kind = C_BLOCK_CLOSE;
                 }
+                b'r' => {
+                    cmd.kind = C_READ;
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    let start = self.pos;
+                    while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                    let mut end = self.pos;
+                    while end > start
+                        && (self.buf[end - 1] == b' '
+                            || self.buf[end - 1] == b'\t'
+                            || self.buf[end - 1] == b'\r')
+                    {
+                        end -= 1;
+                    }
+                    if end == start {
+                        self.fail("missing filename in r/R/w/W commands");
+                        return false;
+                    }
+                    cmd.text_off = start as u16;
+                    cmd.text_len = (end - start) as u16;
+                }
                 b'p' => cmd.kind = C_PRINT,
                 b'd' => cmd.kind = C_DELETE,
                 b'q' => cmd.kind = C_QUIT,
@@ -2267,7 +2294,7 @@ pub(super) fn cmd_sed(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    return run_script(&script, loaded, no_auto, term, out);
+    return run_script(shell, &script, loaded, no_auto, term, out);
 }
 
 fn jump_group_stack(
@@ -2291,6 +2318,7 @@ fn jump_group_stack(
 }
 
 fn run_script(
+    shell: &Shell,
     script: &Script,
     loaded: Loaded,
     no_auto: bool,
@@ -2304,7 +2332,7 @@ fn run_script(
     let mut pending = [0u16; MAX_CMDS];
     let hp = hold_ptr();
     let mut hlen = 0usize;
-    let runtime_rc = loaded.rc;
+    let mut runtime_rc = loaded.rc;
 
     let mut li = 0usize;
     while li < loaded.nlines {
@@ -2446,7 +2474,7 @@ fn run_script(
                         let nn = fmt_dec(r.lineno, &mut nb);
                         emit_piece(out, &mut ost, &nb[nn..], true);
                     }
-                    C_APPEND => {
+                    C_APPEND | C_READ => {
                         if npending < pending.len() {
                             pending[npending] = ci as u16;
                             npending += 1;
@@ -2585,7 +2613,65 @@ fn run_script(
         let mut pi = 0usize;
         while pi < npending {
             let c = script.cmds[pending[pi] as usize];
-            if c.text_len > 0 {
+            if c.kind == C_READ {
+                let name = unsafe {
+                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                };
+                let mut abs = [0u8; PATH_MAX];
+                let an = shell.abs_path(name, &mut abs);
+                if an > 0 {
+                    let ap = to_str(&abs[..an]);
+                    let mut is_dir = false;
+                    match fs::stat(ap) {
+                        None => {
+                            pi += 1;
+                            continue;
+                        }
+                        Some(v) if v.mode == fs::MODE_DIR => is_dir = true,
+                        Some(_) => {}
+                    }
+                    if is_dir {
+                        puts(out, "sed: read error on ");
+                        putb(out, name);
+                        puts(out, ": Is a directory\n");
+                        runtime_rc = 4;
+                        pi += 1;
+                        continue;
+                    }
+                    if let Some(fd) = fs::open(ap, false) {
+                        let mut rbuf = [0u8; 1024];
+                        let mut started_raw = false;
+                        loop {
+                            let nr = fs::read(fd, &mut rbuf);
+                            if nr < 0 {
+                                fs::close(fd);
+                                puts(out, "sed: read error on ");
+                                putb(out, name);
+                                puts(out, "\n");
+                                runtime_rc = 4;
+                                break;
+                            }
+                            if nr == 0 {
+                                break;
+                            }
+                            let n = nr as usize;
+                            if !started_raw {
+                                if ost.started && !ost.ended_term {
+                                    out.write(&[ost.term]);
+                                    ost.ended_term = true;
+                                }
+                                ost.started = true;
+                                started_raw = true;
+                            }
+                            out.write(&rbuf[..n]);
+                        }
+                        fs::close(fd);
+                        if started_raw {
+                            ost.ended_term = true;
+                        }
+                    }
+                }
+            } else if c.text_len > 0 {
                 let tx = unsafe {
                     core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
                 };
@@ -2752,7 +2838,7 @@ fn run_in_place(
         let write_failed;
         {
             let mut fsink = FdSink { fd, failed: false, err: &mut *out };
-            status = run_script(script, loaded, no_auto, term, &mut fsink);
+            status = run_script(shell, script, loaded, no_auto, term, &mut fsink);
             write_failed = fsink.failed;
         }
         let _ = fs::close(fd);

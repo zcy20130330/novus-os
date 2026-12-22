@@ -1218,6 +1218,7 @@ fn main() {
     test_shell_posix_520(&mut h);
     test_shell_posix_521(&mut h);
     test_shell_posix_522(&mut h);
+    test_shell_posix_523(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8117,6 +8118,51 @@ fn test_shell_posix_522(h: &mut Harness) {
     h.expect("sedgrp.unexpected_close", "printf 'a\\n' | sed -n '1{p}}'", 1, "sed: unexpected `}'\n");
     h.expect("sedgrp.close_only", "printf 'a\\n' | sed '}'", 1, "sed: unexpected `}'\n");
     h.expect("sedgrp.close_addr", "printf 'a\\n' | sed '{p;1}'", 1, "sed: `}' doesn't want any addresses\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_523(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedr.setup",
+        "mkdir -p /sdr523; printf 'X\\nY\\n' > /sdr523/f; printf 'X' > /sdr523/nonl; : > /sdr523/empty; printf 'a\\nb\\nc\\n' > /sdr523/in; printf 'S\\n' > '/sdr523/sp ace'; printf 'a\\nb\\n' > /sdr523/fi; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- basic r and addresses -------------------------------------- */
+    h.expect("sedr.first", "sed '1r /sdr523/f' /sdr523/in", 0, "a\nX\nY\nb\nc\n");
+    h.expect("sedr.last", "sed '$r /sdr523/f' /sdr523/in", 0, "a\nb\nc\nX\nY\n");
+    h.expect("sedr.no_auto", "sed -n '1r /sdr523/f' /sdr523/in", 0, "X\nY\n");
+    h.expect("sedr.range_p", "sed -n -e '1,2r /sdr523/f' -e 'p' /sdr523/in", 0, "a\nX\nY\nb\nX\nY\nc\n");
+    h.expect("sedr.neg", "sed '2!r /sdr523/f' /sdr523/in", 0, "a\nX\nY\nb\nc\nX\nY\n");
+    h.expect("sedr.stdin", "printf 'a\\nb\\n' | sed '2r /sdr523/f'", 0, "a\nb\nX\nY\n");
+
+    /* ---- edge cases: terminators, empty/missing files, spaces ------- */
+    h.expect("sedr.input_no_nl", "printf 'a' | sed '1r /sdr523/f'", 0, "a\nX\nY\n");
+    h.expect("sedr.file_no_nl", "sed '1r /sdr523/nonl' /sdr523/in", 0, "a\nXb\nc\n");
+    h.expect("sedr.empty", "sed '1r /sdr523/empty' /sdr523/in", 0, "a\nb\nc\n");
+    h.expect("sedr.missing", "sed '1r /sdr523/nope' /sdr523/in", 0, "a\nb\nc\n");
+    h.expect("sedr.space_path", "sed '1r /sdr523/sp ace' /sdr523/in", 0, "a\nS\nb\nc\n");
+    h.expect("sedr.leading_blanks", "sed '1r    /sdr523/f' /sdr523/in", 0, "a\nX\nY\nb\nc\n");
+    h.expect("sedr.trailing_blanks", "sed '1r /sdr523/f   ' /sdr523/in", 0, "a\nX\nY\nb\nc\n");
+    h.expect("sedr.semicolon_name", "sed '1r /sdr523/f; p' /sdr523/in", 0, "a\nb\nc\n");
+
+    /* ---- ordering with a/p/d and multiple r ------------------------- */
+    h.expect("sedr.multi", "sed -e '1r /sdr523/f' -e '1r /sdr523/nonl' /sdr523/in", 0, "a\nX\nY\nXb\nc\n");
+    h.expect("sedr.a_then_r", "sed -e '1a A' -e '1r /sdr523/f' /sdr523/in", 0, "a\nA\nX\nY\nb\nc\n");
+    h.expect("sedr.r_then_a", "sed -e '1r /sdr523/f' -e '1a A' /sdr523/in", 0, "a\nX\nY\nA\nb\nc\n");
+    h.expect("sedr.p_then_r", "sed -n -e '1p' -e '1r /sdr523/f' /sdr523/in", 0, "a\nX\nY\n");
+    h.expect("sedr.deleted_line", "sed -e '1d' -e '1r /sdr523/f' /sdr523/in", 0, "b\nc\n");
+
+    /* ---- groups and in-place editing -------------------------------- */
+    h.expect("sedr.group", "sed -e '1{s/a/A/' -e 'r /sdr523/f' -e '}' /sdr523/in", 0, "A\nX\nY\nb\nc\n");
+    h.expect("sedr.inplace", "sed -i '1r /sdr523/f' /sdr523/fi; cat /sdr523/fi", 0, "a\nX\nY\nb\n");
+
+    /* ---- diagnostics ------------------------------------------------ */
+    h.expect("sedr.missing_name", "printf 'a\\n' | sed '1r'", 1, "sed: missing filename in r/R/w/W commands\n");
+    h.expect("sedr.dir_error", "sed '1r /sdr523' /sdr523/in", 4,
+        "a\nsed: read error on /sdr523: Is a directory\nb\nc\n");
 
     h.sh = Shell::new(0);
 }
