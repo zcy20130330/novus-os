@@ -27,6 +27,7 @@ pub mod crypto;
 mod wcwidth;
 mod cut;
 mod uniq;
+mod tr;
 
 /* Statement/pipeline cutting lives in `scan.rs` so the host selftest can
  * compile it on its own; `trim` keeps its old `shell::trim` name. */

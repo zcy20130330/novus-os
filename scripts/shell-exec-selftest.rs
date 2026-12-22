@@ -1187,6 +1187,7 @@ fn main() {
     test_shell_posix_488(&mut h);
     test_shell_posix_489(&mut h);
     test_shell_posix_490(&mut h);
+    test_shell_posix_491(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5529,6 +5530,76 @@ fn test_shell_posix_490(h: &mut Harness) {
     h.expect("uniq.dir", "uniq /", 1, "uniq: /: is a directory\n");
     h.expect("uniq.extra_operand", "uniq a b c", 1,
              "uniq: extra operand 'c'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_491(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("tr.upper", "printf 'hello world\\n' | tr a-z A-Z", 0, "HELLO WORLD\n");
+    h.expect("tr.lower", "printf 'AbC\\n' | tr A-Z a-z", 0, "abc\n");
+    h.expect("tr.pad_last", "printf 'abc\\n' | tr abc x", 0, "xxx\n");
+    h.expect("tr.pad_longer", "printf 'abcd\\n' | tr abcd xy", 0, "xyyy\n");
+    h.expect("tr.truncate", "printf 'abc\\n' | tr -t abc xy", 0, "xyc\n");
+    h.expect("tr.long_truncate", "printf 'abc\\n' | tr --truncate-set1 abc xy", 0, "xyc\n");
+    h.expect("tr.delete", "printf 'hello\\n' | tr -d l", 0, "heo\n");
+    h.expect("tr.long_delete", "printf 'a1b2\\n' | tr --delete 0-9", 0, "ab\n");
+    h.expect("tr.delete_range", "printf 'a1b2c3\\n' | tr -d 0-9", 0, "abc\n");
+    h.expect("tr.squeeze_one", "printf 'aabbccaa\\n' | tr -s abc", 0, "abca\n");
+    h.expect("tr.long_squeeze", "printf 'xxyyy\\n' | tr --squeeze-repeats xy", 0, "xy\n");
+    h.expect("tr.translate_squeeze", "printf 'hello\\n' | tr -s l r", 0, "hero\n");
+    h.expect("tr.complement_squeeze", "printf 'a   b\\t\\tc\\n' | tr -cs a-z", 0, "a b\tc\n");
+    h.expect("tr.complement_delete", "printf 'abc123\\n' | tr -cd a-z", 0, "abc");
+    h.expect("tr.complement_translate", "printf 'abc123\\n' | tr -c a-z X", 0, "abcXXXX");
+    h.expect("tr.long_complement", "printf 'ab12\\n' | tr --complement --delete 0-9", 0, "12");
+    h.expect("tr.delete_squeeze", "printf 'aabbcc\\n' | tr -ds a bc", 0, "bc\n");
+    h.expect("tr.delete_squeeze_complement", "printf 'aabbcc\\n' | tr -cds a bc", 0, "aa");
+    h.expect("tr.class_lower", "printf 'AbC123\\n' | tr '[:lower:]' '[:upper:]'", 0, "ABC123\n");
+    h.expect("tr.class_upper", "printf 'AbC\\n' | tr '[:upper:]' '[:lower:]'", 0, "abc\n");
+    h.expect("tr.class_digit_delete", "printf 'a1b2c3\\n' | tr -d '[:digit:]'", 0, "abc\n");
+    h.expect("tr.class_alnum_squeeze", "printf 'a-1_b2\\n' | tr -s '[:alnum:]'", 0, "a-1_b2\n");
+    h.expect("tr.class_space_squeeze", "printf 'a  \\t b\\n' | tr -s '[:space:]'", 0, "a \t b\n");
+    h.expect("tr.class_punct_delete", "printf 'a,b.c!\\n' | tr -d '[:punct:]'", 0, "abc\n");
+    h.expect("tr.class_xdigit_delete", "printf 'gh0aF9\\n' | tr -d '[:xdigit:]'", 0,
+             "gh\n");
+    h.expect("tr.octal_range", "printf 'abc\\n' | tr '\\141-\\143' '\\101-\\103'", 0, "ABC\n");
+    h.expect("tr.escape_newline", "printf 'a\\nb\\n' | tr '\\n' :", 0, "a:b:");
+    h.expect("tr.escape_backslash", "printf 'a\\\\b\\n' | tr '\\\\' /", 0, "a/b\n");
+    h.expect("tr.escape_tab", "printf 'a\\tb\\n' | tr '\\t' ' '", 0, "a b\n");
+    h.expect("tr.nul_translate", "printf 'a\\0b\\0' | tr '\\0' X", 0, "aXbX");
+    h.expect("tr.nul_delete", "printf 'a\\0b\\0' | tr -d '\\0'", 0, "ab");
+    h.expect("tr.repeat_unbounded", "printf 'abc\\n' | tr a-c '[x*]'", 0, "xxx\n");
+    h.expect("tr.repeat_count", "printf 'abc\\n' | tr -t abc '[x*2]'", 0, "xxc\n");
+    h.expect("tr.repeat_count_pad", "printf 'abc\\n' | tr abc '[x*2]'", 0, "xxx\n");
+    h.expect("tr.equivalence", "printf 'abc\\n' | tr '[=a=]' X", 0, "Xbc\n");
+    h.expect("tr.double_dash_literal", "printf 'a-b\\n' | tr -- - +", 0, "a+b\n");
+    h.expect("tr.squeeze_preserve_other", "printf 'aaabbbaaa\\n' | tr -s ab", 0, "aba\n");
+    h.expect("tr.identity_empty_line", "printf '\\n' | tr a-z A-Z", 0, "\n");
+    h.expect("tr.reverse_range", "tr z-a A", 1,
+             "tr: range-endpoints of 'z-a' are in reverse collating sequence order\n");
+    h.expect("tr.class_range_error", "tr '[:alpha:]-z' X", 1,
+             "tr: range cannot use a character class endpoint\n");
+    h.expect("tr.invalid_class", "tr '[:bogus:]' X", 1, "tr: invalid character class 'bogus'\n");
+    h.expect("tr.repeat_set1", "tr '[a*]' X", 1,
+             "tr: the [c*] repeat construct may not appear in string1\n");
+    h.expect("tr.empty_set2", "tr abc ''", 1, "tr: when not truncating set1, string2 must be non-empty\n");
+    h.expect("tr.missing_operand_short", "tr -s", 1, "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.missing_operand", "tr", 1, "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.missing_set2", "tr abc", 1, "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.missing_ds_set2", "tr -ds abc", 1,
+             "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.extra_operand", "tr a b c", 1,
+             "tr: extra operand 'c'\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.delete_extra", "tr -d a b", 1,
+             "tr: extra operand 'b'\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.bad_short", "tr -x a b", 2,
+             "tr: invalid option -- 'x'\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.bad_long", "tr --bogus a b", 2,
+             "tr: unrecognized option '--bogus'\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.delete_truncate", "tr -dt a", 1,
+             "tr: cannot combine --truncate-set1 with --delete\n");
 
     h.sh = Shell::new(0);
 }
