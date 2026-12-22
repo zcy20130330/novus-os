@@ -11,7 +11,7 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
-//! range, `0,/re/`, GNU `first~step` step addresses, `/re/I`, `/re/M` multiline, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! range, `0,/re/`, GNU `first~step` step addresses, relative range addresses `+N`/`~N`, `/re/I`, `/re/M` multiline, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
@@ -85,6 +85,8 @@ const A_LINE: u8 = 1;
 const A_LAST: u8 = 2;
 const A_RE: u8 = 3;
 const A_STEP: u8 = 4;
+const A_REL_PLUS: u8 = 5;
+const A_REL_TILDE: u8 = 6;
 
 #[derive(Clone, Copy)]
 struct SedLine {
@@ -1287,7 +1289,7 @@ impl<'a> ParseCtx<'a> {
         None
     }
 
-    fn parse_addr(&mut self) -> Option<Addr> {
+    fn parse_addr(&mut self, allow_rel: bool) -> Option<Addr> {
         while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
             self.pos += 1;
         }
@@ -1295,6 +1297,16 @@ impl<'a> ParseCtx<'a> {
             return None;
         }
         let b = self.buf[self.pos];
+        if allow_rel && (b == b'+' || b == b'~') {
+            self.pos += 1;
+            let mut n: u32 = 0;
+            while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
+                self.pos += 1;
+            }
+            let kind = if b == b'+' { A_REL_PLUS } else { A_REL_TILDE };
+            return Some(Addr { kind, num: n, re: 0, ic: false, ml: false, step: 0 });
+        }
         if b.is_ascii_digit() {
             let mut v: u32 = 0;
             while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
@@ -1423,7 +1435,7 @@ impl<'a> ParseCtx<'a> {
                 return false;
             }
             let mut cmd = SedCmd::none();
-            let a1 = self.parse_addr();
+            let a1 = self.parse_addr(false);
             if self.err {
                 return false;
             }
@@ -1439,7 +1451,7 @@ impl<'a> ParseCtx<'a> {
                 }
                 if self.pos < self.buf.len() && self.buf[self.pos] == b',' {
                     self.pos += 1;
-                    match self.parse_addr() {
+                    match self.parse_addr(true) {
                         Some(a2) => {
                             let bad_zero = zero_first && a2.kind != A_RE;
                             if bad_zero {
@@ -1459,6 +1471,12 @@ impl<'a> ParseCtx<'a> {
                     self.fail("invalid line address 0");
                     return false;
                 }
+            }
+            if a1.is_none() && self.pos < self.buf.len()
+                && (self.buf[self.pos] == b'+' || self.buf[self.pos] == b'~')
+            {
+                self.fail("invalid usage of +N or ~N as first address");
+                return false;
             }
             while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
                 self.pos += 1;
@@ -3182,6 +3200,7 @@ fn run_script(
 
     /* Runtime per-command range state and pending append list. */
     let mut in_range = [false; MAX_CMDS];
+    let mut range_end_line = [0usize; MAX_CMDS];
     let mut zero_started = [false; MAX_CMDS];
     let mut pending = [0u16; MAX_CMDS];
     let hp = hold_ptr();
@@ -3252,6 +3271,21 @@ fn run_script(
                                 A_LINE => r.lineno >= c.a2.num as usize,
                                 A_LAST => r.is_last,
                                 A_STEP => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
+                                A_REL_PLUS => {
+                                    let end = r.lineno.saturating_add(c.a2.num as usize);
+                                    range_end_line[ci] = end;
+                                    r.lineno >= end
+                                }
+                                A_REL_TILDE => {
+                                    let n = c.a2.num as usize;
+                                    let end = if n == 0 {
+                                        r.lineno
+                                    } else {
+                                        r.lineno.saturating_add(n - (r.lineno % n))
+                                    };
+                                    range_end_line[ci] = end;
+                                    r.lineno >= end
+                                }
                                 _ => false,
                             };
                             if immediate {
@@ -3268,6 +3302,7 @@ fn run_script(
                         matched = true;
                         let end = match c.a2.kind {
                             A_LINE => r.lineno >= c.a2.num as usize,
+                            A_REL_PLUS | A_REL_TILDE => r.lineno >= range_end_line[ci],
                             _ => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
                         };
                         range_end_now = end;

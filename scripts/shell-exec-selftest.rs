@@ -1235,6 +1235,7 @@ fn main() {
     test_shell_posix_537(&mut h);
     test_shell_posix_538(&mut h);
     test_shell_posix_539(&mut h);
+    test_shell_posix_540(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8977,6 +8978,75 @@ fn test_shell_posix_539(h: &mut Harness) {
     /* ---- invalid zero step ----------------------------------------- */
     h.expect("sedstep.zero_zero_err", "printf 'a\\n' | sed -n '0~0p'", 1, "sed: invalid line address 0\n");
     h.expect("sedstep.zero_zero_range_err", "printf 'a\\n' | sed -n '0~0,$p'", 1, "sed: invalid line address 0\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_540(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedrel.setup",
+        "mkdir -p /sr540; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n' > /sr540/seq; printf 'a\\nb\\n' > /sr540/f1; printf 'c\\nd\\n' > /sr540/f2; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU addr,+N relative ranges ------------------------------- */
+    h.expect("sedrel.plus0", "sed -n '2,+0p' /sr540/seq", 0, "2\n");
+    h.expect("sedrel.plus1", "sed -n '2,+1p' /sr540/seq", 0, "2\n3\n");
+    h.expect("sedrel.plus2", "sed -n '2,+2p' /sr540/seq", 0, "2\n3\n4\n");
+    h.expect("sedrel.plus3", "sed -n '3,+2p' /sr540/seq", 0, "3\n4\n5\n");
+    h.expect("sedrel.plus_eof", "sed -n '8,+5p' /sr540/seq", 0, "8\n9\n10\n");
+    h.expect("sedrel.plus_space", "sed -n '2, +2p' /sr540/seq", 0, "2\n3\n4\n");
+    h.expect("sedrel.plus_missing", "sed -n '2,+p' /sr540/seq", 0, "2\n");
+    h.expect("sedrel.plus_negate", "sed -n '2,+2!p' /sr540/seq", 0, "1\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedrel.plus_group", "sed -n '2,+2{s/.*/X/;p}' /sr540/seq", 0, "X\nX\nX\n");
+
+    /* ---- GNU addr,~N next-multiple relative ranges ----------------- */
+    h.expect("sedrel.tilde1", "sed -n '1,~1p' /sr540/seq", 0, "1\n2\n");
+    h.expect("sedrel.tilde2", "sed -n '1,~2p' /sr540/seq", 0, "1\n2\n");
+    h.expect("sedrel.tilde3", "sed -n '1,~3p' /sr540/seq", 0, "1\n2\n3\n");
+    h.expect("sedrel.tilde_2_4", "sed -n '2,~4p' /sr540/seq", 0, "2\n3\n4\n");
+    h.expect("sedrel.tilde_4_4", "sed -n '4,~4p' /sr540/seq", 0, "4\n5\n6\n7\n8\n");
+    h.expect("sedrel.tilde_8_4", "sed -n '8,~4p' /sr540/seq", 0, "8\n9\n10\n");
+    h.expect("sedrel.tilde_10_4", "sed -n '10,~4p' /sr540/seq", 0, "10\n");
+    h.expect("sedrel.tilde_space", "sed -n '2, ~4p' /sr540/seq", 0, "2\n3\n4\n");
+    h.expect("sedrel.tilde_missing", "sed -n '2,~p' /sr540/seq", 0, "2\n");
+    h.expect("sedrel.tilde_zero", "sed -n '2,~0p' /sr540/seq", 0, "2\n");
+    h.expect("sedrel.tilde_negate", "sed -n '2,~4!p' /sr540/seq", 0, "1\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedrel.tilde_group", "sed -n '2,~4{s/.*/X/;p}' /sr540/seq", 0, "X\nX\nX\n");
+
+    /* ---- ranges combining step starts and relative ends ------------ */
+    h.expect("sedrel.step_plus", "sed -n '2~2,+1p' /sr540/seq", 0, "2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedrel.zero_step_plus", "sed -n '0~3,+1p' /sr540/seq", 0, "3\n4\n6\n7\n9\n10\n");
+    h.expect("sedrel.step_tilde", "sed -n '2~2,~4p' /sr540/seq", 0, "2\n3\n4\n6\n7\n8\n10\n");
+    h.expect("sedrel.step_plus0", "sed -n '2~2,+0p' /sr540/seq", 0, "2\n4\n6\n8\n10\n");
+    h.expect("sedrel.two_ranges", "sed -n '2,+2p;8,+1p' /sr540/seq", 0, "2\n3\n4\n8\n9\n");
+    h.expect("sedrel.two_ranges_cmd", "sed -n -e '2,+1p' -e '9,+1p' /sr540/seq", 0, "2\n3\n9\n10\n");
+
+    /* ---- multiline N, deletion, separate, multi-file, stdin, -i --- */
+    h.expect("sedrel.N_plus", "printf 'a\\nb\\nc\\nd\\ne\\nf\\n' | sed -n 'N;2,+1p'", 0, "a\nb\nc\nd\n");
+    h.expect("sedrel.N_tilde", "printf 'a\\nb\\nc\\nd\\ne\\nf\\n' | sed -n 'N;2,~4p'", 0, "a\nb\nc\nd\n");
+    h.expect("sedrel.N_step_plus", "printf 'a\\nb\\nc\\nd\\ne\\nf\\n' | sed -n 'N;1~2,+1p'", 0, "");
+    h.expect("sedrel.delete", "sed '2,+1d' /sr540/seq", 0, "1\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedrel.separate_plus", "sed -s -n '2,+1p' /sr540/f1 /sr540/f2", 0, "b\nd\n");
+    h.expect("sedrel.separate_tilde", "sed -s -n '2,~4p' /sr540/f1 /sr540/f2", 0, "b\nd\n");
+    h.expect("sedrel.multi_plus", "sed -n '2,+1p' /sr540/f1 /sr540/f2", 0, "b\nc\n");
+    h.expect("sedrel.stdin", "printf 'a\\nb\\nc\\nd\\n' | sed -n '2,~4p'", 0, "b\nc\nd\n");
+    h.expect(
+        "sedrel.inplace",
+        "cp /sr540/seq /sr540/ip; sed -i '2,+1d' /sr540/ip; cat /sr540/ip",
+        0,
+        "1\n4\n5\n6\n7\n8\n9\n10\n",
+    );
+
+    /* ---- invalid first / zero addresses ---------------------------- */
+    let relerr = "sed: invalid usage of +N or ~N as first address\n";
+    h.expect("sedrel.plus_first_err", "sed -n '+2p' /sr540/seq", 1, relerr);
+    h.expect("sedrel.tilde_first_err", "sed -n '~2p' /sr540/seq", 1, relerr);
+    h.expect("sedrel.zero_plus_err", "sed -n '0,+2p' /sr540/seq", 1, "sed: invalid line address 0\n");
+    h.expect("sedrel.zero_tilde_err", "sed -n '0,~2p' /sr540/seq", 1, "sed: invalid line address 0\n");
 
     h.sh = Shell::new(0);
 }
