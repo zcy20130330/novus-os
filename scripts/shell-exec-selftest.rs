@@ -1189,6 +1189,7 @@ fn main() {
     test_shell_posix_490(&mut h);
     test_shell_posix_491(&mut h);
     test_shell_posix_492(&mut h);
+    test_shell_posix_493(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5699,6 +5700,83 @@ fn test_shell_posix_492(h: &mut Harness) {
     h.expect("fold.missing_file", "fold /nope_fold", 1,
              "fold: /nope_fold: no such file\n");
     h.expect("fold.dir", "fold /", 1, "fold: /: is a directory\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 493: `paste` builtin.
+fn test_shell_posix_493(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* Fixtures: files with differing record counts and lengths. */
+    h.expect("paste.mk", "printf 'a\\nb\\n' > /p1; printf '1\\n2\\n3\\n' > /p2; printf 'x\\ny\\n' > /p3; printf 'p\\nq\\n' > /p4", 0, "");
+
+    /* Parallel mode: default TAB, uneven lengths, repeated stdin dashes. */
+    h.expect("paste.two", "paste /p1 /p2", 0, "a\t1\nb\t2\n\t3\n");
+    h.expect("paste.stdin_only", "printf 'a\\nb\\n' | paste", 0, "a\nb\n");
+    h.expect("paste.dashes_even", "printf 'a\\nb\\nc\\nd\\n' | paste - -", 0, "a\tb\nc\td\n");
+    h.expect("paste.dashes_odd", "printf 'a\\nb\\nc\\n' | paste - -", 0, "a\tb\nc\t\n");
+    h.expect("paste.three_dashes", "printf 'a\\nb\\nc\\n' | paste -d ',;' - - -", 0, "a,b;c\n");
+    h.expect("paste.four_fields_reset", "paste -d ',;' /p1 /p2 /p3 /p4", 0, "a,1;x,p\nb,2;y,q\n,3;,\n");
+    h.expect("paste.mixed_file_dash", "printf 'Z\\n' | paste /p1 -", 0, "a\tZ\nb\t\n");
+    h.expect("paste.empty_file_left", "printf '' > /pe0; paste /pe0 /p1", 0, "\ta\n\tb\n");
+    h.expect("paste.empty_line_left", "printf '\\n' > /pe1; paste /pe1 /p1", 0, "\ta\n\tb\n");
+    h.expect("paste.empty_all", "paste /pe0", 0, "");
+    h.expect("paste.empty_line_pair", "paste /pe1 /pe1", 0, "\t\n");
+    h.expect("paste.no_trailing_nl", "printf 'a\\nb' > /pn; paste /pn /pe0 /pn", 0, "a\t\ta\nb\t\tb\n");
+    h.expect("paste.leading_missing_middle", "printf '1\\n2\\n' > /q2; printf 'a\\n' > /q1; paste -d ',;' /q1 /q2 /p3", 0, "a,1;x\n,2;y\n");
+    h.expect("paste.crlf", "printf 'a\\r\\n' > /pcr; paste /pcr /q2", 0, "a\r\t1\n\t2\n");
+    h.expect("paste.long_line", "printf '%0512d\\n' 7 > /plong; paste /plong /q1 | head -1 | wc -c", 0, "515\n");
+
+    /* Delimiter lists: cycling, escapes and the empty delimiter. */
+    h.expect("paste.delim_short", "paste -d, /p1 /q2", 0, "a,1\nb,2\n");
+    h.expect("paste.delim_attached", "paste -d: /p1 /p3", 0, "a:x\nb:y\n");
+    h.expect("paste.delim_long_eq", "paste --delimiters=, /p1 /q2", 0, "a,1\nb,2\n");
+    h.expect("paste.delim_long_sep", "paste --delimiters , /p1 /q2", 0, "a,1\nb,2\n");
+    h.expect("paste.delim_empty_eq", "paste --delimiters= /p1 /q2", 0, "a1\nb2\n");
+    h.expect("paste.delim_lf", "paste -d '\\n' /p1 /q2", 0, "a\n1\nb\n2\n");
+    h.expect("paste.delim_tab_esc", "paste -d '\\t' /p1 /q2", 0, "a\t1\nb\t2\n");
+    h.expect("paste.delim_backslash", "paste -d '\\\\' /p1 /q2", 0, "a\\1\nb\\2\n");
+    h.expect("paste.delim_nul_empty", "paste -d '\\0' /p1 /q2", 0, "a1\nb2\n");
+    h.expect("paste.delim_empty_arg", "paste -d '' /p1 /q2", 0, "a1\nb2\n");
+    h.expect("paste.delim_other_quote", "paste -d '\\q' /p1 /q2", 0, "aq1\nbq2\n");
+    h.expect("paste.delim_bs", "paste -d '\\b' /p1 /q2", 0, "a\x081\nb\x082\n");
+
+    /* Serial mode: joins each file to one line, resets the delimiter list per
+     * file, and still terminates an empty input with one record byte. */
+    h.expect("paste.serial_two", "paste -s /p1 /q2", 0, "a\tb\n1\t2\n");
+    h.expect("paste.serial_cycle", "printf '1\\n2\\n3\\n4\\n5\\n' > /s5; printf 'x\\ny\\nz\\n' > /s3; paste -s -d ',;' /s5 /s3", 0, "1,2;3,4;5\nx,y;z\n");
+    h.expect("paste.serial_stdin", "printf 'a\\nb\\n' | paste -s -d:", 0, "a:b\n");
+    h.expect("paste.serial_empty_stdin", "printf '' | paste -s", 0, "\n");
+    h.expect("paste.serial_empty_file", "paste -s /pe0", 0, "\n");
+    h.expect("paste.serial_no_nl", "printf 'a\\nb' | paste -s -d:", 0, "a:b\n");
+    h.expect("paste.serial_blank_lines", "printf '\\n\\n' | paste -s -d:", 0, ":\n");
+    h.expect("paste.serial_dashes", "printf 'a\\nb\\nc\\n' | paste -s -d: - -", 0, "a:b:c\n\n");
+    h.expect("paste.serial_cluster", "printf 'a\\nb\\n' | paste -sd:", 0, "a:b\n");
+
+    /* NUL record delimiter with -z. */
+    h.expect("paste.z_parallel", "printf 'a\\0b\\0' | paste -z -d ',' - -", 0, "a,b\0");
+    h.expect("paste.z_serial", "printf 'a\\0b\\0' | paste -z -s -d ','", 0, "a,b\0");
+    h.expect("paste.z_no_final", "printf 'a\\0b' | paste -z -s -d ','", 0, "a,b\0");
+    h.expect("paste.z_long", "printf 'a\\0b\\0' | paste --serial --zero-terminated -d,", 0, "a,b\0");
+
+    /* Option parsing: clusters, --, options after operands and errors. */
+    h.expect("paste.cluster_d", "paste -d, /q1 /p3", 0, "a,x\n,y\n");
+    h.expect("paste.options_after", "paste /p1 -d, /q2", 0, "a,1\nb,2\n");
+    h.expect("paste.dashdash_file", "printf 'z\\n' > /-x; paste -- /-x /q1", 0, "z\ta\n");
+    h.expect("paste.dashdash_unknown", "paste -- -q", 1, "paste: -q: no such file\n");
+    h.expect("paste.missing_parallel_abort", "paste /nope /p1", 1, "paste: /nope: no such file\n");
+    h.expect("paste.dir_parallel", "paste /p1 /", 1, "paste: /: is a directory\n");
+    h.expect("paste.missing_serial_skip", "paste -s /nope /p1", 1, "paste: /nope: no such file\na\tb\n");
+    h.expect("paste.dir_serial_skip", "paste -s / /p1", 1, "paste: /: is a directory\na\tb\n");
+    h.expect("paste.missing_serial_only", "paste -s /nope", 1, "paste: /nope: no such file\n");
+    h.expect("paste.bad_short", "paste -q", 2, "paste: invalid option -- 'q'\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
+    h.expect("paste.bad_long", "paste --bogus", 2, "paste: unrecognized option '--bogus'\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
+    h.expect("paste.missing_d", "paste -d", 2, "paste: option requires an argument -- 'd'\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
+    h.expect("paste.missing_d_long", "paste --delimiters", 2, "paste: option '--delimiters' requires an argument\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
+    h.expect("paste.long_arg_bool", "paste --serial=x", 2, "paste: option '--serial' doesn't allow an argument\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
+    h.expect("paste.delim_trailing_bs", "paste -d 'x\\' /p1", 1, "paste: delimiter list ends with an unescaped backslash: x\\\n");
 
     h.sh = Shell::new(0);
 }

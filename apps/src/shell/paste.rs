@@ -1,0 +1,646 @@
+//! `paste`: merge lines of files side by side or one file after another.
+//!
+//! nsh had no `paste` builtin, so the usual cut/join style pipelines failed
+//! with "paste: command not found". Parallel mode reads one record from every
+//! input per output record and separates fields with a cycled delimiter list
+//! (TAB by default); `-s` serial mode joins all records of each file into one
+//! output line; `-z` switches both the input record delimiter and the output
+//! terminator to NUL. Records are streamed a chunk at a time, so line length
+//! is not capped by an internal buffer.
+
+use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
+use crate::fs;
+
+const PASTE_USAGE: &[u8] = b"usage: paste [-s] [-z] [-d LIST] [FILE...]\n";
+const IO_BUF: usize = 256;
+const DELIM_MAX: usize = 256;
+const MAX_SLOTS: usize = MAX_ARGS;
+
+#[derive(Clone, Copy)]
+struct Delims {
+    /* -1 is an empty delimiter (`\0`), otherwise the byte itself. */
+    items: [i16; DELIM_MAX],
+    len: usize,
+}
+
+impl Delims {
+    fn tab() -> Delims {
+        let mut d = Delims { items: [-1; DELIM_MAX], len: 1 };
+        d.items[0] = b'\t' as i16;
+        d
+    }
+
+    fn emit(&self, out: &mut dyn Sink, index: usize) {
+        if self.len == 0 {
+            return;
+        }
+        let v = self.items[index % self.len];
+        if v >= 0 {
+            out.write(&[v as u8]);
+        }
+    }
+}
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+fn usage_err(out: &mut dyn Sink, msg: &[u8]) -> i32 {
+    out.write(msg);
+    out.write(PASTE_USAGE);
+    2
+}
+
+/// Decode GNU paste's `-d` list. A backslash escapes the next byte; the
+/// caret-style names map to control bytes and `\0` is the empty delimiter.
+/// A trailing unescaped backslash is an error, as in GNU paste. An empty
+/// list is valid and produces no separator bytes at all.
+fn parse_delims(arg: &[u8], out: &mut dyn Sink) -> Result<Delims, i32> {
+    let mut d = Delims { items: [-1; DELIM_MAX], len: 0 };
+    let mut i = 0usize;
+    while i < arg.len() {
+        let b = arg[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= arg.len() {
+                puts(out, "paste: delimiter list ends with an unescaped backslash: ");
+                putb(out, arg);
+                out.write(b"\n");
+                return Err(1);
+            }
+            let c = arg[i];
+            let v: i16 = match c {
+                b'0' => -1,
+                b'n' => b'\n' as i16,
+                b't' => b'\t' as i16,
+                b'\\' => b'\\' as i16,
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'r' => b'\r' as i16,
+                b'v' => 0x0b,
+                other => other as i16,
+            };
+            if d.len >= DELIM_MAX {
+                puts(out, "paste: delimiter list is too long\n");
+                return Err(1);
+            }
+            d.items[d.len] = v;
+            d.len += 1;
+            i += 1;
+        } else {
+            if d.len >= DELIM_MAX {
+                puts(out, "paste: delimiter list is too long\n");
+                return Err(1);
+            }
+            d.items[d.len] = b as i16;
+            d.len += 1;
+            i += 1;
+        }
+    }
+    Ok(d)
+}
+
+/// A buffered byte reader for a regular file descriptor. Keeping the read
+/// window small bounds stack use when many files are pasted together, while
+/// still avoiding a syscall per byte.
+struct FileReader {
+    fd: u64,
+    buf: [u8; IO_BUF],
+    pos: usize,
+    len: usize,
+    eof: bool,
+    err: bool,
+}
+
+impl FileReader {
+    fn new(fd: u64) -> FileReader {
+        FileReader {
+            fd,
+            buf: [0u8; IO_BUF],
+            pos: 0,
+            len: 0,
+            eof: false,
+            err: false,
+        }
+    }
+
+    /// True when at least one byte (possibly the record delimiter itself) is
+    /// buffered. Sets `err` on a negative read.
+    fn ensure(&mut self) -> bool {
+        while self.pos == self.len {
+            if self.eof {
+                return false;
+            }
+            let r = fs::read(self.fd, &mut self.buf);
+            if r < 0 {
+                self.err = true;
+                self.eof = true;
+                return false;
+            }
+            if r == 0 {
+                self.eof = true;
+                return false;
+            }
+            self.pos = 0;
+            self.len = r as usize;
+        }
+        true
+    }
+
+    /// 1 when a record exists (even an empty one), 0 at EOF, -1 on error.
+    fn has_record(&mut self) -> i32 {
+        if self.ensure() {
+            1
+        } else if self.err {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Copy one record's bytes to `out` (not including its delimiter).
+    fn copy_record(&mut self, out: &mut dyn Sink, rec: u8) -> i32 {
+        loop {
+            if !self.ensure() {
+                return if self.err { -1 } else { 0 };
+            }
+            while self.pos < self.len {
+                let b = self.buf[self.pos];
+                self.pos += 1;
+                if b == rec {
+                    return 0;
+                }
+                out.write(&[b]);
+            }
+        }
+    }
+}
+
+/// Buffered record reader over the shell's already supplied standard input.
+struct StdinReader<'a> {
+    src: &'a mut Stdin,
+    buf: [u8; IO_BUF],
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl<'a> StdinReader<'a> {
+    fn new(src: &'a mut Stdin) -> StdinReader<'a> {
+        StdinReader { src, buf: [0u8; IO_BUF], pos: 0, len: 0, eof: false }
+    }
+
+    fn ensure(&mut self) -> bool {
+        while self.pos == self.len {
+            if self.eof {
+                return false;
+            }
+            let n = self.src.read(&mut self.buf);
+            if n == 0 {
+                self.eof = true;
+                return false;
+            }
+            self.pos = 0;
+            self.len = n;
+        }
+        true
+    }
+
+    fn has_record(&mut self) -> i32 {
+        if self.ensure() { 1 } else { 0 }
+    }
+
+    fn copy_record(&mut self, out: &mut dyn Sink, rec: u8) -> i32 {
+        loop {
+            if !self.ensure() {
+                return 0;
+            }
+            while self.pos < self.len {
+                let b = self.buf[self.pos];
+                self.pos += 1;
+                if b == rec {
+                    return 0;
+                }
+                out.write(&[b]);
+            }
+        }
+    }
+}
+
+fn read_stdin_serial(stdin: &mut Stdin, delims: &Delims, rec: u8,
+                     out: &mut dyn Sink) -> i32 {
+    let mut r = StdinReader::new(stdin);
+    let mut first = true;
+    let mut sep = 0usize;
+    loop {
+        let has = r.has_record();
+        if has < 0 {
+            puts(out, "paste: read error\n");
+            return 1;
+        }
+        if has == 0 {
+            break;
+        }
+        if !first {
+            delims.emit(out, sep);
+            sep += 1;
+        }
+        if r.copy_record(out, rec) < 0 {
+            puts(out, "paste: read error\n");
+            return 1;
+        }
+        first = false;
+    }
+    out.write(&[rec]);
+    0
+}
+
+/// Open one operand for serial mode and join its records, then emit one
+/// terminating record byte even for an empty file (GNU paste does this).
+fn paste_serial_file(shell: &mut Shell, arg: &[u8], delims: &Delims, rec: u8,
+                     out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(arg, &mut abs);
+    if n == 0 {
+        puts(out, "paste: bad path\n");
+        return 1;
+    }
+    let ap = to_str(&abs[..n]);
+    match fs::stat(ap) {
+        Some(st) if st.mode == fs::MODE_DIR => {
+            puts(out, "paste: ");
+            putb(out, arg);
+            puts(out, ": is a directory\n");
+            return 1;
+        }
+        None => {
+            puts(out, "paste: ");
+            putb(out, arg);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+        Some(_) => {}
+    }
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "paste: ");
+            putb(out, arg);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let mut r = FileReader::new(fd);
+    let mut first = true;
+    let mut sep = 0usize;
+    let mut rc = 0;
+    loop {
+        let has = r.has_record();
+        if has < 0 {
+            puts(out, "paste: read error\n");
+            rc = 1;
+            break;
+        }
+        if has == 0 {
+            break;
+        }
+        if !first {
+            delims.emit(out, sep);
+            sep += 1;
+        }
+        if r.copy_record(out, rec) < 0 {
+            puts(out, "paste: read error\n");
+            rc = 1;
+            break;
+        }
+        first = false;
+    }
+    fs::close(fd);
+    if rc == 0 {
+        out.write(&[rec]);
+    }
+    rc
+}
+
+pub(super) fn cmd_paste(
+    shell: &mut Shell,
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut delims = Delims::tab();
+    let mut serial = false;
+    let mut zero = false;
+    let mut files: [&[u8]; MAX_SLOTS] = [b""; MAX_SLOTS];
+    let mut nfiles = 0usize;
+    let mut i = 1usize;
+    let mut only_operands = false;
+
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !only_operands && a == b"--" {
+            only_operands = true;
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name: &[u8] = match eq_at {
+                Some(k) => &body[..k],
+                None => body,
+            };
+            let eq: Option<&[u8]> = match eq_at {
+                Some(k) => Some(&body[k + 1..]),
+                None => None,
+            };
+            if name == b"serial" || name == b"zero-terminated" {
+                if eq.is_some() {
+                    puts(out, "paste: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(PASTE_USAGE);
+                    return 2;
+                }
+                if name == b"serial" {
+                    serial = true;
+                } else {
+                    zero = true;
+                }
+            } else if name == b"delimiters" {
+                let val: &[u8];
+                if let Some(v) = eq {
+                    val = v;
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    val = cmd.argv[i];
+                } else {
+                    puts(out, "paste: option '--delimiters' requires an argument\n");
+                    out.write(PASTE_USAGE);
+                    return 2;
+                }
+                match parse_delims(val, out) {
+                    Ok(d) => delims = d,
+                    Err(rc) => return rc,
+                }
+            } else {
+                puts(out, "paste: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(PASTE_USAGE);
+                return 2;
+            }
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() >= 2 && a[0] == b'-' {
+            let mut j = 1usize;
+            while j < a.len() {
+                let ch = a[j];
+                match ch {
+                    b's' => {
+                        serial = true;
+                        j += 1;
+                    }
+                    b'z' => {
+                        zero = true;
+                        j += 1;
+                    }
+                    b'd' => {
+                        let val: &[u8];
+                        if j + 1 < a.len() {
+                            val = &a[j + 1..];
+                        } else if i + 1 < cmd.argc {
+                            i += 1;
+                            val = cmd.argv[i];
+                        } else {
+                            puts(out, "paste: option requires an argument -- 'd'\n");
+                            out.write(PASTE_USAGE);
+                            return 2;
+                        }
+                        match parse_delims(val, out) {
+                            Ok(d) => delims = d,
+                            Err(rc) => return rc,
+                        }
+                        j = a.len();
+                    }
+                    _ => {
+                        puts(out, "paste: invalid option -- '");
+                        out.write(&[ch]);
+                        puts(out, "'\n");
+                        out.write(PASTE_USAGE);
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if nfiles >= files.len() {
+            puts(out, "paste: too many files\n");
+            return 1;
+        }
+        files[nfiles] = a;
+        nfiles += 1;
+        i += 1;
+    }
+
+    let rec: u8 = if zero { 0 } else { b'\n' };
+
+    if serial {
+        if nfiles == 0 {
+            return read_stdin_serial(stdin, &delims, rec, out);
+        }
+        let mut status = 0;
+        let mut k = 0usize;
+        while k < nfiles {
+            let a = files[k];
+            if a == b"-" {
+                let rc = read_stdin_serial(stdin, &delims, rec, out);
+                if rc != 0 {
+                    status = rc;
+                }
+            } else {
+                let rc = paste_serial_file(shell, a, &delims, rec, out);
+                if rc != 0 {
+                    status = rc;
+                }
+            }
+            k += 1;
+        }
+        return status;
+    }
+
+    /* Parallel mode: every operand is opened first. A missing file makes GNU
+     * paste emit nothing at all, so validation happens before the first output
+     * row rather than halfway through the table. */
+    let mut slots: [u8; MAX_SLOTS] = [0u8; MAX_SLOTS]; /* 0 stdin, 1 file */
+    let mut fds: [u64; MAX_SLOTS] = [0u64; MAX_SLOTS];
+    let mut slot_n = nfiles;
+    if slot_n == 0 {
+        slots[0] = 0;
+        slot_n = 1;
+    } else {
+        let mut k = 0usize;
+        while k < slot_n {
+            let a = files[k];
+            if a == b"-" {
+                slots[k] = 0;
+            } else {
+                let mut abs = [0u8; PATH_MAX];
+                let n = shell.abs_path(a, &mut abs);
+                if n == 0 {
+                    puts(out, "paste: bad path\n");
+                    let mut c = 0usize;
+                    while c < k {
+                        if slots[c] == 1 {
+                            fs::close(fds[c]);
+                        }
+                        c += 1;
+                    }
+                    return 1;
+                }
+                let ap = to_str(&abs[..n]);
+                match fs::stat(ap) {
+                    Some(st) if st.mode == fs::MODE_DIR => {
+                        puts(out, "paste: ");
+                        putb(out, a);
+                        puts(out, ": is a directory\n");
+                        let mut c = 0usize;
+                        while c < k {
+                            if slots[c] == 1 {
+                                fs::close(fds[c]);
+                            }
+                            c += 1;
+                        }
+                        return 1;
+                    }
+                    None => {
+                        puts(out, "paste: ");
+                        putb(out, a);
+                        puts(out, ": no such file\n");
+                        let mut c = 0usize;
+                        while c < k {
+                            if slots[c] == 1 {
+                                fs::close(fds[c]);
+                            }
+                            c += 1;
+                        }
+                        return 1;
+                    }
+                    Some(_) => {}
+                }
+                match fs::open(ap, false) {
+                    Some(fd) => {
+                        slots[k] = 1;
+                        fds[k] = fd;
+                    }
+                    None => {
+                        puts(out, "paste: ");
+                        putb(out, a);
+                        puts(out, ": no such file\n");
+                        let mut c = 0usize;
+                        while c < k {
+                            if slots[c] == 1 {
+                                fs::close(fds[c]);
+                            }
+                            c += 1;
+                        }
+                        return 1;
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    let mut readers: [FileReader; MAX_SLOTS] =
+        core::array::from_fn(|_| FileReader::new(0));
+    let mut c = 0usize;
+    while c < slot_n {
+        if slots[c] == 1 {
+            readers[c] = FileReader::new(fds[c]);
+        }
+        c += 1;
+    }
+    let mut sin = StdinReader::new(stdin);
+    let mut status = 0;
+
+    loop {
+        let mut skipped = 0usize;
+        let mut started = false;
+        let mut k = 0usize;
+        while k < slot_n {
+            let has = if slots[k] == 0 {
+                sin.has_record()
+            } else {
+                readers[k].has_record()
+            };
+            if has < 0 {
+                puts(out, "paste: read error\n");
+                status = 1;
+                break;
+            }
+            if has == 0 {
+                if started {
+                    /* Missing trailing fields still get their separator. */
+                    if k > 0 {
+                        delims.emit(out, k - 1);
+                    }
+                } else {
+                    skipped += 1;
+                }
+                k += 1;
+                continue;
+            }
+            if !started {
+                let mut p = 0usize;
+                while p < skipped {
+                    delims.emit(out, p);
+                    p += 1;
+                }
+                started = true;
+            } else if k > 0 {
+                delims.emit(out, k - 1);
+            }
+            let rc = if slots[k] == 0 {
+                sin.copy_record(out, rec)
+            } else {
+                readers[k].copy_record(out, rec)
+            };
+            if rc < 0 {
+                puts(out, "paste: read error\n");
+                status = 1;
+                break;
+            }
+            k += 1;
+        }
+        if status != 0 {
+            break;
+        }
+        if !started {
+            break;
+        }
+        out.write(&[rec]);
+    }
+
+    let mut k = 0usize;
+    while k < slot_n {
+        if slots[k] == 1 {
+            fs::close(fds[k]);
+        }
+        k += 1;
+    }
+    status
+}

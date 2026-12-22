@@ -13,6 +13,7 @@ use super::uniq::cmd_uniq;
 use super::tr::cmd_tr;
 use super::seq::cmd_seq;
 use super::fold::cmd_fold;
+use super::paste::cmd_paste;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -8316,6 +8317,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("tr", cmd_tr),
     ("seq", cmd_seq),
     ("fold", cmd_fold),
+    ("paste", cmd_paste),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("unalias", cmd_unalias),
