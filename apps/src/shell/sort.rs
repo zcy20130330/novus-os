@@ -4,22 +4,23 @@
 //! `... | sort | uniq` all failed with "sort: command not found". Input is
 //! loaded into a fixed static arena and sorted in place with heapsort, so no
 //! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-h`,
-//! `-V`, `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`,
-//! `-k F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE` (including sorting
-//! a file onto itself) and the matching long options. Numeric keys compare
-//! arbitrary-length decimal values exactly; `-g` parses decimal/exponential/
-//! hexadecimal floats, infinities and NaN like GNU general numeric sort; `-h`
-//! orders by unit magnitude (K/k M G T P E Z Y) then numeric value like GNU
-//! human-numeric sort; `-V` uses GNU filevercmp version ordering. Capacity is
-//! bounded (256 KiB of line data and 8192 lines); exceeding it is diagnosed
-//! rather than truncating.
+//! `-M`, `-V`, `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`,
+//! `-t SEP`, `-k F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE`
+//! (including sorting a file onto itself) and the matching long options.
+//! Numeric keys compare arbitrary-length decimal values exactly; `-g` parses
+//! decimal/exponential/hexadecimal floats, infinities and NaN like GNU general
+//! numeric sort; `-h` orders by unit magnitude (K/k M G T P E Z Y) then numeric
+//! value like GNU human-numeric sort; `-M` compares month names like GNU
+//! month sort; `-V` uses GNU filevercmp version ordering. Capacity is bounded
+//! (256 KiB of line data and 8192 lines); exceeding it is diagnosed rather
+//! than truncating.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 use core::cell::UnsafeCell;
 
 const SORT_USAGE: &[u8] =
-    b"usage: sort [-bcCdfghimnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+    b"usage: sort [-bcCdfghimMnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 const TRY_HELP: &[u8] = b"Try 'sort --help' for more information.\n";
 
 const DATA_MAX: usize = 256 * 1024;
@@ -279,6 +280,7 @@ struct Flags {
     numeric: bool,
     general: bool,
     human: bool,
+    month: bool,
     version_sort: bool,
     fold: bool,
     blanks: bool,
@@ -293,6 +295,7 @@ impl Flags {
             numeric: false,
             general: false,
             human: false,
+            month: false,
             version_sort: false,
             fold: false,
             blanks: false,
@@ -412,18 +415,28 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.numeric = true;
                 f.general = false;
                 f.human = false;
+                f.month = false;
                 f.version_sort = false;
             }
             b'g' => {
                 f.general = true;
                 f.numeric = false;
                 f.human = false;
+                f.month = false;
                 f.version_sort = false;
             }
             b'h' => {
                 f.human = true;
                 f.numeric = false;
                 f.general = false;
+                f.month = false;
+                f.version_sort = false;
+            }
+            b'M' => {
+                f.month = true;
+                f.numeric = false;
+                f.general = false;
+                f.human = false;
                 f.version_sort = false;
             }
             b'V' => {
@@ -431,6 +444,7 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.numeric = false;
                 f.general = false;
                 f.human = false;
+                f.month = false;
             }
             b'r' => f.reverse = true,
             b',' => return true,
@@ -611,6 +625,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     || name == b"numeric-sort"
                     || name == b"general-numeric-sort"
                     || name == b"human-numeric-sort"
+                    || name == b"month-sort"
                     || name == b"version-sort"
                     || name == b"unique"
                     || name == b"ignore-case"
@@ -678,22 +693,32 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 p.global.numeric = true;
                 p.global.general = false;
                 p.global.human = false;
+                p.global.month = false;
                 p.global.version_sort = false;
             } else if name == b"general-numeric-sort" {
                 p.global.general = true;
                 p.global.numeric = false;
                 p.global.human = false;
+                p.global.month = false;
                 p.global.version_sort = false;
             } else if name == b"human-numeric-sort" {
                 p.global.human = true;
                 p.global.numeric = false;
                 p.global.general = false;
+                p.global.month = false;
+                p.global.version_sort = false;
+            } else if name == b"month-sort" {
+                p.global.month = true;
+                p.global.numeric = false;
+                p.global.general = false;
+                p.global.human = false;
                 p.global.version_sort = false;
             } else if name == b"version-sort" {
                 p.global.version_sort = true;
                 p.global.numeric = false;
                 p.global.general = false;
                 p.global.human = false;
+                p.global.month = false;
             } else if name == b"unique" {
                 p.unique = true;
             } else if name == b"ignore-case" {
@@ -771,18 +796,28 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.numeric = true;
                     p.global.general = false;
                     p.global.human = false;
+                    p.global.month = false;
                     p.global.version_sort = false;
                 }
                 b'g' => {
                     p.global.general = true;
                     p.global.numeric = false;
                     p.global.human = false;
+                    p.global.month = false;
                     p.global.version_sort = false;
                 }
                 b'h' => {
                     p.global.human = true;
                     p.global.numeric = false;
                     p.global.general = false;
+                    p.global.month = false;
+                    p.global.version_sort = false;
+                }
+                b'M' => {
+                    p.global.month = true;
+                    p.global.numeric = false;
+                    p.global.general = false;
+                    p.global.human = false;
                     p.global.version_sort = false;
                 }
                 b'V' => {
@@ -790,6 +825,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.numeric = false;
                     p.global.general = false;
                     p.global.human = false;
+                    p.global.month = false;
                 }
                 b'u' => p.unique = true,
                 b'f' => p.global.fold = true,
@@ -1063,6 +1099,48 @@ fn cmp_human(a: &[u8], b: &[u8]) -> i32 {
         return if oa < ob { -1 } else { 1 };
     }
     cmp_num(&a[ia..], &b[ib..])
+}
+
+/// GNU `getmonth`: skip leading blanks, then match the first three bytes
+/// case-insensitively against an English month abbreviation; `0` means
+/// unknown, otherwise 1..12. Anything after the third letter is ignored.
+fn month_value(s: &[u8]) -> i32 {
+    let mut i = 0usize;
+    while i < s.len() && is_blank(s[i]) {
+        i += 1;
+    }
+    if s.len() - i < 3 {
+        return 0;
+    }
+    let up = |c: u8| -> u8 {
+        if c.is_ascii_lowercase() {
+            c - 32
+        } else {
+            c
+        }
+    };
+    let a = up(s[i]);
+    let b = up(s[i + 1]);
+    let c = up(s[i + 2]);
+    match (a, b, c) {
+        (b'J', b'A', b'N') => 1,
+        (b'F', b'E', b'B') => 2,
+        (b'M', b'A', b'R') => 3,
+        (b'A', b'P', b'R') => 4,
+        (b'M', b'A', b'Y') => 5,
+        (b'J', b'U', b'N') => 6,
+        (b'J', b'U', b'L') => 7,
+        (b'A', b'U', b'G') => 8,
+        (b'S', b'E', b'P') => 9,
+        (b'O', b'C', b'T') => 10,
+        (b'N', b'O', b'V') => 11,
+        (b'D', b'E', b'C') => 12,
+        _ => 0,
+    }
+}
+
+fn cmp_month(a: &[u8], b: &[u8]) -> i32 {
+    month_value(a) - month_value(b)
 }
 
 /// Match GNU coreutils 8.32 `match_suffix`: return the start offset of the
@@ -1451,6 +1529,9 @@ fn cmp_general(a: &[u8], b: &[u8]) -> i32 {
 }
 
 fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+    if f.month {
+        return cmp_month(a, b);
+    }
     if f.version_sort {
         return cmp_version(a, b);
     }
@@ -1825,6 +1906,7 @@ pub(super) fn cmd_sort(
         puts(out, "  -i, --ignore-nonprinting     consider only printable characters\n");
         puts(out, "  -k, --key=KEYDEF             sort via a key\n");
         puts(out, "  -m, --merge                  merge already sorted files\n");
+        puts(out, "  -M, --month-sort             compare (unknown) < 'JAN' < ... < 'DEC'\n");
         puts(out, "  -n, --numeric-sort           compare according to string numerical value\n");
         puts(out, "  -o, --output=FILE            write result to FILE instead of stdout\n");
         puts(out, "  -r, --reverse                reverse the result of comparisons\n");

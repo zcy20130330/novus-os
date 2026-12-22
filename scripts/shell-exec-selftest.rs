@@ -1205,6 +1205,7 @@ fn main() {
     test_shell_posix_507(&mut h);
     test_shell_posix_508(&mut h);
     test_shell_posix_509(&mut h);
+    test_shell_posix_510(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7112,7 +7113,7 @@ fn test_shell_posix_506(h: &mut Harness) {
     const SHA_USAGE: &str =
         "usage: sha256sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
     const SORT_USAGE: &str =
-        "usage: sort [-bcCdfghimnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+        "usage: sort [-bcCdfghimMnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 
     h.expect("r506.setup", "printf 'x' > /mx506; printf 'abc' > /mc506; mkdir -p /me506; cd /me506; printf 'x' > 'b\\name'; echo ok", 0, "ok\n");
 
@@ -7328,6 +7329,59 @@ fn test_shell_posix_509(h: &mut Harness) {
         "x v1.10\nx v1.2\n");
     h.expect("sort.v_key_conflict_nV", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2nV", 0,
         "x v1.2\nx v1.10\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_510(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- GNU 8.32 getmonth semantics (GNU-verified expectations) ----- */
+    h.expect("sort.m_basic", "printf 'DEC\\njan\\nMAR\\nfoo\\nFEB\\nfoo\\n\\nAPR\\n  sep\\nJAN\\n' | sort -M", 0,
+        "\nfoo\nfoo\nJAN\njan\nFEB\nMAR\nAPR\n  sep\nDEC\n");
+    h.expect("sort.m_prefix", "printf 'JAN\\nJANX\\nJANUARY\\njanx\\nJA\\nOCT\\nNOV\\nDEC\\n' | sort -M", 0,
+        "JA\nJAN\nJANUARY\nJANX\njanx\nOCT\nNOV\nDEC\n");
+    h.expect("sort.m_all_months", "printf 'dec\\nnov\\noct\\nsep\\naug\\njul\\njun\\nmay\\napr\\nmar\\nfeb\\njan\\n' | sort -M", 0,
+        "jan\nfeb\nmar\napr\nmay\njun\njul\naug\nsep\noct\nnov\ndec\n");
+    h.expect("sort.m_leading_blanks", "printf '  MARCH\\nJAN\\n\\tFEB\\nDEC\\n' | sort -M", 0,
+        "JAN\n\tFEB\n  MARCH\nDEC\n");
+    h.expect("sort.m_suffix_ignored", "printf 'JAN1\\nJAN9\\nFEBxx\\nFEB\\nDEC-25\\n' | sort -M", 0,
+        "JAN1\nJAN9\nFEB\nFEBxx\nDEC-25\n");
+    h.expect("sort.m_unknown_raw", "printf 'zz\\nAA\\n12\\nfoo\\nJAN\\n' | sort -M", 0,
+        "12\nAA\nfoo\nzz\nJAN\n");
+    h.expect("sort.m_negative_check", "printf 'JAN\\nFEB\\n' | sort -Mc", 0, "");
+    h.expect("sort.m_reverse", "printf 'DEC\\njan\\nMAR\\nfoo\\n' | sort -Mr", 0,
+        "DEC\nMAR\njan\nfoo\n");
+    h.expect("sort.m_stable", "printf 'Jan\\nJAN\\nFEB\\n' | sort -Ms", 0,
+        "Jan\nJAN\nFEB\n");
+    h.expect("sort.m_unstable_raw_tie", "printf 'Jan\\nJAN\\nFEB\\n' | sort -M", 0,
+        "JAN\nJan\nFEB\n");
+
+    /* ---- keys, long option, unique, check, diagnostics -------------- */
+    h.expect("sort.m_key", "printf 'x DEC\\nx jan\\nx MAR\\nx zzz\\n' | sort -k2,2M", 0,
+        "x zzz\nx jan\nx MAR\nx DEC\n");
+    h.expect("sort.m_key_reverse", "printf 'x DEC\\nx jan\\nx MAR\\nx zzz\\n' | sort -k2,2Mr", 0,
+        "x DEC\nx MAR\nx jan\nx zzz\n");
+    h.expect("sort.m_long", "printf 'MAR\\nJAN\\nFEB\\n' | sort --month-sort", 0,
+        "JAN\nFEB\nMAR\n");
+    h.expect("sort.m_unique", "printf 'JAN\\njan\\nJANX\\nFEB\\n' | sort -Mu", 0,
+        "JAN\nFEB\n");
+    h.expect("sort.m_check_bad", "printf 'DEC\\nJAN\\n' | sort -Mc", 1,
+        "sort: -:2: disorder: JAN\n");
+    h.expect("sort.m_check_silent", "printf 'DEC\\nJAN\\n' | sort -MC", 1, "");
+    h.expect("sort.m_equals_arg", "sort --month-sort=1", 2,
+        "sort: option '--month-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+    h.expect("sort.m_help_line", "sort --help | grep -c 'month-sort'", 0, "1\n");
+    h.expect("sort.m_version_after_op", "sort -M --version", 0, "sort (Novus OS nsh) 1.0\n");
+
+    /* ---- ordering-option precedence (nsh last option wins) ---------- */
+    h.expect("sort.m_conflict_M_n", "printf '10\\n2\\n' | sort -M -n", 0, "2\n10\n");
+    h.expect("sort.m_conflict_n_M", "printf '10\\n2\\n' | sort -n -M", 0, "10\n2\n");
+    h.expect("sort.m_conflict_M_V", "printf '1.10\\n1.2\\n' | sort -M -V", 0, "1.2\n1.10\n");
+    h.expect("sort.m_conflict_V_M", "printf '1.10\\n1.2\\n' | sort -V -M", 0, "1.10\n1.2\n");
+    h.expect("sort.m_key_conflict_Mn", "printf 'x 10\\nx 2\\n' | sort -k2,2Mn", 0, "x 2\nx 10\n");
+    h.expect("sort.m_key_conflict_nM", "printf 'x 10\\nx 2\\n' | sort -k2,2nM", 0, "x 10\nx 2\n");
 
     h.sh = Shell::new(0);
 }
