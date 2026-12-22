@@ -4,6 +4,8 @@
 //! similar pipelines failed with "sed: command not found". This implementation
 //! is allocator-free: input and script live in fixed static buffers, and a
 //! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`, GNU word/space classes and boundaries `\b`/`\B`/`\<`/`\>`/`\w`/`\W`/`\s`/`\S`,
+//! GNU escape sequences `\a`/`\f`/`\v`/`\cX`/`\xHH`/`\oNNN`/`\dNNN` (patterns,
+//! replacements and `y`),
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in both patterns `\1`..`\9` (BRE/ERE) and `s///` replacements (including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
@@ -589,8 +591,9 @@ impl<'a> ReParser<'a> {
                 }
             }
             let c1 = if b == b'\\' && self.pos + 1 < self.pat.len() {
+                let v = self.pat[self.pos + 1];
                 self.pos += 2;
-                decode_escape(self.pat[self.pos - 1])
+                v
             } else {
                 self.pos += 1;
                 b
@@ -598,8 +601,9 @@ impl<'a> ReParser<'a> {
             if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'-' && self.pat[self.pos + 1] != b']' {
                 self.pos += 1;
                 let c2 = if self.pat[self.pos] == b'\\' && self.pos + 1 < self.pat.len() {
+                    let v = self.pat[self.pos + 1];
                     self.pos += 2;
-                    decode_escape(self.pat[self.pos - 1])
+                    v
                 } else {
                     let v = self.pat[self.pos];
                     self.pos += 1;
@@ -682,11 +686,13 @@ impl<'a> ReParser<'a> {
                 b'S' => Some(K_NSPACE),
                 _ => None,
             };
-            self.pos += 2;
+            let esc_pos = self.pos + 1;
             if let Some(gk) = gnu_kind {
+                self.pos += 2;
                 return self.add_node(ReNode::simple(gk, 0));
             }
             if c >= b'1' && c <= b'9' {
+                self.pos += 2;
                 let gid = (c - b'0') as u8;
                 if (self.closed_mask & (1u16 << gid)) == 0 {
                     self.err = true;
@@ -696,8 +702,8 @@ impl<'a> ReParser<'a> {
                 n.group = gid;
                 return self.add_node(n);
             }
-            let lit = decode_escape(c);
-            return self.add_node(ReNode::simple(K_LIT, lit));
+            self.pos = esc_pos + 1;
+            return self.add_node(ReNode::simple(K_LIT, c));
         }
         if self.prog.extended && b == b'(' {
             self.pos += 1;
@@ -719,6 +725,10 @@ impl<'a> ReParser<'a> {
             n.child_start = cs;
             n.child_len = cl;
             return self.add_node(n);
+        }
+        if b == b'\\' {
+            self.err = true;
+            return None;
         }
         /* Unescaped ')' or '\)' outside a group is treated literally here. */
         self.pos += 1;
@@ -755,12 +765,139 @@ fn decode_escape(c: u8) -> u8 {
         b'n' => b'\n',
         b't' => b'\t',
         b'r' => b'\r',
+        b'a' => 0x07,
+        b'f' => 0x0c,
+        b'v' => 0x0b,
         other => other,
     }
 }
 
+/* Decode one GNU sed escape whose letter is at `pat[pos]`. Returns the
+   decoded byte and how many pattern bytes (including the letter) were
+   consumed. Numeric escapes consume 1..N digits and keep the low 8 bits;
+   with no valid digits the letter itself is literal. */
+fn gnu_escape(pat: &[u8], pos: usize) -> Option<(u8, usize)> {
+    if pos >= pat.len() {
+        return None;
+    }
+    let c = pat[pos];
+    if c == b'x' {
+        let mut v: u32 = 0;
+        let mut n = 0usize;
+        while n < 2 && pos + 1 + n < pat.len() {
+            let d = pat[pos + 1 + n];
+            let dv = if d.is_ascii_digit() {
+                Some((d - b'0') as u32)
+            } else if (d | 0x20) >= b'a' && (d | 0x20) <= b'f' {
+                Some(((d | 0x20) - b'a' + 10) as u32)
+            } else {
+                None
+            };
+            match dv {
+                Some(x) => {
+                    v = v * 16 + x;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        if n == 0 {
+            return Some((b'x', 1));
+        }
+        return Some(((v & 0xff) as u8, 1 + n));
+    }
+    if c == b'o' {
+        let mut v: u32 = 0;
+        let mut n = 0usize;
+        while n < 3 && pos + 1 + n < pat.len() {
+            let d = pat[pos + 1 + n];
+            if d >= b'0' && d <= b'7' {
+                v = v * 8 + (d - b'0') as u32;
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        if n == 0 {
+            return Some((b'o', 1));
+        }
+        return Some(((v & 0xff) as u8, 1 + n));
+    }
+    if c == b'd' {
+        let mut v: u32 = 0;
+        let mut n = 0usize;
+        while n < 3 && pos + 1 + n < pat.len() {
+            let d = pat[pos + 1 + n];
+            if d.is_ascii_digit() {
+                v = v * 10 + (d - b'0') as u32;
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        if n == 0 {
+            return Some((b'd', 1));
+        }
+        return Some(((v & 0xff) as u8, 1 + n));
+    }
+    if c == b'c' {
+        if pos + 1 >= pat.len() {
+            return None;
+        }
+        let x = pat[pos + 1].to_ascii_uppercase();
+        return Some((x ^ 0x40, 2));
+    }
+    Some((decode_escape(c), 1))
+}
+
+/* GNU sed decodes its own escape sequences before regex compilation, so a
+   decoded metacharacter (e.g. \x2e -> '.') participates in regex syntax. */
+fn decode_pattern(raw: &[u8], out: &mut [u8; 512]) -> Option<usize> {
+    if raw.len() > out.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            let c = raw[i + 1];
+            let special = c == b'x' || c == b'o' || c == b'd' || c == b'c'
+                || c == b'a' || c == b'f' || c == b'v'
+                || c == b'n' || c == b't' || c == b'r';
+            if special {
+                match gnu_escape(raw, i + 1) {
+                    Some((v, adv)) => {
+                        out[n] = v;
+                        n += 1;
+                        i += 1 + adv;
+                    }
+                    None => return None,
+                }
+                continue;
+            }
+            if n + 2 > out.len() {
+                return None;
+            }
+            out[n] = b'\\';
+            out[n + 1] = c;
+            n += 2;
+            i += 2;
+            continue;
+        }
+        out[n] = raw[i];
+        n += 1;
+        i += 1;
+    }
+    Some(n)
+}
+
 fn compile_re(pat: &[u8], extended: bool, dst: *mut ReProg) -> bool {
-    let mut p = ReParser::new(pat, extended);
+    let mut dec = [0u8; 512];
+    let dlen = match decode_pattern(pat, &mut dec) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut p = ReParser::new(&dec[..dlen], extended);
     let res = p.parse_alts(false);
     if p.err || p.pos < p.pat.len() || res.is_none() {
         return false;
@@ -1540,10 +1677,19 @@ impl<'a> ParseCtx<'a> {
                 let c = raw[i + 1];
                 if c == delim {
                     out[n] = delim;
+                    i += 2;
                 } else {
-                    out[n] = decode_escape(c);
+                    match gnu_escape(raw, i + 1) {
+                        Some((v, adv)) => {
+                            out[n] = v;
+                            i += 1 + adv;
+                        }
+                        None => {
+                            out[n] = c;
+                            i += 2;
+                        }
+                    }
                 }
-                i += 2;
             } else {
                 out[n] = b;
                 i += 1;
@@ -2289,22 +2435,28 @@ fn append_repl(
             }
             i += 1;
         } else if b == b'\\' && i + 1 < repl.len() {
-            let c = repl[i + 1];
-            i += 2;
+            let code = i + 1;
+            let c = repl[code];
             if c == b'U' {
                 mode = 1;
                 once = 0;
+                i = code + 1;
             } else if c == b'L' {
                 mode = 2;
                 once = 0;
+                i = code + 1;
             } else if c == b'u' {
                 once = 1;
+                i = code + 1;
             } else if c == b'l' {
                 once = 2;
+                i = code + 1;
             } else if c == b'E' {
                 mode = 0;
                 once = 0;
+                i = code + 1;
             } else if c >= b'1' && c <= b'9' {
+                i = code + 1;
                 let g = (c - b'0') as usize;
                 if let Some((s, e)) = caps.pair(g) {
                     if s <= line.len() && e <= line.len() && s <= e {
@@ -2314,7 +2466,11 @@ fn append_repl(
                     }
                 }
             } else {
-                let outb = decode_escape(c);
+                let (outb, adv) = match gnu_escape(repl, code) {
+                    Some(v) => v,
+                    None => (c, 1),
+                };
+                i = code + adv;
                 if !append_repl_chunk(dst, len, &[outb], &mut mode, &mut once) {
                     return false;
                 }

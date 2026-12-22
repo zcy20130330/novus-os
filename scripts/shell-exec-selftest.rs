@@ -1240,6 +1240,7 @@ fn main() {
     test_shell_posix_542(&mut h);
     test_shell_posix_543(&mut h);
     test_shell_posix_544(&mut h);
+    test_shell_posix_545(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9280,6 +9281,77 @@ fn test_shell_posix_544(h: &mut Harness) {
     h.expect("sedref.bad_other_branch", "printf 'a\\n' | sed 's/\\(a\\|\\(b\\)\\1\\)/x/'", 1, "sed: invalid regular expression\n");
     h.expect("sedref.ok_outer_ref", "printf 'aba\\n' | sed 's/\\(a\\)\\(b\\|\\1\\)/X/'", 0, "Xa\n");
     h.expect("sedref.ok_nested_after", "printf 'bb aba aa\\n' | sed 's/\\(a\\|\\(b\\)\\)\\2/X/g'", 0, "X aba aa\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_545(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedgnu.setup",
+        "mkdir -p /ses545; printf 'A1 B\\n' > /ses545/ip; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU \a \f \v \c and numeric escapes in patterns ---- */
+    h.expect("sedgnu.ctl_regex", "printf 'A\\007B\\014C\\013D\\n' | sed 's/\\a/7/;s/\\f/12/;s/\\v/11/'", 0, "A7B12C11D\n");
+    h.expect("sedgnu.ctl_list", "printf 'A\\007 \\014 \\013B\\n' | sed -n l", 0, "A\\a \\f \\vB$\n");
+    h.expect("sedgnu.hex_upper", "printf 'A B C\\n' | sed 's/\\x41/X/;s/\\x42/Y/;s/\\x43/Z/'", 0, "X Y Z\n");
+    h.expect("sedgnu.hex_lower_hex", "printf 'j J k\\n' | sed 's/\\x6a/x/;s/\\x4A/y/'", 0, "x y k\n");
+    h.expect("sedgnu.hex_one_digit", "printf '\\004Z xGG\\n' | sed 's/\\x4/X/;s/\\xGG/Y/'", 0, "XZ Y\n");
+    h.expect("sedgnu.hex_mixed", "printf '\\013Z\\n' | sed 's/\\x0b/X/'", 0, "XZ\n");
+
+    h.expect("sedgnu.hex_partial_z", "printf '\\004Z\\n' | sed 's/\\x4Z/X/'", 0, "X\n");
+    h.expect("sedgnu.hex_partial_q", "printf '\\004QZ\\n' | sed 's/\\x4Q/X/'", 0, "XZ\n");
+    h.expect("sedgnu.octal", "printf 'A a 0\\n' | sed 's/\\o101/X/;s/\\o141/Y/;s/\\o060/Z/'", 0, "X Y Z\n");
+    h.expect("sedgnu.octal_partial", "printf '\\0168\\n' | sed 's/\\o16/E/'", 0, "E8\n");
+    h.expect("sedgnu.octal_trunc", "printf '\\377\\n' | sed 's/\\o777/X/' | sed -n l", 0, "X$\n");
+    h.expect("sedgnu.octal_nodigit", "printf 'o12\\n' | sed 's/\\o/O/'", 0, "O12\n");
+    h.expect("sedgnu.decimal", "printf 'A a 7\\n' | sed 's/\\d065/X/;s/\\d097/Y/;s/\\d055/Z/'", 0, "X Y Z\n");
+    h.expect("sedgnu.decimal_partial", "printf '\\0068\\n' | sed 's/\\d6/S/'", 0, "S8\n");
+    h.expect("sedgnu.decimal_trunc", "printf '\\347\\n' | sed 's/\\d999/B/' | sed -n l", 0, "B$\n");
+    h.expect("sedgnu.decimal_extra", "printf 'A5\\n' | sed 's/\\d0655/X/'", 0, "X\n");
+    h.expect("sedgnu.decimal_nodigit", "printf 'd06\\n' | sed 's/\\d/D/'", 0, "D06\n");
+    h.expect("sedgnu.ctrl_up_low", "printf '\\001X\\032Y\\177Z\\n' | sed 's/\\cA/A/;s/\\cZ/Z/;s/\\c?/Q/'", 0, "AXZYQZ\n");
+    h.expect("sedgnu.ctrl_lower_us", "printf '\\001\\032\\037\\n' | sed 's/\\ca/A/;s/\\cz/Z/;s/\\c_/U/'", 0, "AZU\n");
+    h.expect("sedgnu.ctrl_digit", "printf 'q\\n' | sed 's/\\c1/Q/'", 0, "Q\n");
+    h.expect("sedgnu.class_a", "printf 'a\\007b\\n' | sed 's/[\\a]/X/'", 0, "aXb\n");
+    h.expect("sedgnu.class_hex_range", "printf 'A1D2\\n' | sed 's/[\\x30-\\x32]/#/g'", 0, "A#D#\n");
+    h.expect("sedgnu.class_oct_range", "printf 'ABab\\n' | sed 's/[\\o101-\\o102]/x/g'", 0, "xxab\n");
+    h.expect("sedgnu.class_dec_range", "printf 'aAbB\\n' | sed 's/[\\d097-\\d098]/#/g'", 0, "#A#B\n");
+    h.expect("sedgnu.class_ctrl", "printf '\\001\\n' | sed 's/[\\cA]/X/' | sed -n l", 0, "X$\n");
+    h.expect("sedgnu.class_neg_hex", "printf 'a1b2\\n' | sed 's/[^\\x30-\\x39]/X/g'", 0, "X1X2\n");
+    /* ---- replacement text and y command ---- */
+    h.expect("sedgnu.repl_hex", "printf 'ab\\n' | sed 's/a/\\x62/'", 0, "bb\n");
+    h.expect("sedgnu.repl_oct", "printf 'ab\\n' | sed 's/a/\\o102/'", 0, "Bb\n");
+    h.expect("sedgnu.repl_dec", "printf 'ab\\n' | sed 's/a/\\d066/'", 0, "Bb\n");
+    h.expect("sedgnu.repl_ctrl", "printf 'aXb\\n' | sed 's/X/\\cB/' | sed -n l", 0, "a\\002b$\n");
+    h.expect("sedgnu.repl_ctl", "printf 'aXb\\n' | sed 's/X/\\a\\f\\v/' | sed -n l", 0, "a\\a\\f\\vb$\n");
+    h.expect("sedgnu.repl_upper", "printf 'ab\\n' | sed 's/./\\U\\x61/'", 0, "Ab\n");
+    h.expect("sedgnu.repl_bslash", "printf 'Z\\n' | sed 's/Z/\\x5c/' | sed -n l", 0, "\\\\$\n");
+    h.expect("sedgnu.repl_mix", "printf 'Z\\n' | sed 's/Z/\\x2f\\o54\\cB/' | sed -n l", 0, "/,\\002$\n");
+    /* ---- y command escapes ---- */
+    h.expect("sedgnu.y_hex_oct", "printf 'ab\\n' | sed 'y/ab/\\x41\\o102/'", 0, "AB\n");
+    h.expect("sedgnu.y_ctl", "printf '\\007\\014\\013\\n' | sed 'y/\\a\\f\\v/ABC/' | sed -n l", 0, "ABC$\n");
+    h.expect("sedgnu.y_ctrl", "printf 'ab\\n' | sed 'y/ab/\\cA\\cB/' | sed -n l", 0, "\\001\\002$\n");
+    h.expect("sedgnu.y_hex_src", "printf 'axb\\n' | sed 'y/\\x61/\\x41/'", 0, "Axb\n");
+    h.expect("sedgnu.y_dec", "printf '12\\n' | sed 'y/\\d049\\d050/AB/'", 0, "AB\n");
+    /* ---- ERE, M, address, -i and metacharacter decode ---- */
+    h.expect("sedgnu.ere_hex_plus", "printf 'AAA b\\n' | sed -E 's/\\x41+/X/'", 0, "X b\n");
+    h.expect("sedgnu.ere_hex_ic", "printf 'aA\\n' | sed -E 's/\\x61/X/Ig'", 0, "XX\n");
+    h.expect("sedgnu.ere_class", "printf 'A1\\n' | sed -E 's/[\\x41]/X/'", 0, "X1\n");
+    h.expect("sedgnu.M_newline", "printf 'a\\nb\\n' | sed -n 'N;s/a\\x0ab/X/Mp'", 0, "X\n");
+    h.expect("sedgnu.addr_hex", "printf 'A\\nB\\n' | sed -n '/\\x41/p'", 0, "A\n");
+    h.expect("sedgnu.ic_off", "printf 'aA\\n' | sed 's/\\x41/X/g'", 0, "aX\n");
+    h.expect("sedgnu.ic_on", "printf 'aA\\n' | sed 's/\\x41/X/gI'", 0, "XX\n");
+    h.expect("sedgnu.meta_dot", "printf 'a.b\\n' | sed 's/\\x2e/X/'", 0, "X.b\n");
+    h.expect("sedgnu.meta_star", "printf 'aaa\\n' | sed 's/\\x61*/X/'", 0, "X\n");
+    h.expect("sedgnu.meta_class", "printf 'a1b\\n' | sed 's/\\x5b0-9\\x5d/X/g'", 0, "aXb\n");
+    h.expect("sedgnu.meta_escaped_backslash", "printf 'n\\n' | sed 's/\\x5cn/Z/'", 0, "Z\n");
+    h.expect("sedgnu.inplace", "sed -i 's/\\x41/Z/g' /ses545/ip; cat /ses545/ip", 0, "Z1 B\n");
+    h.expect("sedgnu.bad_trailing_ctrl", "printf 'a\\n' | sed 's/\\c/a/'", 1, "sed: invalid regular expression\n");
 
     h.sh = Shell::new(0);
 }
