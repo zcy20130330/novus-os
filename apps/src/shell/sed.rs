@@ -10,8 +10,8 @@
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `s///e`, `$`, regex,
-//! range and `!` addresses, `-n/-E/-r/-e/-f/-z`,
-//! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
+//! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s`, `--separate` per-file
+//! streams, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! and multiple files/stdin. Not supported: POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
@@ -1705,6 +1705,7 @@ fn resolve_labels(script: &mut Script, out: &mut dyn Sink) -> bool {
 
 /* ---- input loading ----------------------------------------------------- */
 
+#[derive(Clone, Copy)]
 struct Loaded {
     nlines: usize,
     rc: i32,
@@ -2068,6 +2069,7 @@ pub(super) fn cmd_sed(
     let mut extended = false;
     let mut term = b'\n';
     let mut in_place = false;
+    let mut separate = false;
     let mut in_suffix: Option<&[u8]> = None;
     let mut script_entries = [0usize; 0]; /* placeholder to keep arrays simple */
     let _ = &mut script_entries;
@@ -2139,6 +2141,8 @@ pub(super) fn cmd_sed(
                 extended = true;
             } else if raw == b"null-data" {
                 term = 0;
+            } else if raw == b"separate" {
+                separate = true;
             } else if raw == b"in-place" {
                 in_place = true;
                 in_suffix = None;
@@ -2170,6 +2174,7 @@ pub(super) fn cmd_sed(
                 b'n' => no_auto = true,
                 b'E' | b'r' => extended = true,
                 b'z' => term = 0,
+                b's' => separate = true,
                 b'i' => {
                     in_place = true;
                     if j < a.len() {
@@ -2358,7 +2363,58 @@ pub(super) fn cmd_sed(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    return run_script(shell, &script, loaded, no_auto, term, out, &mut wt, &mut rt, cmd);
+    if separate {
+        let total = loaded.nlines;
+        let mut overall = loaded.rc;
+        let mut seg_start = 0usize;
+        while seg_start < total {
+            let src = get_line(seg_start).src;
+            let mut seg_end = seg_start + 1;
+            while seg_end < total && get_line(seg_end).src == src {
+                seg_end += 1;
+            }
+            rt.rewind();
+            let seg = Loaded { nlines: total, rc: 0 };
+            let mut qall = false;
+            let st = run_script(
+                shell,
+                &script,
+                seg,
+                no_auto,
+                term,
+                out,
+                &mut wt,
+                &mut rt,
+                cmd,
+                seg_start,
+                seg_end - seg_start,
+                &mut qall,
+            );
+            if st > overall {
+                overall = st;
+            }
+            if qall {
+                break;
+            }
+            seg_start = seg_end;
+        }
+        return overall;
+    }
+    let mut qall = false;
+    return run_script(
+        shell,
+        &script,
+        loaded,
+        no_auto,
+        term,
+        out,
+        &mut wt,
+        &mut rt,
+        cmd,
+        0,
+        loaded.nlines,
+        &mut qall,
+    );
 }
 
 fn text_bytes(c: &SedCmd) -> &'static [u8] {
@@ -2791,6 +2847,9 @@ fn run_script(
     wt: &mut WTable,
     rt: &mut RTable,
     cmd: &ShellCmd,
+    line_start: usize,
+    line_count: usize,
+    quit_all: &mut bool,
 ) -> i32 {
     let mut ost = OutState { started: false, ended_term: true, term };
 
@@ -2801,8 +2860,9 @@ fn run_script(
     let mut hlen = 0usize;
     let mut runtime_rc = loaded.rc;
 
-    let mut li = 0usize;
-    while li < loaded.nlines {
+    let line_end = line_start + line_count;
+    let mut li = line_start;
+    while li < line_end {
         let rec = get_line(li);
         let line_len = rec.len as usize;
         let pat = pat_ptr();
@@ -2815,8 +2875,8 @@ fn run_script(
         let mut r = RunCtx {
             no_auto,
             term,
-            lineno: li + 1,
-            is_last: li + 1 == loaded.nlines,
+            lineno: li - line_start + 1,
+            is_last: li + 1 == line_end,
             nl: rec.nl,
             src: rec.src,
             deleted: false,
@@ -2956,10 +3016,12 @@ fn run_script(
                         }
                         r.deleted = true;
                         r.quit = true;
+                        *quit_all = true;
                     }
                     C_QUITS => {
                         r.deleted = true;
                         r.quit = true;
+                        *quit_all = true;
                     }
                     C_NUM => {
                         let mut nb = [0u8; 24];
@@ -3200,7 +3262,7 @@ fn run_script(
                             &mut runtime_rc,
                         );
                         npending = 0;
-                        if li + 1 < loaded.nlines {
+                        if li + 1 < line_end {
                             li += 1;
                             let rec2 = get_line(li);
                             let ll = rec2.len as usize;
@@ -3214,8 +3276,8 @@ fn run_script(
                                 }
                             }
                             plen = ll;
-                            r.lineno = li + 1;
-                            r.is_last = li + 1 == loaded.nlines;
+                            r.lineno = li - line_start + 1;
+                            r.is_last = li + 1 == line_end;
                             r.nl = rec2.nl;
                             r.src = rec2.src;
                             subst_flag = false;
@@ -3225,7 +3287,7 @@ fn run_script(
                         }
                     }
                     C_APPEND_NEXT => {
-                        if li + 1 < loaded.nlines {
+                        if li + 1 < line_end {
                             let rec2 = get_line(li + 1);
                             let add = rec2.len as usize;
                             if plen + 1 + add > PAT_MAX {
@@ -3245,8 +3307,8 @@ fn run_script(
                             }
                             plen += add;
                             li += 1;
-                            r.lineno = li + 1;
-                            r.is_last = li + 1 == loaded.nlines;
+                            r.lineno = li - line_start + 1;
+                            r.is_last = li + 1 == line_end;
                             r.nl = rec2.nl;
                             r.src = rec2.src;
                             subst_flag = false;
@@ -3454,7 +3516,21 @@ fn run_in_place(
         {
             rt.rewind();
             let mut fsink = FdSink { fd, failed: false, err: &mut *out };
-            status = run_script(shell, script, loaded, no_auto, term, &mut fsink, wt, rt, cmd);
+            let mut qall = false;
+            status = run_script(
+                shell,
+                script,
+                loaded,
+                no_auto,
+                term,
+                &mut fsink,
+                wt,
+                rt,
+                cmd,
+                0,
+                loaded.nlines,
+                &mut qall,
+            );
             write_failed = fsink.failed;
         }
         let _ = fs::close(fd);

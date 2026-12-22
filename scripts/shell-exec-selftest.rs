@@ -1225,6 +1225,7 @@ fn main() {
     test_shell_posix_527(&mut h);
     test_shell_posix_528(&mut h);
     test_shell_posix_529(&mut h);
+    test_shell_posix_530(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8442,6 +8443,67 @@ fn test_shell_posix_529(h: &mut Harness) {
         "/sfz529/edit\na\n/sfz529/edit\nb\n");
     h.expect("sedfz.F_relative", "cd /sfz529; sed -n '1F' f1; cd /", 0, "f1\n");
     h.expect("sedfz.F_and_z", "printf 'abc\\n' | sed -n 'F; z; p'", 0, "-\n\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_530(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedsep.setup",
+        "mkdir -p /ssp530; printf 'a\\nb\\n' > /ssp530/f1; printf 'c\\nd\\n' > /ssp530/f2; printf 'e\\nf\\ng\\n' > /ssp530/f3; printf 'x' > /ssp530/nonl1; printf 'z' > /ssp530/nonl2; printf 'R1\\nR2\\n' > /ssp530/rf; : > /ssp530/empty; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- per-file line numbers, $, ranges and addresses ------------ */
+    h.expect("sedsep.linenum_baseline", "sed -n '$=' /ssp530/f1 /ssp530/f2", 0, "4\n");
+    h.expect("sedsep.linenum_s", "sed -s -n '$=' /ssp530/f1 /ssp530/f2", 0, "2\n2\n");
+    h.expect("sedsep.dollar_baseline", "sed -n '$p' /ssp530/f1 /ssp530/f2", 0, "d\n");
+    h.expect("sedsep.dollar_s", "sed -s -n '$p' /ssp530/f1 /ssp530/f2", 0, "b\nd\n");
+    h.expect("sedsep.range_s", "sed -s -n '1,2p' /ssp530/f1 /ssp530/f2", 0, "a\nb\nc\nd\n");
+    h.expect("sedsep.first_each", "sed -s -n '1p' /ssp530/f1 /ssp530/f2", 0, "a\nc\n");
+    h.expect("sedsep.second_each", "sed -s -n '2p' /ssp530/f1 /ssp530/f2", 0, "b\nd\n");
+    h.expect("sedsep.neg_each", "sed -s -n '1!p' /ssp530/f1 /ssp530/f2", 0, "b\nd\n");
+    h.expect("sedsep.equal_s", "sed -s -n '=' /ssp530/f1 /ssp530/f2", 0, "1\n2\n1\n2\n");
+    h.expect("sedsep.delete_s", "sed -s '2d' /ssp530/f1 /ssp530/f2", 0, "a\nc\n");
+    h.expect("sedsep.sub_s", "sed -s 's/^/X/' /ssp530/f1 /ssp530/f2", 0, "Xa\nXb\nXc\nXd\n");
+    h.expect("sedsep.append_s", "sed -s -e '1a X' /ssp530/f1 /ssp530/f2", 0, "a\nX\nb\nc\nX\nd\n");
+
+    /* ---- F and missing/empty operands ------------------------------ */
+    h.expect("sedsep.F_s", "sed -s -n 'F' /ssp530/f1 /ssp530/f2", 0,
+        "/ssp530/f1\n/ssp530/f1\n/ssp530/f2\n/ssp530/f2\n");
+    h.expect("sedsep.F_addr_s", "sed -s -n '2F' /ssp530/f1 /ssp530/f2", 0, "/ssp530/f1\n/ssp530/f2\n");
+    h.expect("sedsep.missing_s", "sed -s -n '$p' /ssp530/f1 /ssp530/nope /ssp530/f2", 2,
+        "sed: can't read /ssp530/nope: No such file or directory\nb\nd\n");
+    h.expect("sedsep.empty_s", "sed -s -n '$p' /ssp530/f1 /ssp530/empty /ssp530/f2", 0, "b\nd\n");
+    h.expect("sedsep.same_twice", "sed -s -n '$p' /ssp530/f1 /ssp530/f1", 0, "b\nb\n");
+
+    /* ---- no-final-newline output and separators -------------------- */
+    h.expect("sedsep.single_nonl", "sed -s '' /ssp530/nonl1", 0, "x");
+    h.expect("sedsep.nonl_then_file", "sed -s '' /ssp530/nonl1 /ssp530/f2", 0, "x\nc\nd\n");
+    h.expect("sedsep.two_nonl", "sed -s '' /ssp530/nonl1 /ssp530/nonl2", 0, "x\nz");
+
+    /* ---- q/Q stop the whole run; n/N stop at each file ------------ */
+    h.expect("sedsep.q_second", "sed -s '2q' /ssp530/f1 /ssp530/f2", 0, "a\nb\n");
+    h.expect("sedsep.q_first", "sed -s '1q' /ssp530/f1 /ssp530/f2", 0, "a\n");
+    h.expect("sedsep.q_dollar", "sed -s '$q' /ssp530/f1 /ssp530/f2", 0, "a\nb\n");
+    h.expect("sedsep.Q_first", "sed -s '1Q' /ssp530/f1 /ssp530/f2", 0, "");
+    h.expect("sedsep.Q_dollar", "sed -s '$Q' /ssp530/f1 /ssp530/f2", 0, "a\n");
+    h.expect("sedsep.n_reset", "sed -s 'n;s/^/X/' /ssp530/f1 /ssp530/f2", 0, "a\nXb\nc\nXd\n");
+    h.expect("sedsep.N_reset", "sed -s 'N;s/\\n/-/' /ssp530/f1 /ssp530/f2", 0, "a-b\nc-d\n");
+    h.expect("sedsep.N_odd", "sed -s -n 'N;p' /ssp530/f1 /ssp530/f3", 0, "a\nb\ne\nf\n");
+
+    /* ---- R cursor, w output, options and stdin segments ----------- */
+    h.expect("sedsep.R_reset", "sed -s -n -e '1R /ssp530/rf' -e 'p' /ssp530/f1 /ssp530/f2", 0,
+        "a\nR1\nb\nc\nR1\nd\n");
+    h.expect("sedsep.w_shared", "sed -s -n '1w /ssp530/wo' /ssp530/f1 /ssp530/f2; cat /ssp530/wo", 0, "a\nc\n");
+    h.expect("sedsep.long_opt", "sed --separate -n '$p' /ssp530/f1 /ssp530/f2", 0, "b\nd\n");
+    h.expect("sedsep.cluster_ns", "sed -ns '$p' /ssp530/f1 /ssp530/f2", 0, "b\nd\n");
+    h.expect("sedsep.stdin_only", "printf 'a\\nb\\n' | sed -s -n '$p'", 0, "b\n");
+    h.expect("sedsep.file_stdin_file", "printf 'S1\\nS2\\nS3\\n' | sed -s -n '$p' /ssp530/f1 - /ssp530/f2", 0, "b\nS3\nd\n");
+    h.expect("sedsep.dash_twice", "printf 'S1\\nS2\\n' | sed -s -n '$p' - -", 0, "S2\n");
 
     h.sh = Shell::new(0);
 }
