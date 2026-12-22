@@ -6,9 +6,11 @@
 //! concatenated seamlessly and blocks may span file boundaries. Supported
 //! GNU-compatible options: `-A RADIX` (d/o/x/n), `-j SKIP`, `-N LIMIT`, `-v`,
 //! `-w[BYTES]`, `-t TYPE` (a/c/d/u/o/x with sizes 1/2/4/8 and default size
-//! 4 for numeric types), the traditional aliases `-a -b -c -d -o -x`, and
-//! matching long options. Multiple `-t` types print one aligned line per
-//! type for each block, like GNU od.
+//! 4 for numeric types), the traditional aliases `-a -b -c -d -o -x`,
+//! `-S BYTES` / `--strings[=BYTES]` (dump NUL-terminated runs of printable
+//! characters at least BYTES long, default 3), and matching long options.
+//! Multiple `-t` types print one aligned line per type for each block, like
+//! GNU od.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
@@ -24,6 +26,11 @@ const MAX_TYPES: usize = 16;
 struct PrevStore(UnsafeCell<[u8; MAX_WIDTH]>);
 unsafe impl Sync for PrevStore {}
 static PREV: PrevStore = PrevStore(UnsafeCell::new([0u8; MAX_WIDTH]));
+
+const STRBUF_MAX: usize = 64 * 1024;
+struct StrBuf(UnsafeCell<[u8; STRBUF_MAX]>);
+unsafe impl Sync for StrBuf {}
+static STRBUF: StrBuf = StrBuf(UnsafeCell::new([0u8; STRBUF_MAX]));
 
 #[derive(Clone, Copy, PartialEq)]
 enum Radix {
@@ -91,6 +98,7 @@ struct Plan {
     limit: Option<u64>,
     verbose: bool,
     width: usize,
+    strings_min: Option<u64>,
     types: [TypeSpec; MAX_TYPES],
     ntypes: usize,
     ops: [usize; MAX_ARGS],
@@ -105,6 +113,7 @@ impl Plan {
             limit: None,
             verbose: false,
             width: DEFAULT_WIDTH,
+            strings_min: None,
             types: [TypeSpec::none(); MAX_TYPES],
             ntypes: 0,
             ops: [0; MAX_ARGS],
@@ -336,6 +345,122 @@ fn set_radix(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
     false
 }
 
+fn parse_string_min(arg: &[u8], is_long: bool, out: &mut dyn Sink) -> Option<u64> {
+    let flag: &str = if is_long { "--strings" } else { "-S" };
+    /* kind: 0 invalid, 1 invalid suffix in, 2 too large */
+    let bad = |kind: u8, out: &mut dyn Sink| {
+        puts(out, "od: ");
+        if kind == 0 {
+            puts(out, "invalid ");
+        } else if kind == 1 {
+            puts(out, "invalid suffix in ");
+        }
+        puts(out, flag);
+        puts(out, " argument '");
+        putb(out, arg);
+        puts(out, "'");
+        if kind == 2 {
+            puts(out, " too large");
+        }
+        puts(out, "\n");
+    };
+    if arg.is_empty() {
+        bad(0, out);
+        return None;
+    }
+    let mut i = 0usize;
+    if arg[0] == b'+' {
+        i = 1;
+    }
+    if i >= arg.len() {
+        bad(0, out);
+        return None;
+    }
+    let mut base: u64 = 10;
+    if arg[i] == b'0' && i + 1 < arg.len() && (arg[i + 1] == b'x' || arg[i + 1] == b'X') {
+        base = 16;
+        i += 2;
+        if i >= arg.len() || !arg[i].is_ascii_hexdigit() {
+            bad(1, out);
+            return None;
+        }
+    } else if arg[i] == b'0' && i + 1 < arg.len() {
+        base = 8;
+        i += 1;
+    }
+    let mut v: u64 = 0;
+    let mut digits = 0usize;
+    while i < arg.len() {
+        let b = arg[i];
+        let d = if b >= b'0' && b <= b'9' {
+            Some((b - b'0') as u64)
+        } else if b >= b'a' && b <= b'f' {
+            Some((b - b'a' + 10) as u64)
+        } else if b >= b'A' && b <= b'F' {
+            Some((b - b'A' + 10) as u64)
+        } else {
+            None
+        };
+        match d {
+            Some(d) if d < base => {
+                match v.checked_mul(base).and_then(|x| x.checked_add(d)) {
+                    Some(nv) => v = nv,
+                    None => {
+                        bad(2, out);
+                        return None;
+                    }
+                }
+                digits += 1;
+                i += 1;
+            }
+            Some(_) => break,
+            None => break,
+        }
+    }
+    if digits == 0 {
+        bad(0, out);
+        return None;
+    }
+    if i < arg.len() {
+        if i + 1 != arg.len() {
+            bad(1, out);
+            return None;
+        }
+        let mul: Option<u64> = match arg[i] {
+            b'b' => Some(512),
+            b'k' | b'K' => Some(1024),
+            b'm' | b'M' => Some(1024 * 1024),
+            b'G' => Some(1024u64 * 1024 * 1024),
+            b'T' => Some(1024u64 * 1024 * 1024 * 1024),
+            b'P' => Some(1024u64 * 1024 * 1024 * 1024 * 1024),
+            b'E' => Some(1024u64 * 1024 * 1024 * 1024 * 1024 * 1024),
+            b'Z' => Some(0),
+            b'Y' => Some(0),
+            _ => None,
+        };
+        match mul {
+            None => {
+                bad(1, out);
+                return None;
+            }
+            Some(0) => {
+                if v != 0 {
+                    bad(2, out);
+                    return None;
+                }
+            }
+            Some(m) => match v.checked_mul(m) {
+                Some(nv) => v = nv,
+                None => {
+                    bad(2, out);
+                    return None;
+                }
+            },
+        }
+    }
+    Some(v)
+}
+
 fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
     let mut p = Plan::new();
     let mut i = 1usize;
@@ -411,6 +536,11 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                             return None;
                         }
                     }
+                } else if name == b"strings" {
+                    match parse_string_min(val, true, out) {
+                        Some(v) => p.strings_min = Some(v),
+                        None => return None,
+                    }
                 } else if name == b"output-duplicates" {
                     long_bool_arg(out, name);
                     return None;
@@ -434,6 +564,8 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 need_arg = true;
             } else if name == b"format" {
                 need_arg = true;
+            } else if name == b"strings" {
+                p.strings_min = Some(3);
             } else if name == b"output-duplicates" {
                 p.verbose = true;
             } else if name == b"width" {
@@ -527,7 +659,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                         return None;
                     }
                 }
-                b'A' | b'j' | b'N' | b't' => {
+                b'A' | b'j' | b'N' | b't' | b'S' => {
                     let val: &[u8];
                     if j < a.len() {
                         val = &a[j..];
@@ -564,6 +696,11 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                                 return None;
                             }
                         }
+                    } else if c == b'S' {
+                        match parse_string_min(val, false, out) {
+                            Some(v) => p.strings_min = Some(v),
+                            None => return None,
+                        }
                     } else if !parse_type_arg(val, &mut p, out) {
                         return None;
                     }
@@ -597,7 +734,12 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
             }
         }
     }
-    if p.ntypes == 0 {
+    if p.strings_min.is_some() {
+        if p.ntypes > 0 {
+            puts(out, "od: no type may be specified when dumping strings\n");
+            return None;
+        }
+    } else if p.ntypes == 0 {
         p.add_type(Kind::Octal, 2);
     }
     Some(p)
@@ -915,6 +1057,191 @@ fn read_more(
     }
 }
 
+fn is_print_ascii(c: u8) -> bool {
+    c >= 0x20 && c <= 0x7e
+}
+
+struct ByteReader<'a, 'c> {
+    st: &'a mut SourceState,
+    cmd: &'a Cmd<'c>,
+    shell: &'a mut Shell,
+    stdin: &'a mut Stdin,
+    buf: [u8; fs::IO_MAX],
+    pos: usize,
+    len: usize,
+    remaining: Option<u64>,
+}
+
+impl<'a, 'c> ByteReader<'a, 'c> {
+    fn new(
+        st: &'a mut SourceState,
+        cmd: &'a Cmd<'c>,
+        shell: &'a mut Shell,
+        stdin: &'a mut Stdin,
+        remaining: Option<u64>,
+    ) -> ByteReader<'a, 'c> {
+        ByteReader {
+            st,
+            cmd,
+            shell,
+            stdin,
+            buf: [0u8; fs::IO_MAX],
+            pos: 0,
+            len: 0,
+            remaining,
+        }
+    }
+
+    fn next(&mut self, out: &mut dyn Sink) -> Option<u8> {
+        if let Some(rem) = self.remaining {
+            if rem == 0 {
+                return None;
+            }
+        }
+        if self.pos >= self.len {
+            let want = match self.remaining {
+                Some(rem) => rem.min(self.buf.len() as u64) as usize,
+                None => self.buf.len(),
+            };
+            if want == 0 {
+                return None;
+            }
+            let n = read_more(
+                self.st,
+                self.cmd,
+                self.shell,
+                self.stdin,
+                out,
+                &mut self.buf[..want],
+            );
+            if n == 0 {
+                return None;
+            }
+            self.pos = 0;
+            self.len = n;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        if let Some(rem) = self.remaining {
+            self.remaining = Some(rem - 1);
+        }
+        Some(b)
+    }
+}
+
+fn write_string_bytes(out: &mut dyn Sink, buf: *const u8, len: usize) {
+    let mut i = 0usize;
+    while i < len {
+        let c = unsafe { *buf.add(i) };
+        match c {
+            0x07 => puts(out, "\\a"),
+            0x08 => puts(out, "\\b"),
+            0x0c => puts(out, "\\f"),
+            0x0a => puts(out, "\\n"),
+            0x0d => puts(out, "\\r"),
+            0x09 => puts(out, "\\t"),
+            0x0b => puts(out, "\\v"),
+            _ => out.write(&[c]),
+        }
+        i += 1;
+    }
+}
+
+fn dump_strings(
+    st: &mut SourceState,
+    cmd: &Cmd<'_>,
+    shell: &mut Shell,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+    plan: &Plan,
+    min: u64,
+) -> i32 {
+    let mut r = ByteReader::new(st, cmd, shell, stdin, plan.limit);
+    let mut address = plan.skip;
+    let limit_end = plan.limit.map(|l| plan.skip.wrapping_add(l));
+    let buf = STRBUF.0.get() as *mut u8;
+
+    'outer: loop {
+        if let Some(end) = limit_end {
+            if end < min || end.wrapping_sub(min) <= address {
+                break;
+            }
+        }
+        'tryline: loop {
+            if let Some(end) = limit_end {
+                if end < min || end.wrapping_sub(min) <= address {
+                    break 'outer;
+                }
+            }
+            let mut overflow = false;
+            let mut i = 0u64;
+            while i < min {
+                let c = match r.next(out) {
+                    Some(c) => c,
+                    None => break 'outer,
+                };
+                address = address.wrapping_add(1);
+                if !is_print_ascii(c) {
+                    continue 'tryline;
+                }
+                if i < STRBUF_MAX as u64 {
+                    unsafe {
+                        *buf.add(i as usize) = c;
+                    }
+                } else {
+                    overflow = true;
+                }
+                i += 1;
+            }
+            let mut len = i;
+            loop {
+                if let Some(end) = limit_end {
+                    if address >= end {
+                        break;
+                    }
+                }
+                let c = match r.next(out) {
+                    Some(c) => c,
+                    None => break 'outer,
+                };
+                address = address.wrapping_add(1);
+                if c == 0 {
+                    break;
+                }
+                if !is_print_ascii(c) {
+                    continue 'tryline;
+                }
+                if len < STRBUF_MAX as u64 {
+                    unsafe {
+                        *buf.add(len as usize) = c;
+                    }
+                } else {
+                    overflow = true;
+                }
+                len += 1;
+            }
+            if overflow {
+                puts(out, "od: string too long (limit 65536 bytes)\n");
+                r.st.rc = 1;
+                break 'outer;
+            }
+            let start = address.wrapping_sub(len).wrapping_sub(1);
+            if plan.radix != Radix::None {
+                let a = fmt_addr(start, plan.radix);
+                out.write(a.bytes());
+                out.write(b" ");
+            }
+            write_string_bytes(out, buf as *const u8, len as usize);
+            puts(out, "\n");
+            break 'tryline;
+        }
+    }
+    if let Some(fd) = r.st.cur_fd {
+        fs::close(fd);
+    }
+    r.st.rc
+}
+
 fn addr_len(off: u64, radix: Radix) -> usize {
     fmt_addr(off, radix).len
 }
@@ -945,6 +1272,9 @@ pub(super) fn cmd_od(
             return 1;
         }
         skip_left -= n as u64;
+    }
+    if let Some(min) = plan.strings_min {
+        return dump_strings(&mut src, cmd, shell, stdin, out, &plan, min);
     }
 
     let mut width = plan.width;

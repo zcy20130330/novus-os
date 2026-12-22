@@ -1208,6 +1208,7 @@ fn main() {
     test_shell_posix_510(&mut h);
     test_shell_posix_511(&mut h);
     test_shell_posix_512(&mut h);
+    test_shell_posix_513(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7517,6 +7518,99 @@ fn test_shell_posix_512(h: &mut Harness) {
     h.expect("sort.r_source_help_line", "sort --help | grep -c 'random-source=FILE'", 0, "1\n");
     h.expect("sort.r_version_bypass", "sort -R --random-source=/nope512 --version", 0,
         "sort (Novus OS nsh) 1.0\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_513(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("od.s_setup",
+        "printf 'hello\\000world\\000' > /ods513; printf 'AB\\011CD\\000' > /odtab513; printf 'a\\000\\000\\000b\\000' > /odzero513; printf 'abcdef' > /odnonul513; printf 'hello\\000ab\\000' > /odnul513; printf '\\177\\200abc\\000' > /odhi513; printf 'abc\\000' > /odf1_513; printf 'xyz\\000' > /odf2_513; mkdir -p /oddir513; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- basic strings dump and option spellings ------------------- */
+    h.expect("od.s_basic", "od -S3 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_short_sep", "od -S 3 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_long_default", "od --strings /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_long_eq", "od --strings=3 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_long_takes_next_as_file", "od --strings 3 /ods513", 1,
+        "od: 3: No such file or directory\n0000000 hello\n0000006 world\n");
+    h.expect("od.s_stdin", "printf 'hello\\000world\\000' | od -S3", 0,
+        "0000000 hello\n0000006 world\n");
+    h.expect("od.s_multi_file", "od -S3 /odf1_513 /odf2_513", 0,
+        "0000000 abc\n0000004 xyz\n");
+    h.expect("od.s_ignore_v_w", "od -S3 -w4 -v /ods513", 0, "0000000 hello\n0000006 world\n");
+
+    /* ---- address radices and suppression --------------------------- */
+    h.expect("od.s_an", "od -An -S3 /ods513", 0, "hello\nworld\n");
+    h.expect("od.s_ax", "od -Ax -S3 /ods513", 0, "000000 hello\n000006 world\n");
+    h.expect("od.s_ad", "od -Ad -S3 /ods513", 0, "0000000 hello\n0000006 world\n");
+
+    /* ---- minimum length and termination rules ---------------------- */
+    h.expect("od.s_min2_tab", "od -S2 /odtab513", 0, "0000003 CD\n");
+    h.expect("od.s_min3_tab", "od -S3 /odtab513", 0, "");
+    h.expect("od.s_no_nul", "od -S3 /odnonul513", 0, "");
+    h.expect("od.s_eof_after_nul", "printf 'AB\\000CD' | od -S2", 0, "0000000 AB\n");
+    h.expect("od.s_nonprint", "od -S3 /odhi513", 0, "0000002 abc\n");
+    h.expect("od.s_zero_min", "od -S0 /odzero513", 0,
+        "0000000 a\n0000002 \n0000003 \n0000004 b\n");
+    h.expect("od.s_min1", "printf 'a\\000bc\\000' | od -S1", 0,
+        "0000000 a\n0000002 bc\n");
+    h.expect("od.s_long_run", "printf 'abcdef\\000' | od -S3", 0, "0000000 abcdef\n");
+
+    /* ---- skip and limit semantics ---------------------------------- */
+    h.expect("od.s_skip", "od -S3 -j2 /ods513", 0, "0000002 llo\n0000006 world\n");
+    h.expect("od.s_limit_wrap", "od -S3 -N5 /odnul513", 0,
+        "1777777777777777777777 hello\n");
+    h.expect("od.s_limit_below_min", "od -S3 -N2 /odnul513", 0, "");
+    h.expect("od.s_limit_at_nul", "od -S3 -N6 /odnul513", 0, "0000000 hello\n");
+    h.expect("od.s_limit_past_nul", "od -S3 -N7 /odnul513", 0, "0000000 hello\n");
+
+    /* ---- argument syntax: prefixes, radix and suffixes ------------- */
+    h.expect("od.s_plus", "od -S+3 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_octal_arg", "od -S03 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_hex_arg", "od -S0x3 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_plus_hex_arg", "od -S+0x3 /ods513", 0, "0000000 hello\n0000006 world\n");
+    h.expect("od.s_suffix_K", "od -S3K /ods513", 0, "");
+    h.expect("od.s_suffix_b", "od -S3b /ods513", 0, "");
+    h.expect("od.s_last_wins", "od -S3 -S2 /odtab513", 0, "0000003 CD\n");
+    h.expect("od.s_long_last_wins", "od -S3 --strings=2 /odtab513", 0, "0000003 CD\n");
+
+    /* ---- diagnostics ----------------------------------------------- */
+    h.expect("od.s_bad_short", "od -Sx /ods513", 1, "od: invalid -S argument 'x'\n");
+    h.expect("od.s_missing_arg", "od -S", 1,
+        "od: option requires an argument -- 'S'\nTry 'od --help' for more information.\n");
+    h.expect("od.s_bad_long", "od --strings= /ods513", 1, "od: invalid --strings argument ''\n");
+    h.expect("od.s_bad_suffix_short", "od -S1x /ods513", 1,
+        "od: invalid suffix in -S argument '1x'\n");
+    h.expect("od.s_bad_suffix_long", "od --strings=1x /ods513", 1,
+        "od: invalid suffix in --strings argument '1x'\n");
+    h.expect("od.s_bad_suffix_g", "od --strings=3g /ods513", 1,
+        "od: invalid suffix in --strings argument '3g'\n");
+    h.expect("od.s_bad_hex_empty", "od -S0x /ods513", 1,
+        "od: invalid suffix in -S argument '0x'\n");
+    h.expect("od.s_too_large_short", "od -S999999999999999999999 /ods513", 1,
+        "od: -S argument '999999999999999999999' too large\n");
+    h.expect("od.s_too_large_suffix", "od -S3Z /ods513", 1,
+        "od: -S argument '3Z' too large\n");
+    h.expect("od.s_too_large_long", "od --strings=3Z /ods513", 1,
+        "od: --strings argument '3Z' too large\n");
+    h.expect("od.s_conflict_c", "od -c -S3 /ods513", 1,
+        "od: no type may be specified when dumping strings\n");
+    h.expect("od.s_conflict_t", "od -S3 -tx1 /ods513", 1,
+        "od: no type may be specified when dumping strings\n");
+    h.expect("od.s_conflict_b", "od -b -S3 /ods513", 1,
+        "od: no type may be specified when dumping strings\n");
+    h.expect("od.s_conflict_precedence", "od -tx1 -S3 /nope513", 1,
+        "od: no type may be specified when dumping strings\n");
+    h.expect("od.s_missing_file", "od -S3 /nope513", 1,
+        "od: /nope513: No such file or directory\n");
+    h.expect("od.s_missing_then_file", "od -S3 /nope513 /odf1_513", 1,
+        "od: /nope513: No such file or directory\n0000000 abc\n");
+    h.expect("od.s_dir", "od -S3 /oddir513", 1,
+        "od: /oddir513: read error: Is a directory\n");
 
     h.sh = Shell::new(0);
 }
