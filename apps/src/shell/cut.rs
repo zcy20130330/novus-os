@@ -12,7 +12,7 @@ use super::{to_str, Cmd, Sink, Stdin, Shell, PATH_MAX};
 use crate::fs;
 
 const CUT_USAGE: &[u8] =
-    b"usage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [file...]\n";
+    b"usage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n";
 const MAX_RANGES: usize = 32;
 const MAX_POS: u64 = 1 << 62;
 
@@ -22,8 +22,7 @@ struct CutRange {
     end: u64,
 }
 
-#[derive(Clone, Copy)]
-struct CutOpts {
+struct CutOpts<'a> {
     /// 0 = none, b'b'/b'c' = byte positions, b'f' = fields.
     mode: u8,
     ranges: [CutRange; MAX_RANGES],
@@ -31,16 +30,33 @@ struct CutOpts {
     delim: u8,
     delim_set: bool,
     suppress: bool,
+    complement: bool,
+    out_delim: Option<&'a [u8]>,
+    term: u8,
 }
 
-impl CutOpts {
-    fn selected(&self, n: u64) -> bool {
-        for r in self.ranges[..self.nr].iter() {
+impl<'a> CutOpts<'a> {
+    /// Return the sorted range index that selected position `n`, or `None`.
+    /// With --complement the result is inverted; every contiguous run of
+    /// unselected positions reports slot 0, and separators are inserted only
+    /// when a gap actually broke the run.
+    fn slot(&self, n: u64) -> Option<usize> {
+        let mut hit = None;
+        for (idx, r) in self.ranges[..self.nr].iter().enumerate() {
             if n >= r.start && n <= r.end {
-                return true;
+                hit = Some(idx);
+                break;
             }
         }
-        false
+        if self.complement {
+            if hit.is_none() { Some(0) } else { None }
+        } else {
+            hit
+        }
+    }
+
+    fn selected(&self, n: u64) -> bool {
+        self.slot(n).is_some()
     }
 }
 
@@ -55,7 +71,7 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
 /// Parse a comma-separated 1-based position list (`1`, `2-4`, `5-`, `-3`),
 /// sort and merge overlapping/adjacent ranges so output follows input order
 /// and never duplicates a selected byte or field.
-fn parse_list(arg: &[u8], o: &mut CutOpts) -> Result<(), &'static [u8]> {
+fn parse_list(arg: &[u8], o: &mut CutOpts<'_>) -> Result<(), &'static [u8]> {
     let mut n = 0usize;
     let mut i = 0usize;
     if arg.is_empty() {
@@ -123,7 +139,7 @@ fn parse_list(arg: &[u8], o: &mut CutOpts) -> Result<(), &'static [u8]> {
         let r = o.ranges[k];
         if outn > 0 {
             let last = &mut o.ranges[outn - 1];
-            if r.start <= last.end.saturating_add(1) {
+            if r.start <= last.end {
                 if r.end > last.end {
                     last.end = r.end;
                 }
@@ -157,7 +173,7 @@ fn parse_num(s: &[u8]) -> Result<u64, &'static [u8]> {
     Ok(v)
 }
 
-fn range_name(o: &CutOpts) -> &'static [u8] {
+fn range_name(o: &CutOpts<'_>) -> &'static [u8] {
     if o.mode == b'f' {
         b"field range"
     } else if o.mode == b'b' {
@@ -167,7 +183,7 @@ fn range_name(o: &CutOpts) -> &'static [u8] {
     }
 }
 
-fn report_range_error(out: &mut dyn Sink, o: &CutOpts, e: &[u8]) -> i32 {
+fn report_range_error(out: &mut dyn Sink, o: &CutOpts<'_>, e: &[u8]) -> i32 {
     puts(out, "cut: ");
     if e == b"positions are numbered from 1" {
         if o.mode == b'f' {
@@ -186,18 +202,20 @@ fn report_range_error(out: &mut dyn Sink, o: &CutOpts, e: &[u8]) -> i32 {
     1
 }
 
-struct CutLine<'a> {
-    o: &'a CutOpts,
+struct CutLine<'o, 'a> {
+    o: &'o CutOpts<'a>,
     has_nl: bool,
     delim_seen: bool,
     pos: u64,
     field: u64,
     emitted_any: bool,
     at_field_start: bool,
+    prev_sel: bool,
+    prev_slot: Option<usize>,
 }
 
-impl<'a> CutLine<'a> {
-    fn new(o: &'a CutOpts, has_nl: bool, delim_seen: bool) -> CutLine<'a> {
+impl<'o, 'a> CutLine<'o, 'a> {
+    fn new(o: &'o CutOpts<'a>, has_nl: bool, delim_seen: bool) -> CutLine<'o, 'a> {
         CutLine {
             o,
             has_nl,
@@ -206,6 +224,16 @@ impl<'a> CutLine<'a> {
             field: 1,
             emitted_any: false,
             at_field_start: true,
+            prev_sel: false,
+            prev_slot: None,
+        }
+    }
+
+    fn write_field_sep(&self, out: &mut dyn Sink) {
+        if let Some(sep) = self.o.out_delim {
+            out.write(sep);
+        } else {
+            out.write(&[self.o.delim]);
         }
     }
 
@@ -213,9 +241,18 @@ impl<'a> CutLine<'a> {
         match self.o.mode {
             b'b' | b'c' => {
                 for &b in data.iter() {
-                    if self.o.selected(self.pos) {
+                    let slot = self.o.slot(self.pos);
+                    if slot.is_some() {
+                        if let Some(sep) = self.o.out_delim {
+                            if self.emitted_any && (!self.prev_sel || self.prev_slot != slot) {
+                                out.write(sep);
+                            }
+                        }
                         out.write(&[b]);
+                        self.emitted_any = true;
                     }
+                    self.prev_sel = slot.is_some();
+                    self.prev_slot = slot;
                     self.pos += 1;
                 }
             }
@@ -230,7 +267,7 @@ impl<'a> CutLine<'a> {
                     if self.at_field_start {
                         if self.o.selected(self.field) {
                             if self.emitted_any {
-                                out.write(&[self.o.delim]);
+                                self.write_field_sep(out);
                             }
                             self.emitted_any = true;
                         }
@@ -252,13 +289,13 @@ impl<'a> CutLine<'a> {
         match self.o.mode {
             b'b' | b'c' => {
                 if self.has_nl || self.pos > 1 {
-                    out.write(b"\n");
+                    out.write(&[self.o.term]);
                 }
             }
             b'f' => {
                 if !self.delim_seen {
                     if !self.o.suppress {
-                        out.write(b"\n");
+                        out.write(&[self.o.term]);
                     }
                     return;
                 }
@@ -266,10 +303,10 @@ impl<'a> CutLine<'a> {
                  * emit it when selected just like any other field. */
                 if self.at_field_start && self.o.selected(self.field) {
                     if self.emitted_any {
-                        out.write(&[self.o.delim]);
+                        self.write_field_sep(out);
                     }
                 }
-                out.write(b"\n");
+                out.write(&[self.o.term]);
             }
             _ => {}
         }
@@ -284,11 +321,11 @@ fn err_read(out: &mut dyn Sink, name: &[u8]) -> i32 {
 }
 
 /// Feed one memory buffer through the same line state machine as descriptors.
-fn cut_mem(data: &[u8], o: &CutOpts, out: &mut dyn Sink) -> i32 {
+fn cut_mem(data: &[u8], o: &CutOpts<'_>, out: &mut dyn Sink) -> i32 {
     let mut start = 0usize;
     while start < data.len() {
         let mut end = start;
-        while end < data.len() && data[end] != b'\n' {
+        while end < data.len() && data[end] != o.term {
             end += 1;
         }
         let has_nl = end < data.len();
@@ -310,7 +347,7 @@ fn cut_mem(data: &[u8], o: &CutOpts, out: &mut dyn Sink) -> i32 {
 /// rewind to the line start, replay exactly that many bytes, then skip the
 /// newline. Empty input produces no output; an empty line still produces the
 /// newline.
-fn cut_fd(fd: u64, o: &CutOpts, out: &mut dyn Sink, label: &[u8]) -> i32 {
+fn cut_fd(fd: u64, o: &CutOpts<'_>, out: &mut dyn Sink, label: &[u8]) -> i32 {
     let mut buf = [0u8; fs::IO_MAX];
     loop {
         let start = match fs::lseek(fd, 0, fs::SEEK_CUR) {
@@ -335,7 +372,7 @@ fn cut_fd(fd: u64, o: &CutOpts, out: &mut dyn Sink, label: &[u8]) -> i32 {
             let mut hit = None;
             for k in 0..n {
                 let b = buf[k];
-                if b == b'\n' {
+                if b == o.term {
                     hit = Some(k);
                     has_nl = true;
                     break;
@@ -380,7 +417,7 @@ fn cut_fd(fd: u64, o: &CutOpts, out: &mut dyn Sink, label: &[u8]) -> i32 {
     }
 }
 
-fn cut_stdin(stdin: &mut Stdin, o: &CutOpts, out: &mut dyn Sink) -> i32 {
+fn cut_stdin(stdin: &mut Stdin, o: &CutOpts<'_>, out: &mut dyn Sink) -> i32 {
     if let Some(fd) = stdin.fd() {
         return cut_fd(fd, o, out, b"-");
     }
@@ -409,14 +446,108 @@ pub(super) fn cmd_cut(
         delim: b'\t',
         delim_set: false,
         suppress: false,
+        complement: false,
+        out_delim: None,
+        term: b'\n',
     };
     let mut mask = 0u64;
     let mut i = 1usize;
     while i < cmd.argc.min(64) {
+        let opt_i = i;
         let a = cmd.argv[i];
         if a == b"--" {
             mask |= 1u64 << i;
             break;
+        }
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            for k in 0..body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+            }
+            let name: &[u8] = match eq_at {
+                Some(k) => &body[..k],
+                None => body,
+            };
+            let eq: Option<&[u8]> = match eq_at {
+                Some(k) => Some(&body[k + 1..]),
+                None => None,
+            };
+            let noarg = name == b"complement"
+                || name == b"only-delimited"
+                || name == b"zero-terminated";
+            let arg = name == b"fields"
+                || name == b"bytes"
+                || name == b"characters"
+                || name == b"delimiter"
+                || name == b"output-delimiter";
+            if (!noarg && !arg) || (noarg && eq.is_some()) {
+                puts(out, "cut: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(CUT_USAGE);
+                return 2;
+            }
+            let val: &[u8] = if arg {
+                if let Some(v) = eq {
+                    v
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    if i < 64 {
+                        mask |= 1u64 << i;
+                    }
+                    cmd.argv[i]
+                } else {
+                    puts(out, "cut: option '--");
+                    putb(out, name);
+                    puts(out, "' requires an argument\n");
+                    out.write(CUT_USAGE);
+                    return 2;
+                }
+            } else {
+                b""
+            };
+            if name == b"complement" {
+                o.complement = true;
+            } else if name == b"only-delimited" {
+                o.suppress = true;
+            } else if name == b"zero-terminated" {
+                o.term = 0;
+            } else if name == b"output-delimiter" {
+                o.out_delim = Some(val);
+            } else if name == b"delimiter" {
+                if val.len() != 1 {
+                    puts(out, "cut: the delimiter must be a single character\n");
+                    return 1;
+                }
+                o.delim = val[0];
+                o.delim_set = true;
+            } else {
+                let ch = if name == b"fields" {
+                    b'f'
+                } else if name == b"bytes" {
+                    b'b'
+                } else {
+                    b'c'
+                };
+                if o.mode != 0 {
+                    puts(out, "cut: only one type of list may be specified\n");
+                    return 1;
+                }
+                o.mode = ch;
+                if let Err(e) = parse_list(val, &mut o) {
+                    return report_range_error(out, &o, e);
+                }
+            }
+            mask |= 1u64 << opt_i;
+            if i != opt_i && i < 64 {
+                mask |= 1u64 << i;
+            }
+            i += 1;
+            continue;
         }
         if a.len() < 2 || a[0] != b'-' {
             i += 1;
@@ -430,13 +561,23 @@ pub(super) fn cmd_cut(
                     o.suppress = true;
                     j += 1;
                 }
+                b'z' => {
+                    o.term = 0;
+                    j += 1;
+                }
+                b'n' => {
+                    /* Obsolete GNU option: accepted and ignored. */
+                    j += 1;
+                }
                 b'd' | b'f' | b'b' | b'c' => {
                     let val: &[u8];
                     if j + 1 < a.len() {
                         val = &a[j + 1..];
                     } else if i + 1 < cmd.argc {
                         i += 1;
-                        mask |= 1u64 << i;
+                        if i < 64 {
+                            mask |= 1u64 << i;
+                        }
                         val = cmd.argv[i];
                     } else {
                         puts(out, "cut: option requires an argument -- '");
@@ -473,7 +614,10 @@ pub(super) fn cmd_cut(
                 }
             }
         }
-        mask |= 1u64 << i;
+        mask |= 1u64 << opt_i;
+        if i != opt_i && i < 64 {
+            mask |= 1u64 << i;
+        }
         i += 1;
     }
 

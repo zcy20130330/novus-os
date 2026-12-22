@@ -1185,6 +1185,7 @@ fn main() {
     test_shell_posix_486(&mut h);
     test_shell_posix_487(&mut h);
     test_shell_posix_488(&mut h);
+    test_shell_posix_489(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5378,12 +5379,66 @@ fn test_shell_posix_488(h: &mut Harness) {
     h.expect("cut.missing", "cut -d: -f1 /nope_cut", 1, "cut: /nope_cut: no such file\n");
     h.expect("cut.dir", "cut -d: -f1 /", 1, "cut: /: is a directory\n");
     h.expect("cut.opt_err", "cut -q /cutf", 2,
-             "cut: invalid option -- 'q'\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [file...]\n");
+             "cut: invalid option -- 'q'\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
     h.expect("cut.no_list", "cut -d: /cutf", 1,
-             "cut: you must specify a list of bytes, characters, or fields\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [file...]\n");
+             "cut: you must specify a list of bytes, characters, or fields\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
     h.expect("cut.decreasing", "cut -d: -f1,3-2 /cutf", 1, "cut: invalid decreasing range\n");
     h.expect("cut.zero", "cut -f0 /cutf", 1, "cut: fields are numbered from 1\n");
     h.expect("cut.bad_delim", "cut -d:: -f1 /cutf", 1, "cut: the delimiter must be a single character\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 489: GNU cut extensions (--complement, --output-delimiter, -z, long opts).
+fn test_shell_posix_489(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("cut489.complement_fields", "printf 'a:b:c\\n' | cut -d: -f2 --complement", 0, "a:c\n");
+    h.expect("cut489.complement_two", "printf 'a:b:c:d\\n' | cut -d: -f1,3 --complement", 0, "b:d\n");
+    h.expect("cut489.complement_empty", "printf 'a::b\\n' | cut -d: -f1,3 --complement", 0, "\n");
+    h.expect("cut489.complement_last", "printf 'a:\\n' | cut -d: -f1 --complement", 0, "\n");
+    h.expect("cut489.complement_suppress", "printf 'a\\na:b\\n' | cut -d: -f1 --complement --only-delimited", 0, "b\n");
+    h.expect("cut489.complement_bytes", "printf 'abcdef\\n' | cut -b2-4 --complement", 0, "aef\n");
+    h.expect("cut489.complement_chars", "printf 'abcde\\n' | cut -c1,3 --complement", 0, "bde\n");
+    h.expect("cut489.complement_bytes_sep",
+             "printf 'abcde\\n' | cut -b1,3 --complement --output-delimiter=X", 0, "bXde\n");
+    h.expect("cut489.complement_bytes_contig",
+             "printf 'abcde\\n' | cut -b1,2 --complement --output-delimiter=X", 0, "cde\n");
+    h.expect("cut489.outdelim_fields",
+             "printf 'a:b:c:d\\n' | cut -d: -f1,2,4 --output-delimiter=::", 0, "a::b::d\n");
+    h.expect("cut489.outdelim_separate",
+             "printf 'a:b:c\\n' | cut -d: -f1,3 --output-delimiter ,", 0, "a,c\n");
+    h.expect("cut489.outdelim_complement",
+             "printf 'a:b:c:d\\n' | cut -d: --complement -f2,4 --output-delimiter=X", 0, "aXc\n");
+    h.expect("cut489.outdelim_bytes_adjacent",
+             "printf 'abcde\\n' | cut -b1,2 --output-delimiter=X", 0, "aXb\n");
+    h.expect("cut489.outdelim_bytes_overlap",
+             "printf 'abcde\\n' | cut -b1-2,2-3 --output-delimiter=X", 0, "abc\n");
+    h.expect("cut489.outdelim_bytes_ranges",
+             "printf 'abcde\\n' | cut -b1-2,4-5 --output-delimiter=X", 0, "abXde\n");
+    h.expect("cut489.outdelim_chars_reverse",
+             "printf 'abcde\\n' | cut -c3,1 --output-delimiter=X", 0, "aXc\n");
+    h.expect("cut489.zero_bytes", "printf 'abc\\0def\\0' | cut -z -b1", 0, "a\0d\0");
+    h.expect("cut489.zero_fields", "printf 'a:b\\0c:d\\0' | cut -z -d: -f2", 0, "b\0d\0");
+    h.expect("cut489.zero_suppress", "printf 'abc\\0a:b\\0' | cut -z -s -d: -f2", 0, "b\0");
+    h.expect("cut489.zero_unterminated", "printf 'abc' | cut -z -c1", 0, "a\0");
+    h.expect("cut489.zero_file", "printf 'abc\\0def\\0' > /cutz; cut --zero-terminated -b1 /cutz", 0, "a\0d\0");
+    h.expect("cut489.short_sep_fields", "printf 'a:b\\n' | cut -d : -f 2", 0, "b\n");
+    h.expect("cut489.short_sep_bytes", "printf 'abcde\\n' | cut -b 1,3", 0, "ac\n");
+    h.expect("cut489.long_fields", "printf 'a:b\\n' | cut --fields=2 --delimiter=:", 0, "b\n");
+    h.expect("cut489.long_separate", "printf 'a:b\\n' | cut --fields 2 --delimiter :", 0, "b\n");
+    h.expect("cut489.long_bytes", "printf 'abcde\\n' | cut --bytes=1,3 --output-delimiter=X", 0, "aXc\n");
+    h.expect("cut489.long_chars", "printf 'abcd\\n' | cut --characters=2-3", 0, "bc\n");
+    h.expect("cut489.obsolete_n", "printf 'abc\\n' | cut -b1 -n", 0, "a\n");
+    h.expect("cut489.long_bad", "cut --bogus /cutz", 2,
+             "cut: unrecognized option '--bogus'\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
+    h.expect("cut489.long_missing", "cut --output-delimiter", 2,
+             "cut: option '--output-delimiter' requires an argument\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
+    h.expect("cut489.long_dup", "printf 'a:b\\n' | cut --fields=1 -f2", 1,
+             "cut: only one type of list may be specified\n");
+    h.expect("cut489.long_bad_delim", "printf 'a:b\\n' | cut --delimiter=:: --fields=1", 1,
+             "cut: the delimiter must be a single character\n");
 
     h.sh = Shell::new(0);
 }
