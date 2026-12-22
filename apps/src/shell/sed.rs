@@ -7,11 +7,12 @@
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
-//! (`:`, `b`, `t`, `T`), `{...}` command groups, `r` file append with line,
-//! `$`, regex, range and `!` addresses, `-n/-E/-r/-e/-f/-z`,
-//! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
-//! and multiple files/stdin. Not supported: write/e commands and POSIX
-//! collating locales.
+//! (`:`, `b`, `t`, `T`), `{...}` command groups, `r` file append and `w`
+//! file write with line,
+//! `$`, regex, range and `!` addresses, `r` file append and `w` file write,
+//! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
+//! with optional backup and multiple files/stdin. Not supported: `e`
+//! commands and POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -62,6 +63,7 @@ const C_BRANCH_T_NOT: u8 = 19;
 const C_BLOCK_OPEN: u8 = 20;
 const C_BLOCK_CLOSE: u8 = 21;
 const C_READ: u8 = 22;
+const C_WRITE: u8 = 23;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1040,6 +1042,7 @@ struct SedCmd {
     label_len: u16,
     target: u16,
     depth: u8,
+    w_idx: u8,
 }
 
 impl SedCmd {
@@ -1061,6 +1064,7 @@ impl SedCmd {
             label_len: 0,
             target: NONE16,
             depth: 0,
+            w_idx: 0xFF,
         }
     }
 }
@@ -1376,8 +1380,8 @@ impl<'a> ParseCtx<'a> {
                     self.group_depth -= 1;
                     cmd.kind = C_BLOCK_CLOSE;
                 }
-                b'r' => {
-                    cmd.kind = C_READ;
+                b'r' | b'w' => {
+                    cmd.kind = if c == b'r' { C_READ } else { C_WRITE };
                     while self.pos < self.buf.len()
                         && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
                     {
@@ -2277,6 +2281,10 @@ pub(super) fn cmd_sed(
     if !resolve_labels(&mut script, out) {
         return 4;
     }
+    let mut wt = WTable::new();
+    if !wt.open_all(shell, &mut script, out) {
+        return 4;
+    }
     if in_place {
         return run_in_place(
             shell,
@@ -2288,13 +2296,134 @@ pub(super) fn cmd_sed(
             term,
             &file_ops[..nfile_ops],
             in_suffix,
+            &mut wt,
         );
     }
     let loaded = match load_input(shell, cmd, &file_ops[..nfile_ops], stdin, term, out, false) {
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    return run_script(shell, &script, loaded, no_auto, term, out);
+    return run_script(shell, &script, loaded, no_auto, term, out, &mut wt);
+}
+
+fn text_bytes(c: &SedCmd) -> &'static [u8] {
+    unsafe {
+        core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+    }
+}
+
+const MAX_WFILES: usize = MAX_CMDS;
+
+struct WTable {
+    fds: [u64; MAX_WFILES],
+    open: [bool; MAX_WFILES],
+    name_cmds: [u16; MAX_WFILES],
+    n: usize,
+}
+
+impl WTable {
+    fn new() -> WTable {
+        WTable {
+            fds: [0; MAX_WFILES],
+            open: [false; MAX_WFILES],
+            name_cmds: [0; MAX_WFILES],
+            n: 0,
+        }
+    }
+
+    fn close_all(&mut self) {
+        let mut i = 0usize;
+        while i < self.n {
+            if self.open[i] {
+                fs::close(self.fds[i]);
+                self.open[i] = false;
+            }
+            i += 1;
+        }
+        self.n = 0;
+    }
+
+    fn open_all(&mut self, shell: &Shell, script: &mut Script, out: &mut dyn Sink) -> bool {
+        let mut j = 0usize;
+        while j < script.ncmd {
+            let c = script.cmds[j];
+            if c.kind == C_WRITE {
+                let name = text_bytes(&c);
+                let mut found: Option<usize> = None;
+                let mut k = 0usize;
+                while k < self.n {
+                    let prev = script.cmds[self.name_cmds[k] as usize];
+                    if text_bytes(&prev) == name {
+                        found = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                if let Some(k) = found {
+                    script.cmds[j].w_idx = k as u8;
+                } else {
+                    if self.n >= MAX_WFILES {
+                        puts(out, "sed: too many w files\n");
+                        return false;
+                    }
+                    let mut abs = [0u8; PATH_MAX];
+                    let an = shell.abs_path(name, &mut abs);
+                    if an == 0 {
+                        puts(out, "sed: couldn't open file ");
+                        putb(out, name);
+                        puts(out, ": Invalid argument\n");
+                        return false;
+                    }
+                    let ap = to_str(&abs[..an]);
+                    let mut reason: Option<&'static str> = None;
+                    if let Some(v) = fs::stat(ap) {
+                        if v.mode == fs::MODE_DIR {
+                            reason = Some("Is a directory");
+                        }
+                    }
+                    if reason.is_none() {
+                        match fs::openat(
+                            fs::AT_FDCWD,
+                            ap,
+                            fs::O_WRONLY | fs::O_CREAT | fs::O_TRUNC,
+                        ) {
+                            Ok(fd) => {
+                                let idx = self.n;
+                                self.fds[idx] = fd;
+                                self.open[idx] = true;
+                                self.name_cmds[idx] = j as u16;
+                                self.n += 1;
+                                script.cmds[j].w_idx = idx as u8;
+                            }
+                            Err(_) => {
+                                reason = Some(if fs::stat(ap).is_none() {
+                                    "No such file or directory"
+                                } else {
+                                    "Permission denied"
+                                });
+                            }
+                        }
+                    }
+                    if let Some(r) = reason {
+                        puts(out, "sed: couldn't open file ");
+                        putb(out, name);
+                        puts(out, ": ");
+                        puts(out, r);
+                        puts(out, "\n");
+                        return false;
+                    }
+                }
+            }
+            j += 1;
+        }
+        true
+    }
+}
+
+impl Drop for WTable {
+    fn drop(&mut self) {
+        self.close_all();
+    }
 }
 
 fn jump_group_stack(
@@ -2324,6 +2453,7 @@ fn run_script(
     no_auto: bool,
     term: u8,
     out: &mut dyn Sink,
+    wt: &mut WTable,
 ) -> i32 {
     let mut ost = OutState { started: false, ended_term: true, term };
 
@@ -2478,6 +2608,19 @@ fn run_script(
                         if npending < pending.len() {
                             pending[npending] = ci as u16;
                             npending += 1;
+                        }
+                    }
+                    C_WRITE => {
+                        let wi = c.w_idx as usize;
+                        if wi < wt.n && wt.open[wi] {
+                            let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                            let mut ok = fs::write_all(wt.fds[wi], cur);
+                            if ok && r.nl {
+                                ok = fs::write_all(wt.fds[wi], &[r.term]);
+                            }
+                            if !ok {
+                                runtime_rc = 4;
+                            }
                         }
                     }
                     C_INSERT => {
@@ -2727,6 +2870,7 @@ fn run_in_place(
     term: u8,
     file_ops: &[usize],
     suffix: Option<&[u8]>,
+    wt: &mut WTable,
 ) -> i32 {
     if file_ops.is_empty() {
         puts(out, "sed: no input files\n");
@@ -2838,7 +2982,7 @@ fn run_in_place(
         let write_failed;
         {
             let mut fsink = FdSink { fd, failed: false, err: &mut *out };
-            status = run_script(shell, script, loaded, no_auto, term, &mut fsink);
+            status = run_script(shell, script, loaded, no_auto, term, &mut fsink, wt);
             write_failed = fsink.failed;
         }
         let _ = fs::close(fd);

@@ -1219,6 +1219,7 @@ fn main() {
     test_shell_posix_521(&mut h);
     test_shell_posix_522(&mut h);
     test_shell_posix_523(&mut h);
+    test_shell_posix_524(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8163,6 +8164,55 @@ fn test_shell_posix_523(h: &mut Harness) {
     h.expect("sedr.missing_name", "printf 'a\\n' | sed '1r'", 1, "sed: missing filename in r/R/w/W commands\n");
     h.expect("sedr.dir_error", "sed '1r /sdr523' /sdr523/in", 4,
         "a\nsed: read error on /sdr523: Is a directory\nb\nc\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_524(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedw.setup",
+        "mkdir -p /sdw524; printf 'a\\nb\\n' > /sdw524/in; printf 'c\\n' > /sdw524/f2; printf 'R\\n' > /sdw524/rf; printf 'STALE\\n' > /sdw524/stale; printf 'STALE\\n' > /sdw524/stale2; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- basic w write and truncation ------------------------------- */
+    h.expect("sedw.basic", "sed -n '1w /sdw524/o1' /sdw524/in; cat /sdw524/o1", 0, "a\n");
+    h.expect("sedw.unmatched_truncates", "sed -n '9w /sdw524/stale' /sdw524/in; wc -c < /sdw524/stale", 0, "0\n");
+    h.expect("sedw.truncates_and_writes", "sed -n '1w /sdw524/stale2' /sdw524/in; cat /sdw524/stale2", 0, "a\n");
+    h.expect("sedw.last", "sed -n '$w /sdw524/o2' /sdw524/in; cat /sdw524/o2", 0, "b\n");
+    h.expect("sedw.neg", "sed -n '2!w /sdw524/o3' /sdw524/in; cat /sdw524/o3", 0, "a\n");
+    h.expect("sedw.distinct", "sed -n -e '1w /sdw524/oa' -e '2w /sdw524/ob' /sdw524/in; cat /sdw524/oa; printf '|'; cat /sdw524/ob", 0,
+        "a\n|b\n");
+
+    /* ---- shared filename, modified pattern, groups, stdin ----------- */
+    h.expect("sedw.same_file", "sed -n -e '1w /sdw524/o4' -e '2w /sdw524/o4' /sdw524/in; cat /sdw524/o4", 0, "a\nb\n");
+    h.expect("sedw.after_s", "sed -n -e '1{s/a/A/' -e 'w /sdw524/o5' -e '}' /sdw524/in; cat /sdw524/o5", 0, "A\n");
+    h.expect("sedw.group_d", "sed -n -e '1{s/a/A/' -e 'w /sdw524/o6' -e 'd' -e '}' /sdw524/in; cat /sdw524/o6", 0, "A\n");
+    h.expect("sedw.stdin", "printf 'x\\ny\\n' | sed -n '2w /sdw524/o7'; cat /sdw524/o7", 0, "y\n");
+    h.expect("sedw.no_nl", "printf 'a' | sed -n 'w /sdw524/o8'; cat /sdw524/o8", 0, "a");
+    h.expect("sedw.empty_pattern", "printf '\\n' | sed -n 'w /sdw524/o9'; wc -c < /sdw524/o9", 0, "1\n");
+
+    /* ---- relative paths and spaces in filename ---------------------- */
+    h.expect("sedw.relative", "cd /sdw524; sed -n '1w rel' in; cd /; cat /sdw524/rel", 0, "a\n");
+    h.expect("sedw.space_name", "sed -n '1w /sdw524/o sp ' /sdw524/in; cat '/sdw524/o sp'", 0, "a\n");
+    h.expect("sedw.semicolon_name", "sed -n '1w /sdw524/os; p' /sdw524/in; cat '/sdw524/os; p'", 0, "a\n");
+
+    /* ---- ordering with r and in-place across files ------------------ */
+    h.expect("sedw.w_r_w", "sed -n -e '1w /sdw524/or' -e '1r /sdw524/rf' -e '1w /sdw524/or' /sdw524/in; cat /sdw524/or", 0,
+        "R\na\na\n");
+    h.expect("sedw.inplace_multi", "sed -i 'w /sdw524/wi' /sdw524/in /sdw524/f2; cat /sdw524/wi", 0, "a\nb\nc\n");
+    h.expect("sedw.inplace_keeps_input", "cat /sdw524/in; printf '|'; cat /sdw524/f2", 0, "a\nb\n|c\n");
+
+    /* ---- z-terminated pattern --------------------------------------- */
+    h.expect("sedw.z_term", "printf 'a\\0b\\0' | sed -z -n '1w /sdw524/oz'; wc -c < /sdw524/oz", 0, "2\n");
+
+    /* ---- diagnostics ------------------------------------------------ */
+    h.expect("sedw.missing_name", "printf 'a\\n' | sed 'w'", 1, "sed: missing filename in r/R/w/W commands\n");
+    h.expect("sedw.missing_dir", "sed -n '1w /sdw524/nodir/x' /sdw524/in", 4,
+        "sed: couldn't open file /sdw524/nodir/x: No such file or directory\n");
+    h.expect("sedw.target_dir", "sed -n '1w /sdw524' /sdw524/in", 4,
+        "sed: couldn't open file /sdw524: Is a directory\n");
 
     h.sh = Shell::new(0);
 }
