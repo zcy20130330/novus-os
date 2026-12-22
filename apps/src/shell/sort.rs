@@ -6,7 +6,8 @@
 //! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-h`,
 //! `-M`, `-V`, `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`,
 //! `-t SEP`, `-k F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE`
-//! (including sorting a file onto itself) and the matching long options.
+//! (including sorting a file onto itself), `--files0-from=F` (NUL-separated
+//! input file names read from F or stdin) and the matching long options.
 //! Numeric keys compare arbitrary-length decimal values exactly; `-g` parses
 //! decimal/exponential/hexadecimal floats, infinities and NaN like GNU general
 //! numeric sort; `-h` orders by unit magnitude (K/k M G T P E Z Y) then numeric
@@ -42,6 +43,44 @@ struct Store {
 }
 
 unsafe impl Sync for Store {}
+
+struct LabelStore {
+    data: UnsafeCell<[u8; 64 * 1024]>,
+    spans: UnsafeCell<[(u32, u32); MAX_LINES]>,
+}
+
+unsafe impl Sync for LabelStore {}
+
+static LABELS: LabelStore = LabelStore {
+    data: UnsafeCell::new([0u8; 64 * 1024]),
+    spans: UnsafeCell::new([(0, 0); MAX_LINES]),
+};
+
+fn store_label(arena: &mut usize, src: usize, bytes: &[u8]) -> bool {
+    if src >= MAX_LINES || *arena + bytes.len() > 64 * 1024 {
+        return false;
+    }
+    unsafe {
+        let dst = (LABELS.data.get() as *mut u8).add(*arena);
+        for (k, b) in bytes.iter().enumerate() {
+            *dst.add(k) = *b;
+        }
+        *((LABELS.spans.get() as *mut (u32, u32)).add(src)) =
+            (*arena as u32, bytes.len() as u32);
+    }
+    *arena += bytes.len();
+    true
+}
+
+fn label_bytes(src: usize) -> &'static [u8] {
+    unsafe {
+        let sp = *((LABELS.spans.get() as *const (u32, u32)).add(src));
+        core::slice::from_raw_parts(
+            (LABELS.data.get() as *const u8).add(sp.0 as usize),
+            sp.1 as usize,
+        )
+    }
+}
 
 static STORE: Store = Store {
     data: UnsafeCell::new([0u8; DATA_MAX]),
@@ -343,6 +382,7 @@ struct Plan<'a> {
     merge: bool,
     zero: bool,
     output: Option<&'a [u8]>,
+    files0: Option<&'a [u8]>,
     ops: [usize; MAX_ARGS],
     nops: usize,
     help: bool,
@@ -363,6 +403,7 @@ impl<'a> Plan<'a> {
             merge: false,
             zero: false,
             output: None,
+            files0: None,
             ops: [0; MAX_ARGS],
             nops: 0,
             help: false,
@@ -678,6 +719,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.output = Some(val);
                     continue;
                 }
+                if name == b"files0-from" {
+                    p.files0 = Some(val);
+                    continue;
+                }
                 puts(out, "sort: unrecognized option '--");
                 putb(out, raw);
                 puts(out, "'\n");
@@ -747,6 +792,8 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 need_arg = true;
             } else if name == b"output" {
                 need_arg = true;
+            } else if name == b"files0-from" {
+                need_arg = true;
             } else {
                 matched = false;
             }
@@ -779,6 +826,8 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     if !set_sep(&mut p, val, out) {
                         return None;
                     }
+                } else if name == b"files0-from" {
+                    p.files0 = Some(val);
                 } else {
                     p.output = Some(val);
                 }
@@ -1816,7 +1865,7 @@ fn write_sorted(n: usize, plan: &Plan, delim: u8, out: &mut dyn Sink) -> i32 {
     0
 }
 
-fn run_check(n: usize, plan: &Plan, labels: &[&[u8]], out: &mut dyn Sink) -> i32 {
+fn run_check(n: usize, plan: &Plan, out: &mut dyn Sink) -> i32 {
     let mut i = 1usize;
     while i < n {
         let a = line_slice(i - 1);
@@ -1835,7 +1884,7 @@ fn run_check(n: usize, plan: &Plan, labels: &[&[u8]], out: &mut dyn Sink) -> i32
             if !plan.silent_check {
                 let r = line_rec(i);
                 puts(out, "sort: ");
-                putb(out, labels[r.src as usize]);
+                putb(out, label_bytes(r.src as usize));
                 puts(out, ":");
                 write_uint(out, r.ln);
                 puts(out, ": disorder: ");
@@ -1883,6 +1932,145 @@ fn write_file_output(path: &[u8], n: usize, plan: &Plan, delim: u8,
     0
 }
 
+fn feed_files0(
+    chunk: &[u8],
+    tok: &mut [u8; PATH_MAX],
+    tlen: &mut usize,
+    arena: &mut usize,
+    count: &mut usize,
+    out: &mut dyn Sink,
+) -> bool {
+    for &b in chunk {
+        if b == 0 {
+            if !store_label(arena, *count, &tok[..*tlen]) {
+                puts(out, "sort: too many input file names\n");
+                return false;
+            }
+            *count += 1;
+            *tlen = 0;
+        } else {
+            if *tlen >= PATH_MAX {
+                puts(out, "sort: file name too long\n");
+                return false;
+            }
+            tok[*tlen] = b;
+            *tlen += 1;
+        }
+    }
+    true
+}
+
+fn read_files0(
+    shell: &mut Shell,
+    src: &[u8],
+    stdin: &mut Stdin,
+    arena: &mut usize,
+    out: &mut dyn Sink,
+) -> Option<usize> {
+    let mut tok = [0u8; PATH_MAX];
+    let mut tlen = 0usize;
+    let mut count = 0usize;
+    let mut buf = [0u8; fs::IO_MAX];
+    if src == b"-" {
+        loop {
+            let n = stdin.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            if !feed_files0(&buf[..n], &mut tok, &mut tlen, arena, &mut count, out) {
+                return None;
+            }
+        }
+    } else {
+        if src.is_empty() {
+            puts(out, "sort: open failed: '': No such file or directory\n");
+            return None;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(src, &mut abs);
+        if n == 0 {
+            puts(out, "sort: open failed: ");
+            putb(out, src);
+            puts(out, ": Invalid argument\n");
+            return None;
+        }
+        let ap = to_str(&abs[..n]);
+        match fs::stat(ap) {
+            None => {
+                puts(out, "sort: open failed: ");
+                putb(out, src);
+                puts(out, ": No such file or directory\n");
+                return None;
+            }
+            Some(st) if st.mode == fs::MODE_DIR => {
+                puts(out, "sort: cannot read file names from '");
+                putb(out, src);
+                puts(out, "'\n");
+                return None;
+            }
+            Some(_) => {}
+        }
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "sort: open failed: ");
+                putb(out, src);
+                puts(out, ": Permission denied\n");
+                return None;
+            }
+        };
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                fs::close(fd);
+                puts(out, "sort: cannot read file names from '");
+                putb(out, src);
+                puts(out, "'\n");
+                return None;
+            }
+            if r == 0 {
+                break;
+            }
+            if !feed_files0(&buf[..r as usize], &mut tok, &mut tlen, arena, &mut count, out) {
+                fs::close(fd);
+                return None;
+            }
+        }
+        fs::close(fd);
+    }
+    if tlen > 0 {
+        if !store_label(arena, count, &tok[..tlen]) {
+            puts(out, "sort: too many input file names\n");
+            return None;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        puts(out, "sort: no input from '");
+        putb(out, src);
+        puts(out, "'\n");
+        return None;
+    }
+    let mut i = 0usize;
+    while i < count {
+        let name = label_bytes(i);
+        if name == b"-" {
+            puts(out, "sort: when reading file names from stdin, no file name of '-' allowed\n");
+            return None;
+        }
+        if name.is_empty() {
+            puts(out, "sort: ");
+            putb(out, src);
+            puts(out, ":");
+            write_uint(out, (i + 1) as u32);
+            puts(out, ": invalid zero-length file name\n");
+            return None;
+        }
+        i += 1;
+    }
+    Some(count)
+}
+
 pub(super) fn cmd_sort(
     shell: &mut Shell,
     cmd: &Cmd,
@@ -1915,6 +2103,8 @@ pub(super) fn cmd_sort(
         puts(out, "  -u, --unique                 output only the first of equal lines\n");
         puts(out, "  -V, --version-sort           natural sort of (version) numbers within text\n");
         puts(out, "  -z, --zero-terminated        line delimiter is NUL, not newline\n");
+        puts(out, "      --files0-from=F          read input from the files specified by NUL-terminated names in file F;\n");
+        puts(out, "                               If F is - then read names from standard input\n");
         puts(out, "      --help                   display this help and exit\n");
         puts(out, "      --version                output version information and exit\n");
         return 0;
@@ -1924,30 +2114,54 @@ pub(super) fn cmd_sort(
         return 0;
     }
     let delim = if plan.zero { 0u8 } else { b'\n' };
-    let mut labels: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
-    let mut nlabels = 0usize;
+    if plan.files0.is_some() && plan.nops > 0 {
+        puts(out, "sort: extra operand '");
+        putb(out, cmd.argv[plan.ops[0]]);
+        puts(out, "'\nfile operands cannot be combined with --files0-from\n");
+        try_help(out);
+        return 2;
+    }
+    let mut arena = 0usize;
+    let mut nsources = 0usize;
     let mut loader = Loader::new();
     let mut io_err = false;
 
-    if plan.nops == 0 {
-        labels[0] = b"-";
-        nlabels = 1;
+    if let Some(src) = plan.files0 {
+        nsources = match read_files0(shell, src, stdin, &mut arena, out) {
+            Some(c) => c,
+            None => return 2,
+        };
+        let mut k = 0usize;
+        while k < nsources {
+            let name = label_bytes(k);
+            if !load_file(shell, name, &mut loader, delim, k as u16, out) {
+                io_err = true;
+                break;
+            }
+            k += 1;
+        }
+    } else if plan.nops == 0 {
+        if !store_label(&mut arena, 0, b"-") {
+            puts(out, "sort: too many input file names\n");
+            return 2;
+        }
+        nsources = 1;
         load_stdin(&mut loader, stdin, delim, 0);
     } else {
         let mut k = 0usize;
         while k < plan.nops {
             let name = cmd.argv[plan.ops[k]];
-            if name == b"-" {
-                labels[nlabels] = b"-";
-                load_stdin(&mut loader, stdin, delim, nlabels as u16);
-            } else {
-                labels[nlabels] = name;
-                if !load_file(shell, name, &mut loader, delim, nlabels as u16, out) {
-                    io_err = true;
-                    break;
-                }
+            if !store_label(&mut arena, k, name) {
+                puts(out, "sort: too many input file names\n");
+                return 2;
             }
-            nlabels += 1;
+            if name == b"-" {
+                load_stdin(&mut loader, stdin, delim, k as u16);
+            } else if !load_file(shell, name, &mut loader, delim, k as u16, out) {
+                io_err = true;
+                break;
+            }
+            nsources += 1;
             k += 1;
         }
     }
@@ -1958,11 +2172,11 @@ pub(super) fn cmd_sort(
         puts(out, "sort: input too large (limit 262144 bytes or 8192 lines)\n");
         return 1;
     }
-    let _ = nlabels;
+    let _ = nsources;
     let n = loader.n;
 
     if plan.check {
-        return run_check(n, &plan, &labels, out);
+        return run_check(n, &plan, out);
     }
     sort_indices(n, &plan);
     if let Some(path) = plan.output {

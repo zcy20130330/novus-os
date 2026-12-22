@@ -1206,6 +1206,7 @@ fn main() {
     test_shell_posix_508(&mut h);
     test_shell_posix_509(&mut h);
     test_shell_posix_510(&mut h);
+    test_shell_posix_511(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7382,6 +7383,67 @@ fn test_shell_posix_510(h: &mut Harness) {
     h.expect("sort.m_conflict_V_M", "printf '1.10\\n1.2\\n' | sort -V -M", 0, "1.10\n1.2\n");
     h.expect("sort.m_key_conflict_Mn", "printf 'x 10\\nx 2\\n' | sort -k2,2Mn", 0, "x 2\nx 10\n");
     h.expect("sort.m_key_conflict_nM", "printf 'x 10\\nx 2\\n' | sort -k2,2nM", 0, "x 10\nx 2\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_511(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sort.f0_setup",
+        "printf 'b\\nb\\na\\n' > /sbf511; printf 'a\\n' > /saf511; printf 'sbf511\\0saf511\\0' > /f0ba511; printf 'saf511' > /f0nonl511; printf '' > /f0empty511; printf '\\0a\\0' > /f0zero1; printf 'saf511\\0\\0' > /f0zero2; printf -- '-\\0' > /f0dash; printf 'saf511\\0-\\0' > /f0validdash; printf 'nope511\\0\\0' > /f0nopezero; printf 'nope511\\0' > /f0miss; printf 'sbf511\\0saf511\\0' > /f0ba2; printf 'DEC\\nJAN\\n' > /sdec511; printf 'sdec511\\0' > /f0dec; printf 'b\\0b\\0a\\0' > /zbf511; printf 'a\\0' > /zaf511; printf 'zbf511\\0zaf511\\0' > /f0z; printf 'saf511\\0saf511\\0' > /f0dup; mkdir -p /d0dir511; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- basic files0-from loading -------------------------------- */
+    h.expect("sort.f0_basic", "sort --files0-from=/f0ba511", 0, "a\na\nb\nb\n");
+    h.expect("sort.f0_separate_arg", "sort --files0-from /f0ba511", 0, "a\na\nb\nb\n");
+    h.expect("sort.f0_stdin_names", "printf 'sbf511\\0saf511\\0' | sort --files0-from=-", 0,
+        "a\na\nb\nb\n");
+    h.expect("sort.f0_no_trailing_nul", "sort --files0-from=/f0nonl511", 0, "a\n");
+    h.expect("sort.f0_reverse", "sort -r --files0-from=/f0ba511", 0, "b\nb\na\na\n");
+    h.expect("sort.f0_unique", "sort -u --files0-from=/f0ba2", 0, "a\nb\n");
+    h.expect("sort.f0_zero_terminated", "sort -z --files0-from=/f0z", 0, "a\0a\0b\0b\0");
+    h.expect("sort.f0_output_file", "sort -o /outf511 --files0-from=/f0ba511; cat /outf511", 0,
+        "a\na\nb\nb\n");
+    h.expect("sort.f0_duplicate_names", "sort --files0-from=/f0dup", 0, "a\na\n");
+
+    /* ---- check-mode source labels -------------------------------- */
+    h.expect("sort.f0_check_label", "sort -Mc --files0-from=/f0dec", 1,
+        "sort: sdec511:2: disorder: JAN\n");
+    h.expect("sort.f0_check_quiet", "sort -MC --files0-from=/f0dec", 1, "");
+    h.expect("sort.f0_check_ok", "printf 'saf511\\0' | sort -Mc --files0-from=-", 0, "");
+
+    /* ---- name-list validation and diagnostics --------------------- */
+    h.expect("sort.f0_empty_list", "sort --files0-from=/f0empty511", 2,
+        "sort: no input from '/f0empty511'\n");
+    h.expect("sort.f0_zero_name_first", "sort --files0-from=/f0zero1", 2,
+        "sort: /f0zero1:1: invalid zero-length file name\n");
+    h.expect("sort.f0_zero_name_second", "sort --files0-from=/f0zero2", 2,
+        "sort: /f0zero2:2: invalid zero-length file name\n");
+    h.expect("sort.f0_dash_name", "sort --files0-from=/f0dash", 2,
+        "sort: when reading file names from stdin, no file name of '-' allowed\n");
+    h.expect("sort.f0_valid_then_dash", "sort --files0-from=/f0validdash", 2,
+        "sort: when reading file names from stdin, no file name of '-' allowed\n");
+    h.expect("sort.f0_validate_before_open", "sort --files0-from=/f0nopezero", 2,
+        "sort: /f0nopezero:2: invalid zero-length file name\n");
+    h.expect("sort.f0_source_missing", "sort --files0-from=/nope511", 2,
+        "sort: open failed: /nope511: No such file or directory\n");
+    h.expect("sort.f0_empty_arg", "sort --files0-from=", 2,
+        "sort: open failed: '': No such file or directory\n");
+    h.expect("sort.f0_source_dir", "sort --files0-from=/d0dir511", 2,
+        "sort: cannot read file names from '/d0dir511'\n");
+    h.expect("sort.f0_target_missing", "sort --files0-from=/f0miss", 2,
+        "sort: cannot read: nope511: No such file or directory\n");
+    h.expect("sort.f0_extra_operand", "sort --files0-from=/f0ba511 /saf511", 2,
+        "sort: extra operand '/saf511'\nfile operands cannot be combined with --files0-from\nTry 'sort --help' for more information.\n");
+    h.expect("sort.f0_needs_arg", "sort --files0-from", 2,
+        "sort: option '--files0-from' requires an argument\nTry 'sort --help' for more information.\n");
+
+    /* ---- help/version bypass file access ------------------------- */
+    h.expect("sort.f0_help_line", "sort --help | grep -c 'files0-from=F'", 0, "1\n");
+    h.expect("sort.f0_version_missing_source", "sort --files0-from=/nope511 --version", 0,
+        "sort (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);
 }
