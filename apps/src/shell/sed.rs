@@ -17,7 +17,9 @@
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
-//! files/stdin. Not supported: POSIX collating locales.
+//! files/stdin. Bracket expressions support POSIX classes plus single-byte
+//! collating symbols `[.c.]` and equivalence classes `[=c=]` in the C locale;
+//! multi-byte collating locales are not supported.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -590,7 +592,18 @@ impl<'a> ReParser<'a> {
                     continue;
                 }
             }
-            let c1 = if b == b'\\' && self.pos + 1 < self.pat.len() {
+            let mut eq1 = false;
+            let c1 = if b == b'[' && self.pos + 1 < self.pat.len()
+                && (self.pat[self.pos + 1] == b'=' || self.pat[self.pos + 1] == b'.')
+            {
+                let mark = self.pat[self.pos + 1];
+                let (v, eq) = match self.parse_coll_elem(mark) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                eq1 = eq;
+                v
+            } else if b == b'\\' && self.pos + 1 < self.pat.len() {
                 let v = self.pat[self.pos + 1];
                 self.pos += 2;
                 v
@@ -599,8 +612,23 @@ impl<'a> ReParser<'a> {
                 b
             };
             if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'-' && self.pat[self.pos + 1] != b']' {
+                if eq1 {
+                    self.err = true;
+                    return None;
+                }
                 self.pos += 1;
-                let c2 = if self.pat[self.pos] == b'\\' && self.pos + 1 < self.pat.len() {
+                let mut eq2 = false;
+                let c2 = if self.pat[self.pos] == b'[' && self.pos + 1 < self.pat.len()
+                    && (self.pat[self.pos + 1] == b'=' || self.pat[self.pos + 1] == b'.')
+                {
+                    let mark = self.pat[self.pos + 1];
+                    let (v, eq) = match self.parse_coll_elem(mark) {
+                        Some(x) => x,
+                        None => return None,
+                    };
+                    eq2 = eq;
+                    v
+                } else if self.pat[self.pos] == b'\\' && self.pos + 1 < self.pat.len() {
                     let v = self.pat[self.pos + 1];
                     self.pos += 2;
                     v
@@ -609,6 +637,10 @@ impl<'a> ReParser<'a> {
                     self.pos += 1;
                     v
                 };
+                if eq2 {
+                    self.err = true;
+                    return None;
+                }
                 if c1 <= c2 {
                     let mut c = c1 as u16;
                     while c <= c2 as u16 {
@@ -622,6 +654,29 @@ impl<'a> ReParser<'a> {
         }
         self.err = true;
         None
+    }
+
+    /* Parses a collating symbol `[.c.]` or equivalence class `[=c=]` inside a
+       bracket expression. C locale accepts exactly one byte; returns the byte
+       and whether it was an equivalence class. */
+    fn parse_coll_elem(&mut self, mark: u8) -> Option<(u8, bool)> {
+        let name_start = self.pos + 2;
+        let needle = [mark, b']'];
+        let rel = match find_sub(&self.pat[name_start..], &needle) {
+            Some(v) => v,
+            None => {
+                self.err = true;
+                return None;
+            }
+        };
+        let name = &self.pat[name_start..name_start + rel];
+        if name.len() != 1 {
+            self.err = true;
+            return None;
+        }
+        let v = name[0];
+        self.pos = name_start + rel + 2;
+        Some((v, mark == b'='))
     }
 
     fn parse_atom(&mut self, in_group: bool, at_start: bool) -> Option<u16> {

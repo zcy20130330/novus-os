@@ -1241,6 +1241,7 @@ fn main() {
     test_shell_posix_543(&mut h);
     test_shell_posix_544(&mut h);
     test_shell_posix_545(&mut h);
+    test_shell_posix_546(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9352,6 +9353,42 @@ fn test_shell_posix_545(h: &mut Harness) {
     h.expect("sedgnu.meta_escaped_backslash", "printf 'n\\n' | sed 's/\\x5cn/Z/'", 0, "Z\n");
     h.expect("sedgnu.inplace", "sed -i 's/\\x41/Z/g' /ses545/ip; cat /ses545/ip", 0, "Z1 B\n");
     h.expect("sedgnu.bad_trailing_ctrl", "printf 'a\\n' | sed 's/\\c/a/'", 1, "sed: invalid regular expression\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_546(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- POSIX equivalence classes and collating symbols ---- */
+    h.expect("sedcls.equiv_a", "printf 'abcAa\\n' | sed 's/[[=a=]]/X/g'", 0, "XbcAX\n");
+    h.expect("sedcls.equiv_a_ic", "printf 'aA\\n' | sed 's/[[=a=]]/X/gI'", 0, "XX\n");
+    h.expect("sedcls.coll_a", "printf 'abcAa\\n' | sed 's/[[.a.]]/X/g'", 0, "XbcAX\n");
+    h.expect("sedcls.both_equiv", "printf 'abc\\n' | sed 's/[[=a=][=b=]]/X/g'", 0, "XXc\n");
+    h.expect("sedcls.both_coll", "printf 'abc\\n' | sed 's/[[.a.][.b.]]/X/g'", 0, "XXc\n");
+    h.expect("sedcls.mixed", "printf 'abc12\\n' | sed 's/[[=a=][.b.][:digit:]]/X/g'", 0, "XXcXX\n");
+    h.expect("sedcls.range_coll", "printf 'abcd\\n' | sed 's/[[.a.]-[.c.]]/X/g'", 0, "XXXd\n");
+    h.expect("sedcls.range_coll_lit", "printf 'abcd\\n' | sed 's/[[.a.]-c]/X/g'", 0, "XXXd\n");
+    h.expect("sedcls.range_coll_end", "printf 'abcd\\n' | sed 's/[a-[.c.]]/X/g'", 0, "XXXd\n");
+    h.expect("sedcls.range_ctrl", "printf '^_`aZ\\n' | sed 's/[[.^.]-[.a.]]/X/g'", 0, "XXXXZ\n");
+    h.expect("sedcls.coll_rbracket", "printf 'a]b\\n' | sed 's/[[.].]]/X/'", 0, "aXb\n");
+    h.expect("sedcls.coll_dash", "printf 'a-b\\n' | sed 's/[[.-.]]/X/'", 0, "aXb\n");
+    h.expect("sedcls.neg_equiv", "printf 'abc\\n' | sed 's/[^[=b=]]/X/g'", 0, "XbX\n");
+    h.expect("sedcls.coll_escaped_meta", "printf 'a*b\\n' | sed 's/[[.*.]]/X/'", 0, "aXb\n");
+    h.expect("sedcls.equiv_digit", "printf 'a1b\\n' | sed 's/[[=1=]]/X/'", 0, "aXb\n");
+    h.expect("sedcls.coll_zero", "printf 'a0b\\n' | sed 's/[[.0.]]/X/'", 0, "aXb\n");
+    h.expect("sedcls.ere_equiv", "printf 'ab\\n' | sed -E 's/[[=a=]]+/X/'", 0, "Xb\n");
+    h.expect("sedcls.equiv_plus", "printf 'aaab\\n' | sed 's/[[=a=]]\\+/X/'", 0, "Xb\n");
+    h.expect("sedcls.equiv_addr", "printf 'a\\nb\\n' | sed -n '/[[=a=]]/p'", 0, "a\n");
+
+    h.expect("sedcls.bad_equiv_multi", "printf 'ab\\n' | sed 's/[[=ab=]]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_equiv_empty", "printf 'a\\n' | sed 's/[[==]]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_coll_multi", "printf 'ch\\n' | sed 's/[[.ch.]]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_coll_name", "printf 'a-b\\n' | sed 's/[[.hyphen.]]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_equiv_range", "printf 'abc\\n' | sed 's/[[=a=]-c]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_coll_range_eq", "printf 'abc\\n' | sed 's/[[.a.]-[=c=]]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_range_eq", "printf 'abc\\n' | sed 's/[a-[=c=]]/X/'", 1, "sed: invalid regular expression\n");
 
     h.sh = Shell::new(0);
 }
