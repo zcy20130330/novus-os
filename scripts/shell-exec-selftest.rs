@@ -1174,6 +1174,7 @@ fn main() {
     test_shell_posix_474(&mut h);
     test_shell_posix_475(&mut h);
     test_shell_posix_476(&mut h);
+    test_shell_posix_477(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4913,6 +4914,34 @@ fn test_shell_posix_476(h: &mut Harness) {
     h.expect("atsl.err.expr", "set -- a b c; echo \"${@:1+}\"", 1,
              "nsh: arithmetic error: operand expected\n");
     h.expect("atsl.recover", "echo ok", 0, "ok\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_477(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- `${*:off[:len]}` joins the selected parameters like `$*`:
+     *      first character of `$IFS` (space when unset, nothing when empty) ---- */
+    h.expect("stsl.default", "set -- a 'b c' d; printf '<%s>' \"${*:2}\"; echo", 0, "<b c d>\n");
+    h.expect("stsl.ifs", "IFS=:; set -- a 'b c' d; printf '<%s>' \"${*:2}\"; echo; unset IFS", 0, "<b c:d>\n");
+    h.expect("stsl.ifs.len1", "IFS=:; set -- a 'b c' d; printf '<%s>' \"${*:2:1}\"; echo; unset IFS", 0, "<b c>\n");
+    h.expect("stsl.ifs.empty", "IFS=; set -- a 'b c' d; printf '<%s>' \"${*:2}\"; echo; unset IFS", 0, "<b cd>\n");
+    h.expect("stsl.ifs.multi", "IFS=xy; set -- a b c; printf '<%s>' \"${*:1:2}\"; echo; unset IFS", 0, "<axb>\n");
+    h.expect("stsl.ifs.neg", "set -- a b c; IFS=:; printf '<%s>' \"${*: -2}\"; echo; unset IFS", 0, "<b:c>\n");
+    h.expect("stsl.from0", "set -- a 'b c'; printf '<%s>' \"${*:0:2}\"; echo", 0, "<nsh a>\n");
+    h.expect("stsl.zero.params", "set --; printf '<%s>' A \"${*:1}\"; echo", 0, "<A><>\n");
+
+    /* ---- one word with affixes, and assignment keeps the same join ---- */
+    h.expect("stsl.affix", "set -- a 'b c' d; printf '<%s>' pre\"${*:1}\"post; echo", 0, "<prea b c dpost>\n");
+    h.expect("stsl.assign", "set -- a 'b c'; IFS=:; x=\"${*:1}\"; printf '<%s>|' \"$x\"; echo; unset IFS", 0, "<a:b c>|\n");
+    h.expect("stsl.assign.unquoted", "set -- a 'b c'; IFS=:; x=${*:1}; printf '<%s>|' \"$x\"; echo; unset IFS", 0, "<a:b c>|\n");
+
+    /* ---- `${*:...}` and `"$*"` agree on the separator; `${@:...}` still splits ---- */
+    h.expect("stsl.consistency", "IFS=:; set -- a b c; printf '<%s>' \"${*}\" \"${*:1}\"; echo; unset IFS", 0, "<a:b:c><a:b:c>\n");
+    h.expect("stsl.at.compare", "set -- a b; IFS=:; printf '<%s>' \"${*:1}\" \"${@:1}\"; echo; unset IFS", 0, "<a:b><a><b>\n");
+    h.expect("stsl.restore", "set -- a 'b c' d; printf '<%s>' \"${*:2}\"; echo", 0, "<b c d>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

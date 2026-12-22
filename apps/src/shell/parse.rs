@@ -969,9 +969,26 @@ fn quoted_at_slice_len(seg: &[u8], i: usize) -> usize {
     0
 }
 
-/// Append every positional parameter, separated by one space (`$@`, `$*`,
-/// `$@`). With no parameters nothing is appended.
-/// Append the positional parameters joined by spaces (`$@`) or, for `$*`
+/// Separator used between positional parameters for `$*` and its braced
+/// slice `${*:off[:len]}`: an unset `$IFS` means one space, an empty one
+/// joins with nothing, and otherwise the first character (not byte) of
+/// `$IFS` is copied into `sep`.
+fn ifs_star_sep(shell: &Shell) -> ([u8; 4], usize) {
+    let mut sep = [b' '; 4];
+    let mut sep_len = 1usize;
+    if let Some(ifs) = shell.get_var(b"IFS") {
+        if ifs.is_empty() {
+            sep_len = 0;
+        } else {
+            let cl = char_len(ifs[0]).min(ifs.len());
+            sep[..cl].copy_from_slice(&ifs[..cl]);
+            sep_len = cl;
+        }
+    }
+    (sep, sep_len)
+}
+
+/// Append every positional parameter, joined by spaces (`$@`) or, for `$*`
 /// (`star`), by the first character of `$IFS` (`IFS=:; set -- a b` makes
 /// `$*` read `a:b`; an empty `$IFS` joins with nothing, an unset one with a
 /// space, as in bash).
@@ -984,19 +1001,11 @@ fn push_positional_all(
     star: bool,
 ) {
     let n = shell.positional_count();
-    let mut sep = [b' '; 4];
-    let mut sep_len = 1usize;
-    if star {
-        if let Some(ifs) = shell.get_var(b"IFS") {
-            if ifs.is_empty() {
-                sep_len = 0;
-            } else {
-                let cl = char_len(ifs[0]).min(ifs.len());
-                sep[..cl].copy_from_slice(&ifs[..cl]);
-                sep_len = cl;
-            }
-        }
-    }
+    let (sep, sep_len) = if star {
+        ifs_star_sep(shell)
+    } else {
+        ([b' '; 4], 1usize)
+    };
     for idx in 1..=n {
         if idx > 1 {
             for &b in &sep[..sep_len] {
@@ -1490,8 +1499,10 @@ fn expand_var(
         {
             let mut k = ns;
             let mut is_at = false;
+            let mut is_star = false;
             if k < len && (seg[k] == b'@' || seg[k] == b'*') {
                 is_at = true;
+                is_star = seg[k] == b'*';
                 k += 1;
             } else {
                 while k < len && is_var_char(seg[k]) {
@@ -1552,6 +1563,11 @@ fn expand_var(
                                     e.min(total)
                                 }
                             };
+                            let (sep, sep_len) = if is_star {
+                                ifs_star_sep(shell)
+                            } else {
+                                ([b' '; 4], 1usize)
+                            };
                             let mut first = true;
                             let mut idx = start;
                             while idx < end {
@@ -1561,7 +1577,9 @@ fn expand_var(
                                     shell.positional(idx as usize).unwrap_or(b"")
                                 };
                                 if !first {
-                                    push_char(w, q, wlen, b' ', quoted);
+                                    for &b in &sep[..sep_len] {
+                                        push_char(w, q, wlen, b, quoted);
+                                    }
                                 }
                                 for &b in item {
                                     push_char(w, q, wlen, b, quoted);
