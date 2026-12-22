@@ -11,7 +11,7 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
-//! range, `0,/re/`, `/re/I`, `/re/M` multiline, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! range, `0,/re/`, GNU `first~step` step addresses, `/re/I`, `/re/M` multiline, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
@@ -84,6 +84,7 @@ const A_NONE: u8 = 0;
 const A_LINE: u8 = 1;
 const A_LAST: u8 = 2;
 const A_RE: u8 = 3;
+const A_STEP: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct SedLine {
@@ -1039,11 +1040,12 @@ struct Addr {
     re: u8,
     ic: bool,
     ml: bool,
+    step: u32,
 }
 
 impl Addr {
     fn none() -> Addr {
-        Addr { kind: A_NONE, num: 0, re: 0, ic: false, ml: false }
+        Addr { kind: A_NONE, num: 0, re: 0, ic: false, ml: false, step: 0 }
     }
 }
 
@@ -1299,11 +1301,20 @@ impl<'a> ParseCtx<'a> {
                 v = v.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
                 self.pos += 1;
             }
-            return Some(Addr { kind: A_LINE, num: v, re: 0, ic: false, ml: false });
+            if self.pos < self.buf.len() && self.buf[self.pos] == b'~' {
+                self.pos += 1;
+                let mut st: u32 = 0;
+                while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
+                    st = st.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
+                    self.pos += 1;
+                }
+                return Some(Addr { kind: A_STEP, num: v, re: 0, ic: false, ml: false, step: st });
+            }
+            return Some(Addr { kind: A_LINE, num: v, re: 0, ic: false, ml: false, step: 0 });
         }
         if b == b'$' {
             self.pos += 1;
-            return Some(Addr { kind: A_LAST, num: 0, re: 0, ic: false, ml: false });
+            return Some(Addr { kind: A_LAST, num: 0, re: 0, ic: false, ml: false, step: 0 });
         }
         if b == b'/' {
             self.pos += 1;
@@ -1351,7 +1362,7 @@ impl<'a> ParseCtx<'a> {
         if !any {
             self.pos = save;
         }
-        Some(Addr { kind: A_RE, num: 0, re, ic, ml })
+        Some(Addr { kind: A_RE, num: 0, re, ic, ml, step: 0 })
     }
 
     fn parse_text_arg(&mut self) -> Option<(usize, usize)> {
@@ -1418,6 +1429,10 @@ impl<'a> ParseCtx<'a> {
             }
             if let Some(a) = a1 {
                 cmd.a1 = a;
+                if a.kind == A_STEP && a.num == 0 && a.step == 0 {
+                    self.fail("invalid line address 0");
+                    return false;
+                }
                 let zero_first = a.kind == A_LINE && a.num == 0;
                 while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
                     self.pos += 1;
@@ -2204,6 +2219,17 @@ fn do_substitute(
 fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
     match a.kind {
         A_LINE => lineno == a.num as usize,
+        A_STEP => {
+            let first = a.num as usize;
+            let step = a.step as usize;
+            if first == 0 && step == 0 {
+                true
+            } else if step == 0 {
+                lineno == first
+            } else {
+                lineno >= first && (lineno - first) % step == 0
+            }
+        }
         A_LAST => is_last,
         A_RE => {
             let prog = unsafe { &*re_ptr(a.re as usize) };
@@ -3225,6 +3251,7 @@ fn run_script(
                             let immediate = match c.a2.kind {
                                 A_LINE => r.lineno >= c.a2.num as usize,
                                 A_LAST => r.is_last,
+                                A_STEP => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
                                 _ => false,
                             };
                             if immediate {

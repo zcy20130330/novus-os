@@ -1234,6 +1234,7 @@ fn main() {
     test_shell_posix_536(&mut h);
     test_shell_posix_537(&mut h);
     test_shell_posix_538(&mut h);
+    test_shell_posix_539(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8907,6 +8908,75 @@ fn test_shell_posix_538(h: &mut Harness) {
         0,
         "a\nB\n",
     );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_539(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedstep.setup",
+        "mkdir -p /st539; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n' > /st539/seq; printf 'a\\nb\\n' > /st539/f1; printf 'c\\nd\\n' > /st539/f2; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU first~step address matching --------------------------- */
+    h.expect("sedstep.basic", "sed -n '1~2p' /st539/seq", 0, "1\n3\n5\n7\n9\n");
+    h.expect("sedstep.zero_first", "sed -n '0~2p' /st539/seq", 0, "2\n4\n6\n8\n10\n");
+    h.expect("sedstep.even", "sed -n '2~2p' /st539/seq", 0, "2\n4\n6\n8\n10\n");
+    h.expect("sedstep.step_zero", "sed -n '3~0p' /st539/seq", 0, "3\n");
+    h.expect("sedstep.first_only", "sed -n '2~0p' /st539/seq", 0, "2\n");
+    h.expect("sedstep.out_of_range", "sed -n '11~2p' /st539/seq", 0, "");
+    h.expect("sedstep.out_of_range2", "sed -n '12~2p' /st539/seq", 0, "");
+    h.expect("sedstep.step_one", "sed -n '1~1p' /st539/seq", 0, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedstep.zero_one", "sed -n '0~1p' /st539/seq", 0, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedstep.offset", "sed -n '4~2p' /st539/seq", 0, "4\n6\n8\n10\n");
+    h.expect("sedstep.big_step", "sed -n '2~100p' /st539/seq", 0, "2\n");
+    h.expect("sedstep.leading_zero_step", "sed -n '1~02p' /st539/seq", 0, "1\n3\n5\n7\n9\n");
+    h.expect("sedstep.leading_zero_first", "sed -n '01~2p' /st539/seq", 0, "1\n3\n5\n7\n9\n");
+    h.expect("sedstep.missing_step", "sed -n '2~p' /st539/seq", 0, "2\n");
+    h.expect("sedstep.missing_step_x", "sed -n '2~x' /st539/seq", 0, "");
+    h.expect("sedstep.negate", "sed -n '1~2!p' /st539/seq", 0, "2\n4\n6\n8\n10\n");
+    h.expect("sedstep.negate_odd", "sed -n '3~2!p' /st539/seq", 0, "1\n2\n4\n6\n8\n10\n");
+    h.expect("sedstep.group_act", "sed -n '1~3{s/.*/X/;p}' /st539/seq", 0, "X\nX\nX\nX\n");
+    h.expect("sedstep.group_neg", "sed -n '1~2{s/.*/X/;p}' /st539/seq", 0, "X\nX\nX\nX\nX\n");
+    h.expect("sedstep.semi", "sed -n '1~2p;4~2p' /st539/seq", 0, "1\n3\n4\n5\n6\n7\n8\n9\n10\n");
+
+    /* ---- ranges with step addresses as either endpoint ------------- */
+    h.expect("sedstep.range_last", "sed -n '2~2,$p' /st539/seq", 0, "2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedstep.range_same", "sed -n '2,2~2p' /st539/seq", 0, "2\n");
+    h.expect("sedstep.range_odd_end", "sed -n '2,1~2p' /st539/seq", 0, "2\n3\n");
+    h.expect("sedstep.range_start_step", "sed -n '2~2,3p' /st539/seq", 0, "2\n3\n4\n6\n8\n10\n");
+    h.expect("sedstep.range_reopen", "sed -n '1~2,7p' /st539/seq", 0, "1\n2\n3\n4\n5\n6\n7\n9\n");
+    h.expect("sedstep.range_zero_start", "sed -n '0~3,$p' /st539/seq", 0, "3\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedstep.range_both_steps", "sed -n '2~2,2~2p' /st539/seq", 0, "2\n4\n6\n8\n10\n");
+    h.expect("sedstep.range_step_odd", "sed -n '2~2,1~2p' /st539/seq", 0, "2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    h.expect("sedstep.range_line", "sed -n '1~2,4p' /st539/seq", 0, "1\n2\n3\n4\n5\n7\n9\n");
+    h.expect("sedstep.range_step0", "sed -n '2~0,9p' /st539/seq", 0, "2\n3\n4\n5\n6\n7\n8\n9\n");
+    h.expect("sedstep.range_zero_zero", "sed -n '2~2,0~0p' /st539/seq", 0, "2\n4\n6\n8\n10\n");
+    h.expect("sedstep.range_line_zero_zero", "sed -n '1,0~0p' /st539/seq", 0, "1\n");
+    h.expect("sedstep.range_open_step", "sed -n '2~,5p' /st539/seq", 0, "2\n3\n4\n5\n");
+
+    /* ---- multiline, separate, delete, in-place and stdin ----------- */
+    h.expect("sedstep.N_advance", "printf 'a\\nb\\nc\\nd\\n' | sed -n 'N;2~2p'", 0, "a\nb\nc\nd\n");
+    h.expect("sedstep.N_odd", "printf 'a\\nb\\nc\\nd\\n' | sed -n 'N;1~2p'", 0, "");
+    h.expect("sedstep.delete", "sed '2~2d' /st539/seq", 0, "1\n3\n5\n7\n9\n");
+    h.expect("sedstep.separate_reset", "sed -s -n '2~2p' /st539/f1 /st539/f2", 0, "b\nd\n");
+    h.expect("sedstep.multi_continue", "sed -n '2~2p' /st539/f1 /st539/f2", 0, "b\nd\n");
+    h.expect("sedstep.stdin", "printf 'a\\nb\\nc\\n' | sed -n '2~2p'", 0, "b\n");
+    h.expect("sedstep.multi_e", "sed -n -e '0~2p' -e '$p' /st539/seq", 0, "2\n4\n6\n8\n10\n10\n");
+    h.expect(
+        "sedstep.inplace",
+        "cp /st539/seq /st539/ip; sed -i '2~2d' /st539/ip; cat /st539/ip",
+        0,
+        "1\n3\n5\n7\n9\n",
+    );
+
+    /* ---- invalid zero step ----------------------------------------- */
+    h.expect("sedstep.zero_zero_err", "printf 'a\\n' | sed -n '0~0p'", 1, "sed: invalid line address 0\n");
+    h.expect("sedstep.zero_zero_range_err", "printf 'a\\n' | sed -n '0~0,$p'", 1, "sed: invalid line address 0\n");
 
     h.sh = Shell::new(0);
 }
