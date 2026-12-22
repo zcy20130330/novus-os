@@ -1232,6 +1232,7 @@ fn main() {
     test_shell_posix_534(&mut h);
     test_shell_posix_535(&mut h);
     test_shell_posix_536(&mut h);
+    test_shell_posix_537(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8810,6 +8811,49 @@ fn test_shell_posix_536(h: &mut Harness) {
         "printf 'abc\\0ABC\\0xyz\\0' | sed -z -n '/abc/Ip'",
         0,
         "abc\0ABC\0",
+    );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_537(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "seddelim.setup",
+        "mkdir -p /sl537; printf 'abc\\nxyz\\n' > /sl537/ascii; printf 'abc\\nABC\\nxyz\\n' > /sl537/case; printf 'a\\nB\\nc\\n' > /sl537/mix; printf 'a\\045b\\nabc\\n' > /sl537/pct; printf 'a.b\\na+b\\n' > /sl537/dots; printf 'a/b\\nc/d\\n' > /sl537/slash; cp /sl537/case /sl537/ip; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU custom address regex delimiter \%re% ------------------ */
+    h.expect("seddelim.pct", "sed -n '\\%abc%p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.hash", "sed -n '\\#abc#p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.comma", "sed -n '\\,abc,p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.bang", "sed -n '\\!abc!p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.colon", "sed -n '\\:abc:p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.semi", "sed -n '\\;abc;p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.slash_via_bs", "sed -n '\\/abc/p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.digit", "sed -n '\\0abc0p' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.I_delim", "sed -n '\\IabcIp' /sl537/ascii", 0, "abc\n");
+    h.expect("seddelim.escaped_delim", "sed -n '\\%a\\%b%p' /sl537/pct", 0, "a%b\n");
+    h.expect("seddelim.escaped_other", "sed -n '\\%a\\.b%p' /sl537/dots", 0, "a.b\n");
+    h.expect("seddelim.slash_in_pat", "sed -n '\\#a/b#p' /sl537/slash", 0, "a/b\n");
+
+    /* ---- custom delimiter combines with I, ranges and commands ----- */
+    h.expect("seddelim.flag_I", "sed -n '\\%abc%Ip' /sl537/case", 0, "abc\nABC\n");
+    h.expect("seddelim.flag_space", "sed -n '\\%abc% Ip' /sl537/case", 0, "abc\nABC\n");
+    h.expect("seddelim.neg", "sed -n '\\%ABC%I!p' /sl537/case", 0, "xyz\n");
+    h.expect("seddelim.range", "sed -n '\\%a%,\\%b%Ip' /sl537/mix", 0, "a\nB\n");
+    h.expect("seddelim.range_both", "sed -n '\\%A%I,\\%B%Ip' /sl537/mix", 0, "a\nB\n");
+    h.expect("seddelim.zero", "sed -n '0,\\%b%Ip' /sl537/mix", 0, "a\nB\n");
+    h.expect("seddelim.zero_nomatch", "sed -n '0,\\%z%p' /sl537/ascii", 0, "abc\nxyz\n");
+    h.expect("seddelim.delete", "sed '\\%ABC%Id' /sl537/case", 0, "xyz\n");
+    h.expect(
+        "seddelim.inplace",
+        "sed -i '\\%ABC%Id' /sl537/ip; cat /sl537/ip",
+        0,
+        "xyz\n",
     );
 
     h.sh = Shell::new(0);

@@ -11,7 +11,7 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
-//! range, `0,/re/`, `/re/I` case-insensitive and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! range, `0,/re/`, `/re/I`, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
@@ -1300,26 +1300,39 @@ impl<'a> ParseCtx<'a> {
         }
         if b == b'/' {
             self.pos += 1;
-            let mut pat = [0u8; 512];
-            let (raw_s, _raw_l, plen) = self.read_reg_segment(b'/', &mut pat)?;
-            let re = self.alloc_re(&pat[..plen])?;
-            let _ = raw_s;
-            let mut ic = false;
-            let save = self.pos;
-            while self.pos < self.buf.len()
-                && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
-            {
-                self.pos += 1;
+            return self.parse_regex_addr(b'/');
+        }
+        if b == b'\\' && self.pos + 1 < self.buf.len() {
+            let delim = self.buf[self.pos + 1];
+            if delim == b'\\' || delim == b'\n' || delim == b'\r' {
+                self.fail("invalid regular expression");
+                return None;
             }
-            if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
-                ic = true;
-                self.pos += 1;
-            } else {
-                self.pos = save;
-            }
-            return Some(Addr { kind: A_RE, num: 0, re, ic });
+            self.pos += 2;
+            return self.parse_regex_addr(delim);
         }
         None
+    }
+
+    fn parse_regex_addr(&mut self, delim: u8) -> Option<Addr> {
+        let mut pat = [0u8; 512];
+        let (raw_s, _raw_l, plen) = self.read_reg_segment(delim, &mut pat)?;
+        let re = self.alloc_re(&pat[..plen])?;
+        let _ = raw_s;
+        let mut ic = false;
+        let save = self.pos;
+        while self.pos < self.buf.len()
+            && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+        {
+            self.pos += 1;
+        }
+        if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
+            ic = true;
+            self.pos += 1;
+        } else {
+            self.pos = save;
+        }
+        Some(Addr { kind: A_RE, num: 0, re, ic })
     }
 
     fn parse_text_arg(&mut self) -> Option<(usize, usize)> {
