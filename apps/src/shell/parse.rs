@@ -749,19 +749,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             let uatlen = unquoted_at_len(seg, i);
             let uslen = if uatlen == 0 { unquoted_at_slice_len(seg, i) } else { 0 };
             if redir_mode == 0 && (uatlen > 0 || uslen > 0) {
-                let mut assignment_form =
-                    super::cmds::split_assignment(&w[..wlen]).is_some();
-                if assignment_form {
-                    for k in 0..argc {
-                        if super::cmds::split_assignment(&scratch[offs[k].0..offs[k].1])
-                            .is_none()
-                        {
-                            assignment_form = false;
-                            break;
-                        }
-                    }
-                }
-                if !assignment_form {
+                if !is_assignment_context(&w[..wlen], scratch, &offs, argc) {
                     if uslen > 0 {
                         let close = i + uslen - 1;
                         let body = &seg[i + 4..close];
@@ -796,7 +784,35 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                     continue;
                 }
             }
-            i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, false);
+            /* Unquoted variable expansion (`$NAME`, `${NAME}`, `${NAME:-x}`,
+             * `$1`, ...): the result is field-split at `$IFS` exactly like
+             * the positional forms above, so `v='a b'; printf '<%s>' $v`
+             * passes two arguments (with an existing prefix glued to the
+             * first field and the text after the expansion to the last).
+             * Assignment values and redirection targets are not split. */
+            let plain = redir_mode == 0
+                && !is_assignment_context(&w[..wlen], scratch, &offs, argc);
+            if !plain {
+                i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, false);
+            } else {
+                let mut tw = [0u8; PATH_MAX];
+                let mut tq = [false; PATH_MAX];
+                let mut twlen = 0usize;
+                let next = expand_var(shell, seg, i, &mut tw, &mut tq, &mut twlen, false);
+                if twlen > 0 {
+                    let mut val = [0u8; PATH_MAX];
+                    let mut vq = [false; PATH_MAX];
+                    let n = twlen.min(PATH_MAX);
+                    val[..n].copy_from_slice(&tw[..n]);
+                    vq[..n].copy_from_slice(&tq[..n]);
+                    push_unquoted_split_value(
+                        shell, &val[..n], &vq[..n], &mut w, &mut q, &mut wlen, &mut saw_quote,
+                        &mut redir_mode, scratch, &mut spos, &mut offs, &mut argc,
+                        &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
+                    );
+                }
+                i = next;
+            }
             in_word = true;
             continue;
         }
@@ -1070,6 +1086,83 @@ fn ifs_delim_kind(shell: &Shell, b: u8) -> u8 {
         1
     } else {
         2
+    }
+}
+
+/// Whether the word being built (and every completed argument before it)
+/// is an assignment of the form NAME=value. Assignments are not field-split
+/// in POSIX shells: `x=$v` keeps spaces in one value.
+fn is_assignment_context(
+    w: &[u8],
+    scratch: &[u8],
+    offs: &[(usize, usize)],
+    argc: usize,
+) -> bool {
+    if super::cmds::split_assignment(w).is_none() {
+        return false;
+    }
+    for k in 0..argc {
+        if super::cmds::split_assignment(&scratch[offs[k].0..offs[k].1]).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Unquoted scalar expansion (`$NAME`, `${NAME}`, `$1`, ...) field-split at
+/// `$IFS`; text already in `w` stays glued to the first field and the final
+/// field is left in `w` so whatever follows the expansion joins it.
+#[allow(clippy::too_many_arguments)]
+fn push_unquoted_split_value(
+    shell: &mut Shell,
+    value: &[u8],
+    value_q: &[bool],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    saw_quote: &mut bool,
+    redir_mode: &mut u8,
+    scratch: &mut [u8],
+    spos: &mut usize,
+    offs: &mut [(usize, usize); MAX_ARGS],
+    argc: &mut usize,
+    in_off: &mut Option<(usize, usize)>,
+    out_off: &mut Option<(usize, usize)>,
+    append_flag: &mut bool,
+    too_long: &mut bool,
+) {
+    let mut cur_has = *wlen > 0;
+    for (k, &b) in value.iter().enumerate() {
+        /* Bytes that came out of a quoted piece of the expansion (for
+         * example `$'a\tb'` or `"a b"` inside `${x:-...}`) are not IFS
+         * delimiters and keep their quotes, exactly as bash does. */
+        if value_q.get(k).copied().unwrap_or(false) {
+            push_char(w, q, wlen, b, true);
+            cur_has = true;
+            continue;
+        }
+        match ifs_delim_kind(shell, b) {
+            0 => {
+                push_char(w, q, wlen, b, false);
+                cur_has = true;
+            }
+            1 => {
+                if cur_has {
+                    finish_word(w, wlen, q, saw_quote, redir_mode, shell, scratch, spos,
+                                offs, argc, in_off, out_off, append_flag, too_long);
+                    cur_has = false;
+                }
+            }
+            _ => {
+                /* Non-whitespace IFS byte ends a field even when empty. */
+                if !cur_has {
+                    *saw_quote = true;
+                }
+                finish_word(w, wlen, q, saw_quote, redir_mode, shell, scratch, spos,
+                            offs, argc, in_off, out_off, append_flag, too_long);
+                cur_has = false;
+            }
+        }
     }
 }
 

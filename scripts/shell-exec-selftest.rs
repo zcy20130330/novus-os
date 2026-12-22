@@ -1177,6 +1177,7 @@ fn main() {
     test_shell_posix_477(&mut h);
     test_shell_posix_478(&mut h);
     test_shell_posix_479(&mut h);
+    test_shell_posix_480(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5033,6 +5034,66 @@ fn test_shell_posix_479(h: &mut Harness) {
     h.expect("ustar.slice.zero.len", "set -- a b c; printf '<%s>' x${*:2:0}y; echo", 0, "<xy>\n");
     h.expect("ustar.quoted.join", "IFS=:; set -- a b; printf '<%s>' \"$*\"; echo; unset IFS", 0,
              "<a:b>\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_480(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- unquoted scalar expansion ($NAME / ${NAME} / $1 / ${NAME:-word})
+     *      is field-split at $IFS, like the positional forms fixed in 478/479:
+     *      a prefix joins the first field and a suffix joins the last ---- */
+    h.expect("uvar.basic", r#"v='a b'; printf '<%s>' $v; echo"#, 0, "<a><b>\n");
+    h.expect("uvar.braced", r#"v='a b'; printf '<%s>' ${v}; echo"#, 0, "<a><b>\n");
+    h.expect("uvar.prefix", r#"v='a b'; printf '<%s>' x$v; echo"#, 0, "<xa><b>\n");
+    h.expect("uvar.suffix", r#"v='a b'; printf '<%s>' x${v}y; echo"#, 0, "<xa><by>\n");
+    h.expect("uvar.multiws", r#"v='a  b'; printf '<%s>' $v; echo"#, 0, "<a><b>\n");
+    h.expect("uvar.trimws", r#"v=' a '; printf '<%s>' x$v y; echo"#, 0, "<x><a><y>\n");
+    h.expect("uvar.quoted.embed", r#"v='a b'; printf '<%s>' "pre"$v"post"; echo"#, 0,
+             "<prea><bpost>\n");
+    h.expect("uvar.multiple", r#"v='a b'; printf '<%s>' $v$v; echo"#, 0, "<a><ba><b>\n");
+    h.expect("uvar.pos1", "set -- 'a b' c; printf '<%s>' $1; echo", 0, "<a><b>\n");
+    h.expect("uvar.pos1.braced", "set -- 'a b' c; printf '<%s>' x${1}y; echo", 0,
+             "<xa><by>\n");
+
+    /* ---- explicit IFS: colon splits, empty IFS does not; non-whitespace
+     *      delimiters keep interior/leading empty fields and drop the tail ---- */
+    h.expect("uvar.ifs.colon", "IFS=:; v='a:b:c'; printf '<%s>' $v; echo; unset IFS", 0,
+             "<a><b><c>\n");
+    h.expect("uvar.ifs.colon.space", "IFS=:; v='a b'; printf '<%s>' $v; echo; unset IFS", 0,
+             "<a b>\n");
+    h.expect("uvar.ifs.colon.lead", "IFS=:; v=':a:'; printf '<%s>' $v; echo; unset IFS", 0,
+             "<><a>\n");
+    h.expect("uvar.ifs.colon.mid", "IFS=:; v='a::b'; printf '<%s>' $v; echo; unset IFS", 0,
+             "<a><><b>\n");
+    h.expect("uvar.ifs.colon.only", "IFS=:; v=':'; set -- $v; echo $#; unset IFS", 0, "1\n");
+    h.expect("uvar.ifs.empty", "IFS=; v='a b'; printf '<%s>' $v; echo; unset IFS", 0,
+             "<a b>\n");
+
+    /* ---- empty values produce no field; assignments and quotes stay whole ---- */
+    h.expect("uvar.empty", "v=''; set -- $v; echo $#", 0, "0\n");
+    h.expect("uvar.empty.affix", "v=''; printf '<%s>' x${v}y; echo", 0, "<xy>\n");
+    h.expect("uvar.assign", r#"v='a b'; x=$v; printf '<%s>|' "$x"; echo"#, 0, "<a b>|\n");
+    h.expect("uvar.assign.prefix", r#"v='a b'; x=pre$v; printf '<%s>|' "$x"; echo"#, 0,
+             "<prea b>|\n");
+    h.expect("uvar.dq.unchanged", r#"v='a b'; printf '<%s>' "$v"; echo"#, 0, "<a b>\n");
+
+    /* ---- ${NAME:-word}: quoting inside the default word travels with the
+     *      bytes, so only the unquoted portion is split ---- */
+    h.expect("uvar.default.split", r#"unset x; printf '<%s>' A${x:-a b}Z; echo"#, 0,
+             "<Aa><bZ>\n");
+    h.expect("uvar.default.quoted", r#"unset x; printf '<%s>' A${x:-"a b"}Z; echo"#, 0,
+             "<Aa bZ>\n");
+    h.expect("uvar.default.bs", r#"unset x; printf '<%s>' A${x:-a\ b}Z; echo"#, 0,
+             "<Aa bZ>\n");
+    h.expect("uvar.default.ansi", r#"unset x; printf '<%s>' A${x:-$'a\tb'}Z; echo"#, 0,
+             "<Aa\tbZ>\n");
+    h.expect("uvar.default.var", r#"unset x; v='a b'; printf '<%s>' ${x:-$v}; echo"#, 0,
+             "<a><b>\n");
+    h.expect("uvar.default.var.ifs", r#"unset x; v='a b'; IFS=:; printf '<%s>' ${x:-$v}; echo; unset IFS"#, 0,
+             "<a b>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
