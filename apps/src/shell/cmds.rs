@@ -26,6 +26,7 @@ use super::sort::cmd_sort;
 use super::od::cmd_od;
 use super::join::cmd_join;
 use super::sed::cmd_sed;
+use super::xargs::cmd_xargs;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -8342,6 +8343,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("od", cmd_od),
     ("join", cmd_join),
     ("sed", cmd_sed),
+    ("xargs", cmd_xargs),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("unalias", cmd_unalias),

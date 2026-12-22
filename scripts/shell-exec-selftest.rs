@@ -1200,6 +1200,7 @@ fn main() {
     test_shell_posix_502(&mut h);
     test_shell_posix_503(&mut h);
     test_shell_posix_504(&mut h);
+    test_shell_posix_505(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6935,3 +6936,160 @@ fn test_shell_posix_504(h: &mut Harness) {
     h.expect("sed.dashdash_after_n", "sed -n -- 'p' /sd5_504", 0, "abc\ndef\n");
     h.sh = Shell::new(0);
 }
+
+fn test_shell_posix_505(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "xargs.setup",
+        "printf 'a b\\tc\\nd\\n' > /sx1_505; printf '  a   b  \\n' > /sx2_505; printf '%s\\n' \"'a b'\" '\"c d\"' 'e\\ f' > /sx3_505; printf '%s\\n' \"''\" '\"\"' x > /sxq_505; printf 'a\\rb c\\n' > /sxr_505; printf '%s\\n' 'a\\' 'b c' > /sxb_505; printf 'one two\\nthree four\\nfive\\n' > /sxs_505; printf 'a b \\nc d\\ne\\n' > /sxl_505; printf 'one\\ntwo lines\\n\\n  spaced  \\n' > /sxi_505; printf '' > /sxe_505; printf 'no newline' > /sxn_505; printf 'a\\0b\\0c\\0' > /sxz_505; printf '\\0a\\0\\0b\\0' > /sxz2_505; printf 'a\\0b' > /sxz3_505; printf 'a:b::c:' > /sxd_505; printf 'a b END c d\\n' > /sxeof_505; printf 'a\\nEND\\nb\\n' > /sxef_505; printf '%s\\n' \"'END'\" x > /sxeq_505; printf 'a ENDx END\\n' > /sxep_505; printf 'a b\\nc\\n' > /sxrep_505; printf '  a b  \\n' > /sxspace_505; printf '%s\\n' '\"q w\"' \"''\" > /sxq2_505; printf '%s\\n' 'a\\' b > /sxb2_505; printf '%s\\n' '\"a' 'b\"' > /sxbad_505; printf 'a b\\nc d\\ne' > /sxlines_505; printf 'a\\tb\\t' > /sxtab_505; printf '%s\\n' 'a;b' '$HOME' \"\\\"c'd\\\"\" '*' 'x|y' > /sxmeta_505; printf '%s\\n' '#rg' > /sxhash_505; printf '%s\\n' '-n' 'x' > /sxopt_505; printf 'a b' > /sxnonl_505; printf '\\n\\n' > /sxnn_505; printf ' \\t \\n \\n' > /sxblank_505; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- default splitting and quoting ---- */
+    h.expect("xargs.basic", "xargs -a /sx1_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<c>\n<d>\n");
+    h.expect("xargs.pipe", "printf 'a b\\n' | xargs printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.pipe_to_wc", "printf 'a b c\\n' | xargs -n1 printf '<%s>\\n' | wc -l", 0, "3\n");
+    h.expect("xargs.default_echo", "printf 'a b\\n' | xargs", 0, "a b\n");
+    h.expect("xargs.empty_default", "printf '' | xargs", 0, "\n");
+    h.expect("xargs.empty_explicit", "printf '' | xargs printf '<%s>\\n'", 0, "<>\n");
+    h.expect("xargs.r_empty", "printf '' | xargs -r echo", 0, "");
+    h.expect("xargs.r_with_input", "printf 'a\\n' | xargs -r echo", 0, "a\n");
+    h.expect("xargs.r_long", "printf '' | xargs --no-run-if-empty echo", 0, "");
+    h.expect("xargs.quotes_file", "xargs -a /sx3_505 printf '<%s>\\n'", 0, "<a b>\n<c d>\n<e f>\n");
+    h.expect("xargs.empty_quotes", "xargs -a /sxq_505 printf '<%s>\\n'", 0, "<>\n<>\n<x>\n");
+    h.expect("xargs.leading_spaces", "xargs -a /sx2_505 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.no_trailing_nl", "xargs -a /sxn_505 printf '<%s>\\n'", 0, "<no>\n<newline>\n");
+    h.expect("xargs.cr_literal", "xargs -a /sxr_505 printf '<%s>\\n'", 0, "<a\rb>\n<c>\n");
+    h.expect("xargs.backslash_nl", "xargs -a /sxb_505 printf '<%s>\\n'", 0, "<a\nb>\n<c>\n");
+    h.expect("xargs.meta_chars", "xargs -a /sxmeta_505 printf '<%s>\\n'", 0, "<a;b>\n<$HOME>\n<c'd>\n<*>\n<x|y>\n");
+    h.expect("xargs.hash_arg", "xargs -a /sxhash_505 printf '<%s>\\n'", 0, "<#rg>\n");
+    h.expect("xargs.dash_arg", "xargs -a /sxopt_505 printf '<%s>\\n'", 0, "<-n>\n<x>\n");
+    h.expect("xargs.nul_warning", "xargs -a /sxz_505 printf '<%s>\\n'", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n");
+    h.expect("xargs.unmatched_single", "printf \"a 'b\\n\" | xargs echo", 1, "xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
+    h.expect("xargs.unmatched_double", "printf 'a \"b\\n' | xargs echo", 1, "xargs: unmatched double quote; by default quotes are special to xargs unless you use the -0 option\n");
+    h.expect("xargs.unmatched_inline_single", "printf \"'unterminated\\n\" | xargs echo", 1, "xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
+
+    /* ---- -0 / --null and -d ---- */
+    h.expect("xargs.zero_file", "xargs -0 -a /sxz_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<c>\n");
+    h.expect("xargs.zero_long", "xargs --null -a /sxz_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<c>\n");
+    h.expect("xargs.zero_pipe", "printf 'a\\0b\\0' | xargs -0 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.zero_empty_items", "xargs -0 -a /sxz2_505 printf '<%s>\\n'", 0, "<>\n<a>\n<>\n<b>\n");
+    h.expect("xargs.zero_no_trailing", "xargs -0 -a /sxz3_505 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.zero_empty_input", "xargs -0 -a /sxe_505 printf '<%s>\\n'", 0, "<>\n");
+    h.expect("xargs.zero_empty_r", "xargs -0 -r -a /sxe_505 echo", 0, "");
+    h.expect("xargs.zero_n2", "printf 'a\\0b\\0c\\0' | xargs -0 -n2 echo", 0, "a b\nc\n");
+    h.expect("xargs.delim_colon", "xargs -d : -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
+    h.expect("xargs.delim_colon_attached", "xargs -d: -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
+    h.expect("xargs.delim_long", "xargs --delimiter=: -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
+    h.expect("xargs.delim_nl", "xargs -d '\\n' -a /sxlines_505 printf '<%s>\\n'", 0, "<a b>\n<c d>\n<e>\n");
+    h.expect("xargs.delim_tab", "xargs -d '\\t' -a /sxtab_505 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.delim_zero", "xargs -d '\\0' -a /sxz_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<c>\n");
+    h.expect("xargs.delim_hex", "xargs -d '\\x3a' -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
+    h.expect("xargs.delim_octal", "xargs -d '\\072' -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
+    h.expect("xargs.delim_nn", "xargs -d '\\n' -a /sxnn_505 printf '<%s>\\n'", 0, "<>\n<>\n");
+    h.expect("xargs.delim_empty_input", "xargs -d : -a /sxe_505 printf '<%s>\\n'", 0, "<>\n");
+    h.expect("xargs.delim_empty_r", "xargs -d : -r -a /sxe_505 echo", 0, "");
+
+    /* ---- -n / -L ---- */
+    h.expect("xargs.n2", "xargs -n2 -a /sxs_505 echo", 0, "one two\nthree four\nfive\n");
+    h.expect("xargs.n2_space", "xargs -n 2 -a /sxs_505 echo", 0, "one two\nthree four\nfive\n");
+    h.expect("xargs.n1", "xargs -n1 -a /sxs_505 echo", 0, "one\ntwo\nthree\nfour\nfive\n");
+    h.expect("xargs.n_long", "xargs --max-args=2 -a /sxs_505 echo", 0, "one two\nthree four\nfive\n");
+    h.expect("xargs.n_default_echo", "printf 'a b\\n' | xargs -n1", 0, "a\nb\n");
+    h.expect("xargs.l1_trailing_blank", "xargs -L1 -t -a /sxl_505 echo", 0, "echo a b c d\na b c d\necho e\ne\n");
+    h.expect("xargs.l1_t_long", "xargs --max-lines=1 -t -a /sxl_505 echo", 0, "echo a b c d\na b c d\necho e\ne\n");
+    h.expect("xargs.l2", "xargs -L2 -t -a /sxs_505 echo", 0, "echo one two three four\none two three four\necho five\nfive\n");
+    h.expect("xargs.l1_blank_lines", "xargs -L1 -t -a /sxi_505 echo", 0, "echo one\none\necho two lines\ntwo lines\necho spaced\nspaced\n");
+    h.expect("xargs.l_warn_n", "printf 'a b c d\\n' | xargs -L2 -n1 -t echo", 0, "xargs: warning: options --max-lines and --max-args/-n are mutually exclusive, ignoring previous --max-lines value\necho a\na\necho b\nb\necho c\nc\necho d\nd\n");
+    h.expect("xargs.n_warn_l", "printf 'a b c d\\n' | xargs -n2 -L1 -t echo", 0, "xargs: warning: options --max-args and -L are mutually exclusive, ignoring previous --max-args value\necho a b c d\na b c d\n");
+
+    /* ---- -I / -i / --replace ---- */
+    h.expect("xargs.I_lines", "xargs -I{} -a /sxi_505 printf '[%s]\\n' '{}'", 0, "[one]\n[two lines]\n[spaced  ]\n");
+    h.expect("xargs.I_multi", "xargs -I{} -a /sxrep_505 printf '[%s][%s]\\n' 'pre-{}' '{}{}'", 0, "[pre-a b][a ba b]\n[pre-c][cc]\n");
+    h.expect("xargs.I_multi_occ", "printf 'x\\n' | xargs -I{} printf '[%s][%s][%s]\\n' 'A' 'p{}q{}r' '{}'", 0, "[A][pxqxr][x]\n");
+    h.expect("xargs.I_i_default", "printf 'a\\n' | xargs -i printf '[%s]\\n' '{}'", 0, "[a]\n");
+    h.expect("xargs.i_attached", "printf 'a\\n' | xargs -i{} printf '[%s]\\n' '{}'", 0, "[a]\n");
+    h.expect("xargs.i_attached_custom", "printf 'a\\n' | xargs -iX printf '[%s]\\n' 'pXq'", 0, "[paq]\n");
+    h.expect("xargs.I_long", "printf 'a\\n' | xargs --replace={} printf '[%s]\\n' '{}'", 0, "[a]\n");
+    h.expect("xargs.I_long_bare", "printf 'a\\n' | xargs --replace printf '[%s]\\n' '{}'", 0, "[a]\n");
+    h.expect("xargs.I_empty_input", "xargs -I{} -a /sxe_505 echo", 0, "");
+    h.expect("xargs.I_blank_only", "xargs -I{} -a /sxblank_505 echo", 0, "");
+    h.expect("xargs.I_space_keep", "xargs -I{} -a /sxspace_505 printf '[%s]\\n' 'pre-{}'", 0, "[pre-a b  ]\n");
+    h.expect("xargs.I_quotes", "xargs -I{} -a /sxq2_505 printf '[%s]\\n' 'pre-{}'", 0, "[pre-q w]\n[pre-]\n");
+    h.expect("xargs.I_no_placeholder", "printf 'a\\nb\\n' | xargs -I{} echo", 0, "\n\n");
+    h.expect("xargs.I_delim", "xargs -I{} -d : -a /sxd_505 printf '[%s]\\n' '{}'", 0, "[a]\n[b]\n[]\n[c]\n");
+    h.expect("xargs.I_zero", "xargs -I{} -0 -a /sxz2_505 printf '[%s]\\n' '{}'", 0, "[]\n[a]\n[]\n[b]\n");
+    h.expect("xargs.I_backslash_cont", "xargs -I{} -a /sxb2_505 printf '[%s]\\n' '{}'", 0, "[a\nb]\n");
+    h.expect("xargs.I_no_trailing_nl", "xargs -I{} -a /sxnonl_505 printf '[%s]\\n' '{}'", 0, "[a b]\n");
+    h.expect("xargs.I_unmatched", "xargs -I{} -a /sxbad_505 echo", 1, "xargs: unmatched double quote; by default quotes are special to xargs unless you use the -0 option\n");
+    h.expect("xargs.I_special", "printf 'a;b\\n' | xargs -I{} printf '[%s]\\n' 'pre-{}'", 0, "[pre-a;b]\n");
+    h.expect("xargs.I_t", "printf 'a b\\n' | xargs -I{} -t printf '[%s]\\n' '{}'", 0, "printf '[%s]\\n' 'a b'\n[a b]\n");
+
+    /* ---- -a ---- */
+    h.expect("xargs.a_dash", "printf 'a b\\n' | xargs -a - printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.a_long", "xargs --arg-file=/sx1_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<c>\n<d>\n");
+    h.expect("xargs.a_ignores_stdin", "printf 'x y\\n' | xargs -a /sx1_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<c>\n<d>\n");
+    h.expect("xargs.a_missing", "xargs -a /nope505 echo", 1, "xargs: Cannot open input file '/nope505': No such file or directory\n");
+
+    /* ---- -E / -e logical EOF ---- */
+    h.expect("xargs.E_mid", "xargs -E END -a /sxeof_505 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.E_line", "xargs -E END -a /sxef_505 printf '<%s>\\n'", 0, "<a>\n");
+    h.expect("xargs.E_quoted", "xargs -E END -a /sxeq_505 printf '<%s>\\n'", 0, "<>\n");
+    h.expect("xargs.E_prefix", "xargs -E END -a /sxep_505 printf '<%s>\\n'", 0, "<a>\n<ENDx>\n");
+    h.expect("xargs.E_long", "xargs --eof=END -a /sxef_505 printf '<%s>\\n'", 0, "<a>\n");
+    h.expect("xargs.e_attached", "xargs -eEND -a /sxef_505 printf '<%s>\\n'", 0, "<a>\n");
+    h.expect("xargs.e_none", "xargs -e -a /sxef_505 printf '<%s>\\n'", 0, "<a>\n<END>\n<b>\n");
+    h.expect("xargs.E_with_I", "xargs -E END -I{} -a /sxef_505 printf '[%s]\\n' '{}'", 0, "[a]\n");
+    h.expect("xargs.E_no_items", "xargs -E END -a /sxef_505 echo", 0, "a\n");
+
+    /* ---- -t / -s / -x / -P / -- ---- */
+    h.expect("xargs.t_simple", "printf 'a b\\n' | xargs -t echo", 0, "echo a b\na b\n");
+    h.expect("xargs.t_quoted", "printf 'c\\n' | xargs -t printf '[%s]\\n' 'a b'", 0, "printf '[%s]\\n' 'a b' c\n[a b]\n[c]\n");
+    h.expect("xargs.t_long", "printf 'a\\n' | xargs --verbose echo", 0, "echo a\na\n");
+    h.expect("xargs.s15", "printf 'aaaa bbbb cccc\\n' | xargs -s 15 -t echo", 0, "echo aaaa bbbb\naaaa bbbb\necho cccc\ncccc\n");
+    h.expect("xargs.s20", "printf 'aaaa bbbb cccc\\n' | xargs -s 20 -t echo", 0, "echo aaaa bbbb cccc\naaaa bbbb cccc\n");
+    h.expect("xargs.s15_long", "printf 'aaaa bbbb cccc\\n' | xargs --max-chars=15 -t echo", 0, "echo aaaa bbbb\naaaa bbbb\necho cccc\ncccc\n");
+    h.expect("xargs.x_ok", "printf 'a b\\n' | xargs -x -s 20 -t echo", 0, "echo a b\na b\n");
+    h.expect("xargs.s_too_small", "printf 'aaaa\\n' | xargs -s 5 echo", 1, "xargs: argument line too long\n");
+    h.expect("xargs.s_zero", "printf 'a\\n' | xargs -s 0 echo", 1, "xargs: value 0 for -s option should be >= 1\nxargs: cannot fit single argument within argument list size limit\n");
+    h.expect("xargs.P1", "printf 'a b\\n' | xargs -P1 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.P0", "printf 'a b\\n' | xargs -P0 printf '<%s>\\n'", 0, "<a>\n<b>\n");
+    h.expect("xargs.P2", "printf 'a\\n' | xargs -P2 echo", 1, "xargs: parallel execution (-P N) is not supported\n");
+    h.expect("xargs.dashdash", "printf 'a\\n' | xargs -- printf '<%s>\\n'", 0, "<a>\n");
+    h.expect("xargs.opt_after_cmd", "printf 'a\\n' | xargs printf '<%s>\\n' --", 0, "<-->\n<a>\n");
+    h.expect("xargs.help", "xargs --help", 0, "usage: xargs [-0rtx] [-a FILE] [-d DELIM] [-E EOF] [-I REPLACE] [-L LINES] [-n ARGS] [-P PROCS] [-s CHARS] [COMMAND [ARG...]]\n");
+    h.expect("xargs.version", "xargs --version", 0, "xargs (Novus OS nsh) 1.0\n");
+
+    /* ---- diagnostics ---- */
+    h.expect("xargs.bad_short", "xargs -Q echo", 1, "xargs: invalid option -- 'Q'\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.bad_long", "xargs --bogus echo", 1, "xargs: unrecognized option '--bogus'\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.missing_I", "xargs -I", 1, "xargs: option requires an argument -- 'I'\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.missing_n", "xargs -n", 1, "xargs: option requires an argument -- 'n'\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.missing_d", "xargs -d", 1, "xargs: option requires an argument -- 'd'\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.n_zero", "xargs -n 0 echo", 1, "xargs: value 0 for -n option should be >= 1\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.n_neg", "xargs -n -1 echo", 1, "xargs: value -1 for -n option should be >= 1\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.n_bad", "xargs -n x echo", 1, "xargs: invalid number \"x\" for -n option\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.L_zero", "xargs -L 0 echo", 1, "xargs: value 0 for -L option should be >= 1\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.P_bad", "xargs -P x echo", 1, "xargs: invalid number \"x\" for -P option\nTry 'xargs --help' for more information.\n");
+    h.expect("xargs.d_empty", "xargs -d '' echo", 1, "xargs: Invalid input delimiter specification : the delimiter must be either a single character or an escape sequence starting with \\.\n");
+    h.expect("xargs.d_two", "xargs -d '::' echo", 1, "xargs: Invalid input delimiter specification ::: the delimiter must be either a single character or an escape sequence starting with \\.\n");
+    h.expect("xargs.d_bad_escape", "xargs -d '\\q' echo", 1, "xargs: Invalid escape sequence \\q in input delimiter specification.\n");
+    h.expect("xargs.d_bad_trail", "xargs -d '\\xzz' echo", 1, "xargs: Invalid escape sequence \\xzz in input delimiter specification; trailing characters zz not recognised.\n");
+    h.expect("xargs.d_too_large", "xargs -d '\\400' echo", 1, "xargs: Invalid escape sequence \\400 in input delimiter specification; character values must not exceed 377.\n");
+    h.expect("xargs.p_unsupported", "xargs -p echo", 1, "xargs: interactive/open-tty mode is not supported\n");
+    h.expect("xargs.o_unsupported", "xargs -o echo", 1, "xargs: interactive/open-tty mode is not supported\n");
+    h.expect("xargs.interactive_long", "xargs --interactive echo", 1, "xargs: interactive/open-tty mode is not supported\n");
+
+    /* ---- exit status propagation ---- */
+    h.expect("xargs.true", "printf 'a b\\n' | xargs true", 0, "");
+    h.expect("xargs.false", "printf 'a b\\n' | xargs false", 123, "");
+    h.expect("xargs.false_n1", "printf 'a\\nb\\n' | xargs -n1 -t false", 123, "false a\nfalse b\n");
+    h.expect("xargs.not_found", "printf 'a b\\n' | xargs -n1 nosuchcmd_505", 127, "nosuchcmd_505: command not found\n");
+    /* xargs itself returns 124 after printing this message; the outer nsh
+     * pipeline reports 255 because the child `exit 255` also records the
+     * shell's global exit status. */
+    h.expect("xargs.exit_255", "printf 'a\\n' | xargs -I{} exit 255", 255, "xargs: exit: exited with status 255; aborting\n");
+    h.sh = Shell::new(0);
+} 
