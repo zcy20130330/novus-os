@@ -7,8 +7,9 @@
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, with line, `$`, regex, range and `!` addresses,
-//! `-n/-E/-r/-e/-f/-z` and multiple files/stdin. Not supported: `-i`,
-//! hold-space/branch/read/write/e commands and POSIX collating locales.
+//! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
+//! with optional backup and multiple files/stdin. Not supported: hold-space,
+//! branch/read/write/e commands and POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -1493,6 +1494,7 @@ fn load_input(
     stdin: &mut Stdin,
     term: u8,
     out: &mut dyn Sink,
+    no_stdin: bool,
 ) -> Result<Loaded, i32> {
     let mut dlen = 0usize;
     let mut nlines = 0usize;
@@ -1507,7 +1509,7 @@ fn load_input(
         }
         let name: &[u8] = if single_stdin { b"-" } else { cmd.argv[operands[oi]] };
         oi += 1;
-        let from_stdin = name == b"-";
+        let from_stdin = !no_stdin && name == b"-";
         let mut fd: Option<u64> = None;
         if !from_stdin {
             let mut abs = [0u8; PATH_MAX];
@@ -1840,6 +1842,8 @@ pub(super) fn cmd_sed(
     let mut no_auto = false;
     let mut extended = false;
     let mut term = b'\n';
+    let mut in_place = false;
+    let mut in_suffix: Option<&[u8]> = None;
     let mut script_entries = [0usize; 0]; /* placeholder to keep arrays simple */
     let _ = &mut script_entries;
     let mut expr_idx = [0usize; 32];
@@ -1892,6 +1896,9 @@ pub(super) fn cmd_sed(
                         expr_kind[nexpr] = 1;
                         nexpr += 1;
                     }
+                } else if name == b"in-place" {
+                    in_place = true;
+                    in_suffix = Some(val);
                 } else {
                     puts(out, "sed: unrecognized option '--");
                     putb(out, raw);
@@ -1907,6 +1914,9 @@ pub(super) fn cmd_sed(
                 extended = true;
             } else if raw == b"null-data" {
                 term = 0;
+            } else if raw == b"in-place" {
+                in_place = true;
+                in_suffix = None;
             } else if raw == b"expression" || raw == b"file" {
                 if i >= cmd.argc {
                     puts(out, "sed: option requires an argument\n");
@@ -1935,6 +1945,15 @@ pub(super) fn cmd_sed(
                 b'n' => no_auto = true,
                 b'E' | b'r' => extended = true,
                 b'z' => term = 0,
+                b'i' => {
+                    in_place = true;
+                    if j < a.len() {
+                        in_suffix = Some(&a[j..]);
+                        j = a.len();
+                    } else {
+                        in_suffix = None;
+                    }
+                }
                 b'e' | b'f' => {
                     let val_idx: usize;
                     let val_off: usize;
@@ -2085,12 +2104,34 @@ pub(super) fn cmd_sed(
         puts(out, "\n");
         return 1;
     }
-    let script = ctx.script;
-
-    let loaded = match load_input(shell, cmd, &file_ops[..nfile_ops], stdin, term, out) {
+        let script = ctx.script;
+    if in_place {
+        return run_in_place(
+            shell,
+            cmd,
+            stdin,
+            out,
+            &script,
+            no_auto,
+            term,
+            &file_ops[..nfile_ops],
+            in_suffix,
+        );
+    }
+    let loaded = match load_input(shell, cmd, &file_ops[..nfile_ops], stdin, term, out, false) {
         Ok(v) => v,
         Err(rc) => return rc,
     };
+    return run_script(&script, loaded, no_auto, term, out);
+}
+
+fn run_script(
+    script: &Script,
+    loaded: Loaded,
+    no_auto: bool,
+    term: u8,
+    out: &mut dyn Sink,
+) -> i32 {
     let mut ost = OutState { started: false, ended_term: true, term };
 
     /* Runtime per-command range state and pending append list. */
@@ -2177,7 +2218,7 @@ pub(super) fn cmd_sed(
                         let res = do_substitute(prog, line_bytes, repl, &c, &mut new_len);
                         match res {
                             None => {
-                                puts(out, "sed: output line too long (limit 16384 bytes)\n");
+                                out.write_err(b"sed: output line too long (limit 16384 bytes)\n");
                                 return 1;
                             }
                             Some(true) => {
@@ -2278,11 +2319,221 @@ pub(super) fn cmd_sed(
         }
         li += 1;
     }
-    if runtime_rc == 0 {
-        runtime_rc
-    } else {
-        runtime_rc
+    runtime_rc
+}
+
+/// Sink that writes transformed data to an in-place temporary file while
+/// keeping diagnostics on the shell's real output sink.
+struct FdSink<'a> {
+    fd: u64,
+    failed: bool,
+    err: &'a mut dyn Sink,
+}
+
+impl<'a> Sink for FdSink<'a> {
+    fn write(&mut self, data: &[u8]) {
+        if !self.failed && !fs::write_all(self.fd, data) {
+            self.failed = true;
+        }
     }
+    fn write_err(&mut self, data: &[u8]) {
+        self.err.write(data);
+    }
+}
+
+fn build_appended(base: &[u8], extra: &[u8], buf: &mut [u8; PATH_MAX]) -> Option<usize> {
+    if base.len() + extra.len() > buf.len() {
+        return None;
+    }
+    buf[..base.len()].copy_from_slice(base);
+    buf[base.len()..base.len() + extra.len()].copy_from_slice(extra);
+    Some(base.len() + extra.len())
+}
+
+fn run_in_place(
+    shell: &mut Shell,
+    cmd: &ShellCmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+    script: &Script,
+    no_auto: bool,
+    term: u8,
+    file_ops: &[usize],
+    suffix: Option<&[u8]>,
+) -> i32 {
+    if file_ops.is_empty() {
+        puts(out, "sed: no input files\n");
+        return 4;
+    }
+    let mut overall = 0i32;
+    let mut fi = 0usize;
+    while fi < file_ops.len() {
+        let op_idx = file_ops[fi];
+        let name = cmd.argv[op_idx];
+        let single = [op_idx];
+        let loaded = match load_input(shell, cmd, &single, stdin, term, out, true) {
+            Ok(v) => v,
+            Err(rc) => {
+                if rc > overall {
+                    overall = rc;
+                }
+                fi += 1;
+                continue;
+            }
+        };
+        if loaded.rc != 0 {
+            if loaded.rc > overall {
+                overall = loaded.rc;
+            }
+            fi += 1;
+            continue;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let an = shell.abs_path(name, &mut abs);
+        if an == 0 {
+            puts(out, "sed: can't read ");
+            putb(out, name);
+            puts(out, ": Invalid argument\n");
+            overall = 4;
+            fi += 1;
+            continue;
+        }
+        let abs_bytes = &abs[..an];
+
+        /* Pick a fresh temp name next to the original so rename() stays on
+         * the same filesystem.  O_EXCL guarantees we never clobber a file. */
+        let mut tpath = [0u8; PATH_MAX];
+        let mut tlen = 0usize;
+        let mut tfd: Option<u64> = None;
+        let mut attempt = 0u64;
+        while attempt < 1000 {
+            let mut tail = [0u8; 32];
+            let mut tn = 0usize;
+            let seed = b".nshsedtmp";
+            let mut z = 0usize;
+            while z < seed.len() {
+                tail[tn] = seed[z];
+                tn += 1;
+                z += 1;
+            }
+            if attempt > 0 {
+                tail[tn] = b'.';
+                tn += 1;
+                let mut digits = [0u8; 20];
+                let mut dn = 0usize;
+                let mut v = attempt;
+                loop {
+                    digits[dn] = b'0' + (v % 10) as u8;
+                    dn += 1;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                while dn > 0 {
+                    dn -= 1;
+                    tail[tn] = digits[dn];
+                    tn += 1;
+                }
+            }
+            let tl = match build_appended(abs_bytes, &tail[..tn], &mut tpath) {
+                Some(v) => v,
+                None => break,
+            };
+            tlen = tl;
+            let tp = to_str(&tpath[..tlen]);
+            if fs::stat(tp).is_none() {
+                tfd = fs::openat(
+                    fs::AT_FDCWD,
+                    tp,
+                    fs::O_WRONLY | fs::O_CREAT | fs::O_EXCL | fs::O_TRUNC,
+                )
+                .ok();
+                if tfd.is_some() {
+                    break;
+                }
+            }
+            attempt += 1;
+        }
+        let fd = match tfd {
+            Some(d) => d,
+            None => {
+                puts(out, "sed: couldn't edit ");
+                putb(out, name);
+                puts(out, ": cannot create temporary file\n");
+                overall = 4;
+                fi += 1;
+                continue;
+            }
+        };
+
+        let status;
+        let write_failed;
+        {
+            let mut fsink = FdSink { fd, failed: false, err: &mut *out };
+            status = run_script(script, loaded, no_auto, term, &mut fsink);
+            write_failed = fsink.failed;
+        }
+        let _ = fs::close(fd);
+        let tp = to_str(&tpath[..tlen]);
+        if status != 0 || write_failed {
+            let _ = fs::unlink(tp);
+            if status != 0 && status > overall {
+                overall = status;
+            }
+            fi += 1;
+            continue;
+        }
+
+        /* Optional backup: rename the original out of the way first. */
+        let mut backup = [0u8; PATH_MAX];
+        let mut backup_len = 0usize;
+        let mut has_backup = false;
+        if let Some(sfx) = suffix {
+            if !sfx.is_empty() {
+                match build_appended(abs_bytes, sfx, &mut backup) {
+                    Some(bl) => {
+                        backup_len = bl;
+                        let bp = to_str(&backup[..backup_len]);
+                        let ap = to_str(abs_bytes);
+                        if fs::rename_code(ap, bp) != 0 {
+                            putb(out, b"sed: cannot rename ");
+                            putb(out, name);
+                            puts(out, "\n");
+                            let _ = fs::unlink(tp);
+                            overall = 4;
+                            fi += 1;
+                            continue;
+                        }
+                        has_backup = true;
+                    }
+                    None => {
+                        puts(out, "sed: couldn't edit ");
+                        putb(out, name);
+                        puts(out, ": File name too long\n");
+                        let _ = fs::unlink(tp);
+                        overall = 4;
+                        fi += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ap = to_str(abs_bytes);
+        if fs::rename_code(tp, ap) != 0 {
+            if has_backup {
+                let bp = to_str(&backup[..backup_len]);
+                let _ = fs::rename_code(bp, ap);
+            }
+            let _ = fs::unlink(tp);
+            puts(out, "sed: couldn't edit ");
+            putb(out, name);
+            puts(out, ": cannot rename temporary file\n");
+            overall = 4;
+        }
+        fi += 1;
+    }
+    overall
 }
 
 fn pat_cast() -> *const u8 {

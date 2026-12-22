@@ -1214,6 +1214,7 @@ fn main() {
     test_shell_posix_516(&mut h);
     test_shell_posix_517(&mut h);
     test_shell_posix_518(&mut h);
+    test_shell_posix_519(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7943,6 +7944,49 @@ fn test_shell_posix_518(h: &mut Harness) {
         "base64: unrecognized option '--x'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
     h.expect("b64.dashdash_help_file", "base64 -- --help", 1,
         "base64: --help: no such file\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_519(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedi.setup",
+        "mkdir -p /sdi519; printf 'a\\nb\\n' > /sdi519/f1; printf 'c\\nd' > /sdi519/f2; printf 'x1\\nx2\\nx3\\n' > /sdi519/f3; printf 'y1\\n' > /sdi519/m1; printf 'y2\\n' > /sdi519/m2; printf 'z1\\nz2\\n' > /sdi519/q; printf 'old\\n' > /sdi519/bk; printf 'stale\\n' > /sdi519/bk.bak; printf 'orig\\n' > /sdi519/e; : > /sdi519/empty; printf 'a\\n' > /sdi519/ff; mkdir /sdi519/ff.bak; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- basic in-place editing and backups ------------------------- */
+    h.expect("sedi.silent", "sed -i 's/a/A/' /sdi519/f1", 0, "");
+    h.expect("sedi.basic", "cat /sdi519/f1", 0, "A\nb\n");
+    h.expect("sedi.suffix_backup", "sed -i.bak 's/c/C/' /sdi519/f2; cat /sdi519/f2; printf '|'; cat /sdi519/f2.bak", 0,
+        "C\nd|c\nd");
+    h.expect("sedi.long_eq", "sed --in-place=.orig 's/b/B/' /sdi519/f1; cat /sdi519/f1.orig", 0, "A\nb\n");
+    h.expect("sedi.long_eq_edit", "cat /sdi519/f1", 0, "A\nB\n");
+    h.expect("sedi.long_noarg", "sed --in-place 's/x2/X2/' /sdi519/f3; cat /sdi519/f3", 0, "x1\nX2\nx3\n");
+    h.expect("sedi.long_eq_empty", "sed --in-place= 's/orig/new/' /sdi519/e; cat /sdi519/e", 0, "new\n");
+    h.expect("sedi.long_eq_empty_nobak", "ls /sdi519 | grep '^e\\.'", 1, "");
+    h.expect("sedi.no_auto", "sed -i -n '2p' /sdi519/q; cat /sdi519/q", 0, "z2\n");
+    h.expect("sedi.combined_ni", "sed -ni.bak '1p' /sdi519/q; cat /sdi519/q; printf '|'; cat /sdi519/q.bak", 0,
+        "z2\n|z2\n");
+    h.expect("sedi.empty_file", "sed -i 's/a/b/' /sdi519/empty; wc -c < /sdi519/empty", 0, "0\n");
+
+    /* ---- multiple files and backup replacement ---------------------- */
+    h.expect("sedi.multi_rc", "sed -i -e 's/y/Y/' /sdi519/m1 /sdi519/m2; echo rc=$?", 0, "rc=0\n");
+    h.expect("sedi.multi_one", "cat /sdi519/m1", 0, "Y1\n");
+    h.expect("sedi.multi_two", "cat /sdi519/m2", 0, "Y2\n");
+    h.expect("sedi.backup_replace", "sed -i.bak 's/old/NEW/' /sdi519/bk; cat /sdi519/bk; printf '|'; cat /sdi519/bk.bak", 0,
+        "NEW\n|old\n");
+
+    /* ---- temp collision and error paths ----------------------------- */
+    h.expect("sedi.temp_collision", "printf 'collision\\n' > /sdi519/f1.nshsedtmp; sed -i 's/A/AA/' /sdi519/f1; cat /sdi519/f1.nshsedtmp; printf '|'; cat /sdi519/f1; printf '|'; ls /sdi519 | grep -c nshsedtmp", 0,
+        "collision\n|AA\nB\n|1\n");
+    h.expect("sedi.no_input", "sed -i 's/a/b/'", 4, "sed: no input files\n");
+    h.expect("sedi.missing", "sed -i 's/a/b/' /sdi519/nope", 2, "sed: can't read /sdi519/nope: No such file or directory\n");
+    h.expect("sedi.dash_file", "sed -i 's/a/b/' -", 2, "sed: can't read -: No such file or directory\n");
+    h.expect("sedi.dir_untouched", "cat /sdi519/ff", 0, "a\n");
+    h.expect("sedi.dir", "sed -i 's/a/b/' /sdi519", 4, "sed: read error on /sdi519: Is a directory\n");
+    h.expect("sedi.bad_option", "sed --bogus 's/a/b/' /sdi519/f1", 1, "sed: unrecognized option '--bogus'\n");
 
     h.sh = Shell::new(0);
 }
