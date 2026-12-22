@@ -11,7 +11,7 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
-//! range, `0,/re/`, `/re/I`, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! range, `0,/re/`, `/re/I`, `/re/M` multiline, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
@@ -548,6 +548,7 @@ impl<'a> ReParser<'a> {
                 self.prog.n_classes += 1;
                 let mut n = ReNode::simple(K_CLASS, 0);
                 n.cls = ci as u8;
+                n.pad = if neg { 1 } else { 0 };
                 return self.add_node(n);
             }
             first = false;
@@ -749,6 +750,7 @@ impl Caps {
 struct MatchState {
     steps: u32,
     ic: bool,
+    ml: bool,
 }
 
 fn lit_eq(a: u8, b: u8, ic: bool) -> bool {
@@ -787,28 +789,31 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, st: &Matc
             }
         }
         K_ANY => {
-            if pos < line.len() {
+            if pos < line.len() && !(st.ml && line[pos] == b'\n') {
                 Some(pos + 1)
             } else {
                 None
             }
         }
         K_CLASS => {
-            if pos < line.len() && class_match(prog, node.cls, line[pos], st.ic) {
+            if pos < line.len()
+                && !(st.ml && node.pad != 0 && line[pos] == b'\n')
+                && class_match(prog, node.cls, line[pos], st.ic)
+            {
                 Some(pos + 1)
             } else {
                 None
             }
         }
         K_BOL => {
-            if pos == 0 {
+            if pos == 0 || (st.ml && pos > 0 && line[pos - 1] == b'\n') {
                 Some(pos)
             } else {
                 None
             }
         }
         K_EOL => {
-            if pos == line.len() {
+            if pos == line.len() || (st.ml && pos < line.len() && line[pos] == b'\n') {
                 Some(pos)
             } else {
                 None
@@ -985,11 +990,12 @@ fn re_search(
     line: &[u8],
     start: usize,
     ic: bool,
+    ml: bool,
 ) -> Option<(usize, usize, Caps)> {
     if !prog.valid {
         return None;
     }
-    let mut st = MatchState { steps: 1000000, ic };
+    let mut st = MatchState { steps: 1000000, ic, ml };
     let mut s = start;
     while s <= line.len() {
         let mut best: Option<(usize, Caps)> = None;
@@ -1032,11 +1038,12 @@ struct Addr {
     num: u32,
     re: u8,
     ic: bool,
+    ml: bool,
 }
 
 impl Addr {
     fn none() -> Addr {
-        Addr { kind: A_NONE, num: 0, re: 0, ic: false }
+        Addr { kind: A_NONE, num: 0, re: 0, ic: false, ml: false }
     }
 }
 
@@ -1292,11 +1299,11 @@ impl<'a> ParseCtx<'a> {
                 v = v.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
                 self.pos += 1;
             }
-            return Some(Addr { kind: A_LINE, num: v, re: 0, ic: false });
+            return Some(Addr { kind: A_LINE, num: v, re: 0, ic: false, ml: false });
         }
         if b == b'$' {
             self.pos += 1;
-            return Some(Addr { kind: A_LAST, num: 0, re: 0, ic: false });
+            return Some(Addr { kind: A_LAST, num: 0, re: 0, ic: false, ml: false });
         }
         if b == b'/' {
             self.pos += 1;
@@ -1320,19 +1327,31 @@ impl<'a> ParseCtx<'a> {
         let re = self.alloc_re(&pat[..plen])?;
         let _ = raw_s;
         let mut ic = false;
+        let mut ml = false;
+        let mut any = false;
         let save = self.pos;
-        while self.pos < self.buf.len()
-            && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
-        {
-            self.pos += 1;
+        loop {
+            while self.pos < self.buf.len()
+                && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+            {
+                self.pos += 1;
+            }
+            if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
+                ic = true;
+                any = true;
+                self.pos += 1;
+            } else if self.pos < self.buf.len() && self.buf[self.pos] == b'M' {
+                ml = true;
+                any = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
-        if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
-            ic = true;
-            self.pos += 1;
-        } else {
+        if !any {
             self.pos = save;
         }
-        Some(Addr { kind: A_RE, num: 0, re, ic })
+        Some(Addr { kind: A_RE, num: 0, re, ic, ml })
     }
 
     fn parse_text_arg(&mut self) -> Option<(usize, usize)> {
@@ -1693,6 +1712,7 @@ impl<'a> ParseCtx<'a> {
                             b'g' => cmd.flags |= 1,
                             b'p' => cmd.flags |= 2,
                             b'i' | b'I' => cmd.flags |= 4,
+                            b'm' | b'M' => cmd.flags |= 16,
                             b'e' => {
                                 if self.sandbox {
                                     self.fail("e/r/w commands disabled in sandbox mode");
@@ -2102,6 +2122,7 @@ fn do_substitute(
 ) -> Option<bool> {
     let global = (cmd.flags & 1) != 0;
     let ic = (cmd.flags & 4) != 0;
+    let ml = (cmd.flags & 16) != 0;
     let nth = cmd.nth as usize;
     let dst = tmp_ptr();
     let mut olen = 0usize;
@@ -2113,7 +2134,7 @@ fn do_substitute(
         if search > line.len() {
             break;
         }
-        let m = re_search(prog, line, search, ic);
+        let m = re_search(prog, line, search, ic, ml);
         let (ms, me, caps) = match m {
             Some(v) => v,
             None => break,
@@ -2186,7 +2207,7 @@ fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
         A_LAST => is_last,
         A_RE => {
             let prog = unsafe { &*re_ptr(a.re as usize) };
-            re_search(prog, line, 0, a.ic).is_some()
+            re_search(prog, line, 0, a.ic, a.ml).is_some()
         }
         _ => true,
     }
@@ -3135,6 +3156,7 @@ fn run_script(
 
     /* Runtime per-command range state and pending append list. */
     let mut in_range = [false; MAX_CMDS];
+    let mut zero_started = [false; MAX_CMDS];
     let mut pending = [0u16; MAX_CMDS];
     let hp = hold_ptr();
     let mut hlen = 0usize;
@@ -3186,9 +3208,9 @@ fn run_script(
             let mut range_end_now = true;
             if parent_active {
                 if has_a2 {
-                    let zero_start = c.a1.kind == A_LINE && c.a1.num == 0 && r.lineno == 1;
                     if !in_range[ci] {
-                        if zero_start {
+                        if c.a1.kind == A_LINE && c.a1.num == 0 && !zero_started[ci] {
+                            zero_started[ci] = true;
                             matched = true;
                             let end = addr_matches(&c.a2, line_bytes, r.lineno, r.is_last);
                             if end {

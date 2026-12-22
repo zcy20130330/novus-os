@@ -1233,6 +1233,7 @@ fn main() {
     test_shell_posix_535(&mut h);
     test_shell_posix_536(&mut h);
     test_shell_posix_537(&mut h);
+    test_shell_posix_538(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8854,6 +8855,57 @@ fn test_shell_posix_537(h: &mut Harness) {
         "sed -i '\\%ABC%Id' /sl537/ip; cat /sl537/ip",
         0,
         "xyz\n",
+    );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_538(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedml.setup",
+        "mkdir -p /sl538; printf 'a\\nb\\nc\\nd\\n' > /sl538/multi; printf 'A\\nb\\n' > /sl538/case; printf 'a\\nb\\n' > /sl538/ip; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU M modifier: multiline ^ $ and dot/newline rules ------- */
+    h.expect("sedml.bol_M", "sed -n 'N;/^b/Mp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.bol_noM", "sed -n 'N;/^b/p' /sl538/multi", 0, "");
+    h.expect("sedml.eol_M", "sed -n 'N;/a$/Mp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.eol_noM", "sed -n 'N;/a$/p' /sl538/multi", 0, "");
+    h.expect("sedml.dot_M", "sed -n 'N;/a.b/Mp' /sl538/multi", 0, "");
+    h.expect("sedml.dot_noM", "sed -n 'N;/a.b/p' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.negclass_M", "sed -n 'N;/a[^x]b/Mp' /sl538/multi", 0, "");
+    h.expect("sedml.negclass_noM", "sed -n 'N;/a[^x]b/p' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.spaceclass_M", "sed -n 'N;/a[[:space:]]b/Mp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.newline_esc_M", "sed -n 'N;/a\\nb/Mp' /sl538/multi", 0, "a\nb\n");
+
+    /* ---- address flags M/I combinations, range and zero range ----- */
+    h.expect("sedml.flag_space", "sed -n 'N;/^b/ Mp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.flags_IM", "sed -n 'N;/^b/IMp' /sl538/case", 0, "A\nb\n");
+    h.expect("sedml.flags_MI", "sed -n 'N;/^b/MIp' /sl538/case", 0, "A\nb\n");
+    h.expect("sedml.flags_dup", "sed -n 'N;/^b/MMp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.flags_space_I", "sed -n 'N;/^b/M Ip' /sl538/case", 0, "A\nb\n");
+    h.expect("sedml.zero_range", "sed -n 'N;0,/^b/Mp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.custom_delim", "sed -n 'N;\\%^b%Mp' /sl538/multi", 0, "a\nb\n");
+    h.expect("sedml.range", "sed -n 'N;N;/^b/M,/^c/Mp' /sl538/multi", 0, "a\nb\nc\n");
+
+    /* ---- s/// M/m flags share multiline regex semantics ------------ */
+    h.expect("sedml.s_M", "printf 'a\\nb\\n' | sed -n 'N;s/^b/B/Mp'", 0, "a\nB\n");
+    h.expect("sedml.s_noM", "printf 'a\\nb\\n' | sed -n 'N;s/^b/B/p'", 0, "");
+    h.expect("sedml.s_eol_M", "printf 'a\\nb\\n' | sed -n 'N;s/a$/A/Mp'", 0, "A\nb\n");
+    h.expect("sedml.s_global_M", "printf 'a\\nb\\n' | sed -n 'N;s/^/X/Mgp'", 0, "Xa\nXb\n");
+    h.expect("sedml.s_dot_M", "printf 'a\\nb\\n' | sed -n 'N;s/a.b/X/Mp'", 0, "");
+    h.expect("sedml.s_lower_m", "printf 'a\\nb\\n' | sed -n 'N;s/^b/B/mp'", 0, "a\nB\n");
+    h.expect("sedml.s_flags_MI", "printf 'A\\nb\\n' | sed -n 'N;s/^b/B/MIp'", 0, "A\nB\n");
+    h.expect("sedml.s_flags_IM", "printf 'A\\nb\\n' | sed -n 'N;s/^b/B/IMp'", 0, "A\nB\n");
+    h.expect(
+        "sedml.inplace",
+        "cp /sl538/ip /sl538/ipi; sed -i 'N;s/^b/B/M' /sl538/ipi; cat /sl538/ipi",
+        0,
+        "a\nB\n",
     );
 
     h.sh = Shell::new(0);
