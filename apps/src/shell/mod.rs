@@ -35,6 +35,7 @@ mod tee;
 mod comm;
 mod base64;
 mod nl;
+mod md5sum;
 
 /* Statement/pipeline cutting lives in `scan.rs` so the host selftest can
  * compile it on its own; `trim` keeps its old `shell::trim` name. */

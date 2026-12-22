@@ -1193,6 +1193,7 @@ fn main() {
     test_shell_posix_494(&mut h);
     test_shell_posix_495(&mut h);
     test_shell_posix_496(&mut h);
+    test_shell_posix_497(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6019,6 +6020,84 @@ fn test_shell_posix_496(h: &mut Harness) {
     h.expect("nl.long_missing", "nl --number-width", 2, "nl: option '--number-width' requires an argument\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
     h.expect("nl.bool_arg", "nl --no-renumber=1", 2, "nl: option '--no-renumber' doesn't allow an argument\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
     h.expect("nl.long_all", "nl --body-numbering=a --number-separator=':' --number-width=2 --line-increment=2 --starting-line-number=2 --number-format=rz /n1", 0, "02:alpha\n04:beta\n06:gamma\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_497(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const USAGE: &str = "usage: md5sum [-bctw] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+
+    /* ---- md5sum: digest vectors and output formats ------------------ */
+    h.expect("md5.setup", "printf '' > /m0; printf 'a' > /m1; printf 'abc' > /m3; printf 'message digest' > /mm; printf 'x' > /mx; echo ok", 0, "ok\n");
+    h.expect("md5.empty_file", "md5sum /m0", 0, "d41d8cd98f00b204e9800998ecf8427e  /m0\n");
+    h.expect("md5.a_file", "md5sum /m1", 0, "0cc175b9c0f1b6a831c399e269772661  /m1\n");
+    h.expect("md5.abc_file", "md5sum /m3", 0, "900150983cd24fb0d6963f7d28e17f72  /m3\n");
+    h.expect("md5.msg_file", "md5sum /mm", 0, "f96b697d7cb7938d525a2f31aaf161d0  /mm\n");
+    h.expect("md5.empty_stdin", "printf '' | md5sum", 0, "d41d8cd98f00b204e9800998ecf8427e  -\n");
+    h.expect("md5.abc_stdin", "printf 'abc' | md5sum", 0, "900150983cd24fb0d6963f7d28e17f72  -\n");
+    h.expect("md5.stdin_dash", "printf 'a' | md5sum -", 0, "0cc175b9c0f1b6a831c399e269772661  -\n");
+    h.expect("md5.binary", "md5sum -b /mx", 0, "9dd4e461268c8034f5c8564e155c67a6 */mx\n");
+    h.expect("md5.binary_long", "md5sum --binary /mx", 0, "9dd4e461268c8034f5c8564e155c67a6 */mx\n");
+    h.expect("md5.text", "md5sum -t /mx", 0, "9dd4e461268c8034f5c8564e155c67a6  /mx\n");
+    h.expect("md5.binary_then_text", "md5sum -bt /mx", 0, "9dd4e461268c8034f5c8564e155c67a6  /mx\n");
+    h.expect("md5.text_then_binary", "md5sum -tb /mx", 0, "9dd4e461268c8034f5c8564e155c67a6 */mx\n");
+    h.expect("md5.tag", "md5sum --tag /mx", 0, "MD5 (/mx) = 9dd4e461268c8034f5c8564e155c67a6\n");
+    h.expect("md5.tag_stdin", "printf 'abc' | md5sum --tag", 0, "MD5 (-) = 900150983cd24fb0d6963f7d28e17f72\n");
+    h.expect("md5.multi", "md5sum /m1 /m3", 0, "0cc175b9c0f1b6a831c399e269772661  /m1\n900150983cd24fb0d6963f7d28e17f72  /m3\n");
+    h.expect("md5.options_after", "md5sum /mx --tag", 0, "MD5 (/mx) = 9dd4e461268c8034f5c8564e155c67a6\n");
+    h.expect("md5.dashdash", "mkdir -p /md497; cd /md497; printf 'abc' > ./-b; md5sum -- -b", 0, "900150983cd24fb0d6963f7d28e17f72  -b\n");
+
+    /* ---- md5sum: large stream across IO_MAX chunks ------------------ */
+    h.expect("md5.big_setup", "seq 1 3000 > /mbig; md5sum /mbig", 0, "ee9762749fc5338b6c9b0948d14219c7  /mbig\n");
+    h.expect("md5.big_pipe", "cat /mbig | md5sum", 0, "ee9762749fc5338b6c9b0948d14219c7  -\n");
+    h.expect("md5.big_pipe_tag", "cat /mbig | md5sum --tag", 0, "MD5 (-) = ee9762749fc5338b6c9b0948d14219c7\n");
+
+    /* ---- md5sum: operand and option errors -------------------------- */
+    h.expect("md5.missing", "md5sum /nope497", 1, "md5sum: /nope497: no such file\n");
+    h.expect("md5.missing_continue", "md5sum /nope497 /m1", 1, "md5sum: /nope497: no such file\n0cc175b9c0f1b6a831c399e269772661  /m1\n");
+    h.expect("md5.directory", "md5sum /", 1, "md5sum: /: is a directory\n");
+    h.expect("md5.directory_continue", "md5sum / /m1", 1, "md5sum: /: is a directory\n0cc175b9c0f1b6a831c399e269772661  /m1\n");
+    h.expect("md5.bad_short", "md5sum -x", 2, &format!("md5sum: invalid option -- 'x'\n{}", USAGE));
+    h.expect("md5.bad_long", "md5sum --bogus", 2, &format!("md5sum: unrecognized option '--bogus'\n{}", USAGE));
+    h.expect("md5.bool_arg", "md5sum --tag=1 /mx", 2, &format!("md5sum: option '--tag' doesn't allow an argument\n{}", USAGE));
+
+    /* ---- md5sum -c: matching, quiet, status, stdin list ------------- */
+    h.expect("md5.check_setup", "printf 'abc' > /mc; md5sum /mc > /mlist; cat /mlist", 0, "900150983cd24fb0d6963f7d28e17f72  /mc\n");
+    h.expect("md5.check_ok", "md5sum -c /mlist", 0, "/mc: OK\n");
+    h.expect("md5.check_long", "md5sum --check /mlist", 0, "/mc: OK\n");
+    h.expect("md5.check_stdin_list", "cat /mlist | md5sum -c", 0, "/mc: OK\n");
+    h.expect("md5.check_dash_list", "cat /mlist | md5sum -c -", 0, "/mc: OK\n");
+    h.expect("md5.check_quiet", "md5sum -c --quiet /mlist", 0, "");
+    h.expect("md5.check_status", "md5sum -c --status /mlist", 0, "");
+    h.expect("md5.check_tag_mode", "printf 'x' > /mt; md5sum --tag /mt > /mtag; md5sum -c /mtag", 0, "/mt: OK\n");
+    h.expect("md5.check_binary_mode", "md5sum -b /m1 > /mbin; md5sum -c /mbin", 0, "/m1: OK\n");
+    h.expect("md5.check_crlf", "printf '900150983cd24fb0d6963f7d28e17f72  /mc\\r\\n' > /mcr; md5sum -c /mcr", 0, "/mc: OK\n");
+    h.expect("md5.check_upper_hex", "printf '900150983CD24FB0D6963F7D28E17F72  /mc\\n' > /mup; md5sum -c /mup", 0, "/mc: OK\n");
+    h.expect("md5.check_relative", "mkdir -p /md517; cd /md517; printf 'abc' > f; md5sum f > list; md5sum -c list", 0, "f: OK\n");
+
+    /* ---- md5sum -c: mismatch and unreadable entries ----------------- */
+    h.expect("md5.check_changed_setup", "printf 'abd' > /mc; md5sum -c /mlist", 1, "/mc: FAILED\nmd5sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("md5.check_changed_quiet", "md5sum -c --quiet /mlist", 1, "/mc: FAILED\nmd5sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("md5.check_changed_status", "md5sum -c --status /mlist", 1, "");
+    h.expect("md5.check_plural_setup", "printf 'a' > /ma1; printf 'b' > /ma2; md5sum /ma1 /ma2 > /mm2; printf 'x' > /ma1; printf 'y' > /ma2; md5sum -c /mm2", 1, "/ma1: FAILED\n/ma2: FAILED\nmd5sum: WARNING: 2 computed checksums did NOT match\n");
+    h.expect("md5.check_gone", "printf 'd41d8cd98f00b204e9800998ecf8427e  /gone497\\n' > /mgone; md5sum -c /mgone", 1, "md5sum: /gone497: no such file\n/gone497: FAILED open or read\nmd5sum: WARNING: 1 listed file could not be read\n");
+    h.expect("md5.check_gone_ignore", "md5sum -c --ignore-missing /mgone", 0, "");
+    h.expect("md5.check_gone_ignore_mix", "printf 'd41d8cd98f00b204e9800998ecf8427e  /gone497\\n0cc175b9c0f1b6a831c399e269772661  /m1\\n' > /mgi; md5sum -c --ignore-missing /mgi", 0, "/m1: OK\n");
+
+    /* ---- md5sum -c: malformed lines and warn/strict ----------------- */
+    h.expect("md5.check_malformed", "printf 'not a checksum\\n' > /mbad; md5sum -c /mbad", 0, "md5sum: WARNING: 1 line is improperly formatted\n");
+    h.expect("md5.check_malformed_strict", "md5sum -c --strict /mbad", 1, "md5sum: WARNING: 1 line is improperly formatted\n");
+    h.expect("md5.check_malformed_warn", "md5sum -c --warn /mbad", 0, "md5sum: /mbad: 1: improperly formatted MD5 checksum line\nmd5sum: WARNING: 1 line is improperly formatted\n");
+    h.expect("md5.check_malformed_warn_short", "md5sum -c -w /mbad", 0, "md5sum: /mbad: 1: improperly formatted MD5 checksum line\nmd5sum: WARNING: 1 line is improperly formatted\n");
+    h.expect("md5.check_malformed_status", "md5sum -c --status --strict /mbad", 1, "");
+    h.expect("md5.check_mixed_lines", "printf '900150983cd24fb0d6963f7d28e17f72  /m3\\nbad1\\nbad2\\n' > /mmix; md5sum -c /mmix", 0, "/m3: OK\nmd5sum: WARNING: 2 lines are improperly formatted\n");
+    h.expect("md5.check_mixed_warn", "md5sum -c --warn /mmix", 0, "/m3: OK\nmd5sum: /mmix: 2: improperly formatted MD5 checksum line\nmd5sum: /mmix: 3: improperly formatted MD5 checksum line\nmd5sum: WARNING: 2 lines are improperly formatted\n");
+    h.expect("md5.check_list_missing", "md5sum -c /nolist497", 1, "md5sum: /nolist497: no such file\n");
+    h.expect("md5.check_list_dir", "md5sum -c /", 1, "md5sum: /: is a directory\n");
+    h.expect("md5.check_badopt", "md5sum -c -x", 2, &format!("md5sum: invalid option -- 'x'\n{}", USAGE));
 
     h.sh = Shell::new(0);
 }

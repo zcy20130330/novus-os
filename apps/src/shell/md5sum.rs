@@ -1,0 +1,732 @@
+//! `md5sum`: print or check MD5 (128-bit) message digests.
+//!
+//! nsh could not verify downloaded or copied files at all: `md5sum FILE`
+//! failed with "command not found" and there was no MD5 implementation in the
+//! shell crate. Input is hashed in 4 KiB chunks (`fs::IO_MAX`), so files much
+//! larger than any fixed shell buffer work without a heap.
+//!
+//! Supported forms:
+//!   md5sum [FILE]...              classic "<hex>  <name>" (GNU default)
+//!   md5sum -b FILE                binary marker: "<hex> *<name>"
+//!   md5sum --tag FILE             "MD5 (<name>) = <hex>"
+//!   md5sum -c [--quiet] [--status] [--warn] [--strict]
+//!             [--ignore-missing] [LIST]...
+//!                                 verify checksum lines from LIST or stdin
+//!
+//! Checking accepts both GNU classic lines ("hex  name" / "hex *name") and
+//! BSD tag lines ("MD5 (name) = hex"), relative or absolute names.
+
+use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
+use crate::fs;
+
+const MD5SUM_USAGE: &[u8] =
+    b"usage: md5sum [-bctw] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+fn put_usize(out: &mut dyn Sink, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if n == 0 {
+        puts(out, "0");
+        return;
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.write(&buf[i..]);
+}
+
+/* ---- MD5 (RFC 1321) ------------------------------------------------ */
+
+const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+const MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+struct Md5 {
+    h: [u32; 4],
+    buf: [u8; 64],
+    len: usize,
+    total: u64,
+}
+
+impl Md5 {
+    fn new() -> Md5 {
+        Md5 {
+            h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
+            buf: [0u8; 64],
+            len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut m = [0u32; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            let o = i * 4;
+            m[i] = (block[o] as u32)
+                | ((block[o + 1] as u32) << 8)
+                | ((block[o + 2] as u32) << 16)
+                | ((block[o + 3] as u32) << 24);
+            i += 1;
+        }
+        let (mut a, mut b, mut c, mut d) = (self.h[0], self.h[1], self.h[2], self.h[3]);
+        let mut i = 0usize;
+        while i < 64 {
+            let (f, g) = if i < 16 {
+                ((b & c) | (!b & d), i)
+            } else if i < 32 {
+                ((d & b) | (!d & c), (5 * i + 1) % 16)
+            } else if i < 48 {
+                (b ^ c ^ d, (3 * i + 5) % 16)
+            } else {
+                (c ^ (b | !d), (7 * i) % 16)
+            };
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(MD5_K[i])
+                .wrapping_add(m[g]);
+            let next = b.wrapping_add(sum.rotate_left(MD5_S[i]));
+            a = d;
+            d = c;
+            c = b;
+            b = next;
+            i += 1;
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        let mut off = 0usize;
+        if self.len != 0 {
+            let take = (64 - self.len).min(data.len());
+            self.buf[self.len..self.len + take].copy_from_slice(&data[..take]);
+            self.len += take;
+            off += take;
+            if self.len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.len = 0;
+            }
+        }
+        while off + 64 <= data.len() {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[off..off + 64]);
+            self.compress(&block);
+            off += 64;
+        }
+        if off < data.len() {
+            let rem = data.len() - off;
+            self.buf[..rem].copy_from_slice(&data[off..]);
+            self.len = rem;
+        }
+    }
+
+    fn finish(mut self) -> [u8; 16] {
+        let bits = self.total.wrapping_mul(8);
+        let mut pad = [0u8; 120];
+        pad[0] = 0x80;
+        let padlen = if self.len < 56 { 56 - self.len } else { 120 - self.len };
+        self.update(&pad[..padlen]);
+        let lb = bits.to_le_bytes();
+        self.update(&lb);
+        let mut out = [0u8; 16];
+        let mut i = 0usize;
+        while i < 4 {
+            let b = self.h[i].to_le_bytes();
+            out[i * 4..i * 4 + 4].copy_from_slice(&b);
+            i += 1;
+        }
+        out
+    }
+}
+
+fn hex_val(c: u8) -> i8 {
+    match c {
+        b'0'..=b'9' => (c - b'0') as i8,
+        b'a'..=b'f' => (c - b'a' + 10) as i8,
+        b'A'..=b'F' => (c - b'A' + 10) as i8,
+        _ => -1,
+    }
+}
+
+fn print_hex(out: &mut dyn Sink, dig: &[u8; 16]) {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 32];
+    let mut i = 0usize;
+    while i < 16 {
+        buf[i * 2] = H[(dig[i] >> 4) as usize];
+        buf[i * 2 + 1] = H[(dig[i] & 15) as usize];
+        i += 1;
+    }
+    out.write(&buf);
+}
+
+fn parse_hex32(s: &[u8]) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        let hi = hex_val(s[i * 2]);
+        let lo = hex_val(s[i * 2 + 1]);
+        if hi < 0 || lo < 0 {
+            return None;
+        }
+        out[i] = ((hi as u8) << 4) | (lo as u8);
+        i += 1;
+    }
+    Some(out)
+}
+
+/* ---- file/stdin hashing -------------------------------------------- */
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HErr {
+    BadPath,
+    Missing,
+    Directory,
+    Open,
+    Read,
+}
+
+fn err_text(e: HErr) -> &'static str {
+    match e {
+        HErr::BadPath => "bad path",
+        HErr::Missing => "no such file",
+        HErr::Directory => "is a directory",
+        HErr::Open => "cannot open",
+        HErr::Read => "read error",
+    }
+}
+
+fn diag(out: &mut dyn Sink, name: &[u8], e: HErr) {
+    puts(out, "md5sum: ");
+    putb(out, name);
+    puts(out, ": ");
+    puts(out, err_text(e));
+    puts(out, "\n");
+}
+
+fn hash_stdin(stdin: &mut Stdin) -> [u8; 16] {
+    let mut h = Md5::new();
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let n = stdin.read(&mut buf);
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    h.finish()
+}
+
+fn hash_named(
+    shell: &mut Shell,
+    name: &[u8],
+    stdin: &mut Stdin,
+    allow_stdin: bool,
+) -> Result<[u8; 16], HErr> {
+    if allow_stdin && name == b"-" {
+        return Ok(hash_stdin(stdin));
+    }
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(name, &mut abs);
+    if n == 0 {
+        return Err(HErr::BadPath);
+    }
+    let ap = to_str(&abs[..n]);
+    match fs::stat(ap) {
+        Some(st) if st.mode == fs::MODE_DIR => return Err(HErr::Directory),
+        None => return Err(HErr::Missing),
+        Some(_) => {}
+    }
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => return Err(HErr::Open),
+    };
+    let mut h = Md5::new();
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut err = None;
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            err = Some(HErr::Read);
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        h.update(&buf[..r as usize]);
+    }
+    fs::close(fd);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(h.finish()),
+    }
+}
+
+fn emit_digest(out: &mut dyn Sink, dig: &[u8; 16], name: &[u8], binary: bool, tag: bool) {
+    if tag {
+        puts(out, "MD5 (");
+        putb(out, name);
+        puts(out, ") = ");
+        print_hex(out, dig);
+        puts(out, "\n");
+    } else {
+        print_hex(out, dig);
+        if binary {
+            puts(out, " *");
+        } else {
+            puts(out, "  ");
+        }
+        putb(out, name);
+        puts(out, "\n");
+    }
+}
+
+/* ---- option parsing ------------------------------------------------ */
+
+struct Opts {
+    binary: bool,
+    tag: bool,
+    check: bool,
+    quiet: bool,
+    status: bool,
+    warn: bool,
+    strict: bool,
+    ignore_missing: bool,
+}
+
+fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Option<(Opts, usize)> {
+    let mut o = Opts {
+        binary: false,
+        tag: false,
+        check: false,
+        quiet: false,
+        status: false,
+        warn: false,
+        strict: false,
+        ignore_missing: false,
+    };
+    let mut nops = 0usize;
+    let mut only_operands = false;
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !only_operands && a == b"--" {
+            only_operands = true;
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name = match eq_at {
+                Some(k) => &body[..k],
+                None => body,
+            };
+            let known = match name {
+                b"binary" | b"text" | b"check" | b"tag" | b"quiet" | b"status" | b"warn"
+                | b"strict" | b"ignore-missing" => true,
+                _ => false,
+            };
+            if !known {
+                puts(out, "md5sum: unrecognized option '--");
+                putb(out, body);
+                puts(out, "'\n");
+                out.write(MD5SUM_USAGE);
+                return None;
+            }
+            if eq_at.is_some() {
+                puts(out, "md5sum: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(MD5SUM_USAGE);
+                return None;
+            }
+            match name {
+                b"binary" => o.binary = true,
+                b"text" => o.binary = false,
+                b"check" => o.check = true,
+                b"tag" => o.tag = true,
+                b"quiet" => o.quiet = true,
+                b"status" => o.status = true,
+                b"warn" => o.warn = true,
+                b"strict" => o.strict = true,
+                b"ignore-missing" => o.ignore_missing = true,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() >= 2 && a[0] == b'-' {
+            let mut j = 1usize;
+            while j < a.len() {
+                match a[j] {
+                    b'b' => o.binary = true,
+                    b't' => o.binary = false,
+                    b'c' => o.check = true,
+                    b'w' => o.warn = true,
+                    ch => {
+                        puts(out, "md5sum: invalid option -- '");
+                        out.write(&[ch]);
+                        puts(out, "'\n");
+                        out.write(MD5SUM_USAGE);
+                        return None;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if nops >= MAX_ARGS {
+            puts(out, "md5sum: too many operands\n");
+            return None;
+        }
+        ops[nops] = i;
+        nops += 1;
+        i += 1;
+    }
+    Some((o, nops))
+}
+
+/* ---- checksum-list verification ------------------------------------ */
+
+struct Stats {
+    matched: usize,
+    mismatch: usize,
+    unreadable: usize,
+    malformed: usize,
+}
+
+struct ParsedLine<'a> {
+    name: &'a [u8],
+    expect: [u8; 16],
+}
+
+fn parse_check_line(line: &[u8]) -> Option<ParsedLine<'_>> {
+    /* BSD tag form: "MD5 (name) = <hex>" */
+    if line.len() >= 5 && &line[..5] == b"MD5 (" {
+        let mut p = line.len();
+        while p > 0 {
+            p -= 1;
+            if line[p] == b')' && p + 4 <= line.len() && &line[p + 1..p + 4] == b" = " {
+                let hex = &line[p + 4..];
+                if hex.len() != 32 {
+                    return None;
+                }
+                let expect = parse_hex32(hex)?;
+                return Some(ParsedLine { name: &line[5..p], expect });
+            }
+        }
+        return None;
+    }
+    /* GNU classic form: "<32 hex><space><space|*><name>" */
+    if line.len() < 34 {
+        return None;
+    }
+    let expect = parse_hex32(&line[..32])?;
+    if line[32] != b' ' || (line[33] != b' ' && line[33] != b'*') {
+        return None;
+    }
+    Some(ParsedLine { name: &line[34..], expect })
+}
+
+fn list_line(
+    line: &[u8],
+    lineno: usize,
+    overflow: bool,
+    list_name: &[u8],
+    o: &Opts,
+    shell: &mut Shell,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+    st: &mut Stats,
+) {
+    let parsed = if overflow { None } else { parse_check_line(line) };
+    let p = match parsed {
+        Some(p) => p,
+        None => {
+            st.malformed += 1;
+            if o.warn && !o.status {
+                puts(out, "md5sum: ");
+                putb(out, list_name);
+                puts(out, ": ");
+                put_usize(out, lineno);
+                puts(out, ": improperly formatted MD5 checksum line\n");
+            }
+            return;
+        }
+    };
+    match hash_named(shell, p.name, stdin, false) {
+        Err(HErr::Missing) if o.ignore_missing => {}
+        Err(e) => {
+            st.unreadable += 1;
+            if !o.status {
+                diag(out, p.name, e);
+                putb(out, p.name);
+                puts(out, ": FAILED open or read\n");
+            }
+        }
+        Ok(actual) => {
+            if actual == p.expect {
+                st.matched += 1;
+                if !o.status && !o.quiet {
+                    putb(out, p.name);
+                    puts(out, ": OK\n");
+                }
+            } else {
+                st.mismatch += 1;
+                if !o.status {
+                    putb(out, p.name);
+                    puts(out, ": FAILED\n");
+                }
+            }
+        }
+    }
+}
+
+struct LineBuf {
+    buf: [u8; 2048],
+    len: usize,
+    overflow: bool,
+    lineno: usize,
+}
+
+impl LineBuf {
+    fn new() -> LineBuf {
+        LineBuf { buf: [0u8; 2048], len: 0, overflow: false, lineno: 0 }
+    }
+
+    fn emit(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
+            out: &mut dyn Sink, st: &mut Stats) {
+        self.lineno += 1;
+        let mut n = self.len;
+        if n > 0 && self.buf[n - 1] == b'\r' {
+            n -= 1;
+        }
+        let line = &self.buf[..n];
+        list_line(line, self.lineno, self.overflow, list_name, o, shell, stdin, out, st);
+        self.len = 0;
+        self.overflow = false;
+    }
+
+    fn feed(&mut self, chunk: &[u8], list_name: &[u8], o: &Opts, shell: &mut Shell,
+            stdin: &mut Stdin, out: &mut dyn Sink, st: &mut Stats) {
+        let mut i = 0usize;
+        while i < chunk.len() {
+            let b = chunk[i];
+            if b == b'\n' {
+                self.emit(list_name, o, shell, stdin, out, st);
+            } else if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            } else {
+                self.overflow = true;
+            }
+            i += 1;
+        }
+    }
+
+    fn finish(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
+              out: &mut dyn Sink, st: &mut Stats) {
+        if self.len != 0 || self.overflow {
+            self.emit(list_name, o, shell, stdin, out, st);
+        }
+    }
+}
+
+fn check_list(
+    list_name: &[u8],
+    use_stdin: bool,
+    shell: &mut Shell,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+    o: &Opts,
+    st: &mut Stats,
+) -> bool {
+    let mut lb = LineBuf::new();
+    if use_stdin {
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let n = stdin.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            lb.feed(&buf[..n], list_name, o, shell, stdin, out, st);
+        }
+        lb.finish(list_name, o, shell, stdin, out, st);
+        return true;
+    }
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(list_name, &mut abs);
+    if n == 0 {
+        diag(out, list_name, HErr::BadPath);
+        return false;
+    }
+    let ap = to_str(&abs[..n]);
+    match fs::stat(ap) {
+        Some(s) if s.mode == fs::MODE_DIR => {
+            diag(out, list_name, HErr::Directory);
+            return false;
+        }
+        None => {
+            diag(out, list_name, HErr::Missing);
+            return false;
+        }
+        Some(_) => {}
+    }
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            diag(out, list_name, HErr::Open);
+            return false;
+        }
+    };
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut ok = true;
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            diag(out, list_name, HErr::Read);
+            ok = false;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        lb.feed(&buf[..r as usize], list_name, o, shell, stdin, out, st);
+    }
+    if ok {
+        lb.finish(list_name, o, shell, stdin, out, st);
+    }
+    fs::close(fd);
+    ok
+}
+
+pub(super) fn cmd_md5sum(
+    shell: &mut Shell,
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut ops = [0usize; MAX_ARGS];
+    let (o, nops) = match parse_opts(cmd, out, &mut ops) {
+        Some(v) => v,
+        None => return 2,
+    };
+
+    if !o.check {
+        let mut rc = 0i32;
+        if nops == 0 {
+            let dig = hash_stdin(stdin);
+            emit_digest(out, &dig, b"-", o.binary, o.tag);
+            return 0;
+        }
+        let mut k = 0usize;
+        while k < nops {
+            let name = cmd.argv[ops[k]];
+            match hash_named(shell, name, stdin, true) {
+                Ok(dig) => emit_digest(out, &dig, name, o.binary, o.tag),
+                Err(e) => {
+                    diag(out, name, e);
+                    rc = 1;
+                }
+            }
+            k += 1;
+        }
+        return rc;
+    }
+
+    let mut st = Stats { matched: 0, mismatch: 0, unreadable: 0, malformed: 0 };
+    let mut list_err = false;
+    if nops == 0 {
+        if !check_list(b"-", true, shell, stdin, out, &o, &mut st) {
+            list_err = true;
+        }
+    } else {
+        let mut k = 0usize;
+        while k < nops {
+            let name = cmd.argv[ops[k]];
+            let use_stdin = name == b"-";
+            if !check_list(name, use_stdin, shell, stdin, out, &o, &mut st) {
+                list_err = true;
+            }
+            k += 1;
+        }
+    }
+
+    if !o.status {
+        if st.mismatch > 0 {
+            puts(out, "md5sum: WARNING: ");
+            put_usize(out, st.mismatch);
+            if st.mismatch == 1 {
+                puts(out, " computed checksum did NOT match\n");
+            } else {
+                puts(out, " computed checksums did NOT match\n");
+            }
+        }
+        if st.unreadable > 0 {
+            puts(out, "md5sum: WARNING: ");
+            put_usize(out, st.unreadable);
+            if st.unreadable == 1 {
+                puts(out, " listed file could not be read\n");
+            } else {
+                puts(out, " listed files could not be read\n");
+            }
+        }
+        if st.malformed > 0 {
+            puts(out, "md5sum: WARNING: ");
+            put_usize(out, st.malformed);
+            if st.malformed == 1 {
+                puts(out, " line is improperly formatted\n");
+            } else {
+                puts(out, " lines are improperly formatted\n");
+            }
+        }
+    }
+
+    if list_err || st.mismatch > 0 || st.unreadable > 0 || (o.strict && st.malformed > 0) {
+        1
+    } else {
+        0
+    }
+}
