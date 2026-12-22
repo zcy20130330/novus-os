@@ -1,0 +1,437 @@
+//! `seq`: print a sequence of numbers.
+//!
+//! nsh had no `seq` builtin, so common loops and generators failed with
+//! "seq: command not found". Numbers are parsed as exact fixed-point decimals
+//! into a scaled `i128` (up to 18 fractional digits), so ordinary decimal
+//! sequences such as `seq 0.1 0.1 0.3` do not accumulate binary floating-point
+//! error. The builtin supports GNU's FIRST/INCREMENT/LAST operand forms,
+//! `-s/--separator` and `-w/--equal-width`.
+
+use super::{Cmd, Sink, Stdin};
+
+const SEQ_USAGE: &[u8] =
+    b"usage: seq [-w] [-s STRING] [first [increment]] last\n";
+const MAX_SCALE: u32 = 18;
+const FMT_MAX: usize = 80;
+
+#[derive(Clone, Copy)]
+struct Dec {
+    val: i128,
+    scale: u32,
+}
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn pow10(n: u32) -> Option<i128> {
+    let mut v: i128 = 1;
+    let mut k = 0;
+    while k < n {
+        v = v.checked_mul(10)?;
+        k += 1;
+    }
+    Some(v)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+/// Parse a decimal number (`+`/`-`, digits, optional fraction, optional
+/// decimal exponent) into an exact scaled integer. Trailing fractional zeros
+/// are preserved in `scale`, because GNU seq uses the precision of FIRST and
+/// INCREMENT for the printed values (`seq 1.0 3` prints `1.0`, `2.0`, `3.0`).
+fn parse_dec(s: &[u8]) -> Option<Dec> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[i] == b'+' || s[i] == b'-' {
+        neg = s[i] == b'-';
+        i += 1;
+        if i == s.len() {
+            return None;
+        }
+    }
+    let mut digits: i128 = 0;
+    let mut any = false;
+    while i < s.len() && is_digit(s[i]) {
+        any = true;
+        digits = digits.checked_mul(10)?.checked_add((s[i] - b'0') as i128)?;
+        i += 1;
+    }
+    let mut frac: u32 = 0;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && is_digit(s[i]) {
+            any = true;
+            digits = digits.checked_mul(10)?.checked_add((s[i] - b'0') as i128)?;
+            frac = frac.checked_add(1)?;
+            if frac > MAX_SCALE {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut exp: i32 = 0;
+    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        i += 1;
+        let mut eneg = false;
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            eneg = s[i] == b'-';
+            i += 1;
+        }
+        if i == s.len() || !is_digit(s[i]) {
+            return None;
+        }
+        while i < s.len() && is_digit(s[i]) {
+            exp = exp.checked_mul(10)?.checked_add((s[i] - b'0') as i32)?;
+            if exp > 1000 {
+                return None;
+            }
+            i += 1;
+        }
+        if eneg {
+            exp = -exp;
+        }
+    }
+    if i != s.len() {
+        return None;
+    }
+    let mut scale: i32 = frac as i32 - exp;
+    let val = if scale < 0 {
+        let mul = (-scale) as u32;
+        scale = 0;
+        digits.checked_mul(pow10(mul)?)?
+    } else {
+        digits
+    };
+    if scale as u32 > MAX_SCALE {
+        return None;
+    }
+    Some(Dec {
+        val: if neg { val.checked_neg()? } else { val },
+        scale: scale as u32,
+    })
+}
+
+fn scale_to(d: Dec, target: u32) -> Option<i128> {
+    if target < d.scale {
+        return None;
+    }
+    d.val.checked_mul(pow10(target - d.scale)?)
+}
+
+/// Format `val / 10^scale` in plain fixed-point notation.
+fn format_fixed(val: i128, scale: u32, buf: &mut [u8; FMT_MAX]) -> usize {
+    let mut neg = false;
+    let mut mag = val;
+    if mag < 0 {
+        neg = true;
+        mag = -mag;
+    }
+    let div = pow10(scale).unwrap_or(1);
+    let int_part = mag / div;
+    let frac_part = mag % div;
+    let mut rev = [0u8; 40];
+    let mut rn = 0usize;
+    let mut v = int_part;
+    if v == 0 {
+        rev[0] = b'0';
+        rn = 1;
+    } else {
+        while v > 0 {
+            rev[rn] = b'0' + (v % 10) as u8;
+            v /= 10;
+            rn += 1;
+        }
+    }
+    let mut n = 0usize;
+    if neg {
+        buf[n] = b'-';
+        n += 1;
+    }
+    while rn > 0 {
+        rn -= 1;
+        buf[n] = rev[rn];
+        n += 1;
+    }
+    if scale > 0 {
+        buf[n] = b'.';
+        n += 1;
+        let mut fdiv = div / 10;
+        let mut f = frac_part;
+        let mut k = 0u32;
+        while k < scale {
+            let d = if fdiv > 0 { (f / fdiv) as u8 } else { 0 };
+            if fdiv > 0 {
+                f %= fdiv;
+                fdiv /= 10;
+            }
+            buf[n] = b'0' + d;
+            n += 1;
+            k += 1;
+        }
+    }
+    n
+}
+
+fn write_padded(out: &mut dyn Sink, val: i128, scale: u32, width: usize) {
+    let mut buf = [0u8; FMT_MAX];
+    let n = format_fixed(val, scale, &mut buf);
+    if n >= width || width > FMT_MAX {
+        out.write(&buf[..n]);
+        return;
+    }
+    let mut pad = width - n;
+    if val < 0 {
+        out.write(&[b'-']);
+        /* Skip the '-' in the formatted buffer while inserting zeros. */
+        while pad > 0 {
+            out.write(&[b'0']);
+            pad -= 1;
+        }
+        out.write(&buf[1..n]);
+    } else {
+        while pad > 0 {
+            out.write(&[b'0']);
+            pad -= 1;
+        }
+        out.write(&buf[..n]);
+    }
+}
+
+fn numeric_operand_start(a: &[u8]) -> bool {
+    if a.len() < 2 || a[0] != b'-' {
+        return false;
+    }
+    if is_digit(a[1]) {
+        return true;
+    }
+    a[1] == b'.' && a.len() >= 3 && is_digit(a[2])
+}
+
+pub(super) fn cmd_seq(
+    _shell: &mut super::Shell,
+    cmd: &Cmd,
+    _stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut sep: &[u8] = b"\n";
+    let mut equal_width = false;
+    let mut operands: [&[u8]; 3] = [b""; 3];
+    let mut nops = 0usize;
+    let mut i = 1usize;
+    let mut only_operands = false;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if only_operands {
+            if nops >= 3 {
+                puts(out, "seq: extra operand '");
+                out.write(a);
+                puts(out, "'\n");
+                out.write(SEQ_USAGE);
+                return 1;
+            }
+            operands[nops] = a;
+            nops += 1;
+            i += 1;
+            continue;
+        }
+        if a == b"--" {
+            only_operands = true;
+            i += 1;
+            continue;
+        }
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut k = 0;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name: &[u8] = match eq_at {
+                Some(k) => &body[..k],
+                None => body,
+            };
+            let eq: Option<&[u8]> = match eq_at {
+                Some(k) => Some(&body[k + 1..]),
+                None => None,
+            };
+            if name == b"equal-width" {
+                if eq.is_some() {
+                    puts(out, "seq: option '--equal-width' doesn't allow an argument\n");
+                    out.write(SEQ_USAGE);
+                    return 2;
+                }
+                equal_width = true;
+            } else if name == b"separator" {
+                if let Some(v) = eq {
+                    sep = v;
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    sep = cmd.argv[i];
+                } else {
+                    puts(out, "seq: option '--separator' requires an argument\n");
+                    out.write(SEQ_USAGE);
+                    return 2;
+                }
+            } else {
+                puts(out, "seq: unrecognized option '");
+                out.write(a);
+                puts(out, "'\n");
+                out.write(SEQ_USAGE);
+                return 2;
+            }
+            i += 1;
+            continue;
+        }
+        if numeric_operand_start(a) {
+            only_operands = true;
+            continue;
+        }
+        if a.len() >= 2 && a[0] == b'-' {
+            let mut j = 1usize;
+            while j < a.len() {
+                let ch = a[j];
+                match ch {
+                    b'w' => {
+                        equal_width = true;
+                        j += 1;
+                    }
+                    b's' => {
+                        if j + 1 < a.len() {
+                            sep = &a[j + 1..];
+                        } else if i + 1 < cmd.argc {
+                            i += 1;
+                            sep = cmd.argv[i];
+                        } else {
+                            puts(out, "seq: option requires an argument -- 's'\n");
+                            out.write(SEQ_USAGE);
+                            return 2;
+                        }
+                        j = a.len();
+                    }
+                    _ => {
+                        puts(out, "seq: invalid option -- '");
+                        out.write(&[ch]);
+                        puts(out, "'\n");
+                        out.write(SEQ_USAGE);
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        /* Bare word operand: stop option processing so a later `-2` is an
+         * operand rather than an option cluster. */
+        only_operands = true;
+    }
+
+    let (first_s, inc_s, last_s): (&[u8], &[u8], &[u8]) = match nops {
+        1 => (b"1", b"1", operands[0]),
+        2 => (operands[0], b"1", operands[1]),
+        3 => (operands[0], operands[1], operands[2]),
+        _ => {
+            puts(out, "seq: missing operand\n");
+            out.write(SEQ_USAGE);
+            return 1;
+        }
+    };
+    let first = match parse_dec(first_s) {
+        Some(v) => v,
+        None => {
+            puts(out, "seq: invalid floating point argument: '");
+            out.write(first_s);
+            puts(out, "'\n");
+            return 1;
+        }
+    };
+    let step = match parse_dec(inc_s) {
+        Some(v) => v,
+        None => {
+            puts(out, "seq: invalid floating point argument: '");
+            out.write(inc_s);
+            puts(out, "'\n");
+            return 1;
+        }
+    };
+    let last = match parse_dec(last_s) {
+        Some(v) => v,
+        None => {
+            puts(out, "seq: invalid floating point argument: '");
+            out.write(last_s);
+            puts(out, "'\n");
+            return 1;
+        }
+    };
+    if step.val == 0 {
+        puts(out, "seq: invalid Zero increment value: '");
+        out.write(inc_s);
+        puts(out, "'\n");
+        return 1;
+    }
+
+    let scale = first.scale.max(step.scale);
+    let work = scale.max(last.scale);
+    let (mut cur, f, s, l) = match (
+        scale_to(first, work),
+        scale_to(first, work),
+        scale_to(step, work),
+        scale_to(last, work),
+    ) {
+        (_, Some(f), Some(s), Some(l)) => (f, f, s, l),
+        _ => {
+            puts(out, "seq: number out of range\n");
+            return 1;
+        }
+    };
+    let unit = pow10(work - scale).unwrap_or(1);
+    let mut width = 0usize;
+    if equal_width {
+        let mut b = [0u8; FMT_MAX];
+        let nf = format_fixed(f / unit, scale, &mut b);
+        let mut bl = [0u8; FMT_MAX];
+        let nl = format_fixed(l / unit, scale, &mut bl);
+        width = nf.max(nl);
+    }
+    let mut first_out = true;
+    loop {
+        if (s > 0 && cur > l) || (s < 0 && cur < l) {
+            break;
+        }
+        if !first_out {
+            out.write(sep);
+        }
+        first_out = false;
+        let shown = cur / unit;
+        if equal_width {
+            write_padded(out, shown, scale, width);
+        } else {
+            let mut b = [0u8; FMT_MAX];
+            let n = format_fixed(shown, scale, &mut b);
+            out.write(&b[..n]);
+        }
+        match cur.checked_add(s) {
+            Some(next) => cur = next,
+            None => {
+                puts(out, "\nseq: number out of range\n");
+                return 1;
+            }
+        }
+    }
+    if !first_out {
+        out.write(b"\n");
+    }
+    0
+}

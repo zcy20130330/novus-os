@@ -1188,6 +1188,7 @@ fn main() {
     test_shell_posix_489(&mut h);
     test_shell_posix_490(&mut h);
     test_shell_posix_491(&mut h);
+    test_shell_posix_492(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5600,6 +5601,104 @@ fn test_shell_posix_491(h: &mut Harness) {
              "tr: unrecognized option '--bogus'\nusage: tr [-cdst] SET1 [SET2]\n");
     h.expect("tr.delete_truncate", "tr -dt a", 1,
              "tr: cannot combine --truncate-set1 with --delete\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 492: `seq` and `fold` builtins.
+fn test_shell_posix_492(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* seq: integer, descending, separator, width and fixed-point output. */
+    h.expect("seq.basic", "seq 3", 0, "1\n2\n3\n");
+    h.expect("seq.two", "seq 2 5", 0, "2\n3\n4\n5\n");
+    h.expect("seq.three", "seq 2 2 6", 0, "2\n4\n6\n");
+    h.expect("seq.descend", "seq 3 -1 1", 0, "3\n2\n1\n");
+    h.expect("seq.neg_start", "seq -2 -1", 0, "-2\n-1\n");
+    h.expect("seq.neg_to_pos", "seq -1 1", 0, "-1\n0\n1\n");
+    h.expect("seq.down_empty", "seq 2 1 1", 0, "");
+    h.expect("seq.up_neg_empty", "seq 1 -1 3", 0, "");
+    h.expect("seq.single_value", "seq 5 5", 0, "5\n");
+    h.expect("seq.sep", "seq -s, 1 3", 0, "1,2,3\n");
+    h.expect("seq.sep_long", "seq --separator=' ' 1 3", 0, "1 2 3\n");
+    h.expect("seq.sep_empty", "seq -s '' 1 3", 0, "123\n");
+    h.expect("seq.equal_width", "seq -w 8 10", 0, "08\n09\n10\n");
+    h.expect("seq.equal_width_neg", "seq -w -2 1", 0, "-2\n-1\n00\n01\n");
+    h.expect("seq.equal_width_step", "seq -w 0 2 10", 0,
+             "00\n02\n04\n06\n08\n10\n");
+    h.expect("seq.equal_width_sep", "seq -w -s, 8 10", 0, "08,09,10\n");
+    h.expect("seq.float_step", "seq 1 0.5 2", 0, "1.0\n1.5\n2.0\n");
+    h.expect("seq.float_first", "seq 1.0 3", 0, "1.0\n2.0\n3.0\n");
+    h.expect("seq.float_trailing", "seq 1.25 0.25 1.75", 0,
+             "1.25\n1.50\n1.75\n");
+    h.expect("seq.float_neg", "seq 0 -0.5 -1.0", 0, "0.0\n-0.5\n-1.0\n");
+    h.expect("seq.float_last_ignored", "seq 1 2 3.0", 0, "1\n3\n");
+    h.expect("seq.exponent", "seq 1e-1 1e-1 3e-1", 0, "0.1\n0.2\n0.3\n");
+    h.expect("seq.leading_zero", "seq 0001 3", 0, "1\n2\n3\n");
+    h.expect("seq.plus", "seq +2 +4", 0, "2\n3\n4\n");
+    h.expect("seq.double_dash", "seq -- -2 -1", 0, "-2\n-1\n");
+    h.expect("seq.zero_increment", "seq 1 0 3", 1,
+             "seq: invalid Zero increment value: '0'\n");
+    h.expect("seq.invalid", "seq abc", 1,
+             "seq: invalid floating point argument: 'abc'\n");
+    h.expect("seq.extra", "seq 1 2 3 4", 1,
+             "seq: extra operand '4'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
+    h.expect("seq.bad_short", "seq -q 1", 2,
+             "seq: invalid option -- 'q'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
+    h.expect("seq.bad_long", "seq --bogus 1", 2,
+             "seq: unrecognized option '--bogus'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
+    h.expect("seq.missing_sep", "seq -s", 2,
+             "seq: option requires an argument -- 's'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
+    h.expect("seq.long_missing", "seq --separator", 2,
+             "seq: option '--separator' requires an argument\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
+
+    /* fold: byte/column counting, wrapping, space breaks and files. */
+    h.expect("fold.basic", "printf 'abcdef\\n' | fold -w 2", 0, "ab\ncd\nef\n");
+    h.expect("fold.no_newline", "printf 'abc' | fold -w2", 0, "ab\nc");
+    h.expect("fold.trailing_nonewline_long", "printf 'abcde' | fold -w2", 0,
+             "ab\ncd\ne");
+    h.expect("fold.short", "printf 'abc\\n' | fold -w 5", 0, "abc\n");
+    h.expect("fold.empty", "printf '\\n' | fold -w3", 0, "\n");
+    h.expect("fold.spaces", "printf 'a b c\\n' | fold -w 3 -s", 0, "a \nb c\n");
+    h.expect("fold.spaces_longword", "printf 'abcdef ghi\\n' | fold -w 4 -s", 0,
+             "abcd\nef \nghi\n");
+    h.expect("fold.spaces_unbreakable", "printf 'abcdefgh\\n' | fold -w4 -s", 0,
+             "abcd\nefgh\n");
+    h.expect("fold.blank_at_width", "printf 'ab cd\\n' | fold -w3 -s", 0,
+             "ab \ncd\n");
+    h.expect("fold.tab", "printf 'a\\tb\\n' | fold -w 4", 0, "a\n\t\nb\n");
+    h.expect("fold.tab_boundary", "printf 'abc\\tdef\\n' | fold -w4", 0,
+             "abc\n\t\ndef\n");
+    h.expect("fold.tab_wide", "printf '\\tx\\n' | fold -w8", 0, "\t\nx\n");
+    h.expect("fold.backspace", "printf 'ab\\bcd\\n' | fold -w3", 0, "ab\x08cd\n");
+    h.expect("fold.cr", "printf 'a\\rbc\\n' | fold -w2", 0, "a\rbc\n");
+    h.expect("fold.bytes_tab", "printf 'a\\tb\\n' | fold -b -w2", 0, "a\t\nb\n");
+    h.expect("fold.long_opt", "printf 'abcdef\\n' | fold --width=4", 0,
+             "abcd\nef\n");
+    h.expect("fold.attached", "printf 'abcdef\\n' | fold -w4", 0, "abcd\nef\n");
+    h.expect("fold.cluster", "printf 'a b c\\n' | fold -sw3", 0, "a \nb c\n");
+    h.expect("fold.double_dash", "printf 'abcd\\n' | fold -w2 --", 0, "ab\ncd\n");
+    h.expect("fold.file", "printf 'abcdef\\n' > /fold1; fold -w3 /fold1", 0,
+             "abc\ndef\n");
+    h.expect("fold.multi", "printf 'ab\\n' > /fold2; printf 'cdef\\n' > /fold3; fold -w3 /fold2 /fold3",
+             0, "ab\ncde\nf\n");
+    h.expect("fold.stdin_dash", "printf 'abcd\\n' | fold -w2 -", 0, "ab\ncd\n");
+    h.expect("fold.missing_then_valid", "printf 'abcd\\n' > /fold4; fold -w2 /nope_fold /fold4",
+             1, "fold: /nope_fold: no such file\nab\ncd\n");
+    h.expect("fold.unknown_opt", "fold -q", 2,
+             "fold: invalid option -- 'q'\nusage: fold [-bs] [-w WIDTH] [FILE...]\n");
+    h.expect("fold.unknown_long", "fold --bogus", 2,
+             "fold: unrecognized option '--bogus'\nusage: fold [-bs] [-w WIDTH] [FILE...]\n");
+    h.expect("fold.bad_width_zero", "fold -w0", 1,
+             "fold: invalid number of columns: '0'\n");
+    h.expect("fold.bad_width_text", "fold -w abc", 1,
+             "fold: invalid number of columns: 'abc'\n");
+    h.expect("fold.missing_width", "fold -w", 2,
+             "fold: option requires an argument -- 'w'\nusage: fold [-bs] [-w WIDTH] [FILE...]\n");
+    h.expect("fold.missing_file", "fold /nope_fold", 1,
+             "fold: /nope_fold: no such file\n");
+    h.expect("fold.dir", "fold /", 1, "fold: /: is a directory\n");
 
     h.sh = Shell::new(0);
 }
