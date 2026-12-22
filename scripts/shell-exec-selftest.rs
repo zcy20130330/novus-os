@@ -1194,6 +1194,7 @@ fn main() {
     test_shell_posix_495(&mut h);
     test_shell_posix_496(&mut h);
     test_shell_posix_497(&mut h);
+    test_shell_posix_499(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6098,6 +6099,179 @@ fn test_shell_posix_497(h: &mut Harness) {
     h.expect("md5.check_list_missing", "md5sum -c /nolist497", 1, "md5sum: /nolist497: no such file\n");
     h.expect("md5.check_list_dir", "md5sum -c /", 1, "md5sum: /: is a directory\n");
     h.expect("md5.check_badopt", "md5sum -c -x", 2, &format!("md5sum: invalid option -- 'x'\n{}", USAGE));
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 499: `expand` and `unexpand` builtins.
+fn test_shell_posix_499(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const EXP_USAGE: &str = "usage: expand [-i] [-t LIST] [FILE...]\n";
+    const UNEXP_USAGE: &str = "usage: unexpand [-a] [--first-only] [-t LIST] [FILE...]\n";
+
+    /* ---- expand: default stops, explicit lists and repeat forms ---- */
+    h.expect("expand.basic", "printf 'a\\tb\\n' | expand", 0, "a       b\n");
+    h.expect("expand.leading", "printf '\\ta\\n' | expand", 0, "        a\n");
+    h.expect("expand.two_tabs", "printf 'a\\t\\tb\\n' | expand -t4", 0, "a       b\n");
+    h.expect("expand.tab_t4", "printf 'ab\\tc\\n' | expand -t4", 0, "ab  c\n");
+    h.expect("expand.tab_boundary", "printf 'abcd\\te\\n' | expand -t4", 0, "abcd    e\n");
+    h.expect("expand.long_tabs_eq", "printf 'ab\\tc\\n' | expand --tabs=4", 0, "ab  c\n");
+    h.expect("expand.long_tabs_sep", "printf 'ab\\tc\\n' | expand --tabs 4", 0, "ab  c\n");
+    h.expect("expand.attached", "printf 'ab\\tc\\n' | expand -t4", 0, "ab  c\n");
+    h.expect("expand.explicit", "printf 'a\\tb\\tc\\td\\te\\n' | expand -t 2,6,+4", 0,
+             "a b   c   d   e\n");
+    h.expect("expand.slash_repeat", "printf 'a\\tb\\tc\\td\\te\\n' | expand -t 4,/8", 0,
+             "a   b   c       d       e\n");
+    h.expect("expand.slash_half", "printf 'a\\tb\\tc\\td\\te\\n' | expand -t 4,/2", 0,
+             "a   b c d e\n");
+    h.expect("expand.single_repeat", "printf 'a\\tb\\tc\\td\\n' | expand -t3", 0,
+             "a  b  c  d\n");
+    h.expect("expand.finite_end", "printf '12345678\\tx\\n' | expand -t 4,8", 0,
+             "12345678 x\n");
+    h.expect("expand.empty_list", "printf 'a\\tb\\n' | expand --tabs=", 0, "a       b\n");
+    h.expect("expand.slash_only", "printf 'a\\tb\\n' | expand -t /8", 0, "a       b\n");
+    h.expect("expand.plus_only", "printf 'a\\tb\\n' | expand -t +4", 0, "a   b\n");
+    h.expect("expand.multi_lines", "printf 'a\\tb\\ncd\\te\\n' | expand -t4", 0,
+             "a   b\ncd  e\n");
+    h.expect("expand.no_newline", "printf 'a\\tb' | expand -t4", 0, "a   b");
+    h.expect("expand.empty", "printf '' | expand", 0, "");
+
+    /* ---- expand: -i leading-only and control characters ------------ */
+    h.expect("expand.initial_leading", "printf '\\ta\\n' | expand -i -t4", 0, "    a\n");
+    h.expect("expand.initial_blanks", "printf '\\t \\tb\\n' | expand -i -t4", 0, "        b\n");
+    h.expect("expand.initial_after_text", "printf 'a\\tb\\n' | expand -i -t4", 0, "a\tb\n");
+    h.expect("expand.initial_after_space", "printf 'a \\tb\\n' | expand -i -t4", 0, "a \tb\n");
+    h.expect("expand.initial_cluster", "printf '\\ta\\nb\\tc\\n' | expand -it4", 0,
+             "    a\nb\tc\n");
+    h.expect("expand.initial_newline", "printf 'a\\n\\tb\\n' | expand -i -t4", 0,
+             "a\n    b\n");
+    h.expect("expand.initial_bs", "printf 'a\\b\\tb\\n' | expand -i -t4", 0, "a\x08\tb\n");
+    h.expect("expand.initial_cr", "printf 'a\\r\\tb\\n' | expand -i -t4", 0, "a\r\tb\n");
+    h.expect("expand.backspace", "printf 'a\\b\\tb\\n' | expand -t4", 0, "a\x08    b\n");
+    h.expect("expand.backspace_mid", "printf 'a\\bb\\tc\\n' | expand -t4", 0, "a\x08b   c\n");
+    h.expect("expand.cr", "printf 'a\\r\\tb\\n' | expand -t4", 0, "a\r  b\n");
+    h.expect("expand.cr_long", "printf 'abc\\r\\tb\\n' | expand -t4", 0, "abc\r    b\n");
+
+    /* ---- expand: files and operand handling ------------------------- */
+    h.expect("expand.setup", "printf 'a\\tb\\n' > /ex1; printf 'ab\\tc\\n' > /ex2; echo ok", 0, "ok\n");
+    h.expect("expand.file", "expand /ex1", 0, "a       b\n");
+    h.expect("expand.multi", "expand -t4 /ex1 /ex2", 0, "a   b\nab  c\n");
+    h.expect("expand.stdin_dash", "printf 'a\\tb\\n' | expand -t4 -", 0, "a   b\n");
+    h.expect("expand.options_after", "expand /ex2 -t4", 0, "ab  c\n");
+    h.expect("expand.double_dash", "printf 'z\\n' > /-ex499; expand -- -ex499", 0, "z\n");
+    h.expect("expand.missing_then_valid", "expand /nope499 /ex2", 1,
+             "expand: /nope499: no such file\nab      c\n");
+    h.expect("expand.dir", "expand /", 1, "expand: /: is a directory\n");
+
+    /* ---- expand: option and tab-list errors ------------------------- */
+    h.expect("expand.bad_short", "expand -q", 2,
+             &format!("expand: invalid option -- 'q'\n{}", EXP_USAGE));
+    h.expect("expand.bad_long", "expand --bogus", 2,
+             &format!("expand: unrecognized option '--bogus'\n{}", EXP_USAGE));
+    h.expect("expand.bool_arg", "expand --initial=1", 2,
+             &format!("expand: option '--initial' doesn't allow an argument\n{}", EXP_USAGE));
+    h.expect("expand.missing_t", "expand -t", 2,
+             &format!("expand: option requires an argument -- 't'\n{}", EXP_USAGE));
+    h.expect("expand.missing_long", "expand --tabs", 2,
+             &format!("expand: option '--tabs' requires an argument\n{}", EXP_USAGE));
+    h.expect("expand.tab_zero", "expand -t0", 1, "expand: tab size cannot be 0\n");
+    h.expect("expand.tab_ascending", "expand -t 8,4", 1,
+             "expand: tab sizes must be ascending\n");
+    h.expect("expand.tab_dup", "expand -t 4,4", 1,
+             "expand: tab sizes must be ascending\n");
+    h.expect("expand.tab_invalid", "expand -t x", 1,
+             "expand: tab size contains invalid character(s): 'x'\n");
+    h.expect("expand.tab_bad_slash", "expand -t /0", 1, "expand: tab size cannot be 0\n");
+
+    /* ---- unexpand: leading blanks, -a and tab-stop lists ------------ */
+    h.expect("unexp.leading", "printf '        a\\n' | unexpand", 0, "\ta\n");
+    h.expect("unexp.leading_short", "printf '    a\\n' | unexpand", 0, "    a\n");
+    h.expect("unexp.t4", "printf '        a\\n' | unexpand -t4", 0, "\t\ta\n");
+    h.expect("unexp.leading_only", "printf '        a        b\\n' | unexpand", 0,
+             "\ta        b\n");
+    h.expect("unexp.all", "printf '        a        b\\n' | unexpand -a", 0,
+             "\ta\t b\n");
+    h.expect("unexp.long_all", "printf 'a        b\\n' | unexpand --all", 0,
+             "a\t b\n");
+    h.expect("unexp.nonleading_default", "printf 'a        b\\n' | unexpand", 0,
+             "a        b\n");
+    h.expect("unexp.all_t4", "printf 'a        b\\n' | unexpand -a -t4", 0,
+             "a\t\t b\n");
+    h.expect("unexp.t4_enables_all", "printf 'a   b\\n' | unexpand -t4", 0, "a\tb\n");
+    h.expect("unexp.all_t4_nospace", "printf 'a  b\\n' | unexpand -a -t4", 0, "a  b\n");
+    h.expect("unexp.all_t4_overshoot", "printf 'a    b\\n' | unexpand -a -t4", 0,
+             "a\t b\n");
+    h.expect("unexp.long_tabs_eq", "printf '        a\\n' | unexpand --tabs=4", 0,
+             "\t\ta\n");
+    h.expect("unexp.long_tabs_sep", "printf '        a\\n' | unexpand --tabs 4", 0,
+             "\t\ta\n");
+    h.expect("unexp.cluster", "printf 'a   b\\n' | unexpand -at4", 0, "a\tb\n");
+    h.expect("unexp.run_spaces_tab", "printf '       \\tb\\n' | unexpand -t4", 0,
+             "\t\tb\n");
+    h.expect("unexp.space_tab", "printf ' \\tx\\n' | unexpand -t4", 0, "\tx\n");
+    h.expect("unexp.mixed_run", "printf '  \\t x\\n' | unexpand -a -t4", 0, "\t x\n");
+    h.expect("unexp.explicit_plus", "printf 'a\\tb\\tc\\td\\n' | unexpand -a -t 2,6,+4", 0,
+             "a\tb\tc\td\n");
+    h.expect("unexp.explicit_slash", "printf 'a\\tb\\tc\\td\\n' | unexpand -a -t 4,/8", 0,
+             "a\tb\tc\td\n");
+    h.expect("unexp.finite_end_spaces", "printf '12345678   x\\n' | unexpand -t4,8", 0,
+             "12345678   x\n");
+    h.expect("unexp.finite_end_tab_mix", "printf '12345678 \\tx\\n' | unexpand -t4,8", 0,
+             "12345678 \tx\n");
+    h.expect("unexp.finite_end_existing_tab", "printf 'abcdefgh\\tx\\n' | unexpand -t4,8", 0,
+             "abcdefgh\tx\n");
+
+    /* ---- unexpand: --first-only precedence and line boundaries ----- */
+    h.expect("unexp.first_only_after_t", "printf '        a        b\\n' | unexpand --first-only -t4", 0,
+             "\t\ta        b\n");
+    h.expect("unexp.first_only_before_t", "printf '        a        b\\n' | unexpand -t4 --first-only", 0,
+             "\t\ta        b\n");
+    h.expect("unexp.first_only_over_a", "printf '        a        b\\n' | unexpand --first-only -a", 0,
+             "\ta        b\n");
+    h.expect("unexp.first_only_short_line", "printf '    x\\n' | unexpand -t4 --first-only", 0,
+             "\tx\n");
+    h.expect("unexp.lines_reset", "printf '        a\\n        b\\n' | unexpand", 0,
+             "\ta\n\tb\n");
+    h.expect("unexp.blank_line", "printf '\\n        a\\n' | unexpand", 0, "\n\ta\n");
+    h.expect("unexp.eof_flush", "printf '    ' | unexpand -t4", 0, "\t");
+    h.expect("unexp.cr_default", "printf '        a\\r        b\\n' | unexpand", 0,
+             "\ta\r        b\n");
+    h.expect("unexp.cr_all", "printf 'a\\r        b\\n' | unexpand -t4,8", 0,
+             "a\r\t\t  b\n");
+    h.expect("unexp.bs_all", "printf 'a\\b        b\\n' | unexpand -t4,8", 0,
+             "a\x08\t\tb\n");
+    h.expect("unexp.tab_space_t4", "printf '\\t x\\n' | unexpand -a -t4", 0, "\t x\n");
+    h.expect("unexp.tab_space_t4b", "printf 'a\\t b\\n' | unexpand -a -t4", 0, "a\t b\n");
+
+    /* ---- unexpand: files and errors -------------------------------- */
+    h.expect("unexp.setup", "printf '        a\\n' > /un1; printf 'a   b\\n' > /un2; echo ok", 0, "ok\n");
+    h.expect("unexp.file", "unexpand /un1", 0, "\ta\n");
+    h.expect("unexp.multi", "unexpand -a -t4 /un1 /un2", 0, "\t\ta\na\tb\n");
+    h.expect("unexp.stdin_dash", "printf '        a\\n' | unexpand -", 0, "\ta\n");
+    h.expect("unexp.options_after", "unexpand /un2 -a -t4", 0, "a\tb\n");
+    h.expect("unexp.double_dash", "printf '        z\\n' > /-un499; unexpand -- -un499", 0, "\tz\n");
+    h.expect("unexp.missing_then_valid", "unexpand /nope499 /un2", 1,
+             "unexpand: /nope499: no such file\na   b\n");
+    h.expect("unexp.dir", "unexpand /", 1, "unexpand: /: is a directory\n");
+    h.expect("unexp.bad_short", "unexpand -q", 2,
+             &format!("unexpand: invalid option -- 'q'\n{}", UNEXP_USAGE));
+    h.expect("unexp.bad_long", "unexpand --bogus", 2,
+             &format!("unexpand: unrecognized option '--bogus'\n{}", UNEXP_USAGE));
+    h.expect("unexp.bool_arg", "unexpand --all=1", 2,
+             &format!("unexpand: option '--all' doesn't allow an argument\n{}", UNEXP_USAGE));
+    h.expect("unexp.first_bool_arg", "unexpand --first-only=1", 2,
+             &format!("unexpand: option '--first-only' doesn't allow an argument\n{}", UNEXP_USAGE));
+    h.expect("unexp.missing_t", "unexpand -t", 2,
+             &format!("unexpand: option requires an argument -- 't'\n{}", UNEXP_USAGE));
+    h.expect("unexp.missing_long", "unexpand --tabs", 2,
+             &format!("unexpand: option '--tabs' requires an argument\n{}", UNEXP_USAGE));
+    h.expect("unexp.tab_zero", "unexpand -t0", 1, "unexpand: tab size cannot be 0\n");
+    h.expect("unexp.tab_ascending", "unexpand -t 8,4", 1,
+             "unexpand: tab sizes must be ascending\n");
+    h.expect("unexp.tab_invalid", "unexpand -t x", 1,
+             "unexpand: tab size contains invalid character(s): 'x'\n");
 
     h.sh = Shell::new(0);
 }

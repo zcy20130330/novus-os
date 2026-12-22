@@ -30,6 +30,8 @@ mod uniq;
 mod tr;
 mod seq;
 mod fold;
+mod expand;
+mod unexpand;
 mod paste;
 mod tee;
 mod comm;

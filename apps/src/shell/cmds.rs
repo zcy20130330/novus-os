@@ -13,6 +13,8 @@ use super::uniq::cmd_uniq;
 use super::tr::cmd_tr;
 use super::seq::cmd_seq;
 use super::fold::cmd_fold;
+use super::expand::cmd_expand;
+use super::unexpand::cmd_unexpand;
 use super::paste::cmd_paste;
 use super::tee::cmd_tee;
 use super::comm::cmd_comm;
@@ -8322,6 +8324,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("tr", cmd_tr),
     ("seq", cmd_seq),
     ("fold", cmd_fold),
+    ("expand", cmd_expand),
+    ("unexpand", cmd_unexpand),
     ("paste", cmd_paste),
     ("tee", cmd_tee),
     ("comm", cmd_comm),
