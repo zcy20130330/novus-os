@@ -1213,6 +1213,7 @@ fn main() {
     test_shell_posix_515(&mut h);
     test_shell_posix_516(&mut h);
     test_shell_posix_517(&mut h);
+    test_shell_posix_518(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7896,6 +7897,52 @@ fn test_shell_posix_517(h: &mut Harness) {
     h.expect("od.t_help_line", "od --help | grep -c 'accept arguments in third form above'", 0, "1\n");
     h.expect("od.t_help_offset", "od --help | grep -c 'An OFFSET operand means -j OFFSET'", 0, "1\n");
     h.expect("od.t_help_label", "od --help | grep -c 'LABEL is the pseudo-address'", 0, "1\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_518(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("b64.setup", "printf 'hello' > /b518; cd /; echo ok", 0, "ok\n");
+
+    /* ---- --help / --version ---------------------------------------- */
+    h.expect("b64.help_usage", "base64 --help | head -1", 0, "Usage: base64 [OPTION]... [FILE]\n");
+    h.expect("b64.help_decode", "base64 --help | grep -c -- '-d, --decode          decode data'", 0, "1\n");
+    h.expect("b64.help_ignore", "base64 --help | grep -c 'ignore-garbage  when decoding'", 0, "1\n");
+    h.expect("b64.help_wrap", "base64 --help | grep -c 'wrap encoded lines after COLS'", 0, "1\n");
+    h.expect("b64.help_helpver", "base64 --help | grep -c -- 'display this help and exit'", 0, "1\n");
+    h.expect("b64.help_bypass_missing", "base64 --help /nope518 | head -1", 0, "Usage: base64 [OPTION]... [FILE]\n");
+    h.expect("b64.help_after_operand", "base64 /nope518 --help | head -1", 0, "Usage: base64 [OPTION]... [FILE]\n");
+    h.expect("b64.help_bypass_extra", "base64 --help /b518 /b518 | head -1", 0, "Usage: base64 [OPTION]... [FILE]\n");
+    h.expect("b64.version", "base64 --version", 0, "base64 (Novus OS nsh) 1.0\n");
+    h.expect("b64.version_after_file", "base64 /nope518 --version", 0, "base64 (Novus OS nsh) 1.0\n");
+    h.expect("b64.version_bypass_extra", "base64 --version /b518 /b518", 0, "base64 (Novus OS nsh) 1.0\n");
+
+    /* ---- unique long option prefixes ------------------------------- */
+    h.expect("b64.prefix_decode", "printf 'aGVsbG8=' | base64 --dec", 0, "hello");
+    h.expect("b64.prefix_ignore", "printf 'aGVs bG8=' | base64 --dec --i", 0, "hello");
+    h.expect("b64.prefix_ignore_shortd", "printf 'aGVs!bG8=' | base64 -d --ign", 0, "hello");
+    h.expect("b64.prefix_wrap_eq", "printf 'hello' | base64 --wr=4", 0, "aGVs\nbG8=\n");
+    h.expect("b64.prefix_wrap_sep", "printf 'hello' | base64 --w 4", 0, "aGVs\nbG8=\n");
+    h.expect("b64.prefix_help", "base64 --h | head -1", 0, "Usage: base64 [OPTION]... [FILE]\n");
+    h.expect("b64.prefix_version", "base64 --v", 0, "base64 (Novus OS nsh) 1.0\n");
+    h.expect("b64.prefix_decode_file", "base64 -w0 /b518 | base64 --d", 0, "hello");
+
+    /* ---- long option diagnostics ----------------------------------- */
+    h.expect("b64.help_eq", "base64 --help=1", 2,
+        "base64: option '--help' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.prefix_version_eq", "base64 --ver=1", 2,
+        "base64: option '--version' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.prefix_decode_eq", "base64 --de=1 /b518", 2,
+        "base64: option '--decode' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.prefix_wrap_missing", "base64 --w", 2,
+        "base64: option '--wrap' requires an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.prefix_unknown", "base64 --x", 2,
+        "base64: unrecognized option '--x'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.dashdash_help_file", "base64 -- --help", 1,
+        "base64: --help: no such file\n");
 
     h.sh = Shell::new(0);
 }
