@@ -8,11 +8,10 @@
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
-//! commands, `r`/`R` file append and `w`/`W` file write, `$`, regex, range
-//! and `!` addresses, `-n/-E/-r/-e/-f/-z`,
+//! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
+//! `s///e`, `$`, regex, range and `!` addresses, `-n/-E/-r/-e/-f/-z`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
-//! and multiple files/stdin. Not supported: `e` commands and POSIX collating
-//! locales.
+//! and multiple files/stdin. Not supported: POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -70,6 +69,7 @@ const C_PRINT_FIRST: u8 = 26;
 const C_DELETE_FIRST: u8 = 27;
 const C_NEXT: u8 = 28;
 const C_APPEND_NEXT: u8 = 29;
+const C_EXEC: u8 = 30;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1037,7 +1037,7 @@ struct SedCmd {
     a2: Addr,
     neg: bool,
     re: u8,
-    flags: u8, /* bit0 g, bit1 p, bit2 i */
+    flags: u8, /* bit0 g, bit1 p, bit2 i, bit3 e */
     nth: u16,
     repl_off: u16,
     repl_len: u16,
@@ -1420,6 +1420,32 @@ impl<'a> ParseCtx<'a> {
                     cmd.text_off = start as u16;
                     cmd.text_len = (end - start) as u16;
                 }
+                b'e' => {
+                    cmd.kind = C_EXEC;
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    let start = self.pos;
+                    while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                    let mut end = self.pos;
+                    while end > start
+                        && (self.buf[end - 1] == b' '
+                            || self.buf[end - 1] == b'\t'
+                            || self.buf[end - 1] == b'\r')
+                    {
+                        end -= 1;
+                    }
+                    if end - start > u16::MAX as usize {
+                        self.fail("command too long");
+                        return false;
+                    }
+                    cmd.text_off = start as u16;
+                    cmd.text_len = (end - start) as u16;
+                }
                 b'p' => cmd.kind = C_PRINT,
                 b'P' => cmd.kind = C_PRINT_FIRST,
                 b'D' => cmd.kind = C_DELETE_FIRST,
@@ -1500,6 +1526,7 @@ impl<'a> ParseCtx<'a> {
                             b'g' => cmd.flags |= 1,
                             b'p' => cmd.flags |= 2,
                             b'i' | b'I' => cmd.flags |= 4,
+                            b'e' => cmd.flags |= 8,
                             b'0'..=b'9' => {
                                 nth = nth.saturating_mul(10).saturating_add((f - b'0') as u32);
                                 if nth > 65535 {
@@ -2578,6 +2605,53 @@ fn jump_group_stack(
     }
 }
 
+struct ExecSink<'a> {
+    buf: *mut u8,
+    len: usize,
+    max: usize,
+    err: &'a mut dyn Sink,
+}
+
+impl<'a> Sink for ExecSink<'a> {
+    fn write(&mut self, data: &[u8]) {
+        let mut i = 0usize;
+        while i < data.len() && self.len < self.max {
+            unsafe {
+                *self.buf.add(self.len) = data[i];
+            }
+            self.len += 1;
+            i += 1;
+        }
+    }
+    fn write_err(&mut self, data: &[u8]) {
+        self.err.write_err(data);
+    }
+}
+
+fn exec_replace_pattern(
+    shell: &mut Shell,
+    cmdline: &[u8],
+    pat: *mut u8,
+    plen: &mut usize,
+    term: u8,
+    out: &mut dyn Sink,
+) {
+    let dst = tmp_ptr();
+    let mut sink = ExecSink { buf: dst, len: 0, max: PAT_MAX, err: out };
+    let _ = shell.run_subst(cmdline, &mut sink);
+    let mut n = sink.len;
+    drop(sink);
+    if n > 0 && unsafe { *dst.add(n - 1) } == term {
+        n -= 1;
+    }
+    unsafe {
+        if n > 0 {
+            core::ptr::copy_nonoverlapping(dst, pat, n);
+        }
+    }
+    *plen = n;
+}
+
 fn flush_pending(
     shell: &Shell,
     script: &Script,
@@ -2700,7 +2774,7 @@ fn flush_pending(
 }
 
 fn run_script(
-    shell: &Shell,
+    shell: &mut Shell,
     script: &Script,
     loaded: Loaded,
     no_auto: bool,
@@ -2825,6 +2899,19 @@ fn run_script(
                                     core::ptr::copy_nonoverlapping(tmp_ptr(), pat, new_len);
                                 }
                                 plen = new_len;
+                                if (c.flags & 8) != 0 {
+                                    let cur = unsafe {
+                                        core::slice::from_raw_parts(pat_cast(), plen)
+                                    };
+                                    exec_replace_pattern(
+                                        shell,
+                                        cur,
+                                        pat,
+                                        &mut plen,
+                                        r.term,
+                                        out,
+                                    );
+                                }
                                 subst_flag = true;
                                 if (c.flags & 2) != 0 {
                                     let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
@@ -2999,6 +3086,24 @@ fn run_script(
                                 hlen = old_plen;
                             }
                             _ => {}
+                        }
+                    }
+                    C_EXEC => {
+                        if c.text_len == 0 {
+                            let cur = unsafe {
+                                core::slice::from_raw_parts(pat_cast(), plen)
+                            };
+                            exec_replace_pattern(
+                                shell,
+                                cur,
+                                pat,
+                                &mut plen,
+                                r.term,
+                                out,
+                            );
+                        } else {
+                            let cmdline = text_bytes(&c);
+                            let _ = shell.run_subst(cmdline, out);
                         }
                     }
                     C_PRINT_FIRST => {

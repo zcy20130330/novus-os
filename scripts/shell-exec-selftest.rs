@@ -1222,6 +1222,7 @@ fn main() {
     test_shell_posix_524(&mut h);
     test_shell_posix_525(&mut h);
     test_shell_posix_526(&mut h);
+    test_shell_posix_527(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8314,6 +8315,52 @@ fn test_shell_posix_526(h: &mut Harness) {
     h.expect("sedml.D_P", "printf 'a\\nb\\nc\\n' | sed -n 'N;P;D'", 0, "a\nb\n");
     h.expect("sedml.D_pending", "printf 'a\\nb\\nc\\n' | sed -e '1a X' -e 'N' -e 'D'", 0, "X\nc\n");
     h.expect("sedml.D_pending_two", "printf 'a\\nb\\n' | sed -e '1a X' -e 'N' -e 'D'", 0, "X\nb\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_527(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedx.setup",
+        "mkdir -p /sdx527; printf 'e echo hi\\np\\n' > /sdx527/ep; printf 's/x/echo hi/e\\nt yes\\ns/.*/no/\\n:yes\\np\\n' > /sdx527/te; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- e: execute pattern space or command ----------------------- */
+    h.expect("sedx.e_pattern", "printf 'echo hi\\n' | sed 'e'", 0, "hi\n");
+    h.expect("sedx.e_pattern_p", "printf 'echo hi\\n' | sed -n 'e\np'", 0, "hi\n");
+    h.expect("sedx.e_pattern_multi", "printf 'echo hi; echo there\\n' | sed 'e'", 0, "hi\nthere\n");
+    h.expect("sedx.e_pattern_z", "printf 'echo hi\\0' | sed -z 'e' | od -An -tx1", 0, " 68 69 0a 00\n");
+    h.expect("sedx.e_pattern_spaces", "printf 'echo hi\\n' | sed 'e   '", 0, "hi\n");
+    h.expect("sedx.e_cmd", "printf 'x\\n' | sed 'e echo hi'", 0, "hi\nx\n");
+    h.expect("sedx.e_cmd_n", "printf 'x\\n' | sed -n 'e echo hi'", 0, "hi\n");
+    h.expect("sedx.e_cmd_no_nl", "printf 'x\\n' | sed 'e printf hi'", 0, "hix\n");
+    h.expect("sedx.e_cmd_spaces", "printf 'x\\n' | sed 'e   echo hi'", 0, "hi\nx\n");
+    h.expect("sedx.e_cmd_true", "printf 'x\\n' | sed 'e true'", 0, "x\n");
+    h.expect("sedx.e_cmd_semicolon", "printf 'a\\n' | sed -e 'e echo hi ; echo there'", 0, "hi\nthere\na\n");
+    h.expect("sedx.e_pending", "printf 'a\\n' | sed -e 'a X' -e 'e echo hi'", 0, "hi\na\nX\n");
+    h.expect("sedx.e_addr", "printf 'a\\nb\\n' | sed '1e echo hi'", 0, "hi\na\nb\n");
+    h.expect("sedx.e_script_file", "printf 'a\\nb\\n' | sed -n -f /sdx527/ep", 0, "hi\na\nhi\nb\n");
+    h.expect("sedx.e_group2", "printf 'a\\nb\\n' | sed -n '1{e echo hi\np\n}'", 0, "hi\na\n");
+    h.expect("sedx.e_before_sub", "printf 'x\\n' | sed -e 'e echo hi' -e 's/.*/A/'", 0, "hi\nA\n");
+    h.expect("sedx.e_then_p", "printf 'x\\n' | sed -n -e 'e echo hi' -e 'p'", 0, "hi\nx\n");
+    h.expect("sedx.e_cwd_isolated", "printf 'cd /sdx527\\n' | sed 'e'; pwd", 0, "\n/\n");
+
+    /* ---- s///e: execute substituted pattern ------------------------ */
+    h.expect("sedx.se_basic", "printf 'x\\n' | sed 's/x/echo hi/e'", 0, "hi\n");
+    h.expect("sedx.se_no_nl", "printf 'x\\n' | sed 's/x/printf hi/e'", 0, "hi\n");
+    h.expect("sedx.se_p_flag", "printf 'x\\n' | sed -n 's/x/echo hi/ep'", 0, "hi\n");
+    h.expect("sedx.se_p_auto", "printf 'x\\n' | sed 's/x/echo hi/ep'", 0, "hi\nhi\n");
+    h.expect("sedx.se_empty_out", "printf 'x\\n' | sed 's/x/false/e'", 0, "\n");
+    h.expect("sedx.se_no_match", "printf 'y\\n' | sed 's/x/echo hi/e'", 0, "y\n");
+    h.expect("sedx.se_branch", "printf 'x\\n' | sed -n -f /sdx527/te", 0, "hi\n");
+    h.expect("sedx.se_newline", "printf 'x\\n' | sed -n 's/x/echo hi/e\np'", 0, "hi\n");
+    h.expect("sedx.se_flags_I", "printf 'x\\n' | sed 's/x/echo hi/eI'", 0, "hi\n");
+    h.expect("sedx.se_flags_i", "printf 'x\\n' | sed 's/x/echo hi/ei'", 0, "hi\n");
+    h.expect("sedx.se_multiline_script", "printf 'x\\n' | sed -n -f /sdx527/te", 0, "hi\n");
 
     h.sh = Shell::new(0);
 }
