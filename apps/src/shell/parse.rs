@@ -663,6 +663,70 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 in_word = true;
                 i += atlen;
                 continue;
+            } else if c == b'$' && redir_mode == 0
+                && quoted_at_op_list_len(seg, i) > 0
+                && !is_assignment_context(&w[..wlen], scratch, &offs, argc)
+            {
+                /* `"${@@op}"` transforms each positional parameter and
+                 * produces one word per parameter (bash: `set -- 'a b' c;
+                 * printf '<%s>' "${@@U}"` -> `<A B><C>`). The joined form
+                 * expand_var() builds stays right for `"${*@op}"`, an
+                 * assignment value (`x="${@@U}"` is `A B C`) and a
+                 * redirection target. `"${@@A}"` instead spills the tokens
+                 * of `set -- 'p1' 'p2'` into separate words, and `"${@@a}"`
+                 * yields one empty word per parameter. */
+                let qatop = quoted_at_op_list_len(seg, i);
+                let op = seg[i + 4];
+                let n = shell.positional_count();
+                if n == 0 {
+                    if wlen == 0 && !dq_prev_quote {
+                        saw_quote = false;
+                    }
+                    i += qatop;
+                    continue;
+                }
+                let mut idx = 1usize;
+                while idx <= n {
+                    if op == b'A' {
+                        if idx == 1 {
+                            for &b in b"set" {
+                                push_char(&mut w, &mut q, &mut wlen, b, true);
+                            }
+                            saw_quote = true;
+                            finish_word(
+                                &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode,
+                                shell, scratch, &mut spos, &mut offs, &mut argc, &mut in_off,
+                                &mut out_off, &mut append_flag, &mut too_long,
+                            );
+                            for &b in b"--" {
+                                push_char(&mut w, &mut q, &mut wlen, b, true);
+                            }
+                            saw_quote = true;
+                            finish_word(
+                                &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode,
+                                shell, scratch, &mut spos, &mut offs, &mut argc, &mut in_off,
+                                &mut out_off, &mut append_flag, &mut too_long,
+                            );
+                        }
+                        if let Some(v) = shell.positional(idx) {
+                            push_a_quoted(v, &mut w, &mut q, &mut wlen);
+                        }
+                    } else if let Some(v) = shell.positional(idx) {
+                        push_at_op(shell, op, b"", v, &mut w, &mut q, &mut wlen);
+                    }
+                    saw_quote = true;
+                    if idx < n {
+                        finish_word(
+                            &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode,
+                            shell, scratch, &mut spos, &mut offs, &mut argc, &mut in_off,
+                            &mut out_off, &mut append_flag, &mut too_long,
+                        );
+                    }
+                    idx += 1;
+                }
+                in_word = true;
+                i += qatop;
+                continue;
             } else if c == b'$' {
                 i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
@@ -1023,6 +1087,24 @@ fn quoted_at_len(seg: &[u8], i: usize) -> usize {
         && seg[i + 3] == b'}'
     {
         return 4;
+    }
+    0
+}
+
+/// Length of a quoted positional transform list `"${@@op}"` (6) for the
+/// supported `@` operators; 0 otherwise. `"${*@op}"` is deliberately absent:
+/// it joins into one word (bash keeps `"${*@U}"` as `A B C D`), whereas
+/// `"${@@U}"` yields one word per positional parameter.
+fn quoted_at_op_list_len(seg: &[u8], i: usize) -> usize {
+    if i + 5 < seg.len()
+        && seg[i] == b'$'
+        && seg[i + 1] == b'{'
+        && seg[i + 2] == b'@'
+        && seg[i + 3] == b'@'
+        && matches!(seg[i + 4], b'Q' | b'K' | b'U' | b'u' | b'L' | b'E' | b'A' | b'a' | b'P')
+        && seg[i + 5] == b'}'
+    {
+        return 6;
     }
     0
 }

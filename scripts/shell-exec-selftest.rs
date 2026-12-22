@@ -1179,6 +1179,7 @@ fn main() {
     test_shell_posix_479(&mut h);
     test_shell_posix_480(&mut h);
     test_shell_posix_481(&mut h);
+    test_shell_posix_482(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5153,6 +5154,61 @@ fn test_shell_posix_481(h: &mut Harness) {
              "</at481/a1>\n");
     h.expect("atu.noglob", "rm -rf /at481; mkdir -p /at481; touch /at481/a1 /at481/b1; v='/at481/[A]*'; printf '<%s>' ${v@L}; echo", 0,
              "</at481/a1>\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 482: `"${@@op}"` (quoted list of `@` transforms) yields one word per
+/// positional parameter instead of one space-joined word. `"${*@op}"`,
+/// assignment values and redirection targets keep the joined form; no
+/// parameters makes the expansion vanish, and `"${@@a}"` produces one empty
+/// word per parameter. Expectations checked against bash 5.1 probes.
+fn test_shell_posix_482(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("at2.U", r#"set -- 'a b' 'c d'; printf '<%s>' "${@@U}"; echo"#, 0, "<A B><C D>\n");
+    h.expect("at2.L", r#"set -- 'A B' 'C D'; printf '<%s>' "${@@L}"; echo"#, 0, "<a b><c d>\n");
+    h.expect("at2.u", r#"set -- 'a b' 'c d'; printf '<%s>' "${@@u}"; echo"#, 0, "<A b><C d>\n");
+    h.expect("at2.Q", r#"set -- 'a b' 'c d'; printf '<%s>' "${@@Q}"; echo"#, 0,
+             "<'a b'><'c d'>\n");
+    h.expect("at2.K", r#"set -- 'a b' 'c d'; printf '<%s>' "${@@K}"; echo"#, 0,
+             "<'a b'><'c d'>\n");
+    h.expect("at2.E", r#"set -- 'a\tb' 'c\nd'; printf '<%s>' "${@@E}"; echo"#, 0,
+             "<a\tb><c\nd>\n");
+    h.expect("at2.P", r#"set -- 'a b' 'c d'; printf '<%s>' "${@@P}"; echo"#, 0,
+             "<a b><c d>\n");
+    h.expect("at2.A", r#"set -- 'a b' 'c d'; printf '<%s>' "${@@A}"; echo"#, 0,
+             "<set><--><'a b'><'c d'>\n");
+    h.expect("at2.a", r#"set -- x y; printf '<%s>' "${@@a}"; echo"#, 0, "<><>\n");
+    h.expect("at2.a.affix", r#"set -- x y; printf '<%s>' A"${@@a}"B; echo"#, 0, "<A><B>\n");
+    h.expect("at2.quote", r#"set -- "a'b" c; printf '<%s>' "${@@Q}"; echo"#, 0,
+             "<'a'\\''b'><'c'>\n");
+    h.expect("at2.spaces", r#"set -- ' a ' b; printf '<%s>' "${@@U}"; echo"#, 0,
+             "< A ><B>\n");
+
+    /* ---- star list, assignment and redirection keep the joined scalar ---- */
+    h.expect("at2.star.U", r#"set -- 'a b' 'c d'; printf '<%s>' "${*@U}"; echo"#, 0,
+             "<A B C D>\n");
+    h.expect("at2.star.A", r#"set -- 'a b' 'c d'; printf '<%s>' "${*@A}"; echo"#, 0,
+             "<set -- 'a b' 'c d'>\n");
+    h.expect("at2.assign", r#"set -- 'a b' c; x="${@@U}"; printf '<%s>' "$x"; echo"#, 0,
+             "<A B C>\n");
+
+    /* ---- no parameters adds no word; prefix/suffix glue first/last ---- */
+    h.expect("at2.none", r#"set --; printf '<%s>' "a${@@U}b"; echo"#, 0, "<ab>\n");
+    h.expect("at2.empty", r#"set -- '' x; printf '<%s>' "${@@U}"; echo"#, 0, "<><X>\n");
+    h.expect("at2.affix", r#"set -- 'a b' 'c d'; printf '<%s>' pre"${@@U}"post; echo"#, 0,
+             "<preA B><C Dpost>\n");
+    h.expect("at2.affix.empty", r#"set -- '' x; printf '<%s>' "a${@@U}b"; echo"#, 0,
+             "<a><Xb>\n");
+    h.expect("at2.affix.A", r#"set -- a b; printf '<%s>' pre"${@@A}"post; echo"#, 0,
+             "<preset><--><'a'><'b'post>\n");
+    h.expect("at2.one.A", r#"set -- a; printf '<%s>' "${@@A}"; echo"#, 0,
+             "<set><--><'a'>\n");
+    h.expect("at2.one.U", r#"set -- 'a b'; printf '<%s>' "${@@U}"; echo"#, 0,
+             "<A B>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
