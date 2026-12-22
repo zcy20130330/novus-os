@@ -69,7 +69,8 @@ const MD5_S: [u32; 64] = [
     6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
-struct Md5 {
+#[derive(Clone)]
+pub(super) struct Md5 {
     h: [u32; 4],
     buf: [u8; 64],
     len: usize,
@@ -77,7 +78,7 @@ struct Md5 {
 }
 
 impl Md5 {
-    fn new() -> Md5 {
+    pub(super) fn new() -> Md5 {
         Md5 {
             h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
             buf: [0u8; 64],
@@ -126,7 +127,7 @@ impl Md5 {
         self.h[3] = self.h[3].wrapping_add(d);
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub(super) fn update(&mut self, data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         let mut off = 0usize;
         if self.len != 0 {
@@ -153,7 +154,7 @@ impl Md5 {
         }
     }
 
-    fn finish(mut self) -> [u8; 16] {
+    pub(super) fn finish(mut self) -> [u8; 16] {
         let bits = self.total.wrapping_mul(8);
         let mut pad = [0u8; 120];
         pad[0] = 0x80;

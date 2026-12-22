@@ -1207,6 +1207,7 @@ fn main() {
     test_shell_posix_509(&mut h);
     test_shell_posix_510(&mut h);
     test_shell_posix_511(&mut h);
+    test_shell_posix_512(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7443,6 +7444,78 @@ fn test_shell_posix_511(h: &mut Harness) {
     /* ---- help/version bypass file access ------------------------- */
     h.expect("sort.f0_help_line", "sort --help | grep -c 'files0-from=F'", 0, "1\n");
     h.expect("sort.f0_version_missing_source", "sort --files0-from=/nope511 --version", 0,
+        "sort (Novus OS nsh) 1.0\n");
+
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_512(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sort.r_setup",
+        "printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > /rseed512; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > /rseed2_512; printf 'abc' > /rshort512; printf 'alpha\\nbeta\\ngamma\\ndelta\\nepsilon\\nzeta\\n' > /rdata512; printf 'x b1\\ny a1\\nz c2\\n' > /rkeys512; printf 'x 1\\ny 1\\nz 2\\n' > /rgroup512; printf 'rdata512\\0' > /f0r512; mkdir -p /rdir512; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- deterministic random ordering with --random-source -------- */
+    h.expect("sort.r_basic", "sort -R --random-source=/rseed512 /rdata512", 0,
+        "zeta\ngamma\nbeta\nalpha\nepsilon\ndelta\n");
+    h.expect("sort.r_repeat", "sort -R --random-source=/rseed512 /rdata512 | sort -R --random-source=/rseed512", 0,
+        "zeta\ngamma\nbeta\nalpha\nepsilon\ndelta\n");
+    h.expect("sort.r_long", "sort --random-sort --random-source=/rseed512 /rdata512", 0,
+        "zeta\ngamma\nbeta\nalpha\nepsilon\ndelta\n");
+    h.expect("sort.r_separate_arg", "sort -R --random-source /rseed512 /rdata512", 0,
+        "zeta\ngamma\nbeta\nalpha\nepsilon\ndelta\n");
+    h.expect("sort.r_seed2", "sort -R --random-source=/rseed2_512 /rdata512", 0,
+        "epsilon\nzeta\ngamma\nbeta\ndelta\nalpha\n");
+    h.expect("sort.r_key", "sort -R --random-source=/rseed512 -k2,2 /rkeys512", 0,
+        "x b1\nz c2\ny a1\n");
+    h.expect("sort.r_key_modifier", "sort -R --random-source=/rseed512 -k2,2R /rkeys512", 0,
+        "x b1\nz c2\ny a1\n");
+    h.expect("sort.r_key_group", "sort -R --random-source=/rseed512 -k2,2 /rgroup512", 0,
+        "x 1\ny 1\nz 2\n");
+    h.expect("sort.r_stable", "printf 'b 1\\na 1\\n' | sort -R -s --random-source=/rseed512 -k2,2", 0,
+        "b 1\na 1\n");
+    h.expect("sort.r_unique", "printf 'a\\na\\nb\\n' | sort -R -u --random-source=/rseed512", 0,
+        "b\na\n");
+    h.expect("sort.r_files0", "sort -R --random-source=/rseed512 --files0-from=/f0r512", 0,
+        "zeta\ngamma\nbeta\nalpha\nepsilon\ndelta\n");
+    h.expect("sort.r_same_source_twice", "sort -R --random-source=/rseed512 --random-source=/rseed512 /rdata512", 0,
+        "zeta\ngamma\nbeta\nalpha\nepsilon\ndelta\n");
+
+    /* ---- random-source diagnostics --------------------------------- */
+    h.expect("sort.r_multiple_sources", "sort -R --random-source=/rseed512 --random-source=/rseed2_512 /rdata512", 2,
+        "sort: multiple random sources specified\n");
+    h.expect("sort.r_source_missing", "sort -R --random-source=/nope512 /rdata512", 2,
+        "sort: open failed: /nope512: No such file or directory\n");
+    h.expect("sort.r_source_empty_arg", "sort -R --random-source= /rdata512", 2,
+        "sort: open failed: '': No such file or directory\n");
+    h.expect("sort.r_source_short", "sort -R --random-source=/rshort512 /rdata512", 2,
+        "sort: '/rshort512': end of file\n");
+    h.expect("sort.r_source_dir", "sort -R --random-source=/rdir512 /rdata512", 2,
+        "sort: '/rdir512': read error: Is a directory\n");
+    h.expect("sort.r_needs_arg", "sort --random-source", 2,
+        "sort: option '--random-source' requires an argument\nTry 'sort --help' for more information.\n");
+    h.expect("sort.r_equals_arg", "sort --random-sort=1 /rdata512", 2,
+        "sort: option '--random-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+
+    /* ---- option precedence and fallback seed ----------------------- */
+    h.expect("sort.r_conflict_R_n", "printf '10\\n2\\n' | sort -R -n --random-source=/rseed512", 0,
+        "2\n10\n");
+    h.expect("sort.r_conflict_n_R", "printf '10\\n2\\n' | sort -n -R --random-source=/rseed512", 0,
+        "10\n2\n");
+    h.expect("sort.r_key_conflict_Rn", "printf 'x 10\\nx 2\\n' | sort -R --random-source=/rseed512 -k2,2Rn", 0,
+        "x 2\nx 10\n");
+    h.expect("sort.r_key_conflict_nR", "printf 'x 10\\nx 2\\n' | sort -R --random-source=/rseed512 -k2,2nR", 0,
+        "x 10\nx 2\n");
+    h.expect("sort.r_fallback_permutation", "printf 'b\\na\\nc\\n' | sort -R | sort", 0, "a\nb\nc\n");
+    h.expect("sort.r_fallback_unique", "printf 'a\\na\\nb\\n' | sort -R -u | sort", 0, "a\nb\n");
+
+    /* ---- help/version bypass random-source access ------------------ */
+    h.expect("sort.r_help_line", "sort --help | grep -c 'random-sort'", 0, "1\n");
+    h.expect("sort.r_source_help_line", "sort --help | grep -c 'random-source=FILE'", 0, "1\n");
+    h.expect("sort.r_version_bypass", "sort -R --random-source=/nope512 --version", 0,
         "sort (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);

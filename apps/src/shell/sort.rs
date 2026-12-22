@@ -4,10 +4,11 @@
 //! `... | sort | uniq` all failed with "sort: command not found". Input is
 //! loaded into a fixed static arena and sorted in place with heapsort, so no
 //! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-h`,
-//! `-M`, `-V`, `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`,
-//! `-t SEP`, `-k F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE`
+//! `-M`, `-V`, `-R`, `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`,
+//! `-m`, `-t SEP`, `-k F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE`
 //! (including sorting a file onto itself), `--files0-from=F` (NUL-separated
-//! input file names read from F or stdin) and the matching long options.
+//! input file names read from F or stdin), `--random-source=FILE` and the
+//! matching long options.
 //! Numeric keys compare arbitrary-length decimal values exactly; `-g` parses
 //! decimal/exponential/hexadecimal floats, infinities and NaN like GNU general
 //! numeric sort; `-h` orders by unit magnitude (K/k M G T P E Z Y) then numeric
@@ -17,6 +18,7 @@
 //! than truncating.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
+use super::md5sum::Md5;
 use crate::fs;
 use core::cell::UnsafeCell;
 
@@ -320,6 +322,7 @@ struct Flags {
     general: bool,
     human: bool,
     month: bool,
+    random: bool,
     version_sort: bool,
     fold: bool,
     blanks: bool,
@@ -335,6 +338,7 @@ impl Flags {
             general: false,
             human: false,
             month: false,
+            random: false,
             version_sort: false,
             fold: false,
             blanks: false,
@@ -383,6 +387,8 @@ struct Plan<'a> {
     zero: bool,
     output: Option<&'a [u8]>,
     files0: Option<&'a [u8]>,
+    random_source: Option<&'a [u8]>,
+    random_seed: [u8; 16],
     ops: [usize; MAX_ARGS],
     nops: usize,
     help: bool,
@@ -404,6 +410,8 @@ impl<'a> Plan<'a> {
             zero: false,
             output: None,
             files0: None,
+            random_source: None,
+            random_seed: [0u8; 16],
             ops: [0; MAX_ARGS],
             nops: 0,
             help: false,
@@ -457,6 +465,7 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.general = false;
                 f.human = false;
                 f.month = false;
+                f.random = false;
                 f.version_sort = false;
             }
             b'g' => {
@@ -464,6 +473,7 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.numeric = false;
                 f.human = false;
                 f.month = false;
+                f.random = false;
                 f.version_sort = false;
             }
             b'h' => {
@@ -471,6 +481,7 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.numeric = false;
                 f.general = false;
                 f.month = false;
+                f.random = false;
                 f.version_sort = false;
             }
             b'M' => {
@@ -478,6 +489,15 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.numeric = false;
                 f.general = false;
                 f.human = false;
+                f.random = false;
+                f.version_sort = false;
+            }
+            b'R' => {
+                f.random = true;
+                f.numeric = false;
+                f.general = false;
+                f.human = false;
+                f.month = false;
                 f.version_sort = false;
             }
             b'V' => {
@@ -486,6 +506,7 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.general = false;
                 f.human = false;
                 f.month = false;
+                f.random = false;
             }
             b'r' => f.reverse = true,
             b',' => return true,
@@ -629,6 +650,22 @@ fn long_needs_arg(out: &mut dyn Sink, raw: &[u8]) {
     try_help(out);
 }
 
+fn set_random_source<'a>(
+    p: &mut Plan<'a>,
+    val: &'a [u8],
+    out: &mut dyn Sink,
+) -> bool {
+    if let Some(prev) = p.random_source {
+        if prev != val {
+            puts(out, "sort: multiple random sources specified\n");
+            return false;
+        }
+    } else {
+        p.random_source = Some(val);
+    }
+    true
+}
+
 fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
     let mut p = Plan::new();
     let mut i = 1usize;
@@ -667,6 +704,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     || name == b"general-numeric-sort"
                     || name == b"human-numeric-sort"
                     || name == b"month-sort"
+                    || name == b"random-sort"
                     || name == b"version-sort"
                     || name == b"unique"
                     || name == b"ignore-case"
@@ -723,6 +761,12 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.files0 = Some(val);
                     continue;
                 }
+                if name == b"random-source" {
+                    if !set_random_source(&mut p, val, out) {
+                        return None;
+                    }
+                    continue;
+                }
                 puts(out, "sort: unrecognized option '--");
                 putb(out, raw);
                 puts(out, "'\n");
@@ -739,24 +783,35 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 p.global.general = false;
                 p.global.human = false;
                 p.global.month = false;
+                p.global.random = false;
                 p.global.version_sort = false;
             } else if name == b"general-numeric-sort" {
                 p.global.general = true;
                 p.global.numeric = false;
                 p.global.human = false;
                 p.global.month = false;
+                p.global.random = false;
                 p.global.version_sort = false;
             } else if name == b"human-numeric-sort" {
                 p.global.human = true;
                 p.global.numeric = false;
                 p.global.general = false;
                 p.global.month = false;
+                p.global.random = false;
                 p.global.version_sort = false;
             } else if name == b"month-sort" {
                 p.global.month = true;
                 p.global.numeric = false;
                 p.global.general = false;
                 p.global.human = false;
+                p.global.random = false;
+                p.global.version_sort = false;
+            } else if name == b"random-sort" {
+                p.global.random = true;
+                p.global.numeric = false;
+                p.global.general = false;
+                p.global.human = false;
+                p.global.month = false;
                 p.global.version_sort = false;
             } else if name == b"version-sort" {
                 p.global.version_sort = true;
@@ -764,6 +819,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 p.global.general = false;
                 p.global.human = false;
                 p.global.month = false;
+                p.global.random = false;
             } else if name == b"unique" {
                 p.unique = true;
             } else if name == b"ignore-case" {
@@ -793,6 +849,8 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
             } else if name == b"output" {
                 need_arg = true;
             } else if name == b"files0-from" {
+                need_arg = true;
+            } else if name == b"random-source" {
                 need_arg = true;
             } else {
                 matched = false;
@@ -828,6 +886,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     }
                 } else if name == b"files0-from" {
                     p.files0 = Some(val);
+                } else if name == b"random-source" {
+                    if !set_random_source(&mut p, val, out) {
+                        return None;
+                    }
                 } else {
                     p.output = Some(val);
                 }
@@ -846,6 +908,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.general = false;
                     p.global.human = false;
                     p.global.month = false;
+                    p.global.random = false;
                     p.global.version_sort = false;
                 }
                 b'g' => {
@@ -853,6 +916,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.numeric = false;
                     p.global.human = false;
                     p.global.month = false;
+                    p.global.random = false;
                     p.global.version_sort = false;
                 }
                 b'h' => {
@@ -860,6 +924,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.numeric = false;
                     p.global.general = false;
                     p.global.month = false;
+                    p.global.random = false;
                     p.global.version_sort = false;
                 }
                 b'M' => {
@@ -867,6 +932,15 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.numeric = false;
                     p.global.general = false;
                     p.global.human = false;
+                    p.global.random = false;
+                    p.global.version_sort = false;
+                }
+                b'R' => {
+                    p.global.random = true;
+                    p.global.numeric = false;
+                    p.global.general = false;
+                    p.global.human = false;
+                    p.global.month = false;
                     p.global.version_sort = false;
                 }
                 b'V' => {
@@ -875,6 +949,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.general = false;
                     p.global.human = false;
                     p.global.month = false;
+                    p.global.random = false;
                 }
                 b'u' => p.unique = true,
                 b'f' => p.global.fold = true,
@@ -1577,7 +1652,29 @@ fn cmp_general(a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
-fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+fn cmp_random(a: &[u8], b: &[u8], seed: &[u8; 16]) -> i32 {
+    let mut ha = Md5::new();
+    ha.update(seed);
+    ha.update(a);
+    let da = ha.finish();
+    let mut hb = Md5::new();
+    hb.update(seed);
+    hb.update(b);
+    let db = hb.finish();
+    let mut k = 0usize;
+    while k < 16 {
+        if da[k] != db[k] {
+            return if da[k] < db[k] { -1 } else { 1 };
+        }
+        k += 1;
+    }
+    cmp_raw(a, b)
+}
+
+fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags, seed: &[u8; 16]) -> i32 {
+    if f.random {
+        return cmp_random(a, b, seed);
+    }
     if f.month {
         return cmp_month(a, b);
     }
@@ -1721,7 +1818,7 @@ fn cmp_keys_bytes(a: &[u8], b: &[u8], plan: &Plan) -> i32 {
         let f = plan.effective(&k);
         let (sa, ea) = key_range(a, &k, &f, plan.sep);
         let (sb, eb) = key_range(b, &k, &f, plan.sep);
-        let mut c = cmp_key_slice(&a[sa..ea], &b[sb..eb], &f);
+        let mut c = cmp_key_slice(&a[sa..ea], &b[sb..eb], &f, &plan.random_seed);
         if f.reverse {
             c = -c;
         }
@@ -1733,7 +1830,7 @@ fn cmp_keys_bytes(a: &[u8], b: &[u8], plan: &Plan) -> i32 {
         let f = plan.effective(&k);
         let (sa, ea) = key_range(a, &k, &f, plan.sep);
         let (sb, eb) = key_range(b, &k, &f, plan.sep);
-        let mut c = cmp_key_slice(&a[sa..ea], &b[sb..eb], &f);
+        let mut c = cmp_key_slice(&a[sa..ea], &b[sb..eb], &f, &plan.random_seed);
         if f.reverse {
             c = -c;
         }
@@ -2071,13 +2168,124 @@ fn read_files0(
     Some(count)
 }
 
+struct SeedCounter(UnsafeCell<u64>);
+unsafe impl Sync for SeedCounter {}
+static SEED_COUNTER: SeedCounter = SeedCounter(UnsafeCell::new(0));
+
+fn fallback_seed() -> [u8; 16] {
+    let ctr = unsafe {
+        let p = SEED_COUNTER.0.get();
+        *p = (*p).wrapping_add(1);
+        *p
+    };
+    let mut material = [0u8; 32];
+    if let Some(t) = crate::sys::localtime() {
+        material[0] = t.year as u8;
+        material[1] = (t.year >> 8) as u8;
+        material[2] = t.month;
+        material[3] = t.day;
+        material[4] = t.hour;
+        material[5] = t.minute;
+        material[6] = t.second;
+        material[7] = t.weekday;
+    }
+    let pid = crate::sys::getpid();
+    material[8..16].copy_from_slice(&pid.to_le_bytes());
+    material[16..24].copy_from_slice(&ctr.to_le_bytes());
+    let mut h = Md5::new();
+    h.update(&material);
+    h.finish()
+}
+
+fn plan_needs_random(plan: &Plan) -> bool {
+    if plan.global.random {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < plan.nkeys {
+        if plan.effective(&plan.keys[i]).random {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn load_random_seed(shell: &mut Shell, plan: &Plan, out: &mut dyn Sink) -> Option<[u8; 16]> {
+    let src = match plan.random_source {
+        Some(s) => s,
+        None => return Some(fallback_seed()),
+    };
+    if src.is_empty() {
+        puts(out, "sort: open failed: '': No such file or directory\n");
+        return None;
+    }
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(src, &mut abs);
+    if n == 0 {
+        puts(out, "sort: open failed: ");
+        putb(out, src);
+        puts(out, ": Invalid argument\n");
+        return None;
+    }
+    let ap = to_str(&abs[..n]);
+    match fs::stat(ap) {
+        None => {
+            puts(out, "sort: open failed: ");
+            putb(out, src);
+            puts(out, ": No such file or directory\n");
+            return None;
+        }
+        Some(st) if st.mode == fs::MODE_DIR => {
+            puts(out, "sort: '");
+            putb(out, src);
+            puts(out, "': read error: Is a directory\n");
+            return None;
+        }
+        Some(_) => {}
+    }
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "sort: open failed: ");
+            putb(out, src);
+            puts(out, ": Permission denied\n");
+            return None;
+        }
+    };
+    let mut seed = [0u8; 16];
+    let mut got = 0usize;
+    while got < 16 {
+        let r = fs::read(fd, &mut seed[got..]);
+        if r < 0 {
+            fs::close(fd);
+            puts(out, "sort: '");
+            putb(out, src);
+            puts(out, "': read error: Input/output error\n");
+            return None;
+        }
+        if r == 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    fs::close(fd);
+    if got < 16 {
+        puts(out, "sort: '");
+        putb(out, src);
+        puts(out, "': end of file\n");
+        return None;
+    }
+    Some(seed)
+}
+
 pub(super) fn cmd_sort(
     shell: &mut Shell,
     cmd: &Cmd,
     stdin: &mut Stdin,
     out: &mut dyn Sink,
 ) -> i32 {
-    let plan = match parse_opts(cmd, out) {
+    let mut plan = match parse_opts(cmd, out) {
         Some(p) => p,
         None => return 2,
     };
@@ -2097,6 +2305,8 @@ pub(super) fn cmd_sort(
         puts(out, "  -M, --month-sort             compare (unknown) < 'JAN' < ... < 'DEC'\n");
         puts(out, "  -n, --numeric-sort           compare according to string numerical value\n");
         puts(out, "  -o, --output=FILE            write result to FILE instead of stdout\n");
+        puts(out, "  -R, --random-sort            shuffle, but group identical keys.  See shuf(1)\n");
+        puts(out, "      --random-source=FILE     get random bytes from FILE\n");
         puts(out, "  -r, --reverse                reverse the result of comparisons\n");
         puts(out, "  -s, --stable                 stabilize sort by disabling last-resort compare\n");
         puts(out, "  -t, --field-separator=SEP    use SEP instead of whitespace\n");
@@ -2120,6 +2330,12 @@ pub(super) fn cmd_sort(
         puts(out, "'\nfile operands cannot be combined with --files0-from\n");
         try_help(out);
         return 2;
+    }
+    if plan_needs_random(&plan) {
+        plan.random_seed = match load_random_seed(shell, &plan, out) {
+            Some(seed) => seed,
+            None => return 2,
+        };
     }
     let mut arena = 0usize;
     let mut nsources = 0usize;
