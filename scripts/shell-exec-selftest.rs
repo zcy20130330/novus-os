@@ -1244,6 +1244,7 @@ fn main() {
     test_shell_posix_546(&mut h);
     test_shell_posix_547(&mut h);
     test_shell_posix_548(&mut h);
+    test_shell_posix_549(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9482,6 +9483,45 @@ fn test_shell_posix_548(h: &mut Harness) {
         2,
         "sed: can't read /sq548_missing: No such file or directory\na\n",
     );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_549(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- \0 group-zero backreference in s/// replacements ---- */
+    h.expect("sedref0.basic", "printf 'a\\n' | sed 's/a/\\0/'", 0, "a\n");
+    h.expect("sedref0.brackets", "printf 'a\\n' | sed 's/a/[\\0]/'", 0, "[a]\n");
+    h.expect("sedref0.ere", "printf 'ab\\n' | sed -E 's/(ab)/x\\0y/'", 0, "xaby\n");
+    h.expect("sedref0.groups", "printf 'ab\\n' | sed 's/\\(a\\)\\(b\\)/\\0-\\1\\2/'", 0, "ab-ab\n");
+    h.expect("sedref0.upper_mode", "printf 'a\\n' | sed 's/a/\\U\\0/'", 0, "A\n");
+    h.expect("sedref0.once_upper", "printf 'abc\\n' | sed 's/abc/\\u\\0/'", 0, "Abc\n");
+    h.expect("sedref0.lower_mode", "printf 'ABC\\n' | sed 's/ABC/\\L\\0/'", 0, "abc\n");
+    h.expect("sedref0.zero_then_one", "printf 'a\\n' | sed 's/a/\\01/'", 0, "a1\n");
+    h.expect("sedref0.zero_then_zero", "printf 'a\\n' | sed 's/a/\\00/'", 0, "a0\n");
+    h.expect("sedref0.twice", "printf 'a\\n' | sed 's/a/\\0\\0/'", 0, "aa\n");
+    h.expect("sedref0.hex_zero_literal", "printf 'a\\n' | sed 's/a/\\x30/'", 0, "0\n");
+    h.expect("sedref0.delim", "printf 'a\\n' | sed 's|a|\\0|'", 0, "a\n");
+    h.expect("sedref0.literal_zero", "printf 'a\\n' | sed 's/a/0/'", 0, "0\n");
+    h.expect("sedref0.empty_match_global", "printf 'ab\\n' | sed 's/a*/[\\0]/g'", 0, "[a]b[]\n");
+    h.expect("sedref0.empty_after_nonempty_a", "printf 'a\\n' | sed 's/a*/X/g'", 0, "X\n");
+    h.expect("sedref0.empty_after_nonempty_aa", "printf 'aa\\n' | sed 's/a*/X/g'", 0, "X\n");
+    h.expect("sedref0.empty_before_then_nonempty", "printf 'ba\\n' | sed 's/a*/X/g'", 0, "XbX\n");
+    h.expect("sedref0.empty_after_nonempty_aba", "printf 'aba\\n' | sed 's/a*/X/g'", 0, "XbX\n");
+    h.expect("sedref0.empty_only_line", "printf '\\n' | sed 's/a*/X/g'", 0, "X\n");
+    h.expect("sedref0.empty_b_only", "printf 'b\\n' | sed 's/a*/X/g'", 0, "XbX\n");
+    h.expect("sedref0.empty_optional", "printf 'aab\\n' | sed 's/a\\?/X/g'", 0, "XXbX\n");
+    h.expect("sedref0.empty_plus", "printf 'aab\\n' | sed 's/a\\+/X/g'", 0, "Xb\n");
+    h.expect("sedref0.empty_erase_global", "printf 'axb\\n' | sed 's/x*//g'", 0, "ab\n");
+    h.expect("sedref0.empty_nth2_global", "printf 'aab\\n' | sed 's/a*/X/2g'", 0, "aabX\n");
+    h.expect("sedref0.empty_nth2", "printf 'aab\\n' | sed 's/a*/X/2'", 0, "aabX\n");
+    h.expect("sedref0.empty_nth2_ab", "printf 'ab\\n' | sed 's/a*/X/2'", 0, "abX\n");
+    h.expect("sedref0.reset_upper", "printf 'abc\\n' | sed 's/.*/\\U\\0\\E0/'", 0, "ABC0\n");
+    h.expect("sedref0.amp_equal", "printf 'abc\\n' | sed 's/.*/\\0=&/'", 0, "abc=abc\n");
+    h.expect("sedref0.twice_global", "printf 'ab\\n' | sed 's/\\(.\\)/\\0\\0/g'", 0, "aabb\n");
+    h.expect("sedref0.escaped_backslash_zero", "printf 'a\\n' | sed 's/a/\\\\0/'", 0, "\\0\n");
 
     h.sh = Shell::new(0);
 }

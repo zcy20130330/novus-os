@@ -7,7 +7,7 @@
 //! GNU escape sequences `\a`/`\f`/`\v`/`\cX`/`\xHH`/`\oNNN`/`\dNNN` (patterns,
 //! replacements and `y`),
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
-//! in both patterns `\1`..`\9` (BRE/ERE) and `s///` replacements (including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
+//! in both patterns `\1`..`\9` (BRE/ERE) and `s///` replacements `\0`..`\9` (`\0` = whole match, including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
@@ -2562,7 +2562,7 @@ fn append_repl(
                 mode = 0;
                 once = 0;
                 i = code + 1;
-            } else if c >= b'1' && c <= b'9' {
+            } else if c >= b'0' && c <= b'9' {
                 i = code + 1;
                 let g = (c - b'0') as usize;
                 if let Some((s, e)) = caps.pair(g) {
@@ -2609,6 +2609,7 @@ fn do_substitute(
     let mut copy_pos = 0usize;
     let mut changed = false;
     let mut occ = 0usize;
+    let mut prev_nonempty_end = usize::MAX;
     loop {
         if search > line.len() {
             break;
@@ -2618,6 +2619,11 @@ fn do_substitute(
             Some(v) => v,
             None => break,
         };
+        if ms == me && ms == prev_nonempty_end {
+            prev_nonempty_end = usize::MAX;
+            search = ms + 1;
+            continue;
+        }
         let replace = if nth > 0 {
             occ += 1;
             if global {
@@ -2647,6 +2653,7 @@ fn do_substitute(
             copy_pos = me;
         }
         let empty = ms == me;
+        prev_nonempty_end = if empty { usize::MAX } else { me };
         if nth > 0 && !global && occ >= nth {
             break;
         }
