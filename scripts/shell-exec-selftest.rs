@@ -1195,6 +1195,7 @@ fn main() {
     test_shell_posix_496(&mut h);
     test_shell_posix_497(&mut h);
     test_shell_posix_499(&mut h);
+    test_shell_posix_500(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6272,6 +6273,111 @@ fn test_shell_posix_499(h: &mut Harness) {
              "unexpand: tab sizes must be ascending\n");
     h.expect("unexp.tab_invalid", "unexpand -t x", 1,
              "unexpand: tab size contains invalid character(s): 'x'\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 500: `sha256sum` builtin (digest, tag/binary/zero formats, check
+/// mode, escaped names, malformed lists, errors).
+fn test_shell_posix_500(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const USAGE: &str = "usage: sha256sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+
+    /* ---- sha256sum: digest vectors and output formats --------------- */
+    h.expect("sha.setup", "printf '' > /q0; printf 'a' > /q1; printf 'abc' > /q3; printf 'message digest' > /qm; printf 'x' > /qx; echo ok", 0, "ok\n");
+    h.expect("sha.empty_file", "sha256sum /q0", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /q0\n");
+    h.expect("sha.a_file", "sha256sum /q1", 0, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\n");
+    h.expect("sha.abc_file", "sha256sum /q3", 0, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /q3\n");
+    h.expect("sha.msg_file", "sha256sum /qm", 0, "f7846f55cf23e14eebeab5b4e1550cad5b509e3348fbc4efa3a1413d393cb650  /qm\n");
+    h.expect("sha.empty_stdin", "printf '' | sha256sum", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -\n");
+    h.expect("sha.abc_stdin", "printf 'abc' | sha256sum", 0, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n");
+    h.expect("sha.stdin_dash", "printf 'a' | sha256sum -", 0, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  -\n");
+    h.expect("sha.binary", "sha256sum -b /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 */qx\n");
+    h.expect("sha.binary_long", "sha256sum --binary /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 */qx\n");
+    h.expect("sha.text", "sha256sum -t /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  /qx\n");
+    h.expect("sha.binary_then_text", "sha256sum -bt /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  /qx\n");
+    h.expect("sha.text_then_binary", "sha256sum -tb /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 */qx\n");
+    h.expect("sha.tag", "sha256sum --tag /qx", 0, "SHA256 (/qx) = 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\n");
+    h.expect("sha.tag_stdin", "printf 'abc' | sha256sum --tag", 0, "SHA256 (-) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
+    h.expect("sha.multi", "sha256sum /q1 /q3", 0, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /q3\n");
+    h.expect("sha.options_after", "sha256sum /qx --tag", 0, "SHA256 (/qx) = 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\n");
+    h.expect("sha.dashdash", "mkdir -p /sd500; cd /sd500; printf 'abc' > ./-b; sha256sum -- -b", 0, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -b\n");
+    h.expect("sha.vec_9", "printf '123456789' > /q9; sha256sum /q9", 0, "15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225  /q9\n");
+
+    /* ---- sha256sum: NUL-terminated output (-z) ---------------------- */
+    h.expect("sha.zero", "sha256sum -z /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  /qx\0");
+    h.expect("sha.zero_long", "sha256sum --zero /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  /qx\0");
+    h.expect("sha.zero_tag", "sha256sum --tag -z /qx", 0, "SHA256 (/qx) = 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\0");
+    h.expect("sha.zero_binary", "sha256sum -bz /qx", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 */qx\0");
+    h.expect("sha.zero_stdin", "printf 'x' | sha256sum -z", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  -\0");
+
+    /* ---- sha256sum: escaped file names (backslash) ------------------ */
+    h.expect("sha.bs_setup", "mkdir -p /se500; cd /se500; printf 'x' > 'b\\name'; sha256sum 'b\\name'", 0, "\\2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  b\\\\name\n");
+    h.expect("sha.bs_tag", "cd /se500; sha256sum --tag 'b\\name'", 0, "\\SHA256 (b\\\\name) = 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\n");
+    h.expect("sha.bs_zero", "cd /se500; sha256sum -z 'b\\name'", 0, "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  b\\name\0");
+    h.expect("sha.bs_check", "cd /se500; sha256sum 'b\\name' > list; sha256sum -c list", 0, "b\\name: OK\n");
+    h.expect("sha.bs_check_tag", "cd /se500; sha256sum --tag 'b\\name' > tlist; sha256sum -c tlist", 0, "b\\name: OK\n");
+
+    /* ---- sha256sum: large stream across IO_MAX chunks --------------- */
+    h.expect("sha.big_setup", "seq 1 3000 > /sbig; sha256sum /sbig", 0, "2e57c67a8bbe706a08d6638ec67da02b67b3743ae7d35948cbcf8d1f45cae0a5  /sbig\n");
+    h.expect("sha.big_pipe", "cat /sbig | sha256sum", 0, "2e57c67a8bbe706a08d6638ec67da02b67b3743ae7d35948cbcf8d1f45cae0a5  -\n");
+    h.expect("sha.big_pipe_tag", "cat /sbig | sha256sum --tag", 0, "SHA256 (-) = 2e57c67a8bbe706a08d6638ec67da02b67b3743ae7d35948cbcf8d1f45cae0a5\n");
+    h.expect("sha.big_roundtrip", "sha256sum /sbig > /sbig.list; sha256sum -c /sbig.list", 0, "/sbig: OK\n");
+
+    /* ---- sha256sum: operand and option errors ----------------------- */
+    h.expect("sha.missing", "sha256sum /nope500", 1, "sha256sum: /nope500: no such file\n");
+    h.expect("sha.missing_continue", "sha256sum /nope500 /q1", 1, "sha256sum: /nope500: no such file\nca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\n");
+    h.expect("sha.directory", "sha256sum /", 1, "sha256sum: /: is a directory\n");
+    h.expect("sha.directory_continue", "sha256sum / /q1", 1, "sha256sum: /: is a directory\nca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\n");
+    h.expect("sha.bad_short", "sha256sum -x", 2, &format!("sha256sum: invalid option -- 'x'\n{}", USAGE));
+    h.expect("sha.bad_long", "sha256sum --bogus", 2, &format!("sha256sum: unrecognized option '--bogus'\n{}", USAGE));
+    h.expect("sha.bool_arg", "sha256sum --tag=1 /qx", 2, &format!("sha256sum: option '--tag' doesn't allow an argument\n{}", USAGE));
+    h.expect("sha.zero_arg", "sha256sum --zero=1 /qx", 2, &format!("sha256sum: option '--zero' doesn't allow an argument\n{}", USAGE));
+
+    /* ---- sha256sum -c: matching, quiet, status, stdin list ---------- */
+    h.expect("sha.check_setup", "sha256sum /q3 > /qlist; sha256sum -c /qlist", 0, "/q3: OK\n");
+    h.expect("sha.check_long", "sha256sum --check /qlist", 0, "/q3: OK\n");
+    h.expect("sha.check_stdin_list", "cat /qlist | sha256sum -c", 0, "/q3: OK\n");
+    h.expect("sha.check_dash_list", "cat /qlist | sha256sum -c -", 0, "/q3: OK\n");
+    h.expect("sha.check_quiet", "sha256sum -c --quiet /qlist", 0, "");
+    h.expect("sha.check_status", "sha256sum -c --status /qlist", 0, "");
+    h.expect("sha.check_tag_mode", "sha256sum --tag /qx > /qtag; sha256sum -c /qtag", 0, "/qx: OK\n");
+    h.expect("sha.check_binary_mode", "sha256sum -b /q1 > /qbin; sha256sum -c /qbin", 0, "/q1: OK\n");
+    h.expect("sha.check_crlf", "printf 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /q3\\r\\n' > /qcr; sha256sum -c /qcr", 0, "/q3: OK\n");
+    h.expect("sha.check_upper_hex", "printf 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  /q3\\n' > /qup; sha256sum -c /qup", 0, "/q3: OK\n");
+    h.expect("sha.check_relative", "mkdir -p /sr500; cd /sr500; printf 'abc' > f; sha256sum f > list; sha256sum -c list", 0, "f: OK\n");
+    h.expect("sha.check_multi_lists", "sha256sum -c /qlist /qtag", 0, "/q3: OK\n/qx: OK\n");
+
+    /* ---- sha256sum -c: mismatch and unreadable entries -------------- */
+    h.expect("sha.check_changed_setup", "printf 'abd' > /q3; sha256sum -c /qlist", 1, "/q3: FAILED\nsha256sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha.check_changed_quiet", "sha256sum -c --quiet /qlist", 1, "/q3: FAILED\nsha256sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha.check_changed_status", "sha256sum -c --status /qlist", 1, "");
+    h.expect("sha.check_plural_setup", "printf 'a' > /qa1; printf 'b' > /qa2; sha256sum /qa1 /qa2 > /qm2; printf 'x' > /qa1; printf 'y' > /qa2; sha256sum -c /qm2", 1, "/qa1: FAILED\n/qa2: FAILED\nsha256sum: WARNING: 2 computed checksums did NOT match\n");
+    h.expect("sha.check_gone", "printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /gone500\\n' > /qgone; sha256sum -c /qgone", 1, "sha256sum: /gone500: no such file\n/gone500: FAILED open or read\nsha256sum: WARNING: 1 listed file could not be read\n");
+    h.expect("sha.check_gone_ignore", "sha256sum -c --ignore-missing /qgone", 0, "");
+    h.expect("sha.check_gone_ignore_mix", "printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /gone500\\nca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\\n' > /qgi; sha256sum -c --ignore-missing /qgi", 0, "/q1: OK\n");
+
+    /* ---- sha256sum -c: malformed lists and warn/strict -------------- */
+    h.expect("sha.check_malformed", "printf 'not a checksum\\n' > /qbad; sha256sum -c /qbad", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_malformed_strict", "sha256sum -c --strict /qbad", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_malformed_quiet", "sha256sum -c --quiet /qbad", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_malformed_status", "sha256sum -c --status /qbad", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_malformed_warn", "sha256sum -c --warn /qbad", 1, "sha256sum: /qbad: 1: improperly formatted SHA256 checksum line\nsha256sum: /qbad: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_empty_list", "printf '' > /qempty; sha256sum -c /qempty", 1, "sha256sum: /qempty: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_empty_stdin", "printf '' | sha256sum -c", 1, "sha256sum: 'standard input': no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_bad_stdin", "printf 'not a checksum\\n' | sha256sum -c", 1, "sha256sum: 'standard input': no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_mixed_lines", "sha256sum /q1 > /qmix; printf 'bad1\\nbad2\\n' >> /qmix; sha256sum -c /qmix", 0, "/q1: OK\nsha256sum: WARNING: 2 lines are improperly formatted\n");
+    h.expect("sha.check_mixed_warn", "sha256sum -c --warn /qmix", 0, "/q1: OK\nsha256sum: /qmix: 2: improperly formatted SHA256 checksum line\nsha256sum: /qmix: 3: improperly formatted SHA256 checksum line\nsha256sum: WARNING: 2 lines are improperly formatted\n");
+    h.expect("sha.check_mixed_strict", "sha256sum -c --strict /qmix", 1, "/q1: OK\nsha256sum: WARNING: 2 lines are improperly formatted\n");
+    h.expect("sha.check_two_bad_lists", "sha256sum -c /qbad /qempty", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\nsha256sum: /qempty: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_bad_and_good_lists", "sha256sum -c /qbad /qlist", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n/q3: FAILED\nsha256sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha.check_list_missing", "sha256sum -c /nolist500", 1, "sha256sum: /nolist500: no such file\n");
+    h.expect("sha.check_list_dir", "sha256sum -c /", 1, "sha256sum: /: is a directory\n");
+    h.expect("sha.check_badopt", "sha256sum -c -x", 2, &format!("sha256sum: invalid option -- 'x'\n{}", USAGE));
+    h.expect("sha.tag_check_conflict", "sha256sum --tag -c /qlist", 1, "sha256sum: the --tag option is meaningless when verifying checksums\nTry 'sha256sum --help' for more information.\n");
+    h.expect("sha.zero_check_conflict", "sha256sum -c -z /qlist", 1, "sha256sum: the --zero option is not supported when verifying checksums\nTry 'sha256sum --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
