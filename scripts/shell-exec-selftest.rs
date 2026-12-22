@@ -1230,6 +1230,7 @@ fn main() {
     test_shell_posix_532(&mut h);
     test_shell_posix_533(&mut h);
     test_shell_posix_534(&mut h);
+    test_shell_posix_535(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8718,6 +8719,52 @@ fn test_shell_posix_534(h: &mut Harness) {
         0,
         "P\np\n",
     );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_535(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedrange0.setup",
+        "mkdir -p /sl535; printf 'a\\nb\\nc\\n' > /sl535/abc; printf 'a\\nb\\n' > /sl535/ab; printf 'x\\ny\\nz\\n' > /sl535/xyz; printf 'p\\nq\\nr\\n' > /sl535/ip; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU 0,/re/ range starts before line 1 ---------------------- */
+    h.expect("sedrange0.zero_a", "sed -n '0,/a/p' /sl535/abc", 0, "a\n");
+    h.expect("sedrange0.zero_b", "sed -n '0,/b/p' /sl535/abc", 0, "a\nb\n");
+    h.expect("sedrange0.zero_c", "sed -n '0,/c/p' /sl535/abc", 0, "a\nb\nc\n");
+    h.expect("sedrange0.zero_nomatch", "sed -n '0,/z/p' /sl535/abc", 0, "a\nb\nc\n");
+    h.expect("sedrange0.zero_neg", "sed -n '0,/b/!p' /sl535/abc", 0, "c\n");
+    h.expect("sedrange0.zero_a_neg", "sed -n '0,/a/!p' /sl535/abc", 0, "b\nc\n");
+    h.expect("sedrange0.zero_nomatch_neg", "sed -n '0,/z/!p' /sl535/abc", 0, "");
+    h.expect("sedrange0.zero_group", "sed -n '0,/b/ {p}' /sl535/abc", 0, "a\nb\n");
+    h.expect("sedrange0.zero_spaces", "sed -n '0 , /b/ p' /sl535/abc", 0, "a\nb\n");
+    h.expect("sedrange0.zero_delete", "sed '0,/b/d' /sl535/abc", 0, "c\n");
+    h.expect(
+        "sedrange0.zero_inplace",
+        "cp /sl535/ip /sl535/ip2; sed -i '0,/q/d' /sl535/ip2; cat /sl535/ip2",
+        0,
+        "r\n",
+    );
+    h.expect("sedrange0.zero_chain", "sed -n '0,/b/p; 0,/c/p' /sl535/abc", 0, "a\na\nb\nb\nc\n");
+    h.expect("sedrange0.zero_after_p", "sed -n '1p; 0,/b/p' /sl535/abc", 0, "a\na\nb\n");
+    h.expect("sedrange0.zero_separate", "sed -s -n '0,/b/p' /sl535/ab /sl535/xyz", 0, "a\nb\nx\ny\nz\n");
+    h.expect("sedrange0.zero_z", "printf 'a\\0b\\0c\\0' | sed -z -n '0,/b/p'", 0, "a\0b\0");
+
+    /* ---- GNU accepts line address 0 as second address -------------- */
+    h.expect("sedrange0.one_zero", "sed -n '1,0p' /sl535/abc", 0, "a\n");
+    h.expect("sedrange0.two_zero", "sed -n '2,0p' /sl535/abc", 0, "b\n");
+
+    /* ---- invalid uses of line address 0 ----------------------------- */
+    let zerr = "sed: invalid line address 0\n";
+    h.expect("sedrange0.err_alone", "sed -n '0p' /sl535/abc", 1, zerr);
+    h.expect("sedrange0.err_line2", "sed -n '0,2p' /sl535/abc", 1, zerr);
+    h.expect("sedrange0.err_last", "sed -n '0,$p' /sl535/abc", 1, zerr);
+    h.expect("sedrange0.err_zero_zero", "sed -n '0,0p' /sl535/abc", 1, zerr);
 
     h.sh = Shell::new(0);
 }

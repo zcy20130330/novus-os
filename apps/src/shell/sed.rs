@@ -11,7 +11,7 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
-//! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! range, `0,/re/` and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
@@ -1291,10 +1291,6 @@ impl<'a> ParseCtx<'a> {
                 v = v.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
                 self.pos += 1;
             }
-            if v == 0 {
-                self.fail("invalid line address 0");
-                return None;
-            }
             return Some(Addr { kind: A_LINE, num: v, re: 0 });
         }
         if b == b'$' {
@@ -1376,13 +1372,21 @@ impl<'a> ParseCtx<'a> {
             }
             if let Some(a) = a1 {
                 cmd.a1 = a;
+                let zero_first = a.kind == A_LINE && a.num == 0;
                 while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
                     self.pos += 1;
                 }
                 if self.pos < self.buf.len() && self.buf[self.pos] == b',' {
                     self.pos += 1;
                     match self.parse_addr() {
-                        Some(a2) => cmd.a2 = a2,
+                        Some(a2) => {
+                            let bad_zero = zero_first && a2.kind != A_RE;
+                            if bad_zero {
+                                self.fail("invalid line address 0");
+                                return false;
+                            }
+                            cmd.a2 = a2;
+                        }
                         None => {
                             if !self.err {
                                 self.fail("missing second address");
@@ -1390,6 +1394,9 @@ impl<'a> ParseCtx<'a> {
                             return false;
                         }
                     }
+                } else if zero_first {
+                    self.fail("invalid line address 0");
+                    return false;
                 }
             }
             while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
@@ -3152,8 +3159,19 @@ fn run_script(
             let mut range_end_now = true;
             if parent_active {
                 if has_a2 {
+                    let zero_start = c.a1.kind == A_LINE && c.a1.num == 0 && r.lineno == 1;
                     if !in_range[ci] {
-                        if has_a1 && addr_matches(&c.a1, line_bytes, r.lineno, r.is_last) {
+                        if zero_start {
+                            matched = true;
+                            let end = addr_matches(&c.a2, line_bytes, r.lineno, r.is_last);
+                            if end {
+                                in_range[ci] = false;
+                                range_end_now = true;
+                            } else {
+                                in_range[ci] = true;
+                                range_end_now = false;
+                            }
+                        } else if has_a1 && addr_matches(&c.a1, line_bytes, r.lineno, r.is_last) {
                             matched = true;
                             let immediate = match c.a2.kind {
                                 A_LINE => r.lineno >= c.a2.num as usize,
