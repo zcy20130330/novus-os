@@ -1190,6 +1190,7 @@ fn main() {
     test_shell_posix_491(&mut h);
     test_shell_posix_492(&mut h);
     test_shell_posix_493(&mut h);
+    test_shell_posix_494(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5777,6 +5778,55 @@ fn test_shell_posix_493(h: &mut Harness) {
     h.expect("paste.missing_d_long", "paste --delimiters", 2, "paste: option '--delimiters' requires an argument\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
     h.expect("paste.long_arg_bool", "paste --serial=x", 2, "paste: option '--serial' doesn't allow an argument\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
     h.expect("paste.delim_trailing_bs", "paste -d 'x\\' /p1", 1, "paste: delimiter list ends with an unescaped backslash: x\\\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 494: `tee` builtin.
+fn test_shell_posix_494(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* Copy stdin to stdout and to every operand. */
+    h.expect("tee.stdout_only", "printf 'a\\nb\\n' | tee", 0, "a\nb\n");
+    h.expect("tee.one_file", "printf 'a\\nb\\n' | tee /t1; cat /t1", 0, "a\nb\na\nb\n");
+    h.expect("tee.two_files", "printf 'x\\ny\\n' | tee /t2 /t3; cat /t2 /t3", 0, "x\ny\nx\ny\nx\ny\n");
+    h.expect("tee.empty_input", "printf 'old\\n' > /t4; printf '' | tee /t4; wc -c < /t4", 0, "0\n");
+    h.expect("tee.truncates", "printf 'long-old\\n' > /t5; printf 'z\\n' | tee /t5 > /dev/null; cat /t5", 0, "z\n");
+    h.expect("tee.append", "printf 'a\\n' > /t6; printf 'b\\n' | tee -a /t6 > /dev/null; cat /t6", 0, "a\nb\n");
+    h.expect("tee.append_empty", "printf 'a\\n' > /t7; printf '' | tee -a /t7 > /dev/null; cat /t7", 0, "a\n");
+    h.expect("tee.cluster", "printf 'q\\n' > /t8; printf 'r\\n' | tee -ai /t8 > /dev/null; cat /t8", 0, "q\nr\n");
+    h.expect("tee.ignore", "printf 'm\\n' | tee -i /t9; cat /t9", 0, "m\nm\n");
+    h.expect("tee.p_flag", "printf 'p\\n' | tee -p /t10; cat /t10", 0, "p\np\n");
+    h.expect("tee.long_append", "printf '1\\n' > /t11; printf '2\\n' | tee --append /t11 > /dev/null; cat /t11", 0, "1\n2\n");
+    h.expect("tee.long_ignore", "printf 'k\\n' | tee --ignore-interrupts /t12; cat /t12", 0, "k\nk\n");
+    h.expect("tee.long_output_error", "printf 'o\\n' | tee --output-error=warn /t13; cat /t13", 0, "o\no\n");
+    h.expect("tee.options_after", "printf 'a\\n' > /t14; printf 'b\\n' | tee /t14 -a > /dev/null; cat /t14", 0, "a\nb\n");
+
+    /* Large input must be split into short device writes without losing tail. */
+    h.expect("tee.large_size", "seq 1 2000 > /tbig0; cat /tbig0 | tee /tbig1 | wc -c", 0, "8893\n");
+    h.expect("tee.large_file", "cat /tbig1 | wc -c", 0, "8893\n");
+    h.expect("tee.large_tail", "cat /tbig1 | tail -1", 0, "2000\n");
+
+    /* `--` and a bare `-` are operands, not options. */
+    h.expect("tee.dashdash", "printf 'd\\n' | tee -- /t15; cat /t15", 0, "d\nd\n");
+    h.expect("tee.dash_file", "mkdir -p /td; cd /td; printf 'u\\n' | tee - > /dev/null; cat /td/-", 0, "u\n");
+    h.expect("tee.dashdash_badopt", "cd /; printf 'v\\n' | tee -- -q > /dev/null; cat /-q", 0, "v\n");
+
+    /* Bad operands are reported, the remaining streams still get the data. */
+    h.expect("tee.missing_dir", "printf 'e\\n' | tee /nodir/f /t16", 1, "tee: /nodir/f: cannot open\ne\n");
+    h.expect("tee.missing_file_created", "cat /t16", 0, "e\n");
+    h.expect("tee.directory", "printf 'e\\n' | tee / /t17", 1, "tee: /: is a directory\ne\n");
+h.expect("tee.directory_file", "cat /t17", 0, "e\n");
+    h.expect("tee.multi_error", "printf 'w\\n' | tee /nodir494/a /t18 /nodir494/b", 1,
+             "tee: /nodir494/a: cannot open\ntee: /nodir494/b: cannot open\nw\n");
+    h.expect("tee.multi_error_file", "cat /t18", 0, "w\n");
+
+    /* Option errors. */
+    h.expect("tee.bad_short", "tee -x", 2, "tee: invalid option -- 'x'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
+    h.expect("tee.bad_cluster", "tee -ax", 2, "tee: invalid option -- 'x'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
+    h.expect("tee.bad_long", "tee --bogus", 2, "tee: unrecognized option '--bogus'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
+    h.expect("tee.long_arg_bool", "tee --append=1", 2, "tee: option '--append' doesn't allow an argument\nusage: tee [-a] [-i] [-p] [FILE...]\n");
 
     h.sh = Shell::new(0);
 }
