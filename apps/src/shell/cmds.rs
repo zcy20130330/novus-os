@@ -893,6 +893,11 @@ fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
 
 /* ---- printf ------------------------------------------------------------ */
 
+/// Upper bound for a literal or `*` field width/precision in `printf`.
+/// The formatter streams padding in 32-byte chunks, so this is only a guard
+/// against runaway output (e.g. `%999999999999d`) rather than a buffer limit.
+const PF_FIELD_LIMIT: usize = 1_000_000;
+
 /// Write `n` copies of `c` to `out`.
 fn put_n(out: &mut dyn Sink, c: u8, mut n: usize) {
     let mut buf = [0u8; 32];
@@ -2251,23 +2256,17 @@ fn pf_int(
     for k in 0..n {
         buf[k] = rev[n - 1 - k];
     }
-    let mut dlen = n;
+    let dlen = n;
     let mut zero = zero;
+    let mut prec_pad = 0usize;
     if let Some(p) = prec {
         /* A precision on an integer conversion is the minimum digit count
-         * and turns the `0` flag off (C printf rules). */
+         * and turns the `0` flag off (C printf rules). The zeros are streamed
+         * instead of being copied into buf, so precision is not capped by the
+         * 24-byte digit buffer. */
         zero = false;
-        if dlen < p {
-            let pad = p - dlen;
-            if pad + dlen <= buf.len() {
-                for k in (0..dlen).rev() {
-                    buf[k + pad] = buf[k];
-                }
-                for k in 0..pad {
-                    buf[k] = b'0';
-                }
-                dlen += pad;
-            }
+        if p > dlen {
+            prec_pad = p - dlen;
         }
     }
     let mut prefix = [0u8; 3];
@@ -2287,12 +2286,28 @@ fn pf_int(
             prefix[plen] = b'0';
             prefix[plen + 1] = if upper { b'X' } else { b'x' };
             plen += 2;
-        } else if base == 8 && (dlen == 0 || buf[0] != b'0') {
+        } else if base == 8 && prec_pad == 0 && (dlen == 0 || buf[0] != b'0') {
             prefix[plen] = b'0';
             plen += 1;
         }
     }
-    put_padded(out, &prefix[..plen], &buf[..dlen], width, left, zero);
+    let total = plen.saturating_add(prec_pad).saturating_add(dlen);
+    let pad = width.saturating_sub(total);
+    if left {
+        out.write(&prefix[..plen]);
+        put_n(out, b'0', prec_pad);
+        out.write(&buf[..dlen]);
+        put_n(out, b' ', pad);
+    } else if zero {
+        out.write(&prefix[..plen]);
+        put_n(out, b'0', pad.saturating_add(prec_pad));
+        out.write(&buf[..dlen]);
+    } else {
+        put_n(out, b' ', pad);
+        out.write(&prefix[..plen]);
+        put_n(out, b'0', prec_pad);
+        out.write(&buf[..dlen]);
+    }
 }
 
 /// Emit a string with `prec` as a maximum byte count and `width` as the
@@ -2651,17 +2666,17 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                 let w = pf_signed(&pf_num(next_arg(args, &mut ai), out, &mut status));
                 if w < 0 {
                     left = true;
-                    width = w.wrapping_neg().min(4096) as usize;
+                    width = (w.unsigned_abs() as usize).min(PF_FIELD_LIMIT);
                 } else {
-                    width = (w as usize).min(4096);
+                    width = (w as usize).min(PF_FIELD_LIMIT);
                 }
             } else {
                 while k < fmt.len() && fmt[k].is_ascii_digit() {
-                    width = width.saturating_mul(10).saturating_add((fmt[k] - b'0') as usize);
+                    width = width
+                        .saturating_mul(10)
+                        .saturating_add((fmt[k] - b'0') as usize)
+                        .min(PF_FIELD_LIMIT);
                     k += 1;
-                }
-                if width > 4096 {
-                    width = 4096;
                 }
             }
             let mut prec: Option<usize> = None;
@@ -2671,15 +2686,18 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                     k += 1;
                     let pv = pf_signed(&pf_num(next_arg(args, &mut ai), out, &mut status));
                     if pv >= 0 {
-                        prec = Some((pv as usize).min(4096));
+                        prec = Some((pv as usize).min(PF_FIELD_LIMIT));
                     }
                 } else {
                     let mut p = 0usize;
                     while k < fmt.len() && fmt[k].is_ascii_digit() {
-                        p = p.saturating_mul(10).saturating_add((fmt[k] - b'0') as usize);
+                        p = p
+                            .saturating_mul(10)
+                            .saturating_add((fmt[k] - b'0') as usize)
+                            .min(PF_FIELD_LIMIT);
                         k += 1;
                     }
-                    prec = Some(p.min(4096));
+                    prec = Some(p);
                 }
             }
             while k < fmt.len() && matches!(fmt[k], b'h' | b'l' | b'L' | b'j' | b'z' | b't') {

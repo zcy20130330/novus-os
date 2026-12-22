@@ -1202,6 +1202,7 @@ fn main() {
     test_shell_posix_504(&mut h);
     test_shell_posix_505(&mut h);
     test_shell_posix_506(&mut h);
+    test_shell_posix_507(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7167,6 +7168,52 @@ fn test_shell_posix_506(h: &mut Harness) {
     h.expect("sort.version_after_op", "sort /sg506 --version", 0, "sort (Novus OS nsh) 1.0\n");
     h.expect("sort.g_equals_arg", "sort --general-numeric-sort=1", 2, "sort: option '--general-numeric-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
     h.expect("sort.help_equals_arg", "sort --help=1", 2, "sort: option '--help' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 507: printf no longer clamps field width/precision at 4096, and
+/// integer precision zero-padding is streamed instead of being dropped when
+/// it exceeds the 24-byte digit buffer. Covers `%s`/`%d`/`%x`/`%o`/`%c`/`%q`/
+/// `%b` widths, star widths/precisions, precision + width/flags interactions.
+fn test_shell_posix_507(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- small reference forms (GNU-verified expected strings) ------ */
+    h.expect("pf507.small_int_prec", "printf '%.3d|%.0d|%5.3d|%08.3d|%#.5o|%#.0o\\n' 7 0 7 7 10 0", 0, "007||  007|     007|00012|0\n");
+    h.expect("pf507.neg_prec", "printf '%.5d|%-8.3d|%08.3d|\\n' -7 7 7", 0, "-00007|007     |     007|\n");
+    h.expect("pf507.star_prec_neg", "printf '<%.*d>|<%0*d>|<%*c>\\n' -3 7 8 42 5 x", 0, "<7>|<00000042>|<    x>\n");
+    h.expect("pf507.basic_width_still", "printf '%05d|%-5d|%*d|\\n' 42 42 5 42", 0, "00042|42   |   42|\n");
+
+    /* ---- widths beyond the old 4096 cap ----------------------------- */
+    h.expect("pf507.s_width_10000", "printf '%10000s' x | wc -c", 0, "10000\n");
+    h.expect("pf507.s_left_width_10000", "printf '%-10000s' x | wc -c", 0, "10000\n");
+    h.expect("pf507.s_prec_width_10000", "printf '%10000.3s' abcdef | wc -c", 0, "10000\n");
+    h.expect("pf507.d_zero_width_10000", "printf '%010000d' 42 | wc -c", 0, "10000\n");
+    h.expect("pf507.d_space_width_10000", "printf '%10000d' -42 | wc -c", 0, "10000\n");
+    h.expect("pf507.x_alt_width_10000", "printf '%#010000x' 255 | wc -c", 0, "10000\n");
+    h.expect("pf507.c_width_10000", "printf '%10000c' x | wc -c", 0, "10000\n");
+    h.expect("pf507.q_width_10000", "printf '%10000q' 'a b' | wc -c", 0, "10000\n");
+    h.expect("pf507.b_width_10000", "printf '%10000b' 'a\\tb' | wc -c", 0, "10000\n");
+    h.expect("pf507.star_width_10000", "printf '%*s' 10000 x | wc -c", 0, "10000\n");
+    h.expect("pf507.star_neg_width_10000", "printf '%*d' -10000 42 | wc -c", 0, "10000\n");
+
+    /* ---- precision beyond 4096 and beyond the 24-byte digit buffer -- */
+    h.expect("pf507.d_prec_10000", "printf '%.10000d' 1 | wc -c", 0, "10000\n");
+    h.expect("pf507.x_prec_10000", "printf '%.10000x' 0xff | wc -c", 0, "10000\n");
+    h.expect("pf507.o_alt_prec_10000", "printf '%#.10000o' 10 | wc -c", 0, "10000\n");
+    h.expect("pf507.x_alt_prec_10000", "printf '%#.10000x' 255 | wc -c", 0, "10002\n");
+    h.expect("pf507.star_prec_10000", "printf '%.*d' 10000 7 | wc -c", 0, "10000\n");
+    h.expect("pf507.d_prec_tail", "printf '%.10000d' 123 | tail -c 3", 0, "123");
+    h.expect("pf507.d_prec_zero_body_10000", "printf '%.10000d' 0 | wc -c", 0, "10000\n");
+    h.expect("pf507.d_prec_gt_width", "printf '%.10000d' 7 | wc -c", 0, "10000\n");
+
+    /* ---- width + precision combinations ----------------------------- */
+    h.expect("pf507.width_prec_int", "printf '<%12.5d>|<%-12.5d>|<%012.5d>\\n' 42 42 42", 0, "<       00042>|<00042       >|<       00042>\n");
+    h.expect("pf507.width_prec_str", "printf '<%12.3s>|<%-12.3s>\\n' abcdef abcdef", 0, "<         abc>|<abc         >\n");
+    h.expect("pf507.width_prec_alt", "printf '<%#12.5x>|<%#-12.5x>\\n' 255 255", 0, "<     0x000ff>|<0x000ff     >\n");
 
     h.sh = Shell::new(0);
 }
