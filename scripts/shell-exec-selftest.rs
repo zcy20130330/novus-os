@@ -1181,6 +1181,7 @@ fn main() {
     test_shell_posix_481(&mut h);
     test_shell_posix_482(&mut h);
     test_shell_posix_483(&mut h);
+    test_shell_posix_485(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2262,7 +2263,7 @@ fn test_shell_posix_456(h: &mut Harness) {
     h.expect("read.dd", "printf 'a b\\n' | read -- r1 r2; echo \"[$r1][$r2]\"", 0, "[a][b]\n");
     h.expect("read.err.ident", "printf 'a\\n' | read 1bad; echo rc=$?", 0, "read: 1bad: not a valid identifier\nrc=1\n");
     h.expect("read.err.long", "printf 'a\\n' | read abcdefghijklmnopq; echo rc=$?", 0, "read: abcdefghijklmnopq: name too long (max 16 bytes)\nrc=1\n");
-    h.expect("read.err.opt", "read -q x", 2, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\n");
+    h.expect("read.err.opt", "read -q x", 2, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\n");
     h.expect("read.err.trail", "printf 'a b\\n' | read zzr1 -r; echo \"rc=$? zzr1=[$zzr1]\"", 0, "read: -r: not a valid identifier\nrc=1 zzr1=[]\n");
 }
 
@@ -2717,16 +2718,16 @@ fn test_shell_posix_461(h: &mut Harness) {
     h.expect("read.nulskip", "printf 'a\\0b\\n' | read x; echo \"rc=$? x=[$x]\"", 0, "rc=0 x=[ab]\n");
 
     /* ---- bad options and bad counts ---- */
-    h.expect("read.err.d", "read -d; echo rc=$?", 0, "read: -d: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
-    h.expect("read.err.n", "read -n; echo rc=$?", 0, "read: -n: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
-    h.expect("read.err.N", "read -N; echo rc=$?", 0, "read: -N: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.d", "read -d; echo rc=$?", 0, "read: -d: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.n", "read -n; echo rc=$?", 0, "read: -n: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.N", "read -N; echo rc=$?", 0, "read: -N: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
     h.expect("read.err.num", "printf 'a\\n' | read -n abc x; echo rc=$?", 0, "read: abc: invalid number\nrc=1\n");
     h.expect("read.err.hex", "printf 'a\\n' | read -n 0x3 x; echo rc=$?", 0, "read: 0x3: invalid hex number\nrc=1\n");
     h.expect("read.err.empty", "printf 'a\\n' | read -N '' x; echo rc=$?", 0, "read: : invalid number\nrc=1\n");
     h.expect("read.err.neg", "printf 'a\\n' | read -n -1 x; echo rc=$?", 0, "read: -1: invalid number\nrc=1\n");
     h.expect("read.err.huge", "printf 'a\\n' | read -n 99999999999999999999 x; echo rc=$?", 0, "read: 99999999999999999999: invalid number\nrc=1\n");
     h.expect("read.err.cluster", "read -rnd : 2 x; echo rc=$?", 0, "read: d: invalid number\nrc=1\n");
-    h.expect("read.err.optcluster", "read -rq x; echo rc=$?", 0, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\nrc=2\n");
+    h.expect("read.err.optcluster", "read -rq x; echo rc=$?", 0, "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
     h.expect("read.err.recover", "echo ok", 0, "ok\n");
 }
 
@@ -5258,6 +5259,42 @@ fn test_shell_posix_483(h: &mut Harness) {
     /* A destination file still rejects a copy with several sources. */
     h.expect_out("cp.multi.notdir", "touch /w483/f1 /w483/f2 /w483/onefile; cp /w483/f1 /w483/f2 /w483/onefile",
                  "cp: target '/w483/onefile' is not a directory\n");
+
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 485: `read -p prompt`.
+/// Bash's `-p` writes the prompt before consuming input; nsh rejected it as an
+/// invalid option. The value may be attached (`-pP:`) or a separate argument,
+/// and clusters with other options (`-rsp`). Like bash, the prompt is printed
+/// only after options and variable names validate, so a bad option or invalid
+/// identifier produces its diagnostic without a stray prompt. The prompt is
+/// written through the command's sink with no added newline.
+fn test_shell_posix_485(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("readp.basic", "printf 'abc def\\n' | read -p 'P: ' x y; echo rc=$? x=[$x] y=[$y]", 0,
+             "P: rc=0 x=[abc] y=[def]\n");
+    h.expect("readp.attached", "printf 'v\\n' | read -p'P:' z; echo rc=$? z=[$z]", 0,
+             "P:rc=0 z=[v]\n");
+    h.expect("readp.reply", "printf 'line\\n' | read -p '> '; echo rc=$? r=[$REPLY]", 0,
+             "> rc=0 r=[line]\n");
+    h.expect("readp.cluster", "printf 'q\\n' | read -srp 'Q? ' w; echo rc=$? w=[$w]", 0,
+             "Q? rc=0 w=[q]\n");
+    h.expect("readp.noprompt", "printf 'v\\n' | read -p '' z; echo rc=$? z=[$z]", 0,
+             "rc=0 z=[v]\n");
+    h.expect("readp.eof", "read -p 'E: ' e < /dev/null; echo rc=$? e=[$e]", 0,
+             "E: rc=1 e=[]\n");
+    h.expect("readp.withd", "printf 'a:b' | read -p 'D: ' -d : x; echo rc=$? x=[$x]", 0,
+             "D: rc=0 x=[a]\n");
+    h.expect("readp.err.missing", "read -p; echo rc=$?", 0,
+             "read: -p: option requires an argument\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
+    h.expect("readp.err.ident", "printf 'x\\n' | read -p 'BAD: ' 1bad; echo rc=$?", 0,
+             "read: 1bad: not a valid identifier\nrc=1\n");
+    h.expect("readp.err.opt", "read -p 'BAD: ' -q x; echo rc=$?", 0,
+             "read: -q: invalid option\nread: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\nrc=2\n");
 
     h.sh = Shell::new(0);
 }

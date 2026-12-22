@@ -7758,7 +7758,7 @@ fn read_count(s: &[u8]) -> Option<usize> {
     Some(v)
 }
 
-/// `read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]`: read
+/// `read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]`: read
 /// input from standard input and split it on the characters listed in `$IFS`
 /// (unset means space/tab/newline, an empty value turns splitting off) into
 /// the named variables; the last name takes the rest of the line (see the
@@ -7770,8 +7770,8 @@ fn read_count(s: &[u8]) -> Option<usize> {
 /// (an empty DELIM means NUL); `-n nchars` stops after nchars characters or
 /// at the delimiter, whichever comes first; `-N nchars` reads exactly nchars
 /// characters with no delimiter and no IFS splitting (all of it goes to the
-/// first name); `-s` is accepted as a no-op because nsh never echoes the
-/// input it reads. Characters are counted as UTF-8 sequences the way bash
+/// first name); `-p prompt` writes the prompt to the output before reading;
+/// `-s` is accepted as a no-op because nsh never echoes the input it reads. Characters are counted as UTF-8 sequences the way bash
 /// counts them in a UTF-8 locale; NUL bytes in the input are skipped unless
 /// NUL is the delimiter (bash's read.def). A count of 0 returns at once with
 /// empty values, as bash 5.3 does.
@@ -7784,6 +7784,7 @@ fn read_count(s: &[u8]) -> Option<usize> {
 /// bash 5.3.
 fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut raw = false;
+    let mut prompt: Option<&[u8]> = None;
     let mut delim = b'\n';
     let mut ignore_delim = false;
     let mut nlimit: Option<usize> = None;
@@ -7803,7 +7804,7 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
                     b'r' => raw = true,
                     /* Never echoed by nsh, so there is nothing to silence. */
                     b's' => {}
-                    b'd' | b'n' | b'N' => {
+                    b'd' | b'n' | b'N' | b'p' => {
                         /* The value is the rest of this word (`-d:`, `-n2`),
                          * or the next argument (`-d :`, `-n 3`). */
                         let val: &[u8] = if ci < a.len() {
@@ -7817,11 +7818,13 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
                             puts(out, "read: -");
                             putc(out, f);
                             puts(out, ": option requires an argument\n");
-                            puts(out, "read: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\n");
+                            puts(out, "read: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\n");
                             return 2;
                         };
                         if f == b'd' {
                             delim = if val.is_empty() { 0 } else { val[0] };
+                        } else if f == b'p' {
+                            prompt = Some(val);
                         } else {
                             match read_count(val) {
                                 Some(v) => {
@@ -7848,7 +7851,7 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
                         puts(out, "read: -");
                         putc(out, f);
                         puts(out, ": invalid option\n");
-                        puts(out, "read: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [--] [name ...]\n");
+                        puts(out, "read: usage: read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [--] [name ...]\n");
                         return 2;
                     }
                 }
@@ -7881,6 +7884,13 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
     if no_names {
         names[0] = b"REPLY";
         nn = 1;
+    }
+
+    /* -p writes the prompt before any input is read, and only after the
+     * option and name checks above have passed: bash reports a bad option or
+     * identifier without printing the prompt. */
+    if let Some(p) = prompt {
+        out.write(p);
     }
 
     let delim_opt: Option<u8> = if ignore_delim { None } else { Some(delim) };
