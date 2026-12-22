@@ -3,7 +3,7 @@
 //! nsh had no `sed` builtin, so `sed 's/a/b/g' file`, `sed -n '2p'` and
 //! similar pipelines failed with "sed: command not found". This implementation
 //! is allocator-free: input and script live in fixed static buffers, and a
-//! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`,
+//! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`, GNU word/space classes and boundaries `\b`/`\B`/`\<`/`\>`/`\w`/`\W`/`\s`/`\S`,
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements (including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
@@ -42,6 +42,14 @@ const K_CLASS: u8 = 2;
 const K_GROUP: u8 = 3;
 const K_BOL: u8 = 4;
 const K_EOL: u8 = 5;
+const K_WBOUND: u8 = 6;
+const K_NWBOUND: u8 = 7;
+const K_WSTART: u8 = 8;
+const K_WEND: u8 = 9;
+const K_WORD: u8 = 10;
+const K_NWORD: u8 = 11;
+const K_SPACE: u8 = 12;
+const K_NSPACE: u8 = 13;
 
 /* command kinds */
 const C_SUB: u8 = 1;
@@ -236,6 +244,13 @@ fn bit_get(bits: &[u64; 4], b: u8) -> bool {
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
+fn is_space_byte(b: u8) -> bool {
+    b == b' ' || (b >= 9 && b <= 13)
+}
+fn is_boundary_kind(kind: u8) -> bool {
+    kind == K_BOL || kind == K_EOL || kind == K_WBOUND || kind == K_NWBOUND
+        || kind == K_WSTART || kind == K_WEND
+}
 
 fn add_posix_class(bits: &mut [u64; 4], name: &[u8]) -> bool {
     let mut b = 0u16;
@@ -409,7 +424,7 @@ impl<'a> ReParser<'a> {
             return Some(());
         }
         let kind = self.prog.nodes[node as usize].kind;
-        if kind == K_BOL || kind == K_EOL {
+        if is_boundary_kind(kind) {
             return Some(());
         }
         let b = self.pat[self.pos];
@@ -648,7 +663,21 @@ impl<'a> ReParser<'a> {
                 n.child_len = cl;
                 return self.add_node(n);
             }
+            let gnu_kind = match c {
+                b'b' => Some(K_WBOUND),
+                b'B' => Some(K_NWBOUND),
+                b'<' => Some(K_WSTART),
+                b'>' => Some(K_WEND),
+                b'w' => Some(K_WORD),
+                b'W' => Some(K_NWORD),
+                b's' => Some(K_SPACE),
+                b'S' => Some(K_NSPACE),
+                _ => None,
+            };
             self.pos += 2;
+            if let Some(gk) = gnu_kind {
+                return self.add_node(ReNode::simple(gk, 0));
+            }
             let lit = decode_escape(c);
             return self.add_node(ReNode::simple(K_LIT, lit));
         }
@@ -822,6 +851,38 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, st: &Matc
                 None
             }
         }
+        K_WBOUND => {
+            let pw = pos > 0 && is_word(line[pos - 1]);
+            let nw = pos < line.len() && is_word(line[pos]);
+            if pw != nw { Some(pos) } else { None }
+        }
+        K_NWBOUND => {
+            let pw = pos > 0 && is_word(line[pos - 1]);
+            let nw = pos < line.len() && is_word(line[pos]);
+            if pw == nw { Some(pos) } else { None }
+        }
+        K_WSTART => {
+            let pw = pos > 0 && is_word(line[pos - 1]);
+            let nw = pos < line.len() && is_word(line[pos]);
+            if !pw && nw { Some(pos) } else { None }
+        }
+        K_WEND => {
+            let pw = pos > 0 && is_word(line[pos - 1]);
+            let nw = pos < line.len() && is_word(line[pos]);
+            if pw && !nw { Some(pos) } else { None }
+        }
+        K_WORD => {
+            if pos < line.len() && is_word(line[pos]) { Some(pos + 1) } else { None }
+        }
+        K_NWORD => {
+            if pos < line.len() && !is_word(line[pos]) { Some(pos + 1) } else { None }
+        }
+        K_SPACE => {
+            if pos < line.len() && is_space_byte(line[pos]) { Some(pos + 1) } else { None }
+        }
+        K_NSPACE => {
+            if pos < line.len() && !is_space_byte(line[pos]) { Some(pos + 1) } else { None }
+        }
         _ => None,
     }
 }
@@ -947,7 +1008,7 @@ fn match_chain(
         return match_group_quant(prog, node, next, line, pos, caps, st, depth);
     }
     /* Simple atom with min/max (each consuming match advances by 1). */
-    let is_anchor = node.kind == K_BOL || node.kind == K_EOL;
+    let is_anchor = is_boundary_kind(node.kind);
     if is_anchor {
         if node.min >= 1 && simple_match(prog, node, line, pos, st).is_none() {
             return None;

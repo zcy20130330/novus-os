@@ -1238,6 +1238,7 @@ fn main() {
     test_shell_posix_540(&mut h);
     test_shell_posix_541(&mut h);
     test_shell_posix_542(&mut h);
+    test_shell_posix_543(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9161,6 +9162,55 @@ fn test_shell_posix_542(h: &mut Harness) {
         0,
         "1\nF1\nF2\n2\n",
     );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_543(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedwb.setup",
+        "mkdir -p /swb543; printf 'foo foobar\\n' > /swb543/ip; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU word boundary escapes \b \B \< \> --------------------- */
+    h.expect("sedwb.b_foo", "printf 'foo foobar barfoo foo_bar xfoo\\n' | sed 's/\\bfoo\\b/X/g'", 0, "X foobar barfoo foo_bar xfoo\n");
+    h.expect("sedwb.angle_foo", "printf 'foo foobar barfoo foo_bar xfoo\\n' | sed 's/\\<foo\\>/X/g'", 0, "X foobar barfoo foo_bar xfoo\n");
+    h.expect("sedwb.wstart", "printf 'foo foobar barfoo bar\\n' | sed 's/\\<bar/X/g'", 0, "foo foobar Xfoo X\n");
+    h.expect("sedwb.wend", "printf 'foo foobar barfoo bar\\n' | sed 's/bar\\>/X/g'", 0, "foo fooX barfoo X\n");
+    h.expect("sedwb.nbound", "printf 'foo foobar barfoo xfoo\\n' | sed 's/\\Bfoo/X/g'", 0, "foo foobar barX xX\n");
+    h.expect("sedwb.all_bounds", "printf 'ab cd\\n' | sed 's/\\b/X/g'", 0, "XabX XcdX\n");
+    h.expect("sedwb.all_nonbounds", "printf 'ab cd\\n' | sed 's/\\B/X/g'", 0, "aXb cXd\n");
+    h.expect("sedwb.angles", "printf 'ab-cd __x\\n' | sed 's/\\</[/g; s/\\>/]/g'", 0, "[ab]-[cd] [__x]\n");
+    h.expect("sedwb.b_filter", "printf 'foo\\nfoobar\\n' | sed -n '/\\bfoo\\b/p'", 0, "foo\n");
+    h.expect("sedwb.wstart_word", "printf 'abc abcd\\n' | sed -n '/\\<abc\\>/p'", 0, "abc abcd\n");
+    h.expect("sedwb.wend_anchor", "printf 'abc abcd\\n' | sed 's/^abc\\>/X/'", 0, "X abcd\n");
+
+    /* ---- GNU \w \W \s \S escapes ----------------------------------- */
+    h.expect("sedwb.word_plus", "printf '!!abc-def__12...\\n' | sed 's/\\w\\+/X/g'", 0, "!!X-X...\n");
+    h.expect("sedwb.nword_plus", "printf 'abc  -def\\n' | sed 's/\\W\\+/X/g'", 0, "abcXdef\n");
+    h.expect("sedwb.space_plus", "printf 'a \\t b\\n' | sed 's/\\s\\+/X/g'", 0, "aXb\n");
+    h.expect("sedwb.nspace_plus", "printf '  ab cd  \\n' | sed 's/\\S\\+/X/g'", 0, "  X X  \n");
+    h.expect("sedwb.word_single", "printf 'a_1 -\\n' | sed 's/\\w/W/g'", 0, "WWW -\n");
+    h.expect("sedwb.nword_single", "printf 'a-b c\\n' | sed 's/\\W/_/g'", 0, "a_b_c\n");
+    h.expect("sedwb.space_single", "printf 'a \\t b\\n' | sed 's/\\s/_/g'", 0, "a___b\n");
+    h.expect("sedwb.nspace_single", "printf '  ab cd  \\n' | sed 's/\\S/_/g'", 0, "  __ __  \n");
+    h.expect("sedwb.word_bound_combo", "printf 'ab cd\\n' | sed 's/\\<\\w\\+/X/g'", 0, "X X\n");
+
+    /* ---- ERE mode, M mode, -i and replacement behavior ------------ */
+    h.expect("sedwb.ere_b", "printf 'foo foobar foo\\n' | sed -E 's/\\bfoo\\b/X/g'", 0, "X foobar X\n");
+    h.expect("sedwb.ere_w", "printf 'ab-cd\\n' | sed -E 's/\\w+/X/g'", 0, "X-X\n");
+    h.expect("sedwb.ere_s", "printf 'a \\t b\\n' | sed -E 's/\\s+/_/g'", 0, "a_b\n");
+    h.expect("sedwb.M_b", "printf 'a\\nb\\n' | sed -n 'N;s/^b\\b/X/Mp'", 0, "a\nX\n");
+    h.expect("sedwb.M_W", "printf 'a\\nb\\n' | sed -n 'N;s/a\\Wb/X/Mp'", 0, "X\n");
+    h.expect("sedwb.M_s", "printf 'a\\nb\\n' | sed -n 'N;s/a\\sb/X/Mp'", 0, "X\n");
+    h.expect("sedwb.M_S", "printf 'a\\nb\\n' | sed -n 'N;s/a\\Sb/X/Mp'", 0, "");
+    h.expect("sedwb.M_w", "printf 'a\\nb\\n' | sed -n 'N;s/a\\wb/X/Mp'", 0, "");
+    h.expect("sedwb.inplace", "sed -i 's/\\bfoo\\b/X/' /swb543/ip; cat /swb543/ip", 0, "X foobar\n");
+    h.expect("sedwb.repl_literal_b", "printf 'a\\n' | sed 's/a/\\b/'", 0, "b\n");
 
     h.sh = Shell::new(0);
 }
