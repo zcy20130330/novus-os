@@ -1180,6 +1180,7 @@ fn main() {
     test_shell_posix_480(&mut h);
     test_shell_posix_481(&mut h);
     test_shell_posix_482(&mut h);
+    test_shell_posix_483(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5211,5 +5212,52 @@ fn test_shell_posix_482(h: &mut Harness) {
              "<A B>\n");
 
     /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 483: `cp`/`mv` source names and destination directories.
+/// * When the destination is an existing directory, `mv` built the target as
+///   `join_path(dest, leaf)` without resolving it against the shell's cwd, so
+///   `cd /w; mv a dst` renamed `/w/a` to the relative path `dst/a` and failed
+///   (the kernel VFS only accepts absolute paths).
+/// * The same name extraction kept a trailing slash, so `cp -r src/ dst`
+///   produced an empty leaf, joined `dst/` back onto the destination itself
+///   and merged the contents into `dst` instead of creating `dst/src`; `mv`
+///   likewise tried to rename onto the destination directory. Both now use
+///   the last non-empty component, as POSIX/GNU do.
+fn test_shell_posix_483(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* Relative destination directory: resolved from the shell cwd. */
+    h.expect("mv.reldir.setup", "mkdir -p /w483/dst /w483/dst2; touch /w483/a /w483/b; cd /w483", 0, "");
+    h.expect("mv.reldir", "mv a dst; echo rc=$?", 0, "rc=0\n");
+    h.check("mv.reldir.state", sys::vfs::exists("/w483/dst/a") && !sys::vfs::exists("/w483/a"),
+            "relative destination dir not resolved from cwd");
+    h.expect("mv.reldir.slash", "mv b dst2/; echo rc=$?", 0, "rc=0\n");
+    h.check("mv.reldir.slash.state", sys::vfs::exists("/w483/dst2/b") && !sys::vfs::exists("/w483/b"),
+            "relative destination dir with trailing slash");
+
+    /* Trailing slash on a directory source: name is the directory itself. */
+    h.expect("cp.trailslash.setup",
+             "mkdir -p /w483/c1/sub /w483/cdst; echo hi > /w483/c1/sub/f; cp -r /w483/c1/ /w483/cdst", 0, "");
+    h.expect_out("cp.trailslash",
+                 "ls -R /w483/cdst",
+                 "/w483/cdst:\nc1\n\n/w483/cdst/c1:\nsub\n\n/w483/cdst/c1/sub:\nf\n");
+    h.expect_rc("cp.trailslash.content",
+                "test -f /w483/cdst/c1/sub/f", 0);
+
+    h.expect("mv.trailslash.setup",
+             "mkdir -p /w483/m1/sub /w483/mdst; echo hi > /w483/m1/sub/f; mv /w483/m1/ /w483/mdst", 0, "");
+    h.expect_out("mv.trailslash.tree",
+                 "ls -R /w483/mdst",
+                 "/w483/mdst:\nm1\n\n/w483/mdst/m1:\nsub\n\n/w483/mdst/m1/sub:\nf\n");
+    h.check("mv.trailslash.srcgone", !sys::vfs::exists("/w483/m1"), "mv trailing slash left source");
+
+    /* A destination file still rejects a copy with several sources. */
+    h.expect_out("cp.multi.notdir", "touch /w483/f1 /w483/f2 /w483/onefile; cp /w483/f1 /w483/f2 /w483/onefile",
+                 "cp: target '/w483/onefile' is not a directory\n");
+
     h.sh = Shell::new(0);
 }

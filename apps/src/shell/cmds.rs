@@ -107,6 +107,23 @@ fn join_path(parent: &[u8], name: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
+/// Last path component of a source operand for copying or moving it into an
+/// existing destination directory. Trailing slashes are stripped first, so
+/// `cp -r src/ dst` creates `dst/src` (not `dst` itself) and `mv src/ dst`
+/// renames `src` to `dst/src`, matching POSIX/GNU. A source that is only
+/// slashes yields an empty name and keeps the destination as written.
+fn source_leaf(src: &[u8]) -> &[u8] {
+    let mut end = src.len();
+    while end > 0 && src[end - 1] == b'/' {
+        end -= 1;
+    }
+    let mut i = end;
+    while i > 0 && src[i - 1] != b'/' {
+        i -= 1;
+    }
+    &src[i..end]
+}
+
 /// The applications `spawn_name` can start, in the kernel's own table order
 /// (`kernel/apps.c`). This list had drifted: `browser`, `hello`, `imgview`,
 /// `oobe` and `dwm` were registered and runnable, yet `which browser` said
@@ -3571,12 +3588,8 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         if dest_is_dir {
             let nm = match fs::stat(sap) {
                 Some(_) => {
-                    // derive name from source
-                    let mut i = args[k].len();
-                    while i > 0 && args[k][i - 1] != b'/' {
-                        i -= 1;
-                    }
-                    &args[k][i..]
+                    // derive name from source, ignoring trailing slashes
+                    source_leaf(args[k])
                 }
                 None => &[][..],
             };
@@ -3764,11 +3777,11 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         // destination) into a stack buffer so we need no allocation.
         let mut tbuf = [0u8; PATH_MAX];
         let tn = if dest_is_dir {
-            let mut i = src.len();
-            while i > 0 && src[i - 1] != b'/' {
-                i -= 1;
-            }
-            join_path(dest, &src[i..], &mut tbuf)
+            /* `dabs` is the destination directory normalized to an absolute
+             * path; joining the bare relative name onto `dest` (the old
+             * code) left the rename target relative, so `cd /w; mv a dst`
+             * asked the VFS to rename to the nonexistent `dst/a`. */
+            join_path(&dabs[..dn], source_leaf(src), &mut tbuf)
         } else {
             shell.abs_path(dest, &mut tbuf)
         };
