@@ -1228,6 +1228,7 @@ fn main() {
     test_shell_posix_530(&mut h);
     test_shell_posix_531(&mut h);
     test_shell_posix_532(&mut h);
+    test_shell_posix_533(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8610,5 +8611,73 @@ fn test_shell_posix_532(h: &mut Harness) {
     h.expect("sedsb.u_sandbox_reject", "printf 'a\\n' | sed -u --sandbox 'e'", 1, serr);
     h.expect("sedsb.u_separate", "sed -u --separate -n '$p' /sbox532/f1 /sbox532/f2", 0, "b\nd\n");
 
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_533(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect("sedl.setup", "mkdir -p /sl533; printf 'a\\nb\\n' > /sl533/f1; printf 'c\\nd\\n' > /sl533/f2; printf 'ab\\n' > /sl533/ip; printf 'l 2\\n' > /sl533/sc; echo ok", 0, "ok\n");
+    h.expect("sedl.basic", "printf 'abc\\n' | sed -n l", 0, "abc$\n");
+    h.expect("sedl.auto", "printf 'abc\\n' | sed l", 0, "abc$\nabc\n");
+    h.expect("sedl.empty_pat", "printf '\\n' | sed -n l", 0, "$\n");
+    h.expect("sedl.empty_in", "printf '' | sed -n l", 0, "");
+    h.expect("sedl.tab_bs", "printf 'a\\tb\\\\c\\n' | sed -n l", 0, "a\\tb\\\\c$\n");
+    h.expect("sedl.ctrl", "printf '\\a\\b\\f\\r\\t\\v\\n' | sed -n l", 0, "\\a\\b\\f\\r\\t\\v$\n");
+    h.expect("sedl.octal", "printf '\\001\\033\\177\\200\\377\\n' | sed -n l", 0, "\\001\\033\\177\\200\\377$\n");
+    h.expect("sedl.nul_pat", "printf 'a\\0b\\n' | sed -n l", 0, "a\\000b$\n");
+    h.expect("sedl.printable", "printf ' ~\\n' | sed -n l", 0, " ~$\n");
+    h.expect("sedl.w1", "printf 'ab\\n' | sed -n 'l 1'", 0, "\\\na\\\nb$\n");
+    h.expect("sedl.w2_ab", "printf 'ab\\n' | sed -n 'l 2'", 0, "a\\\nb$\n");
+    h.expect("sedl.w2_abc", "printf 'abc\\n' | sed -n 'l 2'", 0, "a\\\nb\\\nc$\n");
+    h.expect("sedl.w3", "printf 'abcd\\n' | sed -n 'l 3'", 0, "ab\\\ncd$\n");
+    h.expect("sedl.w4_exact", "printf 'abc\\n' | sed -n 'l 4'", 0, "abc$\n");
+    h.expect("sedl.w5_exact", "printf 'abcd\\n' | sed -n 'l 5'", 0, "abcd$\n");
+    h.expect("sedl.w5_over", "printf 'abcde\\n' | sed -n 'l 5'", 0, "abcd\\\ne$\n");
+    h.expect("sedl.w4_esc", "printf 'a\\tb\\001c\\n' | sed -n 'l 4'", 0, "a\\t\\\nb\\\n\\001\\\nc$\n");
+    h.expect("sedl.w5_oct", "printf 'a\\001b\\n' | sed -n 'l 5'", 0, "a\\\n\\001\\\nb$\n");
+    h.expect("sedl.default70", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n l", 0, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.w20", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n 'l 20'", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_short", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l 20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_short_att", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_long", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n --line-length 20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_long_eq", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n --line-length=20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_cluster", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -nl 20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_cluster_att", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -nl20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_before_n", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -l 20 -n l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_zero", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l 0 l", 0, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_neg", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l -1 l", 0, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_abc", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l abc l", 0, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx$\n");
+    h.expect("sedl.opt_plus", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l +20 l", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.cmd_zero_override", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l 5 'l 0'", 0, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx$\n");
+    h.expect("sedl.cmd_override", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l 20 'l 5'", 0, "xxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nxxxx\\\nx$\n");
+    h.expect("sedl.cmd_same", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l 20 'l 20'", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.cmd_spaces", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n -l 20 'l  20'", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.cmd_att", "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' | sed -n 'l20'", 0, "xxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxxxxxxxxxx\\\nxxxxxxxxxxx$\n");
+    h.expect("sedl.semi_p_l", "printf 'abc' | sed -n 'p;l'", 0, "abc\nabc$\n");
+    h.expect("sedl.semi_l_p", "printf 'abc' | sed -n 'l;p'", 0, "abc$\nabc");
+    h.expect("sedl.auto_nonl", "printf 'abc' | sed l", 0, "abc$\nabc");
+    h.expect("sedl.two_lines", "printf 'abc\\ndef\\n' | sed -n 'p;l'", 0, "abc\nabc$\ndef\ndef$\n");
+    h.expect("sedl.addr1", "printf 'a\\nb\\n' | sed -n '1l'", 0, "a$\n");
+    h.expect("sedl.addr2", "printf 'a\\nb\\n' | sed -n '2l'", 0, "b$\n");
+    h.expect("sedl.addr_dollar", "printf 'a\\nb\\n' | sed -n '$l'", 0, "b$\n");
+    h.expect("sedl.addr_re", "printf 'a\\nb\\n' | sed -n '/b/l'", 0, "b$\n");
+    h.expect("sedl.addr_neg", "printf 'a\\nb\\n' | sed -n '1!l'", 0, "b$\n");
+    h.expect("sedl.addr_range", "printf 'a\\nb\\n' | sed -n '1,2l'", 0, "a$\nb$\n");
+    h.expect("N_escape", "printf 'a\\nb\\n' | sed -n 'N;l'", 0, "a\\nb$\n");
+    h.expect("N_wrap5", "printf 'a\\nb\\n' | sed -n 'N;l 5'", 0, "a\\nb$\n");
+    h.expect("sedl.semi_num_p", "printf 'ab\\n' | sed -n 'l 2;p'", 0, "a\\\nb$\nab\n");
+    h.expect("sedl.semi_num_att_p", "printf 'ab\\n' | sed -n 'l2;p'", 0, "a\\\nb$\nab\n");
+    h.expect("sedl.sandbox", "printf 'a\\n' | sed --sandbox -n l", 0, "a$\n");
+    h.expect("sedl.e_option", "printf 'ab\\n' | sed -n -e 'l 2'", 0, "a\\\nb$\n");
+    h.expect("sedl.z_basic", "printf 'a\\0b\\0' | sed -z -n l", 0, "a$\0b$\0");
+    h.expect("sedl.z_newline", "printf 'a\\nb\\0' | sed -z -n l", 0, "a\\nb$\0");
+    h.expect("sedl.z_wrap", "printf 'abcdefgh\\0' | sed -z -n 'l 5'", 0, "abcd\\\0efgh$\0");
+    h.expect("sedl.z_auto", "printf 'a\\0' | sed -z l", 0, "a$\0a\0");
+    h.expect("sedl.inplace_l", "sed -i 'l 2' /sl533/ip; cat /sl533/ip", 0, "a\\\nb$\nab\n");
+    h.expect("sedl.separate", "sed -s -n l /sl533/f1 /sl533/f2", 0, "a$\nb$\nc$\nd$\n");
+    h.expect("sedl.file_script", "printf 'ab\\n' | sed -n -f /sl533/sc", 0, "a\\\nb$\n");
+    h.expect("sedl.missing_short_arg", "printf 'a\\n' | sed -n -l", 1, "sed: option requires an argument -- 'l'\n");
+    h.expect("sedl.missing_long_arg", "printf 'a\\n' | sed -n --line-length", 1, "sed: option requires an argument\n");
     h.sh = Shell::new(0);
 }

@@ -10,7 +10,7 @@
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
-//! `s///e`, `$`, regex,
+//! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
 //! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
@@ -76,6 +76,7 @@ const C_EXEC: u8 = 30;
 const C_ZAP: u8 = 31;
 const C_FILENAME: u8 = 32;
 const C_VERSION: u8 = 33;
+const C_LIST: u8 = 34;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1056,6 +1057,7 @@ struct SedCmd {
     target: u16,
     depth: u8,
     w_idx: u8,
+    line_len: u32,
 }
 
 impl SedCmd {
@@ -1078,6 +1080,7 @@ impl SedCmd {
             target: NONE16,
             depth: 0,
             w_idx: 0xFF,
+            line_len: u32::MAX,
         }
     }
 }
@@ -1090,6 +1093,28 @@ struct Script {
 impl Script {
     fn new() -> Script {
         Script { cmds: [SedCmd::none(); MAX_CMDS], ncmd: 0 }
+    }
+}
+
+fn parse_line_len(arg: &[u8]) -> u32 {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < arg.len() && (arg[i] == b'-' || arg[i] == b'+') {
+        neg = arg[i] == b'-';
+        i += 1;
+    }
+    let mut v: u64 = 0;
+    while i < arg.len() && arg[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((arg[i] - b'0') as u64);
+        if v > u32::MAX as u64 {
+            v = u32::MAX as u64;
+        }
+        i += 1;
+    }
+    if neg {
+        0
+    } else {
+        v as u32
     }
 }
 
@@ -1508,6 +1533,26 @@ impl<'a> ParseCtx<'a> {
                     }
                     cmd.text_off = start as u16;
                     cmd.text_len = (end - start) as u16;
+                }
+                b'l' => {
+                    cmd.kind = C_LIST;
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    let start = self.pos;
+                    let mut w: u64 = 0;
+                    while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
+                        w = w.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u64);
+                        if w > u32::MAX as u64 {
+                            w = u32::MAX as u64;
+                        }
+                        self.pos += 1;
+                    }
+                    if self.pos > start {
+                        cmd.line_len = w as u32;
+                    }
                 }
                 b'v' => {
                     cmd.kind = C_VERSION;
@@ -2127,6 +2172,83 @@ struct OutState {
     term: u8,
 }
 
+fn emit_list(out: &mut dyn Sink, st: &mut OutState, pat: &[u8], width: u32) {
+    if st.started && !st.ended_term {
+        out.write(&[st.term]);
+    }
+    st.started = true;
+    st.ended_term = true;
+    let mut col = 0usize;
+    let mut k = 0usize;
+    while k < pat.len() {
+        let b = pat[k];
+        let mut tok = [0u8; 4];
+        let tlen = match b {
+            b'\\' => {
+                tok[0] = b'\\';
+                tok[1] = b'\\';
+                2
+            }
+            7 => {
+                tok[0] = b'\\';
+                tok[1] = b'a';
+                2
+            }
+            8 => {
+                tok[0] = b'\\';
+                tok[1] = b'b';
+                2
+            }
+            9 => {
+                tok[0] = b'\\';
+                tok[1] = b't';
+                2
+            }
+            10 => {
+                tok[0] = b'\\';
+                tok[1] = b'n';
+                2
+            }
+            11 => {
+                tok[0] = b'\\';
+                tok[1] = b'v';
+                2
+            }
+            12 => {
+                tok[0] = b'\\';
+                tok[1] = b'f';
+                2
+            }
+            13 => {
+                tok[0] = b'\\';
+                tok[1] = b'r';
+                2
+            }
+            0x20..=0x7e => {
+                tok[0] = b;
+                1
+            }
+            _ => {
+                tok[0] = b'\\';
+                tok[1] = b'0' + (b >> 6);
+                tok[2] = b'0' + ((b >> 3) & 7);
+                tok[3] = b'0' + (b & 7);
+                4
+            }
+        };
+        if width != 0 && col + tlen >= width as usize {
+            out.write(b"\\");
+            out.write(&[st.term]);
+            col = 0;
+        }
+        out.write(&tok[..tlen]);
+        col += tlen;
+        k += 1;
+    }
+    out.write(b"$");
+    out.write(&[st.term]);
+}
+
 fn emit_piece(out: &mut dyn Sink, st: &mut OutState, buf: &[u8], with_term: bool) {
     if !buf.is_empty() || with_term {
         if st.started && !st.ended_term {
@@ -2155,6 +2277,7 @@ pub(super) fn cmd_sed(
     let mut no_auto = false;
     let mut extended = false;
     let mut term = b'\n';
+    let mut line_len: u32 = 70;
     let mut in_place = false;
     let mut separate = false;
     let mut sandbox = false;
@@ -2214,6 +2337,8 @@ pub(super) fn cmd_sed(
                 } else if name == b"in-place" {
                     in_place = true;
                     in_suffix = Some(val);
+                } else if name == b"line-length" {
+                    line_len = parse_line_len(val);
                 } else {
                     puts(out, "sed: unrecognized option '--");
                     putb(out, raw);
@@ -2235,6 +2360,13 @@ pub(super) fn cmd_sed(
                 sandbox = true;
             } else if raw == b"unbuffered" {
                 /* output is unbuffered in nsh; accept for compatibility */
+            } else if raw == b"line-length" {
+                if i >= cmd.argc {
+                    puts(out, "sed: option requires an argument\n");
+                    return 1;
+                }
+                line_len = parse_line_len(cmd.argv[i]);
+                i += 1;
             } else if raw == b"in-place" {
                 in_place = true;
                 in_suffix = None;
@@ -2268,6 +2400,21 @@ pub(super) fn cmd_sed(
                 b'z' => term = 0,
                 b's' => separate = true,
                 b'u' => { /* unbuffered is already the nsh default */ }
+                b'l' => {
+                    let val: &[u8];
+                    if j < a.len() {
+                        val = &a[j..];
+                        j = a.len();
+                    } else {
+                        if i >= cmd.argc {
+                            puts(out, "sed: option requires an argument -- 'l'\n");
+                            return 1;
+                        }
+                        val = cmd.argv[i];
+                        i += 1;
+                    }
+                    line_len = parse_line_len(val);
+                }
                 b'i' => {
                     in_place = true;
                     if j < a.len() {
@@ -2447,6 +2594,7 @@ pub(super) fn cmd_sed(
             &script,
             no_auto,
             term,
+            line_len,
             &file_ops[..nfile_ops],
             in_suffix,
             &mut wt,
@@ -2476,6 +2624,7 @@ pub(super) fn cmd_sed(
                 seg,
                 no_auto,
                 term,
+                line_len,
                 out,
                 &mut wt,
                 &mut rt,
@@ -2501,6 +2650,7 @@ pub(super) fn cmd_sed(
         loaded,
         no_auto,
         term,
+        line_len,
         out,
         &mut wt,
         &mut rt,
@@ -2937,6 +3087,7 @@ fn run_script(
     loaded: Loaded,
     no_auto: bool,
     term: u8,
+    list_width: u32,
     out: &mut dyn Sink,
     wt: &mut WTable,
     rt: &mut RTable,
@@ -3095,6 +3246,11 @@ fn run_script(
                             cmd.argv[r.src as usize]
                         };
                         emit_piece(out, &mut ost, name, true);
+                    }
+                    C_LIST => {
+                        let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                        let w = if c.line_len == u32::MAX { list_width } else { c.line_len };
+                        emit_list(out, &mut ost, cur, w);
                     }
                     C_PRINT => {
                         let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
@@ -3494,6 +3650,7 @@ fn run_in_place(
     script: &Script,
     no_auto: bool,
     term: u8,
+    line_len: u32,
     file_ops: &[usize],
     suffix: Option<&[u8]>,
     wt: &mut WTable,
@@ -3617,6 +3774,7 @@ fn run_in_place(
                 loaded,
                 no_auto,
                 term,
+                line_len,
                 &mut fsink,
                 wt,
                 rt,
