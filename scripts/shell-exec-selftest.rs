@@ -1176,6 +1176,7 @@ fn main() {
     test_shell_posix_476(&mut h);
     test_shell_posix_477(&mut h);
     test_shell_posix_478(&mut h);
+    test_shell_posix_479(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2574,7 +2575,9 @@ fn test_shell_posix_460(h: &mut Harness) {
     h.expect("star.ifs.empty.set", "IFS=:; set --; echo \"[$*]\"", 0, "[]\n");
     h.expect("star.ifs.one", "IFS=:; set -- p; echo \"[$*]\"", 0, "[p]\n");
     h.expect("star.ifs.later", "set -- p q; IFS=:; echo \"[$*]\"; unset IFS", 0, "[p:q]\n");
-    h.expect("star.ifs.unquoted", "IFS=:; set -- p q; echo [$*]; unset IFS", 0, "[p:q]\n");
+    /* Unquoted `$*` field-splits at IFS like `$@` (bash prints the two
+     * arguments back with echo's own space), unlike the quoted form above. */
+    h.expect("star.ifs.unquoted", "IFS=:; set -- p q; echo [$*]; unset IFS", 0, "[p q]\n");
 
     /* ---- ${NAME:-word}: quote removal and tilde in the word ---- */
     h.expect("word.dq", "unset x; echo A${x:-\"a b\"}Z", 0, "Aa bZ\n");
@@ -4986,6 +4989,50 @@ fn test_shell_posix_478(h: &mut Harness) {
     h.expect("uat.quoted.unchanged", "set -- aa 'bb cc' dd; printf '<%s>' \"$@\"; echo", 0,
              "<aa><bb cc><dd>\n");
     h.expect("uat.multi.ws", "set -- 'a  b' c; printf '<%s>' $@; echo", 0, "<a><b><c>\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_479(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- unquoted `$*`, `${*}` and `${*:off[:len]}` split into fields like
+     *      `$@`; only the double-quoted forms join with the first IFS byte ---- */
+    h.expect("ustar.basic", "set -- 'a b' c ''; printf '<%s>' $*; echo", 0, "<a><b><c>\n");
+    h.expect("ustar.braced", "set -- 'a b' c ''; printf '<%s>' ${*}; echo", 0, "<a><b><c>\n");
+    h.expect("ustar.affix", "set -- 'a b' c ''; printf '<%s>' x$*y; echo", 0, "<xa><b><c><y>\n");
+    h.expect("ustar.braced.affix", "set -- 'a b' c ''; printf '<%s>' x${*}y; echo", 0,
+             "<xa><b><c><y>\n");
+    h.expect("ustar.slice", "set -- 'a b' c ''; printf '<%s>' ${*:2}; echo", 0, "<c>\n");
+    h.expect("ustar.slice.len", "set -- 'a b' c d; printf '<%s>' ${*:1:2}; echo", 0, "<a><b><c>\n");
+    h.expect("ustar.slice.affix", "set -- 'a b' c ''; printf '<%s>' x${*:2}y; echo", 0, "<xc><y>\n");
+
+    /* ---- explicit IFS: colon splits, spaces inside a parameter survive ---- */
+    h.expect("ustar.ifs.colon", "IFS=:; set -- a:b c; printf '<%s>' $*; echo; unset IFS", 0,
+             "<a><b><c>\n");
+    h.expect("ustar.ifs.colon.affix", "IFS=:; set -- a:b c; printf '<%s>' x$*y; echo; unset IFS", 0,
+             "<xa><b><cy>\n");
+    h.expect("ustar.ifs.colon.space", "IFS=:; set -- 'a b' c; printf '<%s>' $*; echo; unset IFS", 0,
+             "<a b><c>\n");
+    h.expect("ustar.ifs.empty", "IFS=; set -- 'a b' c ''; printf '<%s>' $*; echo; unset IFS", 0,
+             "<a b><c>\n");
+    h.expect("ustar.ifs.slice", "IFS=:; set -- 'a b' c d; printf '<%s>' ${*:1}; echo; unset IFS", 0,
+             "<a b><c><d>\n");
+    h.expect("ustar.ifs.slice.len", "IFS=:; set -- a 'b c'; printf '<%s>' ${*:2:1}; echo; unset IFS", 0,
+             "<b c>\n");
+
+    /* ---- assignment values stay joined; no params keeps affixes together ---- */
+    h.expect("ustar.assign", "IFS=:; set -- 'a b' c; x=$*; printf '<%s>|' \"$x\"; echo; unset IFS", 0,
+             "<a b:c>|\n");
+    h.expect("ustar.assign.slice", "set -- a 'b c' d; x=${*:2}; printf '<%s>|' \"$x\"; echo", 0,
+             "<b c d>|\n");
+    h.expect("ustar.zero.params", "set --; printf '<%s>' x$*y; echo", 0, "<xy>\n");
+    h.expect("ustar.zero.braced", "set --; printf '<%s>' x${*}y; echo", 0, "<xy>\n");
+    h.expect("ustar.zero.slice", "set --; printf '<%s>' x${*:1}y; echo", 0, "<xy>\n");
+    h.expect("ustar.slice.zero.len", "set -- a b c; printf '<%s>' x${*:2:0}y; echo", 0, "<xy>\n");
+    h.expect("ustar.quoted.join", "IFS=:; set -- a b; printf '<%s>' \"$*\"; echo; unset IFS", 0,
+             "<a:b>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

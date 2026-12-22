@@ -740,12 +740,14 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 in_word = true;
                 continue;
             }
-            /* Unquoted `$@` / `${@}` / `${@:off[:len]}`: every selected
-             * parameter is field-split at `$IFS` (with the prefix glued to
-             * the first field and the suffix to the last), as in bash. An
-             * assignment value is the exception: `x=$@` joins the values. */
-            let uatlen = quoted_at_len(seg, i);
-            let uslen = if uatlen == 0 { quoted_at_slice_len(seg, i) } else { 0 };
+            /* Unquoted `$@`/`$*`, `${@}`/`${*}`, `${@:off[:len]}`/
+             * `${*:off[:len]}`: every selected parameter is field-split at
+             * `$IFS` (with the prefix glued to the first field and the suffix
+             * to the last), as in bash. `$*` differs from `$@` only inside
+             * double quotes; unquoted it splits the same way. An assignment
+             * value is the exception: `x=$@` and `x=$*` join the values. */
+            let uatlen = unquoted_at_len(seg, i);
+            let uslen = if uatlen == 0 { unquoted_at_slice_len(seg, i) } else { 0 };
             if redir_mode == 0 && (uatlen > 0 || uslen > 0) {
                 let mut assignment_form =
                     super::cmds::split_assignment(&w[..wlen]).is_some();
@@ -1014,6 +1016,38 @@ fn quoted_at_slice_len(seg: &[u8], i: usize) -> usize {
         && seg[i] == b'$'
         && seg[i + 1] == b'{'
         && seg[i + 2] == b'@'
+        && seg[i + 3] == b':'
+    {
+        if let Some(close) = find_brace_close(seg, i + 2) {
+            return close + 1 - i;
+        }
+    }
+    0
+}
+
+/// The same two spellings for `*` (`$*`, `${*}`). Quoted they join into one
+/// word with the first byte of `$IFS`; unquoted they split into fields just
+/// like `$@`, so the unquoted branch needs to see them too.
+fn unquoted_at_len(seg: &[u8], i: usize) -> usize {
+    if i + 1 < seg.len() && seg[i] == b'$' && (seg[i + 1] == b'@' || seg[i + 1] == b'*') {
+        return 2;
+    }
+    if i + 3 < seg.len()
+        && seg[i] == b'$'
+        && seg[i + 1] == b'{'
+        && (seg[i + 2] == b'@' || seg[i + 2] == b'*')
+        && seg[i + 3] == b'}'
+    {
+        return 4;
+    }
+    0
+}
+
+fn unquoted_at_slice_len(seg: &[u8], i: usize) -> usize {
+    if i + 4 < seg.len()
+        && seg[i] == b'$'
+        && seg[i + 1] == b'{'
+        && (seg[i + 2] == b'@' || seg[i + 2] == b'*')
         && seg[i + 3] == b':'
     {
         if let Some(close) = find_brace_close(seg, i + 2) {
