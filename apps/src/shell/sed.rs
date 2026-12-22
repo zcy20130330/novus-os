@@ -6,10 +6,11 @@
 //! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`,
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
-//! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x` with line, `$`, regex, range
-//! and `!` addresses, `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]`
-//! in-place editing with optional backup and multiple files/stdin. Not
-//! supported: branch/read/write/e commands and POSIX collating locales.
+//! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
+//! (`:`, `b`, `t`, `T`) with line, `$`, regex, range and `!` addresses,
+//! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
+//! with optional backup and multiple files/stdin. Not supported: read/write/e
+//! commands, `{...}` command groups and POSIX collating locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -53,6 +54,10 @@ const C_HOLD_APPEND: u8 = 12;
 const C_GET_HOLD: u8 = 13;
 const C_GET_HOLD_APPEND: u8 = 14;
 const C_EXCHANGE: u8 = 15;
+const C_LABEL: u8 = 16;
+const C_BRANCH: u8 = 17;
+const C_BRANCH_T: u8 = 18;
+const C_BRANCH_T_NOT: u8 = 19;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1027,6 +1032,9 @@ struct SedCmd {
     text_off: u16,
     text_len: u16,
     map_idx: u8,
+    label_off: u16,
+    label_len: u16,
+    target: u16,
 }
 
 impl SedCmd {
@@ -1044,6 +1052,9 @@ impl SedCmd {
             text_off: 0,
             text_len: 0,
             map_idx: 0,
+            label_off: 0,
+            label_len: 0,
+            target: NONE16,
         }
     }
 }
@@ -1300,6 +1311,45 @@ impl<'a> ParseCtx<'a> {
             let c = self.buf[self.pos];
             self.pos += 1;
             match c {
+                b':' | b'b' | b't' | b'T' => {
+                    cmd.kind = if c == b':' {
+                        C_LABEL
+                    } else if c == b'b' {
+                        C_BRANCH
+                    } else if c == b't' {
+                        C_BRANCH_T
+                    } else {
+                        C_BRANCH_T_NOT
+                    };
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    let start = self.pos;
+                    while self.pos < self.buf.len()
+                        && self.buf[self.pos] != b';'
+                        && self.buf[self.pos] != b'\n'
+                    {
+                        self.pos += 1;
+                    }
+                    let mut end = self.pos;
+                    while end > start
+                        && (self.buf[end - 1] == b' ' || self.buf[end - 1] == b'\t')
+                    {
+                        end -= 1;
+                    }
+                    if c == b':' && end == start {
+                        self.fail("missing label");
+                        return false;
+                    }
+                    if start > u16::MAX as usize || end - start > u16::MAX as usize {
+                        self.fail("label too long");
+                        return false;
+                    }
+                    cmd.label_off = start as u16;
+                    cmd.label_len = (end - start) as u16;
+                }
                 b'p' => cmd.kind = C_PRINT,
                 b'd' => cmd.kind = C_DELETE,
                 b'q' => cmd.kind = C_QUIT,
@@ -1493,6 +1543,53 @@ impl<'a> ParseCtx<'a> {
         }
         true
     }
+}
+
+fn label_bytes(c: &SedCmd) -> &'static [u8] {
+    unsafe {
+        core::slice::from_raw_parts(
+            script_ptr().add(c.label_off as usize),
+            c.label_len as usize,
+        )
+    }
+}
+
+fn resolve_labels(script: &mut Script, out: &mut dyn Sink) -> bool {
+    let mut j = 0usize;
+    while j < script.ncmd {
+        let c = script.cmds[j];
+        if c.kind == C_BRANCH || c.kind == C_BRANCH_T || c.kind == C_BRANCH_T_NOT {
+            if c.label_len == 0 {
+                script.cmds[j].target = script.ncmd as u16;
+            } else {
+                let name = label_bytes(&c);
+                let mut found: Option<usize> = None;
+                let mut i = 0usize;
+                while i < script.ncmd {
+                    let d = script.cmds[i];
+                    if d.kind == C_LABEL {
+                        let cand = label_bytes(&d);
+                        if cand.len() == name.len() && cand == name {
+                            found = Some(i);
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                match found {
+                    Some(i) => script.cmds[j].target = i as u16,
+                    None => {
+                        puts(out, "sed: can't find label for jump to `");
+                        putb(out, name);
+                        puts(out, "'\n");
+                        return false;
+                    }
+                }
+            }
+        }
+        j += 1;
+    }
+    true
 }
 
 /* ---- input loading ----------------------------------------------------- */
@@ -2119,7 +2216,10 @@ pub(super) fn cmd_sed(
         puts(out, "\n");
         return 1;
     }
-        let script = ctx.script;
+    let mut script = ctx.script;
+    if !resolve_labels(&mut script, out) {
+        return 4;
+    }
     if in_place {
         return run_in_place(
             shell,
@@ -2178,9 +2278,11 @@ fn run_script(
             error: false,
         };
         let mut npending = 0usize;
+        let mut subst_flag = false;
         let mut ci = 0usize;
         while ci < script.ncmd && !r.deleted && !r.quit {
             let c = script.cmds[ci];
+            let mut next_ci = ci + 1;
             let has_a1 = c.a1.kind != A_NONE;
             let has_a2 = c.a2.kind != A_NONE;
             let line_bytes = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
@@ -2243,6 +2345,7 @@ fn run_script(
                                     core::ptr::copy_nonoverlapping(tmp_ptr(), pat, new_len);
                                 }
                                 plen = new_len;
+                                subst_flag = true;
                                 if (c.flags & 2) != 0 {
                                     let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
                                     emit_piece(out, &mut ost, cur, r.nl);
@@ -2381,10 +2484,28 @@ fn run_script(
                             _ => {}
                         }
                     }
+                    C_LABEL => {}
+                    C_BRANCH => {
+                        next_ci = c.target as usize;
+                    }
+                    C_BRANCH_T => {
+                        let take = subst_flag;
+                        subst_flag = false;
+                        if take {
+                            next_ci = c.target as usize;
+                        }
+                    }
+                    C_BRANCH_T_NOT => {
+                        let take = !subst_flag;
+                        subst_flag = false;
+                        if take {
+                            next_ci = c.target as usize;
+                        }
+                    }
                     _ => {}
                 }
             }
-            ci += 1;
+            ci = next_ci;
         }
         let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
         if !r.deleted && !r.no_auto {

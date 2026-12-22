@@ -1216,6 +1216,7 @@ fn main() {
     test_shell_posix_518(&mut h);
     test_shell_posix_519(&mut h);
     test_shell_posix_520(&mut h);
+    test_shell_posix_521(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8021,6 +8022,53 @@ fn test_shell_posix_520(h: &mut Harness) {
     h.expect("sedh.inplace_hold", "sed -i '1h;$G' /sdc520/fi; cat /sdc520/fi", 0, "a\nb\na\n");
     h.expect("sedh.inplace_reset", "sed -i '1h;$G' /sdc520/fa /sdc520/fb; cat /sdc520/fa; printf '|'; cat /sdc520/fb", 0,
         "a\na\n|b\nb\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_521(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedbr.setup",
+        "mkdir -p /sdb521; printf 'a\\nb\\n' > /sdb521/fi; printf 'a\\nb\\n' > /sdb521/keep; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- branch on successful substitution (t) ---------------------- */
+    h.expect("sedbr.t_yes", "printf 'a\\nb\\n' | sed -n 's/a/A/;t yes;s/.*/no/;:yes;p'", 0, "A\nno\n");
+    h.expect("sedbr.t_loop", "printf 'aaa\\n' | sed ':loop;s/a/A/;t loop'", 0, "AAA\n");
+    h.expect("sedbr.t_clear", "printf 'a\\n' | sed 's/a/A/;t x;:x;t y;s/.*/second/;b end;:y;s/.*/bad/;:end'", 0, "second\n");
+    h.expect("sedbr.t_fallthrough_label", "printf 'a\\nb\\n' | sed 's/a/A/;t end;:x;s/.*/mid/;:end'", 0, "A\nmid\n");
+    h.expect("sedbr.t_no_label", "printf 'a\\nb\\n' | sed 's/a/A/;t'", 0, "A\nb\n");
+
+    /* ---- branch on failed/unchanged substitution (T) ---------------- */
+    h.expect("sedbr.T_no", "printf 'a\\nb\\n' | sed 's/a/A/;T no;s/.*/yes/;:no'", 0, "yes\nb\n");
+    h.expect("sedbr.T_clears_t", "printf 'a\\nb\\n' | sed 's/a/A/;T end;t end;s/.*/fall/;:end'", 0, "fall\nb\n");
+    h.expect("sedbr.T_no_label", "printf 'a\\nb\\n' | sed 's/a/A/;T;s/.*/no/'", 0, "no\nb\n");
+
+    /* ---- unconditional branch (b) and labels ----------------------- */
+    h.expect("sedbr.b_auto_print", "printf 'a\\nb\\n' | sed 'b;p'", 0, "a\nb\n");
+    h.expect("sedbr.b_no_auto", "printf 'a\\nb\\n' | sed -n 'b;p'", 0, "");
+    h.expect("sedbr.label_only", "printf 'a\\n' | sed -n ':a;p'", 0, "a\n");
+    h.expect("sedbr.b_skip", "printf 'a\\nb\\nc\\n' | sed -n '2b;s/.*/X/;p'", 0, "X\nX\n");
+    h.expect("sedbr.b_negated", "printf 'a\\nb\\nc\\n' | sed -n '2!b;p'", 0, "b\n");
+    h.expect("sedbr.label_blanks", "printf 'a\\n' | sed 's/a/A/;b   done ;s/.*/bad/;: done ;'", 0, "A\n");
+
+    /* ---- branches with files and in-place editing ------------------ */
+    h.expect("sedbr.file_t", "printf 'x\\ny\\n' >> /sdb521/fi; sed 's/x/X/;t hit;s/.*/miss/;:hit' /sdb521/fi", 0, "miss\nmiss\nX\nmiss\n");
+    h.expect("sedbr.inplace", "sed -i 's/a/A/;t e;s/.*/x/;:e' /sdb521/fi; cat /sdb521/fi", 0, "A\nx\nx\nx\n");
+    h.expect("sedbr.inplace_missing_label", "sed -i 'b nope' /sdb521/keep", 4,
+        "sed: can't find label for jump to `nope'\n");
+    h.expect("sedbr.inplace_missing_label_keeps", "cat /sdb521/keep", 0, "a\nb\n");
+
+    /* ---- diagnostics ------------------------------------------------ */
+    h.expect("sedbr.missing_label", "printf 'a\\n' | sed 'b nope'", 4,
+        "sed: can't find label for jump to `nope'\n");
+    h.expect("sedbr.missing_label_t", "printf 'a\\n' | sed 't nope'", 4,
+        "sed: can't find label for jump to `nope'\n");
+    h.expect("sedbr.missing_label_T", "printf 'a\\n' | sed 'T nope'", 4,
+        "sed: can't find label for jump to `nope'\n");
+    h.expect("sedbr.colon_no_label", "printf 'a\\n' | sed ':'", 1, "sed: missing label\n");
 
     h.sh = Shell::new(0);
 }
