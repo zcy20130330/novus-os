@@ -11,7 +11,7 @@
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
 //! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
-//! range, `0,/re/` and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
+//! range, `0,/re/`, `/re/I` case-insensitive and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! (including GNU `*` filename substitution in the backup suffix) and multiple
@@ -1031,11 +1031,12 @@ struct Addr {
     kind: u8,
     num: u32,
     re: u8,
+    ic: bool,
 }
 
 impl Addr {
     fn none() -> Addr {
-        Addr { kind: A_NONE, num: 0, re: 0 }
+        Addr { kind: A_NONE, num: 0, re: 0, ic: false }
     }
 }
 
@@ -1291,11 +1292,11 @@ impl<'a> ParseCtx<'a> {
                 v = v.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
                 self.pos += 1;
             }
-            return Some(Addr { kind: A_LINE, num: v, re: 0 });
+            return Some(Addr { kind: A_LINE, num: v, re: 0, ic: false });
         }
         if b == b'$' {
             self.pos += 1;
-            return Some(Addr { kind: A_LAST, num: 0, re: 0 });
+            return Some(Addr { kind: A_LAST, num: 0, re: 0, ic: false });
         }
         if b == b'/' {
             self.pos += 1;
@@ -1303,7 +1304,20 @@ impl<'a> ParseCtx<'a> {
             let (raw_s, _raw_l, plen) = self.read_reg_segment(b'/', &mut pat)?;
             let re = self.alloc_re(&pat[..plen])?;
             let _ = raw_s;
-            return Some(Addr { kind: A_RE, num: 0, re });
+            let mut ic = false;
+            let save = self.pos;
+            while self.pos < self.buf.len()
+                && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+            {
+                self.pos += 1;
+            }
+            if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
+                ic = true;
+                self.pos += 1;
+            } else {
+                self.pos = save;
+            }
+            return Some(Addr { kind: A_RE, num: 0, re, ic });
         }
         None
     }
@@ -2159,7 +2173,7 @@ fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
         A_LAST => is_last,
         A_RE => {
             let prog = unsafe { &*re_ptr(a.re as usize) };
-            re_search(prog, line, 0, false).is_some()
+            re_search(prog, line, 0, a.ic).is_some()
         }
         _ => true,
     }

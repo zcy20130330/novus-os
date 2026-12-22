@@ -1231,6 +1231,7 @@ fn main() {
     test_shell_posix_533(&mut h);
     test_shell_posix_534(&mut h);
     test_shell_posix_535(&mut h);
+    test_shell_posix_536(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8765,6 +8766,51 @@ fn test_shell_posix_535(h: &mut Harness) {
     h.expect("sedrange0.err_line2", "sed -n '0,2p' /sl535/abc", 1, zerr);
     h.expect("sedrange0.err_last", "sed -n '0,$p' /sl535/abc", 1, zerr);
     h.expect("sedrange0.err_zero_zero", "sed -n '0,0p' /sl535/abc", 1, zerr);
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_536(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedaddri.setup",
+        "mkdir -p /sl536; printf 'abc\\nABC\\nxyz\\n' > /sl536/abc; printf 'a\\nB\\nc\\n' > /sl536/mix; printf 'a1\\nA2\\n' > /sl536/cls; cp /sl536/abc /sl536/ip; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU /regex/I case-insensitive address modifier ------------ */
+    h.expect("sedaddri.basic", "sed -n '/abc/Ip' /sl536/abc", 0, "abc\nABC\n");
+    h.expect("sedaddri.upper", "sed -n '/ABC/Ip' /sl536/abc", 0, "abc\nABC\n");
+    h.expect("sedaddri.neg", "sed -n '/ABC/I!p' /sl536/abc", 0, "xyz\n");
+    h.expect("sedaddri.space_flag", "sed -n '/ABC/ Ip' /sl536/abc", 0, "abc\nABC\n");
+    h.expect("sedaddri.range_end", "sed -n '/a/,/b/Ip' /sl536/mix", 0, "a\nB\n");
+    h.expect("sedaddri.range_start", "sed -n '/A/I,/b/p' /sl536/mix", 0, "a\nB\nc\n");
+    h.expect("sedaddri.range_both", "sed -n '/A/I,/B/Ip' /sl536/mix", 0, "a\nB\n");
+    h.expect("sedaddri.range_neg", "sed -n '/a/,/b/I!p' /sl536/mix", 0, "c\n");
+    h.expect("sedaddri.zero_lower", "sed -n '0,/b/Ip' /sl536/mix", 0, "a\nB\n");
+    h.expect("sedaddri.zero_upper", "sed -n '0,/B/Ip' /sl536/mix", 0, "a\nB\n");
+    h.expect("sedaddri.zero_nomatch", "sed -n '0,/z/Ip' /sl536/abc", 0, "abc\nABC\nxyz\n");
+    h.expect("sedaddri.zero_neg", "sed -n '0,/z/I!p' /sl536/abc", 0, "");
+    h.expect("sedaddri.class", "sed -n '/[a]/Ip' /sl536/cls", 0, "a1\nA2\n");
+    h.expect("sedaddri.multi_cmd", "sed -n '/ABC/Ip; /xyz/Ip' /sl536/abc", 0, "abc\nABC\nxyz\n");
+    h.expect("sedaddri.delete", "sed '/ABC/Id' /sl536/abc", 0, "xyz\n");
+    h.expect(
+        "sedaddri.inplace",
+        "sed -i '/ABC/Id' /sl536/ip; cat /sl536/ip",
+        0,
+        "xyz\n",
+    );
+    h.expect("sedaddri.group", "sed -n '/B/I{p}' /sl536/mix", 0, "B\n");
+    h.expect("sedaddri.dollar", "sed -n '/ABC$/Ip' /sl536/abc", 0, "abc\nABC\n");
+    h.expect("sedaddri.bol", "sed -n '/^a/Ip' /sl536/abc", 0, "abc\nABC\n");
+    h.expect(
+        "sedaddri.z",
+        "printf 'abc\\0ABC\\0xyz\\0' | sed -z -n '/abc/Ip'",
+        0,
+        "abc\0ABC\0",
+    );
 
     h.sh = Shell::new(0);
 }
