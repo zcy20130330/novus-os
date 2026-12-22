@@ -7,12 +7,13 @@
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
-//! (`:`, `b`, `t`, `T`), `{...}` command groups, `r` file append and `w`
-//! file write with line,
-//! `$`, regex, range and `!` addresses, `r` file append and `w` file write,
-//! `-n/-E/-r/-e/-f/-z`, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing
-//! with optional backup and multiple files/stdin. Not supported: `e`
-//! commands and POSIX collating locales.
+//! (`:`, `b`, `t`, `T`), `{...}` command groups, `r`/`R` file append and
+//! `w`/`W` file write with line,
+//! `$`, regex, range and `!` addresses, `r` file append, `R` line read,
+//! `w` file write and `W` first-line write, `-n/-E/-r/-e/-f/-z`,
+//! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
+//! and multiple files/stdin. Not supported: `e` commands and POSIX collating
+//! locales.
 
 use super::{to_str, Cmd as ShellCmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -64,6 +65,8 @@ const C_BLOCK_OPEN: u8 = 20;
 const C_BLOCK_CLOSE: u8 = 21;
 const C_READ: u8 = 22;
 const C_WRITE: u8 = 23;
+const C_WRITE_FIRST: u8 = 24;
+const C_READ_LINE: u8 = 25;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1380,8 +1383,16 @@ impl<'a> ParseCtx<'a> {
                     self.group_depth -= 1;
                     cmd.kind = C_BLOCK_CLOSE;
                 }
-                b'r' | b'w' => {
-                    cmd.kind = if c == b'r' { C_READ } else { C_WRITE };
+                b'r' | b'w' | b'R' | b'W' => {
+                    cmd.kind = if c == b'r' {
+                        C_READ
+                    } else if c == b'w' {
+                        C_WRITE
+                    } else if c == b'R' {
+                        C_READ_LINE
+                    } else {
+                        C_WRITE_FIRST
+                    };
                     while self.pos < self.buf.len()
                         && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
                     {
@@ -2285,6 +2296,7 @@ pub(super) fn cmd_sed(
     if !wt.open_all(shell, &mut script, out) {
         return 4;
     }
+    let mut rt = RTable::new();
     if in_place {
         return run_in_place(
             shell,
@@ -2297,13 +2309,14 @@ pub(super) fn cmd_sed(
             &file_ops[..nfile_ops],
             in_suffix,
             &mut wt,
+            &mut rt,
         );
     }
     let loaded = match load_input(shell, cmd, &file_ops[..nfile_ops], stdin, term, out, false) {
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    return run_script(shell, &script, loaded, no_auto, term, out, &mut wt);
+    return run_script(shell, &script, loaded, no_auto, term, out, &mut wt, &mut rt);
 }
 
 fn text_bytes(c: &SedCmd) -> &'static [u8] {
@@ -2347,7 +2360,7 @@ impl WTable {
         let mut j = 0usize;
         while j < script.ncmd {
             let c = script.cmds[j];
-            if c.kind == C_WRITE {
+            if c.kind == C_WRITE || c.kind == C_WRITE_FIRST {
                 let name = text_bytes(&c);
                 let mut found: Option<usize> = None;
                 let mut k = 0usize;
@@ -2426,6 +2439,118 @@ impl Drop for WTable {
     }
 }
 
+const MAX_RFILES: usize = MAX_CMDS;
+
+struct RTable {
+    fds: [u64; MAX_RFILES],
+    open: [bool; MAX_RFILES],
+    name_cmds: [u16; MAX_RFILES],
+    cmd_map: [u8; MAX_CMDS],
+    n: usize,
+}
+
+impl RTable {
+    fn new() -> RTable {
+        RTable {
+            fds: [0; MAX_RFILES],
+            open: [false; MAX_RFILES],
+            name_cmds: [0; MAX_RFILES],
+            cmd_map: [0xFF; MAX_CMDS],
+            n: 0,
+        }
+    }
+
+    fn close_all(&mut self) {
+        let mut i = 0usize;
+        while i < self.n {
+            if self.open[i] {
+                fs::close(self.fds[i]);
+                self.open[i] = false;
+            }
+            i += 1;
+        }
+        self.n = 0;
+        let mut k = 0usize;
+        while k < MAX_CMDS {
+            self.cmd_map[k] = 0xFF;
+            k += 1;
+        }
+    }
+
+    fn rewind(&mut self) {
+        let mut i = 0usize;
+        while i < self.n {
+            if self.open[i] {
+                fs::lseek(self.fds[i], 0, fs::SEEK_SET);
+            }
+            i += 1;
+        }
+    }
+
+    /* Returns entry index, -1 when file is missing/unreadable, -2 after
+       reporting a directory read error. */
+    fn ensure(
+        &mut self,
+        shell: &Shell,
+        script: &Script,
+        ci: usize,
+        out: &mut dyn Sink,
+    ) -> i32 {
+        if self.cmd_map[ci] != 0xFF {
+            let idx = self.cmd_map[ci] as usize;
+            return if self.open[idx] { idx as i32 } else { -1 };
+        }
+        let c = script.cmds[ci];
+        let name = text_bytes(&c);
+        let mut k = 0usize;
+        while k < self.n {
+            let prev = script.cmds[self.name_cmds[k] as usize];
+            if text_bytes(&prev) == name {
+                self.cmd_map[ci] = k as u8;
+                return if self.open[k] { k as i32 } else { -1 };
+            }
+            k += 1;
+        }
+        if self.n >= MAX_RFILES {
+            return -1;
+        }
+        let idx = self.n;
+        self.n += 1;
+        self.name_cmds[idx] = ci as u16;
+        self.cmd_map[ci] = idx as u8;
+        let mut abs = [0u8; PATH_MAX];
+        let an = shell.abs_path(name, &mut abs);
+        if an == 0 {
+            return -1;
+        }
+        let ap = to_str(&abs[..an]);
+        match fs::stat(ap) {
+            None => return -1,
+            Some(v) if v.mode == fs::MODE_DIR => {
+                puts(out, "sed: read error on ");
+                putb(out, name);
+                puts(out, ": Is a directory\n");
+                return -2;
+            }
+            Some(_) => {}
+        }
+        match fs::open(ap, false) {
+            Some(fd) => {
+                self.fds[idx] = fd;
+                self.open[idx] = true;
+                idx as i32
+            }
+            None => -1,
+        }
+    }
+}
+
+impl Drop for RTable {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
 fn jump_group_stack(
     script: &Script,
     target: usize,
@@ -2454,6 +2579,7 @@ fn run_script(
     term: u8,
     out: &mut dyn Sink,
     wt: &mut WTable,
+    rt: &mut RTable,
 ) -> i32 {
     let mut ost = OutState { started: false, ended_term: true, term };
 
@@ -2604,7 +2730,7 @@ fn run_script(
                         let nn = fmt_dec(r.lineno, &mut nb);
                         emit_piece(out, &mut ost, &nb[nn..], true);
                     }
-                    C_APPEND | C_READ => {
+                    C_APPEND | C_READ | C_READ_LINE => {
                         if npending < pending.len() {
                             pending[npending] = ci as u16;
                             npending += 1;
@@ -2616,6 +2742,30 @@ fn run_script(
                             let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
                             let mut ok = fs::write_all(wt.fds[wi], cur);
                             if ok && r.nl {
+                                ok = fs::write_all(wt.fds[wi], &[r.term]);
+                            }
+                            if !ok {
+                                runtime_rc = 4;
+                            }
+                        }
+                    }
+                    C_WRITE_FIRST => {
+                        let wi = c.w_idx as usize;
+                        if wi < wt.n && wt.open[wi] {
+                            let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                            let mut cut = plen;
+                            let mut has_sep = false;
+                            let mut k = 0usize;
+                            while k < plen {
+                                if cur[k] == r.term {
+                                    cut = k + 1;
+                                    has_sep = true;
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            let mut ok = fs::write_all(wt.fds[wi], &cur[..cut]);
+                            if ok && !has_sep && r.nl {
                                 ok = fs::write_all(wt.fds[wi], &[r.term]);
                             }
                             if !ok {
@@ -2671,7 +2821,7 @@ fn run_script(
                                     return 1;
                                 }
                                 unsafe {
-                                    *hp.add(hlen) = b'\n';
+                                    *hp.add(hlen) = r.term;
                                     if plen > 0 {
                                         core::ptr::copy_nonoverlapping(pat, hp.add(hlen + 1), plen);
                                     }
@@ -2692,7 +2842,7 @@ fn run_script(
                                     return 1;
                                 }
                                 unsafe {
-                                    *pat.add(plen) = b'\n';
+                                    *pat.add(plen) = r.term;
                                     if hlen > 0 {
                                         core::ptr::copy_nonoverlapping(hp, pat.add(plen + 1), hlen);
                                     }
@@ -2755,8 +2905,46 @@ fn run_script(
         }
         let mut pi = 0usize;
         while pi < npending {
-            let c = script.cmds[pending[pi] as usize];
-            if c.kind == C_READ {
+            let pend_ci = pending[pi] as usize;
+            let c = script.cmds[pend_ci];
+            if c.kind == C_READ_LINE {
+                let ri = rt.ensure(shell, script, pend_ci, out);
+                if ri == -2 {
+                    runtime_rc = 4;
+                } else if ri >= 0 {
+                    let fd = rt.fds[ri as usize];
+                    let mut any = false;
+                    loop {
+                        let mut one = [0u8; 1];
+                        let nr = fs::read(fd, &mut one);
+                        if nr < 0 {
+                            puts(out, "sed: read error on ");
+                            putb(out, text_bytes(&c));
+                            puts(out, "\n");
+                            runtime_rc = 4;
+                            break;
+                        }
+                        if nr == 0 {
+                            break;
+                        }
+                        if !any {
+                            if ost.started && !ost.ended_term {
+                                out.write(&[ost.term]);
+                                ost.ended_term = true;
+                            }
+                            ost.started = true;
+                            any = true;
+                        }
+                        out.write(&one[..1]);
+                        if one[0] == ost.term {
+                            break;
+                        }
+                    }
+                    if any {
+                        ost.ended_term = true;
+                    }
+                }
+            } else if c.kind == C_READ {
                 let name = unsafe {
                     core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
                 };
@@ -2871,6 +3059,7 @@ fn run_in_place(
     file_ops: &[usize],
     suffix: Option<&[u8]>,
     wt: &mut WTable,
+    rt: &mut RTable,
 ) -> i32 {
     if file_ops.is_empty() {
         puts(out, "sed: no input files\n");
@@ -2981,8 +3170,9 @@ fn run_in_place(
         let status;
         let write_failed;
         {
+            rt.rewind();
             let mut fsink = FdSink { fd, failed: false, err: &mut *out };
-            status = run_script(shell, script, loaded, no_auto, term, &mut fsink, wt);
+            status = run_script(shell, script, loaded, no_auto, term, &mut fsink, wt, rt);
             write_failed = fsink.failed;
         }
         let _ = fs::close(fd);

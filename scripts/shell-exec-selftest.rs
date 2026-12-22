@@ -1220,6 +1220,7 @@ fn main() {
     test_shell_posix_522(&mut h);
     test_shell_posix_523(&mut h);
     test_shell_posix_524(&mut h);
+    test_shell_posix_525(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8213,6 +8214,55 @@ fn test_shell_posix_524(h: &mut Harness) {
         "sed: couldn't open file /sdw524/nodir/x: No such file or directory\n");
     h.expect("sedw.target_dir", "sed -n '1w /sdw524' /sdw524/in", 4,
         "sed: couldn't open file /sdw524: Is a directory\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_525(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sedRW.setup",
+        "mkdir -p /sdrw525; printf 'a\\nb\\nc\\n' > /sdrw525/in; printf 'X\\nY\\nZ\\n' > /sdrw525/r; printf 'X\\nY' > /sdrw525/rn; : > /sdrw525/re; printf 'Q\\n' > /sdrw525/q; printf 'STALE\\n' > /sdrw525/stale; printf 'a\\n' > /sdrw525/f1; printf 'b\\n' > /sdrw525/f2; cd /; echo ok",
+        0, "ok\n");
+
+    /* ---- W: write first line of pattern space ----------------------- */
+    h.expect("sedrw.W_basic", "sed -n '1W /sdrw525/w1' /sdrw525/in; cat /sdrw525/w1", 0, "a\n");
+    h.expect("sedrw.W_unmatched_truncates", "sed -n '9W /sdrw525/stale' /sdrw525/in; wc -c < /sdrw525/stale", 0, "0\n");
+    h.expect("sedrw.W_no_nl", "printf 'a' | sed -n 'W /sdrw525/w2'; cat /sdrw525/w2", 0, "a");
+    h.expect("sedrw.W_empty", "printf '\\n' | sed -n 'W /sdrw525/w3'; wc -c < /sdrw525/w3", 0, "1\n");
+    h.expect("sedrw.W_multiline", "sed -n -e '1h' -e '2{G' -e 'W /sdrw525/w4' -e '}' /sdrw525/in; cat /sdrw525/w4", 0, "b\n");
+    h.expect("sedrw.W_z", "printf 'a\\0b\\0' | sed -z -n '1W /sdrw525/w5'; od -An -tx1 /sdrw525/w5", 0, " 61 00\n");
+    h.expect("sedrw.W_w_same", "sed -n -e '1W /sdrw525/w6' -e '1w /sdrw525/w6' /sdrw525/in; cat /sdrw525/w6", 0, "a\na\n");
+    h.expect("sedrw.W_dir_error", "sed -n '1W /sdrw525' /sdrw525/in", 4,
+        "sed: couldn't open file /sdrw525: Is a directory\n");
+
+    /* ---- R: read one line per invocation ---------------------------- */
+    h.expect("sedrw.R_basic", "printf 'a\\nb\\nc\\n' | sed '1R /sdrw525/r'", 0, "a\nX\nb\nc\n");
+    h.expect("sedrw.R_every", "printf 'a\\nb\\nc\\n' | sed 'R /sdrw525/r'", 0, "a\nX\nb\nY\nc\nZ\n");
+    h.expect("sedrw.R_range", "printf 'a\\nb\\nc\\n' | sed '1,2R /sdrw525/r'", 0, "a\nX\nb\nY\nc\n");
+    h.expect("sedrw.R_no_auto", "printf 'a\\nb\\n' | sed -n '1R /sdrw525/r'", 0, "X\n");
+    h.expect("sedrw.R_missing", "printf 'a\\n' | sed '1R /sdrw525/nope'", 0, "a\n");
+    h.expect("sedrw.R_empty", "sed 'R /sdrw525/re' /sdrw525/in", 0, "a\nb\nc\n");
+    h.expect("sedrw.R_no_nl_file", "printf 'a\\nb\\nc\\n' | sed 'R /sdrw525/rn'", 0, "a\nX\nb\nYc\n");
+    h.expect("sedrw.R_shared_cursor", "sed -n -e '1R /sdrw525/r' -e '2R /sdrw525/r' -e 'p' /sdrw525/in", 0,
+        "a\nX\nb\nY\nc\n");
+    h.expect("sedrw.R_r_order", "printf 'a\\n' | sed -e '1R /sdrw525/r' -e '1r /sdrw525/q'", 0, "a\nX\nQ\n");
+    h.expect("sedrw.R_input_no_nl", "printf 'a' | sed 'R /sdrw525/r'", 0, "a\nX\n");
+    h.expect("sedrw.R_z", "printf 'a\\0b\\0' | sed -z '1R /sdrw525/r' | od -An -tx1", 0,
+        " 61 00 58 0a 59 0a 5a 0a 62 00\n");
+    h.expect("sedrw.R_inplace_reset", "sed -i '1R /sdrw525/r' /sdrw525/f1 /sdrw525/f2; cat /sdrw525/f1; printf '|'; cat /sdrw525/f2", 0,
+        "a\nX\n|b\nX\n");
+    h.expect("sedrw.R_dir_error", "printf 'a\\n' | sed -n 'R /sdrw525'", 4,
+        "sed: read error on /sdrw525: Is a directory\n");
+    h.expect("sedrw.R_unmatched_dir", "printf 'a\\n' | sed -n '9R /sdrw525'", 0, "");
+    h.expect("sedrw.R_missing_name", "printf 'a\\n' | sed 'R'", 1, "sed: missing filename in r/R/w/W commands\n");
+
+    /* ---- hold space separators follow -z terminator ---------------- */
+    h.expect("sedrw.hold_z_G", "printf 'a\\0b\\0' | sed -z -n '1h;$G;p' | od -An -tx1", 0,
+        " 61 00 62 00 61 00\n");
+    h.expect("sedrw.hold_z_H", "printf 'a\\0b\\0' | sed -z -n 'H;$x;p' | od -An -tx1", 0,
+        " 61 00 00 61 00 62 00\n");
 
     h.sh = Shell::new(0);
 }
