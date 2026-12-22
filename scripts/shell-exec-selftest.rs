@@ -1175,6 +1175,7 @@ fn main() {
     test_shell_posix_475(&mut h);
     test_shell_posix_476(&mut h);
     test_shell_posix_477(&mut h);
+    test_shell_posix_478(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4942,6 +4943,49 @@ fn test_shell_posix_477(h: &mut Harness) {
     h.expect("stsl.consistency", "IFS=:; set -- a b c; printf '<%s>' \"${*}\" \"${*:1}\"; echo; unset IFS", 0, "<a:b:c><a:b:c>\n");
     h.expect("stsl.at.compare", "set -- a b; IFS=:; printf '<%s>' \"${*:1}\" \"${@:1}\"; echo; unset IFS", 0, "<a:b><a><b>\n");
     h.expect("stsl.restore", "set -- a 'b c' d; printf '<%s>' \"${*:2}\"; echo", 0, "<b c d>\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_478(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- unquoted `$@`, `${@}` and `${@:off[:len]}` field-split each
+     *      selected parameter at `$IFS`, attaching affixes to first/last ---- */
+    h.expect("uat.basic", "set -- 'a b' c ''; printf '<%s>' $@; echo", 0, "<a><b><c>\n");
+    h.expect("uat.braced", "set -- 'a b' c; printf '<%s>' ${@}; echo", 0, "<a><b><c>\n");
+    h.expect("uat.affix", "set -- 'a b' c ''; printf '<%s>' x$@y; echo", 0, "<xa><b><c><y>\n");
+    h.expect("uat.slice", "set -- 'a b' c ''; printf '<%s>' ${@:2}; echo", 0, "<c>\n");
+    h.expect("uat.slice.affix", "set -- 'a b' c ''; printf '<%s>' x${@:2}y; echo", 0, "<xc><y>\n");
+    h.expect("uat.slice.len", "set -- 'a b' c d; printf '<%s>' ${@:1:2}; echo", 0, "<a><b><c>\n");
+    h.expect("uat.suffix", "set -- aa 'bb cc' dd; printf '<%s>' pre$@post; echo", 0,
+             "<preaa><bb><cc><ddpost>\n");
+
+    /* ---- explicit IFS: colon splits, empty IFS still separates parameters ---- */
+    h.expect("uat.ifs.colon", "IFS=:; set -- 'a b' c ''; printf '<%s>' $@; echo; unset IFS", 0,
+             "<a b><c>\n");
+    h.expect("uat.ifs.colon.affix", "IFS=:; set -- 'a b' c ''; printf '<%s>' x$@y; echo; unset IFS", 0,
+             "<xa b><c><y>\n");
+    h.expect("uat.ifs.colon.split", "IFS=:; set -- a:b c; printf '<%s>' x$@y; echo; unset IFS", 0,
+             "<xa><b><cy>\n");
+    h.expect("uat.ifs.empty", "IFS=; set -- 'a b' c ''; printf '<%s>' $@; echo; unset IFS", 0,
+             "<a b><c>\n");
+    h.expect("uat.ifs.empty.affix", "IFS=; set -- 'a b' c; printf '<%s>' x$@y; echo; unset IFS", 0,
+             "<xa b><cy>\n");
+    h.expect("uat.ifs.empty.slice", "IFS=; set -- 'a b' c; printf '<%s>' ${@:2}; echo; unset IFS", 0,
+             "<c>\n");
+
+    /* ---- assignment values stay joined; no params keeps affixes together ---- */
+    h.expect("uat.assign", "set -- aa 'bb cc' dd; x=$@; printf '<%s>|' \"$x\"; echo", 0,
+             "<aa bb cc dd>|\n");
+    h.expect("uat.assign.slice", "set -- aa 'bb cc' dd; x=${@:2}; printf '<%s>|' \"$x\"; echo", 0,
+             "<bb cc dd>|\n");
+    h.expect("uat.zero.params", "set --; printf '<%s>' x$@y; echo", 0, "<xy>\n");
+    h.expect("uat.empty.param", "set -- ''; printf '<%s>' x$@y; echo", 0, "<xy>\n");
+    h.expect("uat.quoted.unchanged", "set -- aa 'bb cc' dd; printf '<%s>' \"$@\"; echo", 0,
+             "<aa><bb cc><dd>\n");
+    h.expect("uat.multi.ws", "set -- 'a  b' c; printf '<%s>' $@; echo", 0, "<a><b><c>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

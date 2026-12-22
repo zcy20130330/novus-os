@@ -740,6 +740,60 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 in_word = true;
                 continue;
             }
+            /* Unquoted `$@` / `${@}` / `${@:off[:len]}`: every selected
+             * parameter is field-split at `$IFS` (with the prefix glued to
+             * the first field and the suffix to the last), as in bash. An
+             * assignment value is the exception: `x=$@` joins the values. */
+            let uatlen = quoted_at_len(seg, i);
+            let uslen = if uatlen == 0 { quoted_at_slice_len(seg, i) } else { 0 };
+            if redir_mode == 0 && (uatlen > 0 || uslen > 0) {
+                let mut assignment_form =
+                    super::cmds::split_assignment(&w[..wlen]).is_some();
+                if assignment_form {
+                    for k in 0..argc {
+                        if super::cmds::split_assignment(&scratch[offs[k].0..offs[k].1])
+                            .is_none()
+                        {
+                            assignment_form = false;
+                            break;
+                        }
+                    }
+                }
+                if !assignment_form {
+                    if uslen > 0 {
+                        let close = i + uslen - 1;
+                        let body = &seg[i + 4..close];
+                        match eval_pos_slice(shell, body) {
+                            Ok((start, end)) if start < end => {
+                                push_unquoted_pos_range(
+                                    shell, start as usize, end as usize, &mut w, &mut q,
+                                    &mut wlen, &mut saw_quote, &mut redir_mode, scratch,
+                                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off,
+                                    &mut append_flag, &mut too_long,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                if !shell.has_xerr() {
+                                    shell.set_arith_err(e);
+                                }
+                            }
+                        }
+                        i += uslen;
+                        in_word = true;
+                        continue;
+                    }
+                    let n = shell.positional_count();
+                    push_unquoted_pos_range(
+                        shell, 1, n + 1, &mut w, &mut q, &mut wlen, &mut saw_quote,
+                        &mut redir_mode, scratch, &mut spos, &mut offs, &mut argc,
+                        &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
+                    );
+                    i += uatlen;
+                    in_word = true;
+                    continue;
+                }
+            }
             i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, false);
             in_word = true;
             continue;
@@ -967,6 +1021,107 @@ fn quoted_at_slice_len(seg: &[u8], i: usize) -> usize {
         }
     }
     0
+}
+
+/// Whether `IFS` makes byte `b` a field delimiter, and if so whether it is
+/// IFS whitespace (space/tab/newline) or a non-whitespace delimiter.
+fn ifs_delim_kind(shell: &Shell, b: u8) -> u8 {
+    let is = match shell.get_var(b"IFS") {
+        Some(ifs) => ifs.contains(&b),
+        None => b == b' ' || b == b'\t' || b == b'\n',
+    };
+    if !is {
+        0
+    } else if b == b' ' || b == b'\t' || b == b'\n' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Unquoted `$@` / `${@}` / `${@:off[:len]}`: split each selected positional
+/// parameter into fields at `$IFS` and finish all but the last right away so
+/// the text after the expansion stays attached to the final field.
+#[allow(clippy::too_many_arguments)]
+fn push_unquoted_pos_range(
+    shell: &mut Shell,
+    start: usize,
+    end: usize,
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    saw_quote: &mut bool,
+    redir_mode: &mut u8,
+    scratch: &mut [u8],
+    spos: &mut usize,
+    offs: &mut [(usize, usize); MAX_ARGS],
+    argc: &mut usize,
+    in_off: &mut Option<(usize, usize)>,
+    out_off: &mut Option<(usize, usize)>,
+    append_flag: &mut bool,
+    too_long: &mut bool,
+) {
+    if start >= end {
+        return;
+    }
+    let mut made = 0usize;
+    let mut idx = start;
+    while idx < end {
+        if idx > start && (*wlen > 0 || *saw_quote) {
+            finish_word(w, wlen, q, saw_quote, redir_mode, shell, scratch, spos, offs, argc,
+                        in_off, out_off, append_flag, too_long);
+        }
+        let mut item_buf = [0u8; PATH_MAX];
+        let mut item_len = 0usize;
+        {
+            let item: &[u8] = if idx == 0 {
+                b"nsh"
+            } else {
+                shell.positional(idx).unwrap_or(b"")
+            };
+            item_len = item.len().min(PATH_MAX);
+            item_buf[..item_len].copy_from_slice(&item[..item_len]);
+        }
+        let item = &item_buf[..item_len];
+        let mut cur_has = *wlen > 0;
+        for &b in item {
+            match ifs_delim_kind(shell, b) {
+                0 => {
+                    push_char(w, q, wlen, b, false);
+                    cur_has = true;
+                }
+                1 => {
+                    if cur_has {
+                        finish_word(w, wlen, q, saw_quote, redir_mode, shell, scratch, spos,
+                                    offs, argc, in_off, out_off, append_flag, too_long);
+                        made += 1;
+                        cur_has = false;
+                    }
+                }
+                _ => {
+                    /* A non-whitespace IFS byte ends a field even when it is
+                     * empty (`IFS=:; set -- :` still yields one empty arg). */
+                    if !cur_has {
+                        *saw_quote = true;
+                    }
+                    finish_word(w, wlen, q, saw_quote, redir_mode, shell, scratch, spos,
+                                offs, argc, in_off, out_off, append_flag, too_long);
+                    made += 1;
+                    cur_has = false;
+                }
+            }
+        }
+        if cur_has {
+            made += 1;
+        }
+        idx += 1;
+    }
+    /* All selected parameters were empty/whitespace: a prefix already in the
+     * word is still its own field, so text after `$@` starts a new one. */
+    if made == 0 && (*wlen > 0 || *saw_quote) {
+        finish_word(w, wlen, q, saw_quote, redir_mode, shell, scratch, spos, offs, argc,
+                    in_off, out_off, append_flag, too_long);
+    }
 }
 
 /// Separator used between positional parameters for `$*` and its braced
