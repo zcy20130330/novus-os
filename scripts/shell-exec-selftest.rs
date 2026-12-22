@@ -1204,6 +1204,7 @@ fn main() {
     test_shell_posix_506(&mut h);
     test_shell_posix_507(&mut h);
     test_shell_posix_508(&mut h);
+    test_shell_posix_509(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7111,7 +7112,7 @@ fn test_shell_posix_506(h: &mut Harness) {
     const SHA_USAGE: &str =
         "usage: sha256sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
     const SORT_USAGE: &str =
-        "usage: sort [-bcCdfghimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+        "usage: sort [-bcCdfghimnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 
     h.expect("r506.setup", "printf 'x' > /mx506; printf 'abc' > /mc506; mkdir -p /me506; cd /me506; printf 'x' > 'b\\name'; echo ok", 0, "ok\n");
 
@@ -7274,6 +7275,59 @@ fn test_shell_posix_508(h: &mut Harness) {
         "sort: option '--human-numeric-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
     h.expect("sort.h_help_line", "sort --help | grep -c 'human-numeric-sort'", 0, "1\n");
     h.expect("sort.h_version_after_op", "sort -h --version", 0, "sort (Novus OS nsh) 1.0\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_509(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- GNU 8.32 filevercmp ordering (GNU-verified expectations) ---- */
+    h.expect("sort.v_basic", "printf 'v1.10\\nv1.2\\nv1.2a\\nv1.2.1\\n1.0~rc1\\n1.0\\n1.0.0\\n' | sort -V", 0,
+        "1.0~rc1\n1.0\n1.0.0\nv1.2\nv1.2a\nv1.2.1\nv1.10\n");
+    h.expect("sort.v_files", "printf 'file10\\nfile2\\nfile1\\nFile3\\nfile01\\nfile001\\nfile1.0\\nfile1~a\\n' | sort -V", 0,
+        "File3\nfile1~a\nfile001\nfile01\nfile1\nfile1.0\nfile2\nfile10\n");
+    h.expect("sort.v_dots", "printf '.\\n..\\n.a\\n..a\\na\\n.A\\n' | sort -V", 0,
+        ".\n..\n..a\n.A\n.a\na\n");
+    h.expect("sort.v_suffix", "printf 'foo.bar\\nfoo1\\nfoo\\nfoo.1\\nfoo.a\\nfoo.~a\\nfoo.a1\\nfoo.a~1\\n' | sort -V", 0,
+        "foo\nfoo.~a\nfoo.a~1\nfoo.a\nfoo.a1\nfoo.bar\nfoo1\nfoo.1\n");
+    h.expect("sort.v_key", "printf 'x 1.10\\nx 1.2\\nx 1.2a\\nx 1.0~rc1\\n' | sort -k2,2V", 0,
+        "x 1.0~rc1\nx 1.2\nx 1.2a\nx 1.10\n");
+    h.expect("sort.v_reverse", "printf 'v1.10\\nv1.2\\nv1.2.1\\n' | sort -Vr", 0,
+        "v1.10\nv1.2.1\nv1.2\n");
+    h.expect("sort.v_stable_tiebreak", "printf 'a1\\na01\\n' | sort -Vs", 0,
+        "a01\na1\n");
+    h.expect("sort.v_empty_line", "printf '\\nv1\\n' | sort -V", 0, "\nv1\n");
+
+    /* ---- unique, check, long option, diagnostics -------------------- */
+    h.expect("sort.v_unique_identical", "printf 'v1.0\\nv1.0\\n' | sort -Vu", 0, "v1.0\n");
+    h.expect("sort.v_unique_leading_zero", "printf 'file01\\nfile1\\n' | sort -Vu", 0,
+        "file01\nfile1\n");
+    h.expect("sort.v_check_ok", "printf 'v1.2\\nv1.10\\n' | sort -Vc", 0, "");
+    h.expect("sort.v_check_bad", "printf 'v1.10\\nv1.2\\n' | sort -Vc", 1,
+        "sort: -:2: disorder: v1.2\n");
+    h.expect("sort.v_check_silent", "printf 'v1.10\\nv1.2\\n' | sort -VC", 1, "");
+    h.expect("sort.v_long", "printf 'v1.10\\nv1.2\\n' | sort --version-sort", 0,
+        "v1.2\nv1.10\n");
+    h.expect("sort.v_equals_arg", "sort --version-sort=1", 2,
+        "sort: option '--version-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+    h.expect("sort.v_help_line", "sort --help | grep -c 'version-sort'", 0, "1\n");
+    h.expect("sort.v_version_after_op", "sort -V --version", 0, "sort (Novus OS nsh) 1.0\n");
+
+    /* ---- ordering-option precedence (nsh last option wins) ---------- */
+    h.expect("sort.v_conflict_V_n", "printf 'v1.2\\nv1.10\\n' | sort -V -n", 0,
+        "v1.10\nv1.2\n");
+    h.expect("sort.v_conflict_n_V", "printf 'v1.2\\nv1.10\\n' | sort -n -V", 0,
+        "v1.2\nv1.10\n");
+    h.expect("sort.v_conflict_V_h", "printf 'v1.2\\nv1.10\\n' | sort -V -h", 0,
+        "v1.10\nv1.2\n");
+    h.expect("sort.v_conflict_h_V", "printf 'v1.2\\nv1.10\\n' | sort -h -V", 0,
+        "v1.2\nv1.10\n");
+    h.expect("sort.v_key_conflict_Vn", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2Vn", 0,
+        "x v1.10\nx v1.2\n");
+    h.expect("sort.v_key_conflict_nV", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2nV", 0,
+        "x v1.2\nx v1.10\n");
 
     h.sh = Shell::new(0);
 }

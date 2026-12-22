@@ -4,21 +4,22 @@
 //! `... | sort | uniq` all failed with "sort: command not found". Input is
 //! loaded into a fixed static arena and sorted in place with heapsort, so no
 //! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-h`,
-//! `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`, `-k
-//! F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE` (including sorting a
-//! file onto itself) and the matching long options. Numeric keys compare
+//! `-V`, `-u`, `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`,
+//! `-k F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE` (including sorting
+//! a file onto itself) and the matching long options. Numeric keys compare
 //! arbitrary-length decimal values exactly; `-g` parses decimal/exponential/
 //! hexadecimal floats, infinities and NaN like GNU general numeric sort; `-h`
 //! orders by unit magnitude (K/k M G T P E Z Y) then numeric value like GNU
-//! human-numeric sort. Capacity is bounded (256 KiB of line data and 8192
-//! lines); exceeding it is diagnosed rather than truncating.
+//! human-numeric sort; `-V` uses GNU filevercmp version ordering. Capacity is
+//! bounded (256 KiB of line data and 8192 lines); exceeding it is diagnosed
+//! rather than truncating.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 use core::cell::UnsafeCell;
 
 const SORT_USAGE: &[u8] =
-    b"usage: sort [-bcCdfghimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+    b"usage: sort [-bcCdfghimnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 const TRY_HELP: &[u8] = b"Try 'sort --help' for more information.\n";
 
 const DATA_MAX: usize = 256 * 1024;
@@ -278,6 +279,7 @@ struct Flags {
     numeric: bool,
     general: bool,
     human: bool,
+    version_sort: bool,
     fold: bool,
     blanks: bool,
     dict: bool,
@@ -291,6 +293,7 @@ impl Flags {
             numeric: false,
             general: false,
             human: false,
+            version_sort: false,
             fold: false,
             blanks: false,
             dict: false,
@@ -409,16 +412,25 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
                 f.numeric = true;
                 f.general = false;
                 f.human = false;
+                f.version_sort = false;
             }
             b'g' => {
                 f.general = true;
                 f.numeric = false;
                 f.human = false;
+                f.version_sort = false;
             }
             b'h' => {
                 f.human = true;
                 f.numeric = false;
                 f.general = false;
+                f.version_sort = false;
+            }
+            b'V' => {
+                f.version_sort = true;
+                f.numeric = false;
+                f.general = false;
+                f.human = false;
             }
             b'r' => f.reverse = true,
             b',' => return true,
@@ -599,6 +611,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     || name == b"numeric-sort"
                     || name == b"general-numeric-sort"
                     || name == b"human-numeric-sort"
+                    || name == b"version-sort"
                     || name == b"unique"
                     || name == b"ignore-case"
                     || name == b"ignore-leading-blanks"
@@ -665,14 +678,22 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 p.global.numeric = true;
                 p.global.general = false;
                 p.global.human = false;
+                p.global.version_sort = false;
             } else if name == b"general-numeric-sort" {
                 p.global.general = true;
                 p.global.numeric = false;
                 p.global.human = false;
+                p.global.version_sort = false;
             } else if name == b"human-numeric-sort" {
                 p.global.human = true;
                 p.global.numeric = false;
                 p.global.general = false;
+                p.global.version_sort = false;
+            } else if name == b"version-sort" {
+                p.global.version_sort = true;
+                p.global.numeric = false;
+                p.global.general = false;
+                p.global.human = false;
             } else if name == b"unique" {
                 p.unique = true;
             } else if name == b"ignore-case" {
@@ -750,16 +771,25 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     p.global.numeric = true;
                     p.global.general = false;
                     p.global.human = false;
+                    p.global.version_sort = false;
                 }
                 b'g' => {
                     p.global.general = true;
                     p.global.numeric = false;
                     p.global.human = false;
+                    p.global.version_sort = false;
                 }
                 b'h' => {
                     p.global.human = true;
                     p.global.numeric = false;
                     p.global.general = false;
+                    p.global.version_sort = false;
+                }
+                b'V' => {
+                    p.global.version_sort = true;
+                    p.global.numeric = false;
+                    p.global.general = false;
+                    p.global.human = false;
                 }
                 b'u' => p.unique = true,
                 b'f' => p.global.fold = true,
@@ -1035,6 +1065,145 @@ fn cmp_human(a: &[u8], b: &[u8]) -> i32 {
     cmp_num(&a[ia..], &b[ib..])
 }
 
+/// Match GNU coreutils 8.32 `match_suffix`: return the start offset of the
+/// longest suffix matching `(\.[A-Za-z~][A-Za-z0-9~]*)*$`, or `None`.
+fn version_match_suffix(s: &[u8]) -> Option<usize> {
+    let mut matched: Option<usize> = None;
+    let mut read_alpha = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = s[i];
+        if read_alpha {
+            read_alpha = false;
+            if !c.is_ascii_alphabetic() && c != b'~' {
+                matched = None;
+            }
+        } else if c == b'.' {
+            read_alpha = true;
+            if matched.is_none() {
+                matched = Some(i);
+            }
+        } else if !c.is_ascii_alphanumeric() && c != b'~' {
+            matched = None;
+        }
+        i += 1;
+    }
+    matched
+}
+
+/// GNU 8.32 `filevercmp` byte order: digits first, letters by byte value,
+/// `~` before end-of-string, and every other byte after letters.
+fn version_order(c: u8) -> i32 {
+    if c.is_ascii_digit() {
+        0
+    } else if c.is_ascii_alphabetic() {
+        c as i32
+    } else if c == b'~' {
+        -1
+    } else {
+        c as i32 + 256
+    }
+}
+
+/// GNU coreutils 8.32 `verrevcmp` with leading-zero folding on numeric runs.
+fn verrevcmp(s1: &[u8], s2: &[u8]) -> i32 {
+    let (mut p1, mut p2) = (0usize, 0usize);
+    while p1 < s1.len() || p2 < s2.len() {
+        let mut first_diff = 0i32;
+        while (p1 < s1.len() && !s1[p1].is_ascii_digit())
+            || (p2 < s2.len() && !s2[p2].is_ascii_digit())
+        {
+            let c1 = if p1 == s1.len() { 0 } else { version_order(s1[p1]) };
+            let c2 = if p2 == s2.len() { 0 } else { version_order(s2[p2]) };
+            if c1 != c2 {
+                return c1 - c2;
+            }
+            p1 += 1;
+            p2 += 1;
+        }
+        while p1 < s1.len() && s1[p1] == b'0' {
+            p1 += 1;
+        }
+        while p2 < s2.len() && s2[p2] == b'0' {
+            p2 += 1;
+        }
+        while p1 < s1.len()
+            && p2 < s2.len()
+            && s1[p1].is_ascii_digit()
+            && s2[p2].is_ascii_digit()
+        {
+            if first_diff == 0 {
+                first_diff = s1[p1] as i32 - s2[p2] as i32;
+            }
+            p1 += 1;
+            p2 += 1;
+        }
+        if p1 < s1.len() && s1[p1].is_ascii_digit() {
+            return 1;
+        }
+        if p2 < s2.len() && s2[p2].is_ascii_digit() {
+            return -1;
+        }
+        if first_diff != 0 {
+            return first_diff;
+        }
+    }
+    0
+}
+
+/// GNU coreutils 8.32 `filevercmp`: empty and hidden-file special cases,
+/// file-suffix cut, dpkg `verrevcmp`, and raw `strcmp` tie-break so two
+/// different strings never compare equal (e.g. `file01` < `file1`).
+fn cmp_version(a: &[u8], b: &[u8]) -> i32 {
+    let simple_cmp = cmp_raw(a, b);
+    if simple_cmp == 0 {
+        return 0;
+    }
+    if a.is_empty() {
+        return -1;
+    }
+    if b.is_empty() {
+        return 1;
+    }
+    if a == b"." {
+        return -1;
+    }
+    if b == b"." {
+        return 1;
+    }
+    if a == b".." {
+        return -1;
+    }
+    if b == b".." {
+        return 1;
+    }
+    if a[0] == b'.' && b[0] != b'.' {
+        return -1;
+    }
+    if a[0] != b'.' && b[0] == b'.' {
+        return 1;
+    }
+    let (sa, sb) = if a[0] == b'.' && b[0] == b'.' {
+        (&a[1..], &b[1..])
+    } else {
+        (a, b)
+    };
+    let asuf = version_match_suffix(sa);
+    let bsuf = version_match_suffix(sb);
+    let mut alen = asuf.unwrap_or(sa.len());
+    let mut blen = bsuf.unwrap_or(sb.len());
+    if (asuf.is_some() || bsuf.is_some()) && alen == blen && sa[..alen] == sb[..blen] {
+        alen = sa.len();
+        blen = sb.len();
+    }
+    let result = verrevcmp(&sa[..alen], &sb[..blen]);
+    if result == 0 {
+        simple_cmp
+    } else {
+        result
+    }
+}
+
 #[derive(Clone, Copy)]
 enum GNum {
     Invalid,
@@ -1282,6 +1451,9 @@ fn cmp_general(a: &[u8], b: &[u8]) -> i32 {
 }
 
 fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+    if f.version_sort {
+        return cmp_version(a, b);
+    }
     if f.human {
         return cmp_human(a, b);
     }
@@ -1659,6 +1831,7 @@ pub(super) fn cmd_sort(
         puts(out, "  -s, --stable                 stabilize sort by disabling last-resort compare\n");
         puts(out, "  -t, --field-separator=SEP    use SEP instead of whitespace\n");
         puts(out, "  -u, --unique                 output only the first of equal lines\n");
+        puts(out, "  -V, --version-sort           natural sort of (version) numbers within text\n");
         puts(out, "  -z, --zero-terminated        line delimiter is NUL, not newline\n");
         puts(out, "      --help                   display this help and exit\n");
         puts(out, "      --version                output version information and exit\n");
