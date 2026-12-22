@@ -1388,7 +1388,11 @@ impl<'a> ParseCtx<'a> {
         }
         let start = self.pos;
         while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
-            self.pos += 1;
+            if self.buf[self.pos] == b'\\' && self.pos + 1 < self.buf.len() {
+                self.pos += 2;
+            } else {
+                self.pos += 1;
+            }
         }
         Some((start, self.pos - start))
     }
@@ -2413,6 +2417,32 @@ fn emit_piece(out: &mut dyn Sink, st: &mut OutState, buf: &[u8], with_term: bool
     }
 }
 
+fn emit_text(out: &mut dyn Sink, st: &mut OutState, raw: &[u8], term: u8, with_term: bool) {
+    if !raw.is_empty() || with_term {
+        if st.started && !st.ended_term {
+            out.write(&[st.term]);
+            st.ended_term = true;
+        }
+        let mut i = 0usize;
+        while i < raw.len() {
+            if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                out.write(&[b'\n']);
+                i += 2;
+            } else {
+                out.write(&raw[i..i + 1]);
+                i += 1;
+            }
+        }
+        if with_term {
+            out.write(&[term]);
+            st.ended_term = true;
+        } else {
+            st.ended_term = false;
+        }
+        st.started = true;
+    }
+}
+
 pub(super) fn cmd_sed(
     shell: &mut Shell,
     cmd: &ShellCmd,
@@ -3218,7 +3248,9 @@ fn flush_pending(
                 let tx = unsafe {
                     core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
                 };
-                emit_piece(out, ost, tx, true);
+                /* GNU `a` text is always terminated by a newline, even with -z. */
+                let tterm = if c.kind == C_APPEND { b'\n' } else { ost.term };
+                emit_text(out, ost, tx, tterm, true);
             } else {
                 emit_piece(out, ost, b"", true);
             }
@@ -3501,7 +3533,8 @@ fn run_script(
                             let tx = unsafe {
                                 core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
                             };
-                            emit_piece(out, &mut ost, tx, true);
+                            let tterm = ost.term;
+                            emit_text(out, &mut ost, tx, tterm, true);
                         } else {
                             emit_piece(out, &mut ost, b"", true);
                         }
@@ -3511,7 +3544,8 @@ fn run_script(
                             let tx = unsafe {
                                 core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
                             };
-                            emit_piece(out, &mut ost, tx, true);
+                            let tterm = ost.term;
+                            emit_text(out, &mut ost, tx, tterm, true);
                         }
                         r.deleted = true;
                     }

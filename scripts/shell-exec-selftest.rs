@@ -1237,6 +1237,7 @@ fn main() {
     test_shell_posix_539(&mut h);
     test_shell_posix_540(&mut h);
     test_shell_posix_541(&mut h);
+    test_shell_posix_542(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9106,6 +9107,59 @@ fn test_shell_posix_541(h: &mut Harness) {
         "sed -i 's/.*/\\L&/' /sc541/ip; cat /sc541/ip",
         0,
         "abc\n",
+    );
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_542(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedtxt.setup",
+        "mkdir -p /stx542; printf '1\\n2\\n' > /stx542/in; printf '1\\n2\\n' > /stx542/ip; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU backslash-continued multi-line a/i/c text ------------- */
+    h.expect("sedtxt.append_single", "printf '1\\n2\\n' | sed 'a\\\nline1'", 0, "1\nline1\n2\nline1\n");
+    h.expect("sedtxt.append_two", "printf '1\\n2\\n' | sed 'a\\\nline1\\\nline2'", 0, "1\nline1\nline2\n2\nline1\nline2\n");
+    h.expect("sedtxt.append_inline_cont", "printf '1\\n2\\n' | sed 'a line1\\\nline2'", 0, "1\nline1\nline2\n2\nline1\nline2\n");
+    h.expect("sedtxt.append_hello", "printf '1\\n2\\n' | sed 'a hello\\\nworld'", 0, "1\nhello\nworld\n2\nhello\nworld\n");
+    h.expect("sedtxt.append_three", "printf '1\\n2\\n' | sed 'a\\\nA\\\nB\\\nC'", 0, "1\nA\nB\nC\n2\nA\nB\nC\n");
+    h.expect("sedtxt.append_blank", "printf '1\\n2\\n' | sed 'a\\\nline1\\\n\n'", 0, "1\nline1\n\n2\nline1\n\n");
+    h.expect("sedtxt.insert_two", "printf '1\\n2\\n' | sed 'i\\\nX\\\nY'", 0, "X\nY\n1\nX\nY\n2\n");
+    h.expect("sedtxt.change_first", "printf '1\\n2\\n' | sed '1c\\\nX\\\nY'", 0, "X\nY\n2\n");
+    h.expect("sedtxt.change_range", "printf '1\\n2\\n' | sed '1,2c\\\nX\\\nY'", 0, "X\nY\n");
+
+    /* ---- ordering with p and -n ------------------------------------ */
+    h.expect("sedtxt.append_p", "printf '1\\n2\\n' | sed -n 'a\\\nline1\\\nline2\np'", 0, "1\nline1\nline2\n2\nline1\nline2\n");
+    h.expect("sedtxt.addr_append_p", "printf '1\\n2\\n' | sed -n '1a\\\nX\\\nY\np'", 0, "1\nX\nY\n2\n");
+    h.expect("sedtxt.insert_p", "printf '1\\n2\\n' | sed -n 'i\\\nX\\\nY\np'", 0, "X\nY\n1\nX\nY\n2\n");
+
+    /* ---- -z records, in-place, scripts with -e --------------------- */
+    h.expect("sedtxt.null_record", "printf 'a\\0b\\0' | sed -z 'a\\\nX\\\nY'", 0, "a\0X\nY\nb\0X\nY\n");
+    h.expect("sedtxt.null_append_line", "printf 'a\\0b\\0' | sed -z 'a X'", 0, "a\0X\nb\0X\n");
+    h.expect("sedtxt.null_insert", "printf 'a\\0b\\0' | sed -z 'i X'", 0, "X\0a\0X\0b\0");
+    h.expect("sedtxt.null_change", "printf 'a\\0b\\0' | sed -z '1c\\\nX\\\nY'", 0, "X\nY\0b\0");
+    h.expect(
+        "sedtxt.inplace",
+        "sed -i 'a\\\nX\\\nY' /stx542/ip; cat /stx542/ip",
+        0,
+        "1\nX\nY\n2\nX\nY\n",
+    );
+    h.expect(
+        "sedtxt.multi_e",
+        "printf '1\\n2\\n' | sed -n -e '1a\\\nX\\\nY' -e p",
+        0,
+        "1\nX\nY\n2\n",
+    );
+    h.expect(
+        "sedtxt.file_script",
+        "printf '1a\\\nF1\\\nF2\\n' > /stx542/sc; sed -f /stx542/sc /stx542/in",
+        0,
+        "1\nF1\nF2\n2\n",
     );
 
     h.sh = Shell::new(0);
