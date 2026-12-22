@@ -1198,6 +1198,7 @@ fn main() {
     test_shell_posix_500(&mut h);
     test_shell_posix_501(&mut h);
     test_shell_posix_502(&mut h);
+    test_shell_posix_503(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6620,6 +6621,143 @@ fn test_shell_posix_502(h: &mut Harness) {
     h.expect("od.bad_type_char", "od -tq /odh502", 1, "od: invalid character 'q' in type string 'q'\n");
     h.expect("od.bad_type_size", "od -tx3 /odh502", 1, "od: invalid type string 'x3';\nthis system doesn't provide a 3-byte integral type\n");
     h.expect("od.long_short_mix", "od -t x1 -Ax -j 2 -N 3 /odh502", 0, "000002 6c 6c 6f\n000005\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 503: `join` builtin (default blank fields, `-t`, key fields,
+/// `-a/-v/-e/-o` formats and `auto`, duplicate groups, `-i`, `--header`,
+/// order checking, `-z`, stdin and GNU diagnostics).
+fn test_shell_posix_503(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const TRY: &str = "Try 'join --help' for more information.\n";
+
+    h.expect(
+        "join.setup",
+        "printf 'a 1\\nb 2\\nc 3\\n' > /ja503; printf 'a x\\nb y\\nd z\\n' > /jb503; printf 'a x\\na y\\nb z\\n' > /jbdup503; printf 'a 1\\na 2\\nb 3\\n' > /jadup503; printf 'a:1\\nb:2\\n' > /jat503; printf 'a:x\\nb:y\\n' > /jbt503; printf 'a:1::z\\nc:3\\n' > /jat2_503; printf 'a:x:q\\nb::\\n' > /jbt2_503; printf ' a  1\t2 \\n a  x \\n' > /jblank503; printf 'a  \\n' > /jtrail503; printf '   \\n' > /jblanks503; printf '' > /jempty503; printf 'c 1\\na 2\\n' > /jbad503; printf 'a x\\n' > /jbad2_503; printf 'b x\\na y\\n' > /jbdis_503; printf 'b 1\\na 2\\n' > /ju1_503; printf 'b x\\na y\\n' > /ju2_503; printf 'x K 11 12\\ny L 21\\n' > /jk1_503; printf 'z K A B\\nw L C\\n' > /jk2_503; printf 'A 1\\nb 2\\n' > /jci1_503; printf 'a x\\nB y\\n' > /jci2_503; printf 'K1 K2\\nk a\\n' > /jh1_503; printf 'HDR H2\\nk b\\n' > /jh2_503; printf 'b 1\\na 2\\n' > /jheadbad1_503; printf 'a 1\\0b 2\\0' > /jz1_503; printf 'a x\\0b y\\0' > /jz2_503; printf 'a 1\\0c 3\\0' > /jz3_503; printf 'a x\\0' > /jz4_503; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- basic join, unpaired sets, duplicates, ignore-case --------- */
+    h.expect("join.basic", "join /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.a1", "join -a1 /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3\n");
+    h.expect("join.a1_sep", "join -a 1 /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3\n");
+    h.expect("join.a2", "join -a2 /ja503 /jb503", 0, "a 1 x\nb 2 y\nd z\n");
+    h.expect("join.v1", "join -v1 /ja503 /jb503", 0, "c 3\n");
+    h.expect("join.v2", "join -v2 /ja503 /jb503", 0, "d z\n");
+    h.expect("join.a1a2", "join -a1 -a2 /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3\nd z\n");
+    h.expect("join.v_sep_both", "join -v 1 -v 2 /ja503 /jb503", 0, "c 3\nd z\n");
+    h.expect("join.a1_v2", "join -a1 -v2 /ja503 /jb503", 0, "c 3\nd z\n");
+    h.expect("join.a1_v1", "join -a1 -v1 /ja503 /jb503", 0, "c 3\n");
+    h.expect("join.dup1", "join /jadup503 /jb503", 0, "a 1 x\na 2 x\nb 3 y\n");
+    h.expect("join.dup2", "join /ja503 /jbdup503", 0, "a 1 x\na 1 y\nb 2 z\n");
+    h.expect("join.dup_swap", "join /jbdup503 /ja503", 0, "a x 1\na y 1\nb z 2\n");
+    h.expect("join.dup_both", "join /jadup503 /jbdup503", 0, "a 1 x\na 1 y\na 2 x\na 2 y\nb 3 z\n");
+    h.expect("join.ignore_case", "join -i /jci1_503 /jci2_503", 0, "A 1 x\nb 2 y\n");
+    h.expect("join.ignore_case_key", "join -i -o 0,1.2,2.2 /jci1_503 /jci2_503", 0, "A 1 x\nb 2 y\n");
+
+    /* ---- output format and empty replacement ------------------------ */
+    h.expect("join.o_basic", "join -o 0,1.2,2.2 -a1 -a2 /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3 \nd  z\n");
+    h.expect("join.e_basic", "join -e EMPTY -a1 -a2 -o 0,1.2,2.2 /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3 EMPTY\nd EMPTY z\n");
+    h.expect("join.o_mixed", "join -o 1.1,2.1,0,1.2,2.2 -a1 -a2 /ja503 /jb503", 0, "a a a 1 x\nb b b 2 y\nc  c 3 \n d d  z\n");
+    h.expect("join.o_space_sep", "join -o '1.1 1.2,2.2' /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.o_multi", "join -o 1.2 -o 2.2 /ja503 /jb503", 0, "1 x\n2 y\n");
+    h.expect("join.o_row0", "join -o 0,0 /ja503 /jb503", 0, "a a\nb b\n");
+    h.expect("join.o_missing_field", "join -o 1.1,1.9 /ja503 /jb503", 0, "a \nb \n");
+    h.expect("join.auto_basic", "join -o auto /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.auto_a", "join -o auto -a1 -a2 /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3 \nd  z\n");
+    h.expect("join.auto_field2", "join -1 2 -2 2 -o auto /jk1_503 /jk2_503", 0, "K x 11 12 z A B\nL y 21  w C \n");
+
+    /* ---- explicit field separator ----------------------------------- */
+    h.expect("join.tab_basic", "join -t: /jat503 /jbt503", 0, "a:1:x\nb:2:y\n");
+    h.expect("join.tab_sep", "join -t ':' /jat503 /jbt503", 0, "a:1:x\nb:2:y\n");
+    h.expect("join.tab_empty", "join -t: /jat2_503 /jbt2_503", 0, "a:1::z:x:q\n");
+    h.expect("join.tab_unpaired", "join -t: -a1 -a2 /jat2_503 /jbt2_503", 0, "a:1::z:x:q\nb::\nc:3\n");
+    h.expect("join.tab_o_auto_width", "join -t: -o 0,1.2,1.3,1.4,2.2,2.3 /jat2_503 /jbt2_503", 0, "a:1::z:x:q\n");
+    h.expect("join.tab_o_unpaired", "join -t: -a1 -a2 -o 0,1.1,1.2,2.2 /jat2_503 /jbt2_503", 0, "a:a:1:x\nb:::\nc:c:3:\n");
+    h.expect("join.tab_inner_empty", "join -t: -o 0,1.2,1.3 /jat2_503 /jbt2_503", 0, "a:1:\n");
+    h.expect("join.tab_inner_empty_e", "join -t: -e X -o 0,1.2,1.3,1.4,2.2,2.3 /jat2_503 /jbt2_503", 0, "a:1:X:z:x:q\n");
+    h.expect("join.tab_unpaired_o", "join -t: -o 0,1.2,1.3,1.4 -a1 -a2 /jat2_503 /jbt2_503", 0, "a:1::z\nb:::\nc:3::\n");
+
+    /* ---- default blank field splitting and trailing empty field ----- */
+    h.expect("join.blank_fields", "join /jblank503 /jb503", 0, "a 1 2  x\na x  x\n");
+    h.expect("join.blank_fields_o", "join -o 1.1,1.2,1.3,1.4,2.2 /jblank503 /jb503", 0, "a 1 2  x\na x   x\n");
+    h.expect("join.blank_trailing", "join /jtrail503 /ja503", 0, "a  1\n");
+    h.expect("join.blank_trailing_o", "join -o 1.1,1.2,1.3,1.4 /jtrail503 /ja503", 0, "a   \n");
+    h.expect("join.blank_trailing_e", "join -e E -o 0,1.2,1.3,1.4,2.2 /jtrail503 /ja503", 0, "a E E E 1\n");
+    h.expect("join.blank_only", "join -a1 /jblanks503 /jb503", 0, "\n");
+    h.expect("join.blank_only_o", "join -o 1.1,1.2,1.3,1.4 -a1 /jblanks503 /jb503", 0, "   \n");
+
+    /* ---- header and order checking ---------------------------------- */
+    h.expect("join.header", "join --header /jh1_503 /jh2_503", 0, "K1 K2 H2\nk a b\n");
+    h.expect("join.header_a12", "join -a1 -a2 --header /jh1_503 /jh2_503", 0, "K1 K2 H2\nk a b\n");
+    h.expect("join.header_o", "join --header -o 0,1.2,2.2 /jh1_503 /jh2_503", 0, "K1 K2 H2\nk a b\n");
+    h.expect("join.header_o_all", "join --header -o 1.1,1.2,2.1,2.2 /jh1_503 /jh2_503", 0, "K1 K2 HDR H2\nk a k b\n");
+    h.expect("join.header_empty1", "join --header /jempty503 /jh2_503", 0, "HDR H2\n");
+    h.expect("join.header_empty2", "join --header /jh1_503 /jempty503", 0, "K1 K2\n");
+    h.expect("join.header_tab", "join --header -t : /jh1_503 /jh2_503", 0, "K1 K2\n");
+    h.expect("join.header_tab_o", "join --header -t : -o 0,1.2,2.2 -a1 -a2 /jh1_503 /jh2_503", 0, "K1 K2::\nk a::\nk b::\n");
+    h.expect("join.header_v", "join -v1 --header /jh1_503 /jh2_503", 0, "K1 K2 H2\n");
+    h.expect("join.header_order_skip", "join --header /jheadbad1_503 /jb503", 0, "b 1 x\n");
+    h.expect("join.order_default_error", "join /jbad503 /jbad2_503", 1, "join: /jbad503:2: is not sorted: a 2\njoin: input is not in sorted order\n");
+    h.expect("join.order_nocheck", "join --nocheck-order /jbad503 /jbad2_503", 0, "");
+    h.expect("join.order_check", "join --check-order /jbad503 /jbad2_503", 1, "join: /jbad503:2: is not sorted: a 2\n");
+    h.expect("join.order_check_file2", "join --check-order /ja503 /jbdis_503", 1, "join: /jbdis_503:2: is not sorted: a y\n");
+    h.expect("join.order_check_ok", "join --check-order /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.order_unsorted_pairable", "join /ju1_503 /ju2_503", 0, "b 1 x\na 2 y\n");
+
+    /* ---- zero terminated lines -------------------------------------- */
+    h.expect("join.zero", "join -z /jz1_503 /jz2_503", 0, "a 1 x\0b 2 y\0");
+    h.expect("join.zero_o", "join -z -o 0,1.2,2.2 -a1 -a2 /jz1_503 /jz2_503", 0, "a 1 x\0b 2 y\0");
+    h.expect("join.zero_unpaired", "join -z -a1 -a2 /jz3_503 /jz4_503", 0, "a 1 x\0c 3\0");
+    h.expect("join.zero_unpaired_o", "join -z -o 0,1.2,2.2 -a1 -a2 /jz3_503 /jz4_503", 0, "a 1 x\0c 3 \0");
+
+    /* ---- stdin and operand validation ------------------------------- */
+    h.expect("join.stdin1", "printf 'a 1\\nb 2\\n' | join - /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.stdin2", "printf 'a x\\nb y\\n' | join /ja503 -", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.stdin_unpaired", "printf 'b 2\\n' | join /ja503 -", 0, "b 2 2\n");
+    h.expect("join.dashdash", "join -a1 -- /ja503 /jb503", 0, "a 1 x\nb 2 y\nc 3\n");
+    h.expect("join.both_stdin", "join - -", 1, "join: both files cannot be standard input\n");
+    h.expect("join.no_args", "join", 1, &format!("join: missing operand\n{}", TRY));
+    h.expect("join.one_operand", "join /ja503", 1, &format!("join: missing operand after '/ja503'\n{}", TRY));
+    h.expect("join.extra_operand", "join /ja503 /jb503 /ja503", 1, &format!("join: extra operand '/ja503'\n{}", TRY));
+    h.expect("join.missing_file1", "join /nope503 /jb503", 1, "join: /nope503: No such file or directory\n");
+    h.expect("join.missing_file2", "join /ja503 /nope503", 1, "join: /nope503: No such file or directory\n");
+    h.expect("join.dir_file1", "join / /jb503", 1, "join: read error: Is a directory\n");
+    h.expect("join.dir_file2", "join /ja503 /", 1, "join: read error: Is a directory\n");
+
+    /* ---- option and format diagnostics ------------------------------ */
+    h.expect("join.multi_tab", "join -t :: /ja503 /jb503", 1, "join: multi-character tab '::'\n");
+    h.expect("join.bad_a0", "join -a0 /ja503 /jb503", 1, "join: invalid field number: '0'\n");
+    h.expect("join.bad_a3", "join -a3 /ja503 /jb503", 1, "join: invalid field number: '3'\n");
+    h.expect("join.bad_v3", "join -v3 /ja503 /jb503", 1, "join: invalid field number: '3'\n");
+    h.expect("join.bad_1_attached", "join -10 /ja503 /jb503", 1, "join: invalid field number: '0'\n");
+    h.expect("join.bad_1_sep", "join -1 x /ja503 /jb503", 1, "join: invalid field number: 'x'\n");
+    h.expect("join.bad_a_arg", "join -a /ja503 /jb503", 1, "join: invalid field number: '/ja503'\n");
+    h.expect("join.bad_j0", "join -j 0 /ja503 /jb503", 1, "join: invalid field number: '0'\n");
+    h.expect("join.incompatible_j", "join -j1 -j2 /ja503 /jb503", 1, "join: incompatible join fields 1, 2\n");
+    h.expect("join.incompatible_j1", "join -j 1 -1 2 /ja503 /jb503", 1, "join: incompatible join fields 1, 2\n");
+    h.expect("join.incompatible_1j", "join -1 2 -j 1 /ja503 /jb503", 1, "join: incompatible join fields 2, 1\n");
+    h.expect("join.bad_o_field", "join -o 1.x /ja503 /jb503", 1, "join: invalid field number: 'x'\n");
+    h.expect("join.bad_o_dots", "join -o 1.1.1 /ja503 /jb503", 1, "join: invalid field number: '1.1'\n");
+    h.expect("join.bad_o_file", "join -o 3.1 /ja503 /jb503", 1, "join: invalid file number in field spec: '3.1'\n");
+    h.expect("join.bad_o_spec", "join -o 1 /ja503 /jb503", 1, "join: invalid field specifier: '1'\n");
+    h.expect("join.bad_o_x", "join -o x /ja503 /jb503", 1, "join: invalid file number in field spec: 'x'\n");
+    h.expect("join.bad_o_trailcomma", "join -o '1.1,' /ja503 /jb503", 1, "join: invalid file number in field spec: ''\n");
+    h.expect("join.bad_o_commaspace", "join -o '1.1, 1.2' /ja503 /jb503", 1, "join: invalid file number in field spec: ''\n");
+    h.expect("join.bad_o_empty", "join -o '' /ja503 /jb503", 1, "join: invalid file number in field spec: ''\n");
+    h.expect("join.bad_o_auto_mix", "join -o auto,1.2 /ja503 /jb503", 1, "join: invalid file number in field spec: 'auto'\n");
+    h.expect("join.bad_short", "join -Z /ja503 /jb503", 1, &format!("join: invalid option -- 'Z'\n{}", TRY));
+    h.expect("join.bad_long", "join --bogus", 1, &format!("join: unrecognized option '--bogus'\n{}", TRY));
+    h.expect("join.missing_a_arg", "join -a", 1, &format!("join: option requires an argument -- 'a'\n{}", TRY));
+    h.expect("join.missing_1_arg", "join -1", 1, &format!("join: option requires an argument -- '1'\n{}", TRY));
+    h.expect("join.missing_t_arg", "join -t", 1, &format!("join: option requires an argument -- 't'\n{}", TRY));
+    h.expect("join.missing_o_arg", "join -o", 1, &format!("join: option requires an argument -- 'o'\n{}", TRY));
+    h.expect("join.header_eq_arg", "join --header=1 /ja503 /jb503", 1, &format!("join: option '--header' doesn't allow an argument\n{}", TRY));
+    h.expect("join.ignore_eq_arg", "join --ignore-case=1 /ja503 /jb503", 1, &format!("join: option '--ignore-case' doesn't allow an argument\n{}", TRY));
 
     h.sh = Shell::new(0);
 }

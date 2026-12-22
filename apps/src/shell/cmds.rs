@@ -24,6 +24,7 @@ use super::md5sum::cmd_md5sum;
 use super::sha256sum::cmd_sha256sum;
 use super::sort::cmd_sort;
 use super::od::cmd_od;
+use super::join::cmd_join;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -8338,6 +8339,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("sha256sum", cmd_sha256sum),
     ("sort", cmd_sort),
     ("od", cmd_od),
+    ("join", cmd_join),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("unalias", cmd_unalias),
