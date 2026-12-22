@@ -12,7 +12,7 @@
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
 //! `z` clear pattern, `F` print current input filename, `v` GNU version check,
-//! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `$`, regex,
+//! `l` escaped listing (with `-l`/`--line-length` wrapping), `s///e`, `s///w file`, `$`, regex,
 //! range, `0,/re/`, GNU `first~step` step addresses, relative range addresses `+N`/`~N`, `/re/I`, `/re/M` multiline, `\%re%` custom delimiter and `!` addresses, `-n/-E/-r/-e/-f/-z/-s/-u`, `--separate` per-file
 //! streams, `--sandbox` disabling e/r/w commands and `s///e`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
@@ -1384,7 +1384,7 @@ struct SedCmd {
     a2: Addr,
     neg: bool,
     re: u8,
-    flags: u8, /* bit0 g, bit1 p, bit2 i, bit3 e */
+    flags: u8, /* bit0 g, bit1 p, bit2 i, bit3 e, bit4 M, bit5 w file */
     nth: u16,
     repl_off: u16,
     repl_len: u16,
@@ -2091,6 +2091,32 @@ impl<'a> ParseCtx<'a> {
                                     return false;
                                 }
                                 cmd.flags |= 8;
+                            }
+                            b'w' => {
+                                if self.sandbox {
+                                    self.fail("e/r/w commands disabled in sandbox mode");
+                                    return false;
+                                }
+                                cmd.flags |= 32;
+                                while self.pos < self.buf.len()
+                                    && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                                {
+                                    self.pos += 1;
+                                }
+                                let start = self.pos;
+                                while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+                                    self.pos += 1;
+                                }
+                                if self.pos == start {
+                                    self.fail("missing filename in r/R/w/W commands");
+                                    return false;
+                                }
+                                if start > u16::MAX as usize || self.pos - start > u16::MAX as usize {
+                                    self.fail("filename too long");
+                                    return false;
+                                }
+                                cmd.text_off = start as u16;
+                                cmd.text_len = (self.pos - start) as u16;
                             }
                             b'0'..=b'9' => {
                                 nth = nth.saturating_mul(10).saturating_add((f - b'0') as u32);
@@ -3222,7 +3248,9 @@ impl WTable {
         let mut j = 0usize;
         while j < script.ncmd {
             let c = script.cmds[j];
-            if c.kind == C_WRITE || c.kind == C_WRITE_FIRST {
+            if c.kind == C_WRITE || c.kind == C_WRITE_FIRST
+                || (c.kind == C_SUB && (c.flags & 32) != 0)
+            {
                 let name = text_bytes(&c);
                 let mut found: Option<usize> = None;
                 let mut k = 0usize;
@@ -3783,6 +3811,19 @@ fn run_script(
                                 if (c.flags & 2) != 0 {
                                     let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
                                     emit_piece(out, &mut ost, cur, r.nl);
+                                }
+                                if (c.flags & 32) != 0 {
+                                    let wi = c.w_idx as usize;
+                                    if wi < wt.n && wt.open[wi] {
+                                        let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                                        let mut ok = fs::write_all(wt.fds[wi], cur);
+                                        if ok && r.nl {
+                                            ok = fs::write_all(wt.fds[wi], &[r.term]);
+                                        }
+                                        if !ok {
+                                            runtime_rc = 4;
+                                        }
+                                    }
                                 }
                             }
                             Some(false) => {}

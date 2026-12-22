@@ -1242,6 +1242,7 @@ fn main() {
     test_shell_posix_544(&mut h);
     test_shell_posix_545(&mut h);
     test_shell_posix_546(&mut h);
+    test_shell_posix_547(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9389,6 +9390,51 @@ fn test_shell_posix_546(h: &mut Harness) {
     h.expect("sedcls.bad_equiv_range", "printf 'abc\\n' | sed 's/[[=a=]-c]/X/'", 1, "sed: invalid regular expression\n");
     h.expect("sedcls.bad_coll_range_eq", "printf 'abc\\n' | sed 's/[[.a.]-[=c=]]/X/'", 1, "sed: invalid regular expression\n");
     h.expect("sedcls.bad_range_eq", "printf 'abc\\n' | sed 's/[a-[=c=]]/X/'", 1, "sed: invalid regular expression\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_547(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedwflag.setup",
+        "mkdir -p /swf547; printf 'ab\\nb\\naa\\nccc\\n' > /swf547/in; printf 'a\\nb\\n' > /swf547/ip; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- s///w filename: basic, auto-print, p flag, global ------------- */
+    h.expect("sedwflag.basic", "sed -n 's/a/X/w /swf547/out1' /swf547/in; cat /swf547/out1", 0, "Xb\nXa\n");
+    h.expect("sedwflag.autoprint", "sed 's/a/X/w /swf547/out2' /swf547/in; echo -; cat /swf547/out2", 0, "Xb\nb\nXa\nccc\n-\nXb\nXa\n");
+    h.expect("sedwflag.p_flag", "sed -n 's/a/X/pw /swf547/out3' /swf547/in; echo -; cat /swf547/out3", 0, "Xb\nXa\n-\nXb\nXa\n");
+    h.expect("sedwflag.global", "sed -n 's/a/X/gw /swf547/out4' /swf547/in; cat /swf547/out4", 0, "Xb\nXX\n");
+    h.expect("sedwflag.unmatched_absent", "printf 'b\\na\\n' | sed -n 's/a/X/w /swf547/out5'; cat /swf547/out5", 0, "X\n");
+    h.expect("sedwflag.no_match_truncates", "printf 'OLD' > /swf547/out6; printf 'bb\\n' | sed -n 's/a/X/w /swf547/out6'; wc -c < /swf547/out6", 0, "0\n");
+    h.expect("sedwflag.no_newline", "printf 'a' | sed -n 's/a/X/w /swf547/out7'; cat /swf547/out7", 0, "X");
+
+    /* ---- regex flags combined with w ---------------------------------- */
+    h.expect("sedwflag.ere", "sed -n -E 's/(a)(b)/\\2\\1/w /swf547/ere' /swf547/in; cat /swf547/ere", 0, "ba\n");
+    h.expect("sedwflag.ignore_case", "sed -n 's/A/X/Iw /swf547/ic' /swf547/in; cat /swf547/ic", 0, "Xb\nXa\n");
+    h.expect("sedwflag.nth", "printf 'aaa\\n' | sed -n 's/a/X/2w /swf547/nth'; cat /swf547/nth", 0, "aXa\n");
+
+    /* ---- shared files and ordering with w command ---------------------- */
+    h.expect("sedwflag.two_subs_shared", "sed -n -e 's/a/A/w /swf547/sh' -e 's/b/B/w /swf547/sh' /swf547/in; cat /swf547/sh", 0, "Ab\nAB\nB\nAa\n");
+    h.expect("sedwflag.mixed_w", "sed -n -e 's/a/A/w /swf547/mix' -e '1w /swf547/mix' /swf547/in; cat /swf547/mix", 0, "Ab\nAb\nAa\n");
+    h.expect("sedwflag.trailing_space_name", "sed -n 's/a/X/w /swf547/sp   ' /swf547/in; cat '/swf547/sp   '", 0, "Xb\nXa\n");
+    h.expect("sedwflag.semicolon_name", "sed -n 's/a/X/w /swf547/semi;p' /swf547/in; cat '/swf547/semi;p'", 0, "Xb\nXa\n");
+
+    /* ---- -z and -i ------------------------------------------------------ */
+    h.expect("sedwflag.nul_record", "printf 'a\\0b\\0' | sed -z -n 's/a/X/w /swf547/z'; od -An -c /swf547/z", 0, "   X  \\0\n");
+    h.expect("sedwflag.inplace", "sed -i 's/b/Y/w /swf547/io' /swf547/ip; cat /swf547/ip; echo -; cat /swf547/io", 0, "a\nY\n-\nY\n");
+
+    /* ---- diagnostics ---------------------------------------------------- */
+    h.expect("sedwflag.bad_missing_name", "printf 'a\\n' | sed 's/a/b/w'", 1, "sed: missing filename in r/R/w/W commands\n");
+    h.expect("sedwflag.bad_sandbox", "printf 'a\\n' | sed --sandbox -n 's/a/b/w /swf547/x'", 1, "sed: e/r/w commands disabled in sandbox mode\n");
+    h.expect("sedwflag.bad_missing_dir", "sed -n 's/a/X/w /swf547/nodir/x' /swf547/in", 4,
+        "sed: couldn't open file /swf547/nodir/x: No such file or directory\n");
+    h.expect("sedwflag.bad_target_dir", "sed -n 's/a/X/w /swf547' /swf547/in", 4,
+        "sed: couldn't open file /swf547: Is a directory\n");
 
     h.sh = Shell::new(0);
 }
