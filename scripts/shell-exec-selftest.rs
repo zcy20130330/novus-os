@@ -1172,6 +1172,7 @@ fn main() {
     test_shell_posix_472(&mut h);
     test_shell_posix_473(&mut h);
     test_shell_posix_474(&mut h);
+    test_shell_posix_475(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4816,6 +4817,55 @@ fn test_shell_posix_474(h: &mut Harness) {
     h.expect("parop.trim.pattern", "x='a#b'; echo ${x#*#}", 0, "b\n");
     h.expect("parop.positional", "set -- p1 p2; echo ${1:-a;b}", 0, "p1\n");
     h.expect("parop.unterminated", "echo ${x", 2, "nsh: syntax error: unterminated ${\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_475(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- `"$@"` / `"${@}"` expand to one word per positional parameter ---- */
+    h.expect("at475.quoted", "set -- a 'b c' d; printf '<%s>' \"$@\"; echo", 0, "<a><b c><d>\n");
+    h.expect("at475.braced", "set -- a 'b c' d; printf '<%s>' \"${@}\"; echo", 0, "<a><b c><d>\n");
+    h.expect("at475.one", "set -- 'a b'; printf '<%s>' \"$@\"; echo", 0, "<a b>\n");
+    h.expect("at475.two", "set -- a b; printf '<%s>' \"$@\"; echo", 0, "<a><b>\n");
+    h.expect("at475.empty.mid", "set -- a \"\" c; printf '<%s>' \"$@\"; echo", 0, "<a><><c>\n");
+    h.expect("at475.empty.first", "set -- \"\" a; printf '<%s>' \"$@\"; echo", 0, "<><a>\n");
+    h.expect("at475.empty.last", "set -- a \"\"; printf '<%s>' \"$@\"; echo", 0, "<a><>\n");
+    h.expect("at475.prefix.suffix", "set -- a \"\" c; printf '<%s>' pre\"$@\"post; echo", 0, "<prea><><cpost>\n");
+    h.expect("at475.embedded", "set -- a b; printf '<%s>' \"x$@y\"; echo", 0, "<xa><by>\n");
+    h.expect("at475.braced.affix", "set -- a 'b c'; printf '<%s>' \"pre${@}post\"; echo", 0, "<prea><b cpost>\n");
+    h.expect("at475.trailing.arg", "set -- a b; printf '<%s>' start \"$@\" end; echo", 0, "<start><a><b><end>\n");
+    h.expect("at475.mixed", "set -- a b; printf '<%s>' \"$@\" \"${@}\"; echo", 0, "<a><b><a><b>\n");
+    h.expect("at475.sepquote", "set -- a b; printf '<%s>' \"\" \"$@\"; echo", 0, "<><a><b>\n");
+
+    /* ---- no parameters: the quote adds no word at all ---- */
+    h.expect("at475.zero", "set --; printf '<%s>' A \"$@\"; echo", 0, "<A>\n");
+    h.expect("at475.zero.braced", "set --; printf '<%s>' A \"${@}\"; echo", 0, "<A>\n");
+    h.expect("at475.zero.affix", "set --; printf '<%s>' pre\"$@\"post; echo", 0, "<prepost>\n");
+    h.expect("at475.zero.emptyvar", "set --; e=; printf '<%s>' A \"$e$@\"; echo", 0, "<A>\n");
+    h.expect("at475.zero.sepquote", "set --; printf '<%s>' A \"\"$@; echo", 0, "<A><>\n");
+    h.expect("at475.zero.adjquote", "set --; printf '<%s>' A \"$@\"\"\"; echo", 0, "<A><>\n");
+
+    /* ---- IFS does not split `"$@"`; `"$*"` still joins on its first byte ---- */
+    h.expect("at475.ifs.quoted", "IFS=:; set -- a b; printf '<%s>' \"$@\"; echo; unset IFS", 0, "<a><b>\n");
+    h.expect("at475.ifs.star", "IFS=:; set -- a b; printf '<%s>' \"$*\"; echo; unset IFS", 0, "<a:b>\n");
+    h.expect("at475.glob", "set -- '*' '?'; printf '<%s>' \"$@\"; echo", 0, "<*><?>\n");
+
+    /* ---- `${#@}` / `${#*}` count the positional parameters ---- */
+    h.expect("at475.count", "set -- a b c; echo ${#@} ${#*}", 0, "3 3\n");
+    h.expect("at475.count.zero", "set --; echo ${#@} ${#*}", 0, "0 0\n");
+    h.expect("at475.count.quoted", "set -- 'a b' c; echo \"${#@}\" \"${#*}\"", 0, "2 2\n");
+    h.expect("at475.count.shift", "set -- a b; shift; echo ${#@}", 0, "1\n");
+
+    /* ---- leading assignments stay one field; command arguments split ---- */
+    h.expect("at475.assign", "set -- a b; x=\"$@\"; printf '<%s>|' \"$x\"; echo", 0, "<a b>|\n");
+    h.expect("at475.assign.ifs", "set -- a b; IFS=:; x=\"$@\"; printf '<%s>|' \"$x\"; echo; unset IFS", 0, "<a b>|\n");
+    h.expect("at475.assign.affix", "set -- 'a b' c; x=pre\"$@\"post; printf '<%s>|' \"$x\"; echo", 0, "<prea b cpost>|\n");
+    h.expect("at475.arg.like", "set -- a b; printf '<%s>' x=\"$@\"; echo", 0, "<x=a><b>\n");
+    h.expect("at475.shift", "set -- a b c; shift; printf '<%s>' \"$@\"; echo", 0, "<b><c>\n");
+    h.expect("at475.subst", "set -- a b; x=$(printf '<%s>' \"$@\"); echo \"$x\"", 0, "<a><b>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

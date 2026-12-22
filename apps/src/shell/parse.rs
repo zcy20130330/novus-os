@@ -516,6 +516,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
     let mut in_word = false;
     let mut in_single = false;
     let mut in_double = false;
+    let mut dq_prev_quote = false;
     let mut spos = 0usize;
     let mut redir_mode = 0u8;
     let mut too_long = false;
@@ -550,6 +551,70 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             } else if c == b'$' && i + 1 < len && seg[i + 1] == b'(' {
                 finish_subst(shell, seg, &mut i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
+                continue;
+            } else if c == b'$' && redir_mode == 0 && quoted_at_len(seg, i) > 0 {
+                /* `"$@"` / `"${@}"` produces one word per positional
+                 * parameter, not one space-joined word: `set -- a 'b c';
+                 * printf '<%s>' "$@"` printed `<a b c>` (one argument) while
+                 * every POSIX shell passes `<a><b c>`. The parameters go
+                 * between the prefix already in `w` and whatever follows
+                 * the quote: `pre"$@"post` is `pre`+`$1`, `$2`..., last+`post`.
+                 * With no parameters the expansion adds no word at all
+                 * (`"$@"` alone vanishes, `pre"$@"post` stays one word).
+                 * A redirection target keeps the joined form below. */
+                let atlen = quoted_at_len(seg, i);
+                /* A leading assignment (`x="$@"`) is one field whatever the
+                 * parameter count: bash joins `"$@"` with spaces there
+                 * (`x=pre"$@"post` is `prea b cpost`), while the same text as
+                 * an argument of a command (`printf x="$@"`) does split.
+                 * Only an assignment-shaped current word after nothing but
+                 * earlier assignments is the assignment form. */
+                let mut assignment_form =
+                    super::cmds::split_assignment(&w[..wlen]).is_some();
+                if assignment_form {
+                    for k in 0..argc {
+                        if super::cmds::split_assignment(&scratch[offs[k].0..offs[k].1])
+                            .is_none()
+                        {
+                            assignment_form = false;
+                            break;
+                        }
+                    }
+                }
+                if assignment_form {
+                    i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
+                    in_word = true;
+                    continue;
+                }
+                let n = shell.positional_count();
+                if n == 0 {
+                    if wlen == 0 && !dq_prev_quote {
+                        saw_quote = false;
+                    }
+                    i += atlen;
+                    continue;
+                }
+                let mut idx = 1usize;
+                while idx <= n {
+                    if let Some(v) = shell.positional(idx) {
+                        for &b in v.iter() {
+                            push_char(&mut w, &mut q, &mut wlen, b, true);
+                        }
+                    }
+                    saw_quote = true;
+                    if idx < n {
+                        /* Ends this field; an empty parameter still becomes
+                         * an empty argument (printf '<%s>' sees it). */
+                        finish_word(
+                            &mut w, &mut wlen, &mut q, &mut saw_quote, &mut redir_mode,
+                            shell, scratch, &mut spos, &mut offs, &mut argc, &mut in_off,
+                            &mut out_off, &mut append_flag, &mut too_long,
+                        );
+                    }
+                    idx += 1;
+                }
+                in_word = true;
+                i += atlen;
                 continue;
             } else if c == b'$' {
                 i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
@@ -598,6 +663,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         }
         if c == b'"' {
             in_double = true;
+            dq_prev_quote = saw_quote;
             saw_quote = true;
             in_word = true;
             i += 1;
@@ -823,6 +889,25 @@ fn finish_subst(
     }
 }
 
+/// Length of the double-quote-only positional splices `$@` (2) and `${@}`
+/// (4) starting at `i`; 0 when this `$` is anything else. `"$*"` and
+/// `"${*}"` are deliberately absent: those join with the first byte of IFS
+/// into a single word, which `expand_var()` already does.
+fn quoted_at_len(seg: &[u8], i: usize) -> usize {
+    if i + 1 < seg.len() && seg[i] == b'$' && seg[i + 1] == b'@' {
+        return 2;
+    }
+    if i + 3 < seg.len()
+        && seg[i] == b'$'
+        && seg[i + 1] == b'{'
+        && seg[i + 2] == b'@'
+        && seg[i + 3] == b'}'
+    {
+        return 4;
+    }
+    0
+}
+
 /// Append every positional parameter, separated by one space (`$@`, `$*`,
 /// `$@`). With no parameters nothing is appended.
 /// Append the positional parameters joined by spaces (`$@`) or, for `$*`
@@ -966,6 +1051,16 @@ fn expand_var(
         if ns + 1 < len && seg[ns] == b'$' && seg[ns + 1] == b'}' {
             push_i64(w, q, wlen, crate::sys::getpid() as i64, quoted);
             return ns + 2;
+        }
+        /* `${#@}` / `${#*}`: number of positional parameters, the same
+         * value as `$#`. These used to fall through to the literal text. */
+        if ns + 2 < len
+            && seg[ns] == b'#'
+            && (seg[ns + 1] == b'@' || seg[ns + 1] == b'*')
+            && seg[ns + 2] == b'}'
+        {
+            push_int(w, q, wlen, shell.positional_count() as i32, quoted);
+            return ns + 3;
         }
         /* `${#NAME}`: the length in bytes of a variable. Only the length of
          * the substituted text is ever used, so the unit is bytes. */
