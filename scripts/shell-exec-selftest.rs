@@ -1168,6 +1168,7 @@ fn main() {
     test_shell_posix_468(&mut h);
     test_shell_posix_469(&mut h);
     test_shell_posix_470(&mut h);
+    test_shell_posix_471(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2486,7 +2487,7 @@ fn test_shell_posix_459(h: &mut Harness) {
     h.expect("ata.pos1", "set -- p1; echo \"[${1@a}]\"", 0, "[]\n");
 
     /* ---- operators that remain unsupported still refuse the statement ---- */
-    h.expect("at459.bad.P", "v=x; echo ${v@P}", 1, "nsh: ${v@P}: bad substitution\n");
+    h.expect("at459.bad.Z", "v=x; echo ${v@Z}", 1, "nsh: ${v@Z}: bad substitution\n");
     h.expect("at459.recover", "echo ok", 0, "ok\n");
 }
 
@@ -4489,6 +4490,76 @@ fn test_shell_posix_470(h: &mut Harness) {
         0,
         "printf: 1.5x: invalid number\nrc=1 v=[0x1.8p+0]\n",
     );
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 471: `${name@P}` expands a value as a Bash prompt string: `\u`
+/// user, `\h`/`\H` host, `\w`/`\W` cwd with `~` for `$HOME`, `\s` shell,
+/// `\v`/`\V` version, `\d`/`\t`/`\T`/`\@`/`\A`/`\D{...}` date/time from the
+/// RTC (host stub: 2026-12-21 21:30:05 Monday), control/octal escapes,
+/// `\[`/`\]` markers dropped, unknown escapes preserved, and the `@@P` /
+/// `*@P` positional forms. Expected outputs were checked against msys bash
+/// 5.3.20 prompt decoding (probe scripts prob471_1.sh..prob471_5.sh).
+fn test_shell_posix_471(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- identity, host, shell/version, prompt markers ---- */
+    h.expect("prompt471.basic", "v='\\u@\\h:\\w\\$'; echo \"${v@P}\"", 0, "user@novus:/$\n");
+    h.expect("prompt471.host", "v='\\h|\\H'; echo \"${v@P}\"", 0, "novus|novus\n");
+    h.expect("prompt471.shell.ver", "v='\\s \\v \\V'; echo \"${v@P}\"", 0, "nsh 1.6 1.6.0\n");
+    h.expect("prompt471.user.env", "USER=alice; v='\\u'; echo \"${v@P}\"", 0, "user\n");
+    h.expect("prompt471.jobs.tty", "v='\\j|\\l'; echo \"${v@P}\"", 0, "0|console\n");
+    h.expect("prompt471.bang", "v='\\!\\#\\j'; echo \"${v@P}\"", 0, "110\n");
+    h.expect("prompt471.markers", "v='\\[a\\]'; echo \"${v@P}\"", 0, "a\n");
+    h.expect("prompt471.ansi", "v='\\e[31mX\\e[0m'; echo \"${v@P}\"", 0, "\x1b[31mX\x1b[0m\n");
+    h.expect("prompt471.controls", "v='\\a\\e\\n\\r'; echo \"${v@P}\"", 0, "\x07\x1b\n\r\n");
+    h.expect("prompt471.backslash", "v='\\\\'; echo \"${v@P}\"", 0, "\\\n");
+    h.expect("prompt471.trailing", "v='a\\'; echo \"${v@P}\"", 0, "a\\\n");
+    h.expect("prompt471.dollar", "v='\\044'; echo \"${v@P}\"", 0, "$\n");
+    h.expect("prompt471.octal", "v='\\101\\102\\12\\1'; echo \"${v@P}\"", 0, "AB\n\x01\n");
+    h.expect("prompt471.octal.zero", "v='\\0|\\400'; echo \"${v@P}\"", 0, "|\n");
+    h.expect("prompt471.unknown", "v='\\q\\b\\f\\x41\\U0001F600'; echo \"${v@P}\"", 0, "\\q\\b\\f\\x41\\U0001F600\n");
+
+    /* ---- ${name@P} value presence and embedded/positional forms ---- */
+    h.expect("prompt471.unset", "unset p471_u; echo \"[${p471_u@P}]\"", 0, "[]\n");
+    h.expect("prompt471.empty", "p471_e=''; echo \"[${p471_e@P}]\"", 0, "[]\n");
+    h.expect("prompt471.embed", "v='\\u'; echo a${v@P}b", 0, "auserb\n");
+    h.expect("prompt471.twice", "v='\\u@\\h'; echo \"${v@P}\" \"${v@P}\"", 0, "user@novus user@novus\n");
+    h.expect("prompt471.unquoted", "v='\\u'; echo ${v@P}", 0, "user\n");
+    h.expect("prompt471.posat", "set -- 'a\\u' 'b\\h' 'c\\\\d'; echo \"${@@P}\"", 0, "auser bnovus c\\d\n");
+    h.expect("prompt471.posstar", "set -- 'a\\u' 'b\\h'; echo \"${*@P}\"", 0, "auser bnovus\n");
+    h.expect("prompt471.posat.empty", "set --; echo \"[${@@P}]\"", 0, "[]\n");
+    h.expect("prompt471.pos1.empty", "set --; echo \"[${1@P}]\"", 0, "[]\n");
+    h.expect("prompt471.nounset.empty", "set -u; p471_e=''; echo \"[${p471_e@P}]\"", 0, "[]\n");
+    h.expect("prompt471.nounset.unset", "set -u; unset p471_u; echo \"${p471_u@P}\"; echo after", 1, "nsh: p471_u: unbound variable\n");
+
+    /* ---- \w / \W: cwd, home abbreviation, prefix boundaries ---- */
+    h.expect("prompt471.cwd.root", "cd /; v='\\w|\\W'; echo \"${v@P}\"", 0, "/|/\n");
+    h.expect("prompt471.home", "cd /Users/alice; v='\\w|\\W'; echo \"${v@P}\"", 0, "~|~\n");
+    h.expect("prompt471.home.sub", "cd /Users/alice; mkdir sub; cd sub; v='\\w|\\W'; echo \"${v@P}\"", 0, "~/sub|sub\n");
+    h.expect("prompt471.home.slash", "cd /Users/alice/sub; HOME=/Users/alice/; v='\\w'; echo \"${v@P}\"", 0, "~/sub\n");
+    h.expect("prompt471.home.prefix", "cd /Users/alice/sub; HOME=/Users/al; v='\\w'; echo \"${v@P}\"", 0, "/Users/alice/sub\n");
+    h.expect("prompt471.other", "cd /; mkdir scratch; cd scratch; v='\\w|\\W'; echo \"${v@P}\"", 0, "/scratch|scratch\n");
+    h.expect("prompt471.home.set", "cd /scratch; HOME=/scratch; v='\\w|\\W'; echo \"${v@P}\"", 0, "~|~\n");
+    h.expect("prompt471.home.set.sub", "cd /scratch; mkdir deep; cd deep; HOME=/scratch; v='\\w|\\W'; echo \"${v@P}\"", 0, "~/deep|deep\n");
+    h.expect("prompt471.home.miss", "cd /scratch/deep; HOME=/none; v='\\w|\\W'; echo \"${v@P}\"", 0, "/scratch/deep|deep\n");
+    h.expect("prompt471.home.false", "cd /scratch/deep; HOME=/scr; v='\\w'; echo \"${v@P}\"", 0, "/scratch/deep\n");
+
+    /* ---- date/time from the RTC (host stub Monday 2026-12-21 21:30:05) ---- */
+    h.expect("prompt471.date", "v='\\d'; echo \"${v@P}\"", 0, "Mon Dec 21\n");
+    h.expect("prompt471.time.t", "v='\\t'; echo \"${v@P}\"", 0, "21:30:05\n");
+    h.expect("prompt471.time.T", "v='\\T'; echo \"${v@P}\"", 0, "09:30:05\n");
+    h.expect("prompt471.time.at", "v='\\@'; echo \"${v@P}\"", 0, "09:30 PM\n");
+    h.expect("prompt471.time.A", "v='\\A'; echo \"${v@P}\"", 0, "21:30\n");
+    h.expect("prompt471.D.ymd", "v='\\D{%Y-%m-%d %H:%M:%S}'; echo \"${v@P}\"", 0, "2026-12-21 21:30:05\n");
+    h.expect("prompt471.D.short", "v='\\D{%F %T %R %D}'; echo \"${v@P}\"", 0, "2026-12-21 21:30:05 21:30 12/21/26\n");
+    h.expect("prompt471.D.names", "v='\\D{%a %A %b %B %h %j}'; echo \"${v@P}\"", 0, "Mon Monday Dec December Dec 355\n");
+    h.expect("prompt471.D.num", "v='\\D{%I %p %P %u %w %y %C}'; echo \"${v@P}\"", 0, "09 PM pm 1 1 26 20\n");
+    h.expect("prompt471.D.percent", "v='\\D{%%}'; echo \"${v@P}\"", 0, "%\n");
+    h.expect("prompt471.D.unknown", "v='\\D{%Q}'; echo \"${v@P}\"", 0, "%Q\n");
+    h.expect("prompt471.D.bare", "v='\\D'; echo \"${v@P}\"", 0, "\\D\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

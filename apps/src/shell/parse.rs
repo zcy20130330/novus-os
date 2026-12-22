@@ -1614,7 +1614,7 @@ fn expand_var(
             if k > ns && k < len && seg[k] == b'@' && k + 2 < len && seg[k + 2] == b'}' {
                 let name = &seg[ns..k];
                 let op = seg[k + 1];
-                if matches!(op, b'Q' | b'K' | b'U' | b'u' | b'L' | b'E' | b'A' | b'a') {
+                if matches!(op, b'Q' | b'K' | b'U' | b'u' | b'L' | b'E' | b'A' | b'a' | b'P') {
                     if name == b"@" || name == b"*" {
                         let n = shell.positional_count();
                         if op == b'A' {
@@ -1635,7 +1635,7 @@ fn expand_var(
                                     push_char(w, q, wlen, b' ', quoted);
                                 }
                                 if let Some(v) = shell.positional(idx) {
-                                    push_at_op(op, b"", v, w, q, wlen);
+                                    push_at_op(shell, op, b"", v, w, q, wlen);
                                 }
                             }
                         }
@@ -1643,7 +1643,7 @@ fn expand_var(
                         let mut cur = [0u8; 64];
                         let (clen, exists) = param_value(shell, name, &mut cur);
                         if exists {
-                            push_at_op(op, name, &cur[..clen], w, q, wlen);
+                            push_at_op(shell, op, name, &cur[..clen], w, q, wlen);
                         } else if shell.opt_u {
                             shell.raise_xerr(name, b"unbound variable");
                         }
@@ -1986,6 +1986,400 @@ fn push_at_a(
     push_a_quoted(val, w, q, wlen);
 }
 
+/// Append `val` as decimal padded to `width` with `pad`.
+fn push_prompt_num(
+    val: u32,
+    width: usize,
+    pad: u8,
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    let mut v = val;
+    if v == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 && n < digits.len() {
+            digits[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    for _ in n..width {
+        push_char(w, q, wlen, pad, true);
+    }
+    for i in (0..n).rev() {
+        push_char(w, q, wlen, digits[i], true);
+    }
+}
+
+fn prompt_weekday_name(wd: u8, long: bool) -> &'static [u8] {
+    let i = (wd % 7) as usize;
+    if long {
+        [b"Sunday".as_slice(), b"Monday", b"Tuesday", b"Wednesday",
+         b"Thursday", b"Friday", b"Saturday"][i]
+    } else {
+        [b"Sun".as_slice(), b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"][i]
+    }
+}
+
+fn prompt_month_name(month: u8, long: bool) -> &'static [u8] {
+    let i = month.saturating_sub(1).min(11) as usize;
+    if long {
+        [b"January".as_slice(), b"February", b"March", b"April", b"May",
+         b"June", b"July", b"August", b"September", b"October", b"November",
+         b"December"][i]
+    } else {
+        [b"Jan".as_slice(), b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul",
+         b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"][i]
+    }
+}
+
+fn prompt_is_leap(year: u16) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn prompt_day_of_year(t: &crate::sys::LocalTime) -> u32 {
+    const BEFORE: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let m = (t.month as usize).clamp(1, 12);
+    let mut d = BEFORE[m - 1] + t.day as u32;
+    if m > 2 && prompt_is_leap(t.year) {
+        d += 1;
+    }
+    d
+}
+
+fn prompt_hour12(hour: u8) -> u8 {
+    let h = hour % 12;
+    if h == 0 { 12 } else { h }
+}
+
+/// Minimal strftime used by `\D{format}` in `${name@P}`. Covers the date
+/// and time conversions bash prompts use (`%a %A %b %B %C %d %D %e %F %H
+/// %I %j %m %M %n %p %P %R %S %t %T %u %w %y %Y %%`); an unknown `%x` is
+/// copied literally, the way glibc strftime writes it.
+fn push_prompt_strftime(
+    t: Option<&crate::sys::LocalTime>,
+    fmt: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    let Some(t) = t else { return; };
+    let mut k = 0usize;
+    while k < fmt.len() {
+        let c = fmt[k];
+        if c != b'%' {
+            push_char(w, q, wlen, c, true);
+            k += 1;
+            continue;
+        }
+        if k + 1 >= fmt.len() {
+            push_char(w, q, wlen, b'%', true);
+            break;
+        }
+        let d = fmt[k + 1];
+        k += 2;
+        match d {
+            b'%' => push_char(w, q, wlen, b'%', true),
+            b'n' => push_char(w, q, wlen, b'\n', true),
+            b't' => push_char(w, q, wlen, b'\t', true),
+            b'Y' => push_prompt_num(t.year as u32, 4, b'0', w, q, wlen),
+            b'y' => push_prompt_num((t.year % 100) as u32, 2, b'0', w, q, wlen),
+            b'C' => push_prompt_num((t.year / 100) as u32, 2, b'0', w, q, wlen),
+            b'm' => push_prompt_num(t.month as u32, 2, b'0', w, q, wlen),
+            b'd' => push_prompt_num(t.day as u32, 2, b'0', w, q, wlen),
+            b'e' => push_prompt_num(t.day as u32, 2, b' ', w, q, wlen),
+            b'H' => push_prompt_num(t.hour as u32, 2, b'0', w, q, wlen),
+            b'I' => push_prompt_num(prompt_hour12(t.hour) as u32, 2, b'0', w, q, wlen),
+            b'M' => push_prompt_num(t.minute as u32, 2, b'0', w, q, wlen),
+            b'S' => push_prompt_num(t.second as u32, 2, b'0', w, q, wlen),
+            b'p' => {
+                for &b in if t.hour < 12 { b"AM".as_slice() } else { b"PM".as_slice() } {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'P' => {
+                for &b in if t.hour < 12 { b"am".as_slice() } else { b"pm".as_slice() } {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'a' => {
+                for &b in prompt_weekday_name(t.weekday, false) {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'A' => {
+                for &b in prompt_weekday_name(t.weekday, true) {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'b' | b'h' => {
+                for &b in prompt_month_name(t.month, false) {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'B' => {
+                for &b in prompt_month_name(t.month, true) {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'j' => push_prompt_num(prompt_day_of_year(t), 3, b'0', w, q, wlen),
+            b'u' => {
+                let u = if t.weekday % 7 == 0 { 7 } else { t.weekday % 7 };
+                push_prompt_num(u as u32, 1, b'0', w, q, wlen);
+            }
+            b'w' => push_prompt_num((t.weekday % 7) as u32, 1, b'0', w, q, wlen),
+            b'F' => {
+                let sub = b"%Y-%m-%d";
+                push_prompt_strftime(Some(t), sub, w, q, wlen);
+            }
+            b'T' => {
+                let sub = b"%H:%M:%S";
+                push_prompt_strftime(Some(t), sub, w, q, wlen);
+            }
+            b'R' => {
+                let sub = b"%H:%M";
+                push_prompt_strftime(Some(t), sub, w, q, wlen);
+            }
+            b'D' => {
+                let sub = b"%m/%d/%y";
+                push_prompt_strftime(Some(t), sub, w, q, wlen);
+            }
+            _ => {
+                push_char(w, q, wlen, b'%', true);
+                push_char(w, q, wlen, d, true);
+            }
+        }
+    }
+}
+
+/// `\w`: current directory, with `$HOME` abbreviated to `~` like Bash.
+fn push_prompt_cwd_w(shell: &Shell, w: &mut [u8; PATH_MAX], q: &mut [bool; PATH_MAX], wlen: &mut usize) {
+    let cwd = &shell.cwd[..shell.cwd_len];
+    let raw_home = shell.get_var(b"HOME").unwrap_or(b"/");
+    let mut hlen = raw_home.len();
+    while hlen > 1 && raw_home[hlen - 1] == b'/' {
+        hlen -= 1;
+    }
+    let home = &raw_home[..hlen];
+    if hlen > 1 && cwd == home {
+        push_char(w, q, wlen, b'~', true);
+    } else if hlen > 1 && cwd.len() > hlen && &cwd[..hlen] == home && cwd[hlen] == b'/' {
+        push_char(w, q, wlen, b'~', true);
+        for &b in &cwd[hlen..] {
+            push_char(w, q, wlen, b, true);
+        }
+    } else {
+        for &b in cwd {
+            push_char(w, q, wlen, b, true);
+        }
+    }
+}
+
+/// `\W`: basename of the current directory; `~` when it is `$HOME` itself,
+/// `/` for the root.
+fn push_prompt_cwd_w_basename(shell: &Shell, w: &mut [u8; PATH_MAX], q: &mut [bool; PATH_MAX], wlen: &mut usize) {
+    let cwd = &shell.cwd[..shell.cwd_len];
+    let raw_home = shell.get_var(b"HOME").unwrap_or(b"/");
+    let mut hlen = raw_home.len();
+    while hlen > 1 && raw_home[hlen - 1] == b'/' {
+        hlen -= 1;
+    }
+    let home = &raw_home[..hlen];
+    if hlen > 1 && cwd == home {
+        push_char(w, q, wlen, b'~', true);
+        return;
+    }
+    if cwd == b"/" || cwd.is_empty() {
+        push_char(w, q, wlen, b'/', true);
+        return;
+    }
+    let mut start = cwd.len();
+    while start > 0 && cwd[start - 1] != b'/' {
+        start -= 1;
+    }
+    if start >= cwd.len() {
+        push_char(w, q, wlen, b'/', true);
+    } else {
+        for &b in &cwd[start..] {
+            push_char(w, q, wlen, b, true);
+        }
+    }
+}
+
+fn push_prompt_version(short: bool, w: &mut [u8; PATH_MAX], q: &mut [bool; PATH_MAX], wlen: &mut usize) {
+    let full = env!("NOVUS_VERSION").as_bytes();
+    let mut n = full.len();
+    if short {
+        let mut dots = 0usize;
+        let mut i = 0usize;
+        while i < full.len() {
+            if full[i] == b'.' {
+                dots += 1;
+                if dots == 2 {
+                    n = i;
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    for &b in &full[..n] {
+        push_char(w, q, wlen, b, true);
+    }
+}
+
+/// Decode a value the way `${name@P}` / Bash prompt expansion does: `\u`
+/// user (`user`, matching the nsh prompt), `\h` / `\H` host (`novus`), `\w`
+/// / `\W` cwd (home abbreviated with `~`), `\s` shell (`nsh`), `\v` / `\V`
+/// OS version short/full, `\$` (`$`), `\d`, `\t`, `\T`, `\@`, `\A` and
+/// `\D{format}` from the RTC clock, `\a \e \n \r \\` controls, `\nnn`
+/// octal, `\[` / `\]` prompt markers dropped, and `\j` 0 / `\l console`.
+/// `\!` and `\#` use the history position (nsh has no separate command
+/// counter). Unknown `\x` stays literal, as Bash preserves `\b`, `\f`,
+/// `\x..` and `\U...` in prompts.
+fn push_prompt_value(
+    shell: &Shell,
+    val: &[u8],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+) {
+    let now = crate::sys::localtime();
+    let mut k = 0usize;
+    while k < val.len() {
+        let c = val[k];
+        if c != b'\\' {
+            push_char(w, q, wlen, c, true);
+            k += 1;
+            continue;
+        }
+        if k + 1 >= val.len() {
+            push_char(w, q, wlen, b'\\', true);
+            k += 1;
+            continue;
+        }
+        let e = val[k + 1];
+        if e == b'D' && k + 2 < val.len() && val[k + 2] == b'{' {
+            if let Some(rel) = val[k + 3..].iter().position(|&b| b == b'}') {
+                let end = k + 3 + rel;
+                push_prompt_strftime(now.as_ref(), &val[k + 3..end], w, q, wlen);
+                k = end + 1;
+                continue;
+            }
+        }
+        if e >= b'0' && e <= b'7' {
+            let mut v = 0u32;
+            let mut d = 0usize;
+            while d < 3 && k + 1 + d < val.len() && val[k + 1 + d] >= b'0' && val[k + 1 + d] <= b'7' {
+                v = (v << 3) | (val[k + 1 + d] - b'0') as u32;
+                d += 1;
+            }
+            let out = (v & 0xff) as u8;
+            if out != 0 {
+                push_char(w, q, wlen, out, true);
+            }
+            k += 1 + d;
+            continue;
+        }
+        match e {
+            b'a' => push_char(w, q, wlen, 0x07, true),
+            b'e' => push_char(w, q, wlen, 0x1b, true),
+            b'n' => push_char(w, q, wlen, b'\n', true),
+            b'r' => push_char(w, q, wlen, b'\r', true),
+            b'\\' => push_char(w, q, wlen, b'\\', true),
+            b'$' => push_char(w, q, wlen, b'$', true),
+            b'[' | b']' => {}
+            b'u' => {
+                for &b in b"user" {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'h' | b'H' => {
+                for &b in b"novus" {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'w' => push_prompt_cwd_w(shell, w, q, wlen),
+            b'W' => push_prompt_cwd_w_basename(shell, w, q, wlen),
+            b's' => {
+                for &b in b"nsh" {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'v' => push_prompt_version(true, w, q, wlen),
+            b'V' => push_prompt_version(false, w, q, wlen),
+            b'd' => {
+                if let Some(ref t) = now {
+                    for &b in prompt_weekday_name(t.weekday, false) {
+                        push_char(w, q, wlen, b, true);
+                    }
+                    push_char(w, q, wlen, b' ', true);
+                    for &b in prompt_month_name(t.month, false) {
+                        push_char(w, q, wlen, b, true);
+                    }
+                    push_char(w, q, wlen, b' ', true);
+                    push_prompt_num(t.day as u32, 2, b' ', w, q, wlen);
+                }
+            }
+            b't' => {
+                if let Some(ref t) = now {
+                    push_prompt_num(t.hour as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b':', true);
+                    push_prompt_num(t.minute as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b':', true);
+                    push_prompt_num(t.second as u32, 2, b'0', w, q, wlen);
+                }
+            }
+            b'T' => {
+                if let Some(ref t) = now {
+                    push_prompt_num(prompt_hour12(t.hour) as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b':', true);
+                    push_prompt_num(t.minute as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b':', true);
+                    push_prompt_num(t.second as u32, 2, b'0', w, q, wlen);
+                }
+            }
+            b'A' => {
+                if let Some(ref t) = now {
+                    push_prompt_num(t.hour as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b':', true);
+                    push_prompt_num(t.minute as u32, 2, b'0', w, q, wlen);
+                }
+            }
+            b'@' => {
+                if let Some(ref t) = now {
+                    push_prompt_num(prompt_hour12(t.hour) as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b':', true);
+                    push_prompt_num(t.minute as u32, 2, b'0', w, q, wlen);
+                    push_char(w, q, wlen, b' ', true);
+                    for &b in if t.hour < 12 { b"AM".as_slice() } else { b"PM".as_slice() } {
+                        push_char(w, q, wlen, b, true);
+                    }
+                }
+            }
+            b'j' => push_char(w, q, wlen, b'0', true),
+            b'l' => {
+                for &b in b"console" {
+                    push_char(w, q, wlen, b, true);
+                }
+            }
+            b'!' | b'#' => {
+                push_prompt_num((shell.history_len() + 1) as u32, 1, b'0', w, q, wlen);
+            }
+            _ => {
+                push_char(w, q, wlen, b'\\', true);
+                push_char(w, q, wlen, e, true);
+            }
+        }
+        k += 2;
+    }
+}
+
 /// Apply the transform of `${name@op}` to one value and append the result
 /// to the word buffer. Every byte is marked literal: the quotes `@Q` /
 /// `@A` produce are data, not shell syntax, and the folded / decoded bytes
@@ -1997,8 +2391,10 @@ fn push_at_a(
 /// the first byte; `E` decodes the value as if it were the body of
 /// `$'...'` (same escapes, same NUL truncation, see `decode_ansi_c`);
 /// `A` spells the variable back as `name='value'` (see `push_a_quoted`);
-/// `a` lists attribute flags, of which nsh variables have none, so nothing.
+/// `a` lists attribute flags, of which nsh variables have none, so nothing;
+/// `P` expands the value as a Bash prompt string (see `push_prompt_value`).
 fn push_at_op(
+    shell: &Shell,
     op: u8,
     name: &[u8],
     val: &[u8],
@@ -2021,6 +2417,7 @@ fn push_at_op(
             }
         }
         b'a' => {}
+        b'P' => push_prompt_value(shell, val, w, q, wlen),
         b'U' => {
             for &b in val {
                 push_char(w, q, wlen, b.to_ascii_uppercase(), true);
