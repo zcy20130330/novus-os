@@ -1178,6 +1178,7 @@ fn main() {
     test_shell_posix_478(&mut h);
     test_shell_posix_479(&mut h);
     test_shell_posix_480(&mut h);
+    test_shell_posix_481(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2450,8 +2451,11 @@ fn test_shell_posix_459(h: &mut Harness) {
     h.expect("atE.empty", "e=; echo \"[${e@E}]\"", 0, "[]\n");
     h.expect("atE.in.word", "v='\\t'; echo \"x${v@E}y\"", 0, "x\ty\n");
     h.expect("atE.pos", "set -- 'a\\tb' c; printf '%s' \"${1@E}\"", 0, "a\tb");
-    h.expect("atE.at", "set -- 'a\\tb' c; echo ${@@E}", 0, "a\tb c\n");
-    h.expect("atE.glob", "v='*'; echo ${v@E}", 0, "*\n");
+    /* Unquoted @E output is an ordinary unquoted expansion: the decoded tab
+     * splits into a field, and `*` would pathname-expand (in an empty
+     * directory the pattern stays literal). */
+    h.expect("atE.at", "set -- 'a\\tb' c; echo ${@@E}", 0, "a b c\n");
+    h.expect("atE.glob", "rm -rf /at481g; mkdir -p /at481g; cd /at481g; v='*'; echo ${v@E}; cd /", 0, "*\n");
 
     /* ---- ${name@A}: assignment statement form ---- */
     h.expect("atA.space", "v='a b'; echo \"${v@A}\"", 0, "v='a b'\n");
@@ -5094,6 +5098,61 @@ fn test_shell_posix_480(h: &mut Harness) {
              "<a><b>\n");
     h.expect("uvar.default.var.ifs", r#"unset x; v='a b'; IFS=:; printf '<%s>' ${x:-$v}; echo; unset IFS"#, 0,
              "<a b>\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_481(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- unquoted `${v@Q}` / `@K` / `@U` / `@L` / `@u` / `@E` / `@A` /
+     *      `@P` produce a result that is then word-split at $IFS and
+     *      pathname-expanded, like any other unquoted expansion; before this
+     *      every @ helper marked its bytes literal, so `v='a b'; printf
+     *      '<%s>' ${v@Q}` stayed one word instead of bash's `<'a><b'>` ---- */
+    h.expect("atq.unquoted", r#"v='a b'; printf '<%s>' ${v@Q}; echo"#, 0, "<'a><b'>\n");
+    h.expect("atk.unquoted", r#"v='a b'; printf '<%s>' ${v@K}; echo"#, 0, "<'a><b'>\n");
+    h.expect("atu.unquoted", r#"v='a b'; printf '<%s>' ${v@U}; echo"#, 0, "<A><B>\n");
+    h.expect("atl.unquoted", r#"v='A B'; printf '<%s>' ${v@L}; echo"#, 0, "<a><b>\n");
+    h.expect("atu1.unquoted", r#"v='a b'; printf '<%s>' ${v@u}; echo"#, 0, "<A><b>\n");
+    h.expect("ate.unquoted", r#"v='a\tb'; printf '<%s>' ${v@E}; echo"#, 0, "<a><b>\n");
+    h.expect("ata.unquoted", r#"v='a b'; printf '<%s>' ${v@A}; echo"#, 0, "<v='a><b'>\n");
+    h.expect("atp.unquoted", r#"v='a b'; printf '<%s>' ${v@P}; echo"#, 0, "<a><b>\n");
+    h.expect("atq.pos", "set -- 'a b' c; printf '<%s>' ${1@Q}; echo", 0, "<'a><b'>\n");
+
+    /* ---- prefix joins the first field, suffix the last; explicit IFS is
+     *      honoured and an empty IFS suppresses splitting ---- */
+    h.expect("atu.affix", r#"v='a b'; printf '<%s>' x${v@U}y; echo"#, 0, "<xA><By>\n");
+    h.expect("atu.ifs.colon", "v='a:b'; IFS=:; printf '<%s>' ${v@U}; echo; unset IFS", 0,
+             "<A><B>\n");
+    h.expect("atu.ifs.empty", "v='a b'; IFS=; printf '<%s>' ${v@U}; echo; unset IFS", 0,
+             "<A B>\n");
+
+    /* ---- quoted forms and assignment values stay one word; @Q's quotes are
+     *      data characters, so an embedded quote survives and only spaces
+     *      split ---- */
+    h.expect("atq.quoted.unchanged", r#"v='a b'; printf '<%s>' "${v@Q}"; echo"#, 0,
+             "<'a b'>\n");
+    h.expect("atu.quoted.unchanged", r#"v='a b'; printf '<%s>' "${v@U}"; echo"#, 0, "<A B>\n");
+    h.expect("atq.assign", r#"v='a b'; x=${v@Q}; printf '<%s>|' "$x"; echo"#, 0, "<'a b'>|\n");
+    h.expect("ata.assign", r#"v='a b'; x=${v@A}; printf '<%s>|' "$x"; echo"#, 0,
+             "<v='a b'>|\n");
+    h.expect("atq.quote.inside", r#"v="a'b c"; printf '<%s>' ${v@Q}; echo"#, 0,
+             "<'a'\\''b><c'>\n");
+    h.expect("atq.empty", r#"v=''; printf '<%s>' A${v@Q}B; echo"#, 0, "<A''B>\n");
+    h.expect("atq.unset", r#"unset v; printf '<%s>' A${v@Q}B; echo"#, 0, "<AB>\n");
+    h.expect("ata.pos.empty", "set -- 'a b'; printf '<%s>' A${1@A}B; echo", 0, "<AB>\n");
+
+    /* ---- each positional parameter is transformed then split, so a space
+     *      inside a parameter separates fields too; unquoted pathname
+     *      expansion sees the transformed bytes (`A*` becomes `a*` via @L) ---- */
+    h.expect("at.u.list", "set -- 'a b' c; printf '<%s>' ${@@U}; echo", 0, "<A><B><C>\n");
+    h.expect("atu.glob", "rm -rf /at481; mkdir -p /at481; touch /at481/a1 /at481/b1; v='/at481/A*'; printf '<%s>' ${v@L}; echo", 0,
+             "</at481/a1>\n");
+    h.expect("atu.noglob", "rm -rf /at481; mkdir -p /at481; touch /at481/a1 /at481/b1; v='/at481/[A]*'; printf '<%s>' ${v@L}; echo", 0,
+             "</at481/a1>\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);

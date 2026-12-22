@@ -2071,6 +2071,7 @@ fn expand_var(
                 let name = &seg[ns..k];
                 let op = seg[k + 1];
                 if matches!(op, b'Q' | b'K' | b'U' | b'u' | b'L' | b'E' | b'A' | b'a' | b'P') {
+                    let at_start = *wlen;
                     if name == b"@" || name == b"*" {
                         let n = shell.positional_count();
                         if op == b'A' {
@@ -2102,6 +2103,19 @@ fn expand_var(
                             push_at_op(shell, op, name, &cur[..clen], w, q, wlen);
                         } else if shell.opt_u {
                             shell.raise_xerr(name, b"unbound variable");
+                        }
+                    }
+                    /* Unquoted `${v@op}` transforms the value and then the
+                     * whole result is subject to $IFS field splitting and
+                     * pathname expansion, exactly like an ordinary `$v`
+                     * (bash prints `<'a><b'>` for `v='a b'; printf ...
+                     * ${v@Q}` but keeps `"${v@Q}"` as one literal word).
+                     * The @ helpers mark their output literal so the quoted
+                     * path cannot re-parse quotes; clear that mark for every
+                     * byte produced in the unquoted path. */
+                    if !quoted {
+                        for idx in at_start..*wlen {
+                            q[idx] = false;
                         }
                     }
                     return k + 3;
