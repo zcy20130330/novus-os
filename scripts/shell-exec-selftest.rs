@@ -1223,6 +1223,7 @@ fn main() {
     test_shell_posix_525(&mut h);
     test_shell_posix_526(&mut h);
     test_shell_posix_527(&mut h);
+    test_shell_posix_528(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7794,11 +7795,11 @@ fn test_shell_posix_516(h: &mut Harness) {
     h.expect("od.fd_combo", "od -An -tfd -N8 /odf4_516", 0, "                0.0078125\n            0  1065353216\n");
     h.expect("od.f_help_short", "od --help | grep -c 'select floats'", 0, "1\n");
     h.expect("od.f_help_type", "od --help | grep -c 'floating point, SIZE'", 0, "1\n");
-    h.expect("od.f_help_size", "od --help | grep -c 'for f, SIZE is 4 or 8'", 0, "1\n");
+    h.expect("od.f_help_size", "od --help | grep -c 'for f, SIZE is 4, 8 or 16'", 0, "1\n");
     h.expect("od.f_err_1", "od -An -tf1 /odf4_516", 1, "od: invalid type string 'f1';\nthis system doesn't provide a 1-byte floating point type\n");
     h.expect("od.f_err_0", "od -An -tf0 /odf4_516", 1, "od: invalid type string 'f0';\nthis system doesn't provide a 0-byte floating point type\n");
     h.expect("od.f_err_3", "od -An -tf3 /odf4_516", 1, "od: invalid type string 'f3';\nthis system doesn't provide a 3-byte floating point type\n");
-    h.expect("od.f_err_L", "od -An -tfL /odf4_516", 1, "od: invalid type string 'fL';\nthis system doesn't provide a 16-byte floating point type\n");
+    h.expect("od.fL_subnormal_slot", "od -An -tfL -N16 /odf4_516", 0, "    1.667918356153265138e-4932\n");
     h.expect("od.f_err_C", "od -An -tfC /odf4_516", 1, "od: invalid character 'C' in type string 'fC'\n");
     h.expect("od.f_err_S", "od -An -tfS /odf4_516", 1, "od: invalid character 'S' in type string 'fS'\n");
     h.expect("od.f_err_I", "od -An -tfI /odf4_516", 1, "od: invalid character 'I' in type string 'fI'\n");
@@ -8361,6 +8362,33 @@ fn test_shell_posix_527(h: &mut Harness) {
     h.expect("sedx.se_flags_I", "printf 'x\\n' | sed 's/x/echo hi/eI'", 0, "hi\n");
     h.expect("sedx.se_flags_i", "printf 'x\\n' | sed 's/x/echo hi/ei'", 0, "hi\n");
     h.expect("sedx.se_multiline_script", "printf 'x\\n' | sed -n -f /sdx527/te", 0, "hi\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_528(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "od.ld_setup",
+        r#"printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\200\377\077\000\000\000\000\000\000\000\000\000\000\000\000\000\200\377\277\000\000\000\000\000\000' > /odfL_528; printf '\000\000\000\000\000\000\000\200\000\100\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\200\000\000\000\000\000\000\000\000\000\000\000\000\000\200\377\177\000\000\000\000\000\000' >> /odfL_528; printf '\000\000\000\000\000\000\000\200\377\377\000\000\000\000\000\000\000\000\000\000\000\000\000\300\377\177\000\000\000\000\000\000\021\000\000\000\000\000\000\000\377\277\000\000\000\000\000\000' >> /odfL_528; printf '\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\253\252\252\252\252\252\252\252\375\077\000\000\000\000\000\000\065\302\150\041\242\332\017\311\000\100\000\000\000\000\000\000' >> /odfL_528; printf '\130\347\033\246\054\151\115\222\113\101\000\000\000\000\000\000\000\000\100\166\072\153\013\336\072\100\000\000\000\000\000\000\000\000\000\305\056\274\242\261\067\100\000\000\000\000\000\000' >> /odfL_528; printf '\250\010\114\357\243\207\020\211\073\100\000\000\000\000\000\000' >> /odfL_528; cd /; echo ok"#,
+        0,
+        "ok\n",
+    );
+
+    let ld_all = "                             0\n                             1\n                            -1\n                             2\n                            -0\n                           inf\n                          -inf\n                           nan\n                          -nan\n                       4e-4951\n        0.33333333333333333334\n         3.1415926535897932385\n                        1e+100\n                         1e+18\n            100000000000000000\n           1234567890123456789\n";
+    h.expect("od.ld_default", "od -An -tfL /odfL_528", 0, ld_all);
+    h.expect("od.ld_space_sep", "od -An -t fL /odfL_528", 0, ld_all);
+    h.expect("od.ld_size16", "od -An -tf16 -N16 /odfL_528", 0, "                             0\n");
+    h.expect("od.ld_long_opt", "od -An --format=fL -w16 -N32 /odfL_528", 0, "                             0\n                             1\n");
+    h.expect("od.ld_w32", "od -An -tfL -w32 -N64 /odfL_528", 0, "                             0                             1\n                            -1                             2\n");
+    h.expect("od.ld_big_endian", "od -An --endian=big -tfL -j16 -N16 /odfL_528", 0, "   1.1406952071160160425e-4893\n");
+    h.expect("od.ld_trailer", "od -An -tfLz -w16 -N16 /odfL_528", 0, "                             0  >................<\n");
+    h.expect("od.ld_with_x1", "od -An -tfLx1 -w16 -N16 /odfL_528", 0, "                                               0\n 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n");
+    h.expect("od.ld_limit1", "od -An -tfL -N1 /odfL_528", 0, "                             0\n");
+    h.expect("od.ld_skip16", "od -An -tfL -j16 -N16 /odfL_528", 0, "                             1\n");
+    h.expect("od.ld_w17_warn", "od -An -tfL -w17 /odfL_528", 0, &format!("od: warning: invalid width 17; using 16 instead\n{}", ld_all));
+    h.expect("od.ld_err17", "od -An -tf17 /odfL_528", 1, "od: invalid type string 'f17';\nthis system doesn't provide a 17-byte floating point type\n");
 
     h.sh = Shell::new(0);
 }

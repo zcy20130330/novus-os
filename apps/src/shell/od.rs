@@ -9,8 +9,8 @@
 //! 4 for numeric types), the traditional aliases `-a -b -c -d -o -x`,
 //! `-S BYTES` / `--strings[=BYTES]` (dump NUL-terminated runs of printable
 //! characters at least BYTES long, default 3), a trailing `z` on any type
-//! (hexl-style printable trailer per line), GNU `-f`/`f4`/`f8` floating
-//! point, `--traditional` offset/label operands (plus the obsolescent short
+//! (hexl-style printable trailer per line), GNU `-f`/`f4`/`f8`/`fL` floating
+//! point (x87 80-bit long double in 16-byte slots), `--traditional` offset/label operands (plus the obsolescent short
 //! format aliases), and matching long options.
 //! Multiple `-t` types print one aligned line per type for each block, like
 //! GNU od.
@@ -105,7 +105,8 @@ impl TypeSpec {
             },
             Kind::Float => match self.size {
                 4 => 16,
-                _ => 25,
+                8 => 25,
+                _ => 30,
             },
         }
     }
@@ -393,7 +394,7 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             size = if kind == Kind::Float { 8 } else { 4 };
         }
         if kind == Kind::Float {
-            if size != 4 && size != 8 {
+            if size != 4 && size != 8 && size != 16 {
                 puts(out, "od: invalid type string '");
                 putb(out, arg);
                 puts(out, "';\nthis system doesn't provide a ");
@@ -1542,6 +1543,309 @@ fn ftoastr64(bits: u64) -> Repr {
     }
 }
 
+fn pow10_u128(n: usize) -> u128 {
+    let mut v = 1u128;
+    let mut i = 0usize;
+    while i < n {
+        v *= 10;
+        i += 1;
+    }
+    v
+}
+
+fn digits_to_u128(d: &[u8]) -> u128 {
+    let mut v = 0u128;
+    let mut i = 0usize;
+    while i < d.len() {
+        v = v * 10 + (d[i] - b'0') as u128;
+        i += 1;
+    }
+    v
+}
+
+fn copy_str_repr(s: &[u8]) -> Repr {
+    let mut r = Repr { buf: [0u8; 32], len: s.len() };
+    r.buf[..s.len()].copy_from_slice(s);
+    r
+}
+
+/* Multiply a fixed-point significand by 5 or 1/5 and scale by 2^exp2.
+ * Keeping ~122 significant bits gives far more precision than the 24
+ * decimal digits and the 30-bit round-trip guard need. */
+fn scale_fixed(mut v: u128, mut exp2: i64, k5: i64, frac: u32) -> Option<u128> {
+    let steps = if k5 < 0 { -k5 } else { k5 };
+    let mut i = 0i64;
+    if k5 > 0 {
+        while i < steps {
+            let bl = 128 - v.leading_zeros();
+            if bl > 122 {
+                let sh = bl - 122;
+                let half = 1u128 << (sh - 1);
+                v = (v + half) >> sh;
+                exp2 += sh as i64;
+            }
+            v = v.checked_mul(5)?;
+            i += 1;
+        }
+    } else if k5 < 0 {
+        while i < steps {
+            let bl = 128 - v.leading_zeros();
+            if bl < 119 {
+                let sh = (122 - bl) as u32;
+                v <<= sh;
+                exp2 -= sh as i64;
+            }
+            let q = v / 5;
+            let r = v % 5;
+            v = q + if r >= 3 { 1 } else { 0 };
+            i += 1;
+        }
+    }
+    let e = exp2 + frac as i64;
+    if e >= 0 {
+        let sh = e as u32;
+        if sh > 127 || v.leading_zeros() < sh {
+            return None;
+        }
+        Some(v << sh)
+    } else {
+        let sh = (-e) as u32;
+        if sh >= 128 {
+            return Some(0);
+        }
+        if sh == 0 {
+            return Some(v);
+        }
+        let q = v >> sh;
+        let rem = v & ((1u128 << sh) - 1);
+        let half = 1u128 << (sh - 1);
+        Some(q + if rem >= half { 1 } else { 0 })
+    }
+}
+
+fn round_to_ld80(c: u128, e10: i64, exp: u16, m: u64) -> bool {
+    let p: i64 = if exp == 0 { -16445 } else { exp as i64 - 16383 - 63 };
+    let power_two = exp != 0 && m == (1u64 << 63);
+    let v2 = (m as u128) * 4;
+    let lo = if power_two { v2 - 1 } else { v2 - 2 };
+    let hi = v2 + 2;
+    let frac = 30u32;
+    let n = match scale_fixed(c, e10 + 2 - p, e10, frac) {
+        Some(v) => v,
+        None => return false,
+    };
+    let lo_s = lo << frac;
+    let hi_s = hi << frac;
+    let margin = 2u128;
+    n > lo_s + margin && n < hi_s - margin
+}
+
+fn ftoastr_ld80(raw: &[u8; 16]) -> Repr {
+    let mut m = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        m |= (raw[i] as u64) << (i * 8);
+        i += 1;
+    }
+    let ew = (raw[8] as u16) | ((raw[9] as u16) << 8);
+    let sign = (ew & 0x8000) != 0;
+    let exp = ew & 0x7fff;
+    if exp == 0x7fff {
+        let is_nan = (m & 0x7fff_ffff_ffff_ffff) != 0;
+        return copy_str_repr(match (is_nan, sign) {
+            (true, false) => b"nan",
+            (true, true) => b"-nan",
+            (false, false) => b"inf",
+            (false, true) => b"-inf",
+        });
+    }
+    if m == 0 {
+        return copy_str_repr(if sign { b"-0" } else { b"0" });
+    }
+    /* x87 pseudo-denormal / unnormal encodings have no integer bit and
+       glibc's printf renders them as NaN. */
+    if exp != 0 && (m >> 63) == 0 {
+        return copy_str_repr(if sign { b"-nan" } else { b"nan" });
+    }
+    let p: i64 = if exp == 0 { -16445 } else { exp as i64 - 16383 - 63 };
+    let bl = 64 - m.leading_zeros() as i64;
+    let b = (bl - 1) + p;
+    /* floor(log10(2) * 2^32) = 1292913986 */
+    let mut de = (b * 1292913986i64) >> 32;
+    let ten23 = 100_000_000_000_000_000_000_000u128;
+    let ten24 = ten23 * 10;
+    let mut tries = 0usize;
+    let n = loop {
+        let k = 23 - de;
+        let v = match scale_fixed(m as u128, p + k, k, 0) {
+            Some(v) => v,
+            None => return copy_str_repr(if sign { b"-nan" } else { b"nan" }),
+        };
+        if v < ten23 {
+            de -= 1;
+        } else if v >= ten24 {
+            de += 1;
+        } else {
+            break v;
+        }
+        tries += 1;
+        if tries > 6 {
+            return copy_str_repr(if sign { b"-nan" } else { b"nan" });
+        }
+    };
+    let mut db = [0u8; 24];
+    let mut vv = n;
+    let mut pos = 24usize;
+    while pos > 0 {
+        pos -= 1;
+        db[pos] = b'0' + (vv % 10) as u8;
+        vv /= 10;
+    }
+    let mut l = 1usize;
+    while l <= 21 {
+        let pref = digits_to_u128(&db[..l]);
+        let nd = db[l];
+        let mut tail = false;
+        let mut tj = l + 1;
+        while tj < 24 {
+            if db[tj] != b'0' {
+                tail = true;
+                break;
+            }
+            tj += 1;
+        }
+        let up = nd > b'5' || (nd == b'5' && (tail || (pref & 1) != 0));
+        let mut c = pref + if up { 1 } else { 0 };
+        let mut dde = de;
+        if c >= pow10_u128(l) {
+            c /= 10;
+            dde += 1;
+        }
+        if round_to_ld80(c, dde - (l as i64 - 1), exp, m) {
+            let mut cdig = [0u8; 24];
+            let mut cv = c;
+            let mut cp = l;
+            while cp > 0 {
+                cp -= 1;
+                cdig[cp] = b'0' + (cv % 10) as u8;
+                cv /= 10;
+            }
+            let mut sl = l;
+            while sl > 1 && cdig[sl - 1] == b'0' {
+                sl -= 1;
+            }
+            let sig = &cdig[..sl];
+            let mut out = [0u8; 32];
+            let mut o = 0usize;
+            if sign {
+                out[o] = b'-';
+                o += 1;
+            }
+            let threshold = if l > 18 { l } else { 18 };
+            if dde < -4 || dde >= threshold as i64 {
+                out[o] = sig[0];
+                o += 1;
+                if sl > 1 {
+                    out[o] = b'.';
+                    o += 1;
+                    let mut k = 1usize;
+                    while k < sl {
+                        out[o] = sig[k];
+                        o += 1;
+                        k += 1;
+                    }
+                }
+                out[o] = b'e';
+                o += 1;
+                if dde < 0 {
+                    out[o] = b'-';
+                    o += 1;
+                } else {
+                    out[o] = b'+';
+                    o += 1;
+                }
+                let ae = if dde < 0 { -dde } else { dde } as u64;
+                let mut eb = [0u8; 16];
+                let mut en = 16usize;
+                let mut ev = ae;
+                loop {
+                    en -= 1;
+                    eb[en] = b'0' + (ev % 10) as u8;
+                    ev /= 10;
+                    if ev == 0 {
+                        break;
+                    }
+                }
+                let mut edig = 16 - en;
+                if edig < 2 {
+                    out[o] = b'0';
+                    o += 1;
+                    edig = 1;
+                }
+                let mut k = 16 - edig;
+                while k < 16 {
+                    out[o] = eb[k];
+                    o += 1;
+                    k += 1;
+                }
+            } else if dde >= 0 {
+                let int_len = dde as usize + 1;
+                if int_len <= sl {
+                    let mut k = 0usize;
+                    while k < int_len {
+                        out[o] = sig[k];
+                        o += 1;
+                        k += 1;
+                    }
+                    if sl > int_len {
+                        out[o] = b'.';
+                        o += 1;
+                        while k < sl {
+                            out[o] = sig[k];
+                            o += 1;
+                            k += 1;
+                        }
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while k < sl {
+                        out[o] = sig[k];
+                        o += 1;
+                        k += 1;
+                    }
+                    let mut z = sl;
+                    while z < int_len {
+                        out[o] = b'0';
+                        o += 1;
+                        z += 1;
+                    }
+                }
+            } else {
+                out[o] = b'0';
+                o += 1;
+                out[o] = b'.';
+                o += 1;
+                let zc = (-dde - 1) as usize;
+                let mut z = 0usize;
+                while z < zc {
+                    out[o] = b'0';
+                    o += 1;
+                    z += 1;
+                }
+                let mut k = 0usize;
+                while k < sl {
+                    out[o] = sig[k];
+                    o += 1;
+                    k += 1;
+                }
+            }
+            return copy_repr(&out, o);
+        }
+        l += 1;
+    }
+    copy_str_repr(if sign { b"-nan" } else { b"nan" })
+}
+
 fn load_value(block: &[u8], start: usize, size: usize, swap: bool) -> u64 {
     let mut v = 0u64;
     let mut k = 0usize;
@@ -1581,11 +1885,22 @@ fn value_repr(t: &TypeSpec, block: &[u8], start: usize, swap: bool) -> Repr {
         }
         Kind::Hex => fmt_uint_buf(load_value(block, start, t.size, swap), 16, t.size * 2),
         Kind::Float => {
-            let v = load_value(block, start, t.size, swap);
-            if t.size == 4 {
-                ftoastr32(v as u32)
+            if t.size == 16 {
+                let mut raw = [0u8; 16];
+                let mut k = 0usize;
+                while k < 16 {
+                    let at = if swap { start + 15 - k } else { start + k };
+                    raw[k] = if at < block.len() { block[at] } else { 0 };
+                    k += 1;
+                }
+                ftoastr_ld80(&raw)
             } else {
-                ftoastr64(v)
+                let v = load_value(block, start, t.size, swap);
+                if t.size == 4 {
+                    ftoastr32(v as u32)
+                } else {
+                    ftoastr64(v)
+                }
             }
         }
     }
@@ -1974,7 +2289,7 @@ pub(super) fn cmd_od(
         puts(out, "  u[SIZE]    unsigned decimal, SIZE bytes per integer\n");
         puts(out, "  x[SIZE]    hexadecimal, SIZE bytes per integer\n\n");
         puts(out, "SIZE is 1, 2, 4 or 8, or C, S, I or L for sizeof(char/short/int/long);\n");
-        puts(out, "for f, SIZE is 4 or 8, or F or D for sizeof(float/double).\n");
+        puts(out, "for f, SIZE is 4, 8 or 16, or F/D/L for sizeof(float/double/long double).\n");
         puts(out, "Adding a z suffix to any type displays printable characters at the end of\n");
         puts(out, "each output line.\n");
         return 0;
