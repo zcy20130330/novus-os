@@ -8,6 +8,7 @@
 //! another program simply runs it as a nested pipeline stage.
 
 use super::{to_str, Capture, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
+use super::cut::cmd_cut;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -8306,6 +8307,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("wc", cmd_wc),
     ("head", cmd_head),
     ("tail", cmd_tail),
+    ("cut", cmd_cut),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("unalias", cmd_unalias),
