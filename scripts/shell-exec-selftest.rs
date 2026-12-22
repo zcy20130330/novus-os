@@ -1236,6 +1236,7 @@ fn main() {
     test_shell_posix_538(&mut h);
     test_shell_posix_539(&mut h);
     test_shell_posix_540(&mut h);
+    test_shell_posix_541(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9047,6 +9048,65 @@ fn test_shell_posix_540(h: &mut Harness) {
     h.expect("sedrel.tilde_first_err", "sed -n '~2p' /sr540/seq", 1, relerr);
     h.expect("sedrel.zero_plus_err", "sed -n '0,+2p' /sr540/seq", 1, "sed: invalid line address 0\n");
     h.expect("sedrel.zero_tilde_err", "sed -n '0,~2p' /sr540/seq", 1, "sed: invalid line address 0\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_541(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedcase.setup",
+        "mkdir -p /sc541; printf 'AbC dEf\\n' > /sc541/in; printf 'AbC\\n' > /sc541/ip; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- GNU replacement case-conversion escapes ------------------- */
+    h.expect("sedcase.U_amp", "sed 's/.*/\\U&/' /sc541/in", 0, "ABC DEF\n");
+    h.expect("sedcase.u_amp", "sed 's/.*/\\u&/' /sc541/in", 0, "AbC dEf\n");
+    h.expect("sedcase.L_amp", "sed 's/.*/\\L&/' /sc541/in", 0, "abc def\n");
+    h.expect("sedcase.l_amp", "sed 's/.*/\\l&/' /sc541/in", 0, "abC dEf\n");
+    h.expect("sedcase.E_reset", "sed 's/.*/\\U&\\E!/' /sc541/in", 0, "ABC DEF!\n");
+    h.expect("sedcase.mid_reset", "sed 's/.*/X\\U&Y\\E!/' /sc541/in", 0, "XABC DEFY!\n");
+    h.expect("sedcase.U_lit_reset", "sed 's/.*/\\Uab\\Ecd/' /sc541/in", 0, "ABcd\n");
+    h.expect("sedcase.u_lit", "sed 's/.*/\\uabc/' /sc541/in", 0, "Abc\n");
+    h.expect("sedcase.l_lit", "sed 's/.*/\\lABC/' /sc541/in", 0, "aBC\n");
+    h.expect("sedcase.u_then_L", "sed 's/.*/\\u\\LabC/' /sc541/in", 0, "abc\n");
+    h.expect("sedcase.L_then_u", "sed 's/.*/\\L\\uABC/' /sc541/in", 0, "Abc\n");
+    h.expect("sedcase.U_then_l", "sed 's/.*/\\U\\lABC/' /sc541/in", 0, "aBC\n");
+    h.expect("sedcase.l_then_u", "sed 's/.*/\\l\\uABC/' /sc541/in", 0, "ABC\n");
+    h.expect("sedcase.u_twice", "sed 's/.*/\\u\\uABC/' /sc541/in", 0, "ABC\n");
+    h.expect("sedcase.u_only", "sed 's/.*/\\u/' /sc541/in", 0, "\n");
+    h.expect("sedcase.U_E_clear", "sed 's/.*/\\U\\Eabc/' /sc541/in", 0, "abc\n");
+    h.expect("sedcase.l_then_U", "sed 's/.*/\\l\\Uabc/' /sc541/in", 0, "ABC\n");
+    h.expect("sedcase.U_then_L2", "sed 's/.*/\\U\\Labc/' /sc541/in", 0, "abc\n");
+    h.expect("sedcase.U_a_u_B", "sed 's/.*/\\Ua\\uBc/' /sc541/in", 0, "ABC\n");
+    h.expect("sedcase.x_U_l", "sed 's/.*/x\\U\\lBcY/' /sc541/in", 0, "xbCY\n");
+    h.expect("sedcase.u_E_lit", "sed 's/.*/x\\u\\Eabc/' /sc541/in", 0, "xabc\n");
+    h.expect("sedcase.l_E_lit", "sed 's/.*/\\l\\Eabc/' /sc541/in", 0, "abc\n");
+
+    /* ---- interactions with captures, literals and escapes ---------- */
+    h.expect("sedcase.caps", "sed 's/\\(Ab\\)\\(C\\)/\\u\\1-\\U\\2\\E-z/' /sc541/in", 0, "Ab-C-z dEf\n");
+    h.expect("sedcase.literal_amp", "sed 's/.*/\\u\\&abc/' /sc541/in", 0, "&abc\n");
+    h.expect("sedcase.literal_bs", "sed 's/.*/\\u\\\\abc/' /sc541/in", 0, "\\abc\n");
+    h.expect("sedcase.newline_once", "printf 'xyz\\n' | sed 's/.*/\\u\\nabc/'", 0, "\nabc\n");
+    h.expect("sedcase.custom_delim", "sed 's#.*#\\U&#' /sc541/in", 0, "ABC DEF\n");
+
+    /* ---- global / repeated matches / flags / in-place ------------- */
+    h.expect("sedcase.g_u_single", "sed 's/./\\u&/g' /sc541/in", 0, "ABC DEF\n");
+    h.expect("sedcase.g_U_single", "sed 's/./\\U&/g' /sc541/in", 0, "ABC DEF\n");
+    h.expect("sedcase.g_words", "printf 'ab cd\\n' | sed 's/\\([a-z]*\\)/\\u&/g'", 0, "Ab Cd\n");
+    h.expect("sedcase.g_words_upper", "printf 'ab cd\\n' | sed 's/\\([a-z]*\\)/\\U&/g'", 0, "AB CD\n");
+    h.expect("sedcase.g_pairs", "printf 'ab cd\\n' | sed 's/\\(.\\)\\(.\\)/\\u\\1\\U\\2/g'", 0, "AB Cd\n");
+    h.expect("sedcase.g_mixed", "printf 'ab cd\\n' | sed 's/./x\\U&/g'", 0, "xAxBx xCxD\n");
+    h.expect("sedcase.ic_flag", "sed 's/a/\\u&/gi' /sc541/in", 0, "AbC dEf\n");
+    h.expect(
+        "sedcase.inplace",
+        "sed -i 's/.*/\\L&/' /sc541/ip; cat /sc541/ip",
+        0,
+        "abc\n",
+    );
 
     h.sh = Shell::new(0);
 }

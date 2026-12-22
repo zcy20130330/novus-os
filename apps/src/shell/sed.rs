@@ -5,7 +5,7 @@
 //! is allocator-free: input and script live in fixed static buffers, and a
 //! small backtracking BRE/ERE engine supports literals, `.`, `^`, `$`, `*`,
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
-//! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
+//! in `s///` replacements (including GNU case-conversion escapes `\U`/`\L`/`\u`/`\l`/`\E`). Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
@@ -2099,6 +2099,36 @@ fn append_bytes(dst: *mut u8, len: &mut usize, data: &[u8]) -> bool {
     true
 }
 
+fn append_repl_chunk(
+    dst: *mut u8,
+    len: &mut usize,
+    data: &[u8],
+    mode: &mut u8,
+    once: &mut u8,
+) -> bool {
+    let mut k = 0usize;
+    while k < data.len() {
+        let mut c = data[k];
+        if *mode == 1 {
+            c = c.to_ascii_uppercase();
+        } else if *mode == 2 {
+            c = c.to_ascii_lowercase();
+        }
+        if *once == 1 {
+            c = c.to_ascii_uppercase();
+            *once = 0;
+        } else if *once == 2 {
+            c = c.to_ascii_lowercase();
+            *once = 0;
+        }
+        if !append_bytes(dst, len, &[c]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 fn append_repl(
     dst: *mut u8,
     len: &mut usize,
@@ -2107,12 +2137,14 @@ fn append_repl(
     caps: &Caps,
 ) -> bool {
     let mut i = 0usize;
+    let mut mode = 0u8;
+    let mut once = 0u8;
     while i < repl.len() {
         let b = repl[i];
         if b == b'&' {
             if let Some((ms, me)) = caps.pair(0) {
                 if ms <= line.len() && me <= line.len() && ms <= me {
-                    if !append_bytes(dst, len, &line[ms..me]) {
+                    if !append_repl_chunk(dst, len, &line[ms..me], &mut mode, &mut once) {
                         return false;
                     }
                 }
@@ -2121,23 +2153,36 @@ fn append_repl(
         } else if b == b'\\' && i + 1 < repl.len() {
             let c = repl[i + 1];
             i += 2;
-            if c >= b'1' && c <= b'9' {
+            if c == b'U' {
+                mode = 1;
+                once = 0;
+            } else if c == b'L' {
+                mode = 2;
+                once = 0;
+            } else if c == b'u' {
+                once = 1;
+            } else if c == b'l' {
+                once = 2;
+            } else if c == b'E' {
+                mode = 0;
+                once = 0;
+            } else if c >= b'1' && c <= b'9' {
                 let g = (c - b'0') as usize;
                 if let Some((s, e)) = caps.pair(g) {
                     if s <= line.len() && e <= line.len() && s <= e {
-                        if !append_bytes(dst, len, &line[s..e]) {
+                        if !append_repl_chunk(dst, len, &line[s..e], &mut mode, &mut once) {
                             return false;
                         }
                     }
                 }
             } else {
                 let outb = decode_escape(c);
-                if !append_bytes(dst, len, &[outb]) {
+                if !append_repl_chunk(dst, len, &[outb], &mut mode, &mut once) {
                     return false;
                 }
             }
         } else {
-            if !append_bytes(dst, len, &[b]) {
+            if !append_repl_chunk(dst, len, &[b], &mut mode, &mut once) {
                 return false;
             }
             i += 1;
