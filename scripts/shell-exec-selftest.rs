@@ -1226,6 +1226,7 @@ fn main() {
     test_shell_posix_528(&mut h);
     test_shell_posix_529(&mut h);
     test_shell_posix_530(&mut h);
+    test_shell_posix_531(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8504,6 +8505,58 @@ fn test_shell_posix_530(h: &mut Harness) {
     h.expect("sedsep.stdin_only", "printf 'a\\nb\\n' | sed -s -n '$p'", 0, "b\n");
     h.expect("sedsep.file_stdin_file", "printf 'S1\\nS2\\nS3\\n' | sed -s -n '$p' /ssp530/f1 - /ssp530/f2", 0, "b\nS3\nd\n");
     h.expect("sedsep.dash_twice", "printf 'S1\\nS2\\n' | sed -s -n '$p' - -", 0, "S2\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_531(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect(
+        "sedv.setup",
+        "mkdir -p /sv531; printf 'a\\n' > /sv531/in; printf 'v 4.2\\np\\n' > /sv531/ok; printf 'v 4.9\\n' > /sv531/new; printf 'p\\nv 4.2\\n' > /sv531/late; cd /; echo ok",
+        0,
+        "ok\n",
+    );
+
+    /* ---- v: accepted versions are a no-op --------------------------- */
+    h.expect("sedv.empty", "printf 'a\\n' | sed 'v'", 0, "a\n");
+    h.expect("sedv.v42", "printf 'a\\n' | sed 'v 4.2'", 0, "a\n");
+    h.expect("sedv.v48", "printf 'a\\n' | sed 'v 4.8'", 0, "a\n");
+    h.expect("sedv.v39", "printf 'a\\n' | sed 'v 3.9'", 0, "a\n");
+    h.expect("sedv.major_only", "printf 'a\\n' | sed 'v 4'", 0, "a\n");
+    h.expect("sedv.trailing_dot", "printf 'a\\n' | sed 'v 4.'", 0, "a\n");
+    h.expect("sedv.leading_dot", "printf 'a\\n' | sed 'v .8'", 0, "a\n");
+    h.expect("sedv.v47", "printf 'a\\n' | sed 'v 4.7'", 0, "a\n");
+    h.expect("sedv.leading_zero", "printf 'a\\n' | sed 'v 03.9'", 0, "a\n");
+    h.expect("sedv.minor_leading_zero", "printf 'a\\n' | sed 'v 4.08'", 0, "a\n");
+    h.expect("sedv.double_dot", "printf 'a\\n' | sed 'v 4..2'", 0, "a\n");
+    h.expect("sedv.major_leading_zero", "printf 'a\\n' | sed 'v 04.8'", 0, "a\n");
+    h.expect("sedv.no_space", "printf 'a\\n' | sed 'v4.2'", 0, "a\n");
+    h.expect("sedv.then_p_space", "printf 'a\\n' | sed 'v 4.8 p'", 0, "a\na\n");
+    h.expect("sedv.then_p_semi", "printf 'a\\n' | sed 'v 4.2; p'", 0, "a\na\n");
+    h.expect("sedv.noarg_then_p", "printf 'a\\n' | sed 'v; p'", 0, "a\na\n");
+    h.expect("sedv.trailing_tab", "printf 'a\\n' | sed 'v 4.8\t'", 0, "a\n");
+    h.expect("sedv.addr", "printf 'a\\n' | sed '1v'", 0, "a\n");
+    h.expect("sedv.range_addr", "printf 'a\\n' | sed '1,2v 4.2'", 0, "a\n");
+    h.expect("sedv.dollar_addr", "printf 'a\\n' | sed '$v'", 0, "a\n");
+    h.expect("sedv.file_ok", "sed -n -f /sv531/ok /sv531/in", 0, "a\n");
+    h.expect("sedv.file_late", "sed -n -f /sv531/late /sv531/in", 0, "a\n");
+
+    /* ---- v: too-new or malformed version is rejected ---------------- */
+    let verr = "sed: expected newer version of sed\n";
+    h.expect("sedv.v49_err", "printf 'a\\n' | sed 'v 4.9'", 1, verr);
+    h.expect("sedv.v100_err", "printf 'a\\n' | sed 'v 10.0'", 1, verr);
+    h.expect("sedv.v410_err", "printf 'a\\n' | sed 'v 4.10'", 1, verr);
+    h.expect("sedv.v480_err", "printf 'a\\n' | sed 'v 4.8.0'", 1, verr);
+    h.expect("sedv.v481_err", "printf 'a\\n' | sed 'v 4.8.1'", 1, verr);
+    h.expect("sedv.junk_suffix_err", "printf 'a\\n' | sed 'v 4.8x'", 1, verr);
+    h.expect("sedv.comma_err", "printf 'a\\n' | sed 'v 4.8,1'", 1, verr);
+    h.expect("sedv.word_err", "printf 'a\\n' | sed 'v foo'", 1, verr);
+    h.expect("sedv.nospace_err", "printf 'a\\n' | sed 'v4.9'", 1, verr);
+    h.expect("sedv.second_expr_err", "printf 'a\\n' | sed -e p -e 'v 4.9'", 1, verr);
+    h.expect("sedv.semi_err", "printf 'a\\n' | sed 'v 4.9; p'", 1, verr);
+    h.expect("sedv.file_new_err", "sed -f /sv531/new /sv531/in", 1, verr);
 
     h.sh = Shell::new(0);
 }

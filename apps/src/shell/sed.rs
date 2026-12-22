@@ -9,7 +9,8 @@
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
 //! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
 //! commands, `r`/`R` file append, `w`/`W` file write, `e` command execution,
-//! `z` clear pattern, `F` print current input filename, `s///e`, `$`, regex,
+//! `z` clear pattern, `F` print current input filename, `v` GNU version check,
+//! `s///e`, `$`, regex,
 //! range and `!` addresses, `-n/-E/-r/-e/-f/-z/-s`, `--separate` per-file
 //! streams, `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! and multiple files/stdin. Not supported: POSIX collating locales.
@@ -73,6 +74,7 @@ const C_APPEND_NEXT: u8 = 29;
 const C_EXEC: u8 = 30;
 const C_ZAP: u8 = 31;
 const C_FILENAME: u8 = 32;
+const C_VERSION: u8 = 33;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1090,6 +1092,53 @@ impl Script {
     }
 }
 
+fn version_too_new(tok: &[u8]) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let mut comp = [0u64; 4];
+    let mut n = 0usize;
+    let mut cur = 0u64;
+    let mut i = 0usize;
+    loop {
+        if i == tok.len() || tok[i] == b'.' {
+            if n >= comp.len() {
+                return true;
+            }
+            comp[n] = cur;
+            n += 1;
+            cur = 0;
+            if i == tok.len() {
+                break;
+            }
+            i += 1;
+        } else if tok[i].is_ascii_digit() {
+            if cur > 1000000 {
+                return true;
+            }
+            cur = cur * 10 + (tok[i] - b'0') as u64;
+            i += 1;
+        } else {
+            return true;
+        }
+    }
+    let target = [4u64, 8u64];
+    let mut k = 0usize;
+    while k < 2 && k < n {
+        if comp[k] < target[k] {
+            return false;
+        }
+        if comp[k] > target[k] {
+            return true;
+        }
+        k += 1;
+    }
+    if k == 2 {
+        return n > 2;
+    }
+    false
+}
+
 struct ParseCtx<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1449,6 +1498,28 @@ impl<'a> ParseCtx<'a> {
                     }
                     cmd.text_off = start as u16;
                     cmd.text_len = (end - start) as u16;
+                }
+                b'v' => {
+                    cmd.kind = C_VERSION;
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    let start = self.pos;
+                    while self.pos < self.buf.len()
+                        && self.buf[self.pos] != b';'
+                        && self.buf[self.pos] != b'\n'
+                        && self.buf[self.pos] != b' '
+                        && self.buf[self.pos] != b'\t'
+                        && self.buf[self.pos] != b'\r'
+                    {
+                        self.pos += 1;
+                    }
+                    if version_too_new(&self.buf[start..self.pos]) {
+                        self.fail("expected newer version of sed");
+                        return false;
+                    }
                 }
                 b'z' => cmd.kind = C_ZAP,
                 b'F' => cmd.kind = C_FILENAME,
