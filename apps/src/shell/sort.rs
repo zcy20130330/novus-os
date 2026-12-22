@@ -3,11 +3,12 @@
 //! nsh had no `sort` builtin, so `sort file`, `sort -n`, `sort -k2 file` and
 //! `... | sort | uniq` all failed with "sort: command not found". Input is
 //! loaded into a fixed static arena and sorted in place with heapsort, so no
-//! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-u`,
+//! heap is needed. Supported GNU-compatible features: `-r`, `-n`, `-g`, `-u`,
 //! `-f`, `-b`, `-d`, `-i`, `-s`, `-z`, `-c`, `-C`, `-m`, `-t SEP`, `-k
 //! F[.C][opts][,F[.C][opts]]` (multiple keys), `-o FILE` (including sorting a
 //! file onto itself) and the matching long options. Numeric keys compare
-//! arbitrary-length decimal values exactly. Capacity is bounded (256 KiB of
+//! arbitrary-length decimal values exactly; `-g` parses decimal/exponential/
+//! hexadecimal floats, infinities and NaN like GNU general numeric sort. Capacity is bounded (256 KiB of
 //! line data and 8192 lines); exceeding it is diagnosed rather than truncating.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
@@ -15,7 +16,7 @@ use crate::fs;
 use core::cell::UnsafeCell;
 
 const SORT_USAGE: &[u8] =
-    b"usage: sort [-bcCdfimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+    b"usage: sort [-bcCdfgimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
 const TRY_HELP: &[u8] = b"Try 'sort --help' for more information.\n";
 
 const DATA_MAX: usize = 256 * 1024;
@@ -273,6 +274,7 @@ fn load_file(
 #[derive(Clone, Copy)]
 struct Flags {
     numeric: bool,
+    general: bool,
     fold: bool,
     blanks: bool,
     dict: bool,
@@ -284,6 +286,7 @@ impl Flags {
     fn empty() -> Flags {
         Flags {
             numeric: false,
+            general: false,
             fold: false,
             blanks: false,
             dict: false,
@@ -332,6 +335,8 @@ struct Plan<'a> {
     output: Option<&'a [u8]>,
     ops: [usize; MAX_ARGS],
     nops: usize,
+    help: bool,
+    version: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -350,6 +355,8 @@ impl<'a> Plan<'a> {
             output: None,
             ops: [0; MAX_ARGS],
             nops: 0,
+            help: false,
+            version: false,
         }
     }
 
@@ -394,7 +401,14 @@ fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> 
             b'f' => f.fold = true,
             b'd' => f.dict = true,
             b'i' => f.nonprint = true,
-            b'n' => f.numeric = true,
+            b'n' => {
+                f.numeric = true;
+                f.general = false;
+            }
+            b'g' => {
+                f.general = true;
+                f.numeric = false;
+            }
             b'r' => f.reverse = true,
             b',' => return true,
             _ => return false,
@@ -572,6 +586,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 let val = &raw[eq + 1..];
                 let bool_name = name == b"reverse"
                     || name == b"numeric-sort"
+                    || name == b"general-numeric-sort"
                     || name == b"unique"
                     || name == b"ignore-case"
                     || name == b"ignore-leading-blanks"
@@ -579,7 +594,9 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     || name == b"ignore-nonprinting"
                     || name == b"stable"
                     || name == b"zero-terminated"
-                    || name == b"merge";
+                    || name == b"merge"
+                    || name == b"help"
+                    || name == b"version";
                 if bool_name {
                     long_bool_arg(out, raw);
                     return None;
@@ -634,6 +651,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 p.global.reverse = true;
             } else if name == b"numeric-sort" {
                 p.global.numeric = true;
+                p.global.general = false;
+            } else if name == b"general-numeric-sort" {
+                p.global.general = true;
+                p.global.numeric = false;
             } else if name == b"unique" {
                 p.unique = true;
             } else if name == b"ignore-case" {
@@ -650,6 +671,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 p.zero = true;
             } else if name == b"merge" {
                 p.merge = true;
+            } else if name == b"help" {
+                p.help = true;
+            } else if name == b"version" {
+                p.version = true;
             } else if name == b"check" {
                 p.check = true;
             } else if name == b"key" {
@@ -703,7 +728,14 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
             j += 1;
             match c {
                 b'r' => p.global.reverse = true,
-                b'n' => p.global.numeric = true,
+                b'n' => {
+                    p.global.numeric = true;
+                    p.global.general = false;
+                }
+                b'g' => {
+                    p.global.general = true;
+                    p.global.numeric = false;
+                }
                 b'u' => p.unique = true,
                 b'f' => p.global.fold = true,
                 b'b' => p.global.blanks = true,
@@ -909,7 +941,256 @@ fn cmp_num(a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GNum {
+    Invalid,
+    NaN,
+    NegInf,
+    Finite(f64),
+    PosInf,
+}
+
+fn pow10(n: u32) -> f64 {
+    let mut base = 10.0f64;
+    let mut acc = 1.0f64;
+    let mut e = n;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc *= base;
+        }
+        base *= base;
+        e >>= 1;
+    }
+    acc
+}
+
+fn pow2(n: u32) -> f64 {
+    let mut base = 2.0f64;
+    let mut acc = 1.0f64;
+    let mut e = n;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc *= base;
+        }
+        base *= base;
+        e >>= 1;
+    }
+    acc
+}
+
+fn lower_ascii(b: u8) -> u8 {
+    if b.is_ascii_uppercase() { b + 32 } else { b }
+}
+
+fn starts_ci(s: &[u8], pat: &[u8]) -> bool {
+    if s.len() < pat.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < pat.len() {
+        if lower_ascii(s[i]) != pat[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_general(s: &[u8]) -> GNum {
+    let mut i = 0usize;
+    while i < s.len() && is_blank(s[i]) {
+        i += 1;
+    }
+    if i >= s.len() {
+        return GNum::Invalid;
+    }
+    let mut neg = false;
+    if s[i] == b'+' || s[i] == b'-' {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    if i >= s.len() {
+        return GNum::Invalid;
+    }
+    let rest = &s[i..];
+    if starts_ci(rest, b"nan") {
+        return GNum::NaN;
+    }
+    if starts_ci(rest, b"inf") {
+        return if neg { GNum::NegInf } else { GNum::PosInf };
+    }
+    /* hexadecimal floating constant: 0x[hex][.hex][p[+-]dec] */
+    if rest.len() >= 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
+        let mut j = 2usize;
+        let mut mant = 0.0f64;
+        let mut any = false;
+        let mut frac_digits = 0i32;
+        while j < rest.len() {
+            let b = rest[j];
+            let d = if b.is_ascii_digit() {
+                (b - b'0') as u32
+            } else if (b'a'..=b'f').contains(&b) {
+                (b - b'a' + 10) as u32
+            } else if (b'A'..=b'F').contains(&b) {
+                (b - b'A' + 10) as u32
+            } else {
+                break;
+            };
+            any = true;
+            mant = mant * 16.0 + d as f64;
+            j += 1;
+        }
+        if j < rest.len() && rest[j] == b'.' {
+            j += 1;
+            while j < rest.len() {
+                let b = rest[j];
+                let d = if b.is_ascii_digit() {
+                    (b - b'0') as u32
+                } else if (b'a'..=b'f').contains(&b) {
+                    (b - b'a' + 10) as u32
+                } else if (b'A'..=b'F').contains(&b) {
+                    (b - b'A' + 10) as u32
+                } else {
+                    break;
+                };
+                any = true;
+                mant = mant * 16.0 + d as f64;
+                frac_digits += 1;
+                j += 1;
+            }
+        }
+        if !any {
+            return GNum::Finite(if neg { -0.0 } else { 0.0 });
+        }
+        let mut exp2 = -frac_digits * 4;
+        if j < rest.len() && (rest[j] == b'p' || rest[j] == b'P') {
+            let mut k = j + 1;
+            let mut eneg = false;
+            if k < rest.len() && (rest[k] == b'+' || rest[k] == b'-') {
+                eneg = rest[k] == b'-';
+                k += 1;
+            }
+            let estart = k;
+            let mut ev: i64 = 0;
+            while k < rest.len() && rest[k].is_ascii_digit() {
+                ev = (ev * 10 + (rest[k] - b'0') as i64).min(100000);
+                k += 1;
+            }
+            if k > estart {
+                if eneg {
+                    ev = -ev;
+                }
+                exp2 = exp2.saturating_add(ev as i32);
+            }
+        }
+        let v = if exp2 >= 0 {
+            if exp2 > 1024 {
+                f64::INFINITY
+            } else {
+                mant * pow2(exp2 as u32)
+            }
+        } else if exp2 < -1074 {
+            0.0
+        } else {
+            mant / pow2((-exp2) as u32)
+        };
+        return GNum::Finite(if neg { -v } else { v });
+    }
+    /* decimal constant, with optional fraction and exponent */
+    let mut j = 0usize;
+    let mut mant = 0.0f64;
+    let mut sig = 0usize;
+    let mut frac_digits = 0i32;
+    let mut any = false;
+    while j < rest.len() && rest[j].is_ascii_digit() {
+        any = true;
+        if sig < 19 {
+            mant = mant * 10.0 + (rest[j] - b'0') as f64;
+            sig += 1;
+        } else {
+            frac_digits -= 1;
+        }
+        j += 1;
+    }
+    if j < rest.len() && rest[j] == b'.' {
+        j += 1;
+        while j < rest.len() && rest[j].is_ascii_digit() {
+            any = true;
+            if sig < 19 {
+                mant = mant * 10.0 + (rest[j] - b'0') as f64;
+                sig += 1;
+            }
+            frac_digits += 1;
+            j += 1;
+        }
+    }
+    if !any {
+        return GNum::Invalid;
+    }
+    let mut exp10 = -frac_digits;
+    if j < rest.len() && (rest[j] == b'e' || rest[j] == b'E') {
+        let mut k = j + 1;
+        let mut eneg = false;
+        if k < rest.len() && (rest[k] == b'+' || rest[k] == b'-') {
+            eneg = rest[k] == b'-';
+            k += 1;
+        }
+        let estart = k;
+        let mut ev: i64 = 0;
+        while k < rest.len() && rest[k].is_ascii_digit() {
+            ev = (ev * 10 + (rest[k] - b'0') as i64).min(100000);
+            k += 1;
+        }
+        if k > estart {
+            if eneg {
+                ev = -ev;
+            }
+            exp10 = exp10.saturating_add(ev as i32);
+        }
+    }
+    let v = if exp10 >= 0 {
+        if exp10 > 308 {
+            if mant == 0.0 { 0.0 } else { f64::INFINITY }
+        } else {
+            mant * pow10(exp10 as u32)
+        }
+    } else if exp10 < -324 {
+        0.0
+    } else {
+        mant / pow10((-exp10) as u32)
+    };
+    GNum::Finite(if neg { -v } else { v })
+}
+
+fn cmp_general(a: &[u8], b: &[u8]) -> i32 {
+    let x = parse_general(a);
+    let y = parse_general(b);
+    let rank = |g: GNum| -> u8 {
+        match g {
+            GNum::Invalid => 0,
+            GNum::NaN => 1,
+            GNum::NegInf => 2,
+            GNum::Finite(_) => 3,
+            GNum::PosInf => 4,
+        }
+    };
+    let rx = rank(x);
+    let ry = rank(y);
+    if rx != ry {
+        return if rx < ry { -1 } else { 1 };
+    }
+    match (x, y) {
+        (GNum::Finite(fa), GNum::Finite(fb)) => {
+            if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
 fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags) -> i32 {
+    if f.general {
+        return cmp_general(a, b);
+    }
     if f.numeric {
         cmp_num(a, b)
     } else {
@@ -1190,7 +1471,15 @@ fn run_check(n: usize, plan: &Plan, labels: &[&[u8]], out: &mut dyn Sink) -> i32
     while i < n {
         let a = line_slice(i - 1);
         let b = line_slice(i);
-        let c = cmp_keys_bytes(a, b, plan);
+        let mut c = cmp_keys_bytes(a, b, plan);
+        if c == 0 && !plan.stable {
+            /* Like GNU sort, check mode applies the last-resort whole-line
+             * comparison unless --stable suppresses it. */
+            c = cmp_raw(a, b);
+            if plan.global.reverse {
+                c = -c;
+            }
+        }
         let disorder = c > 0 || (plan.unique && c == 0);
         if disorder {
             if !plan.silent_check {
@@ -1254,6 +1543,33 @@ pub(super) fn cmd_sort(
         Some(p) => p,
         None => return 2,
     };
+    if plan.help {
+        out.write(SORT_USAGE);
+        puts(out, "Write sorted concatenation of all FILE(s) to standard output.\n\n");
+        puts(out, "  -b, --ignore-leading-blanks  ignore leading blanks\n");
+        puts(out, "  -c, --check                  check for sorted input; do not sort\n");
+        puts(out, "  -C, --check=quiet            like -c, but do not report first bad line\n");
+        puts(out, "  -d, --dictionary-order       consider only blanks and alphanumeric characters\n");
+        puts(out, "  -f, --ignore-case            fold lower case to upper case characters\n");
+        puts(out, "  -g, --general-numeric-sort   compare according to general numerical value\n");
+        puts(out, "  -i, --ignore-nonprinting     consider only printable characters\n");
+        puts(out, "  -k, --key=KEYDEF             sort via a key\n");
+        puts(out, "  -m, --merge                  merge already sorted files\n");
+        puts(out, "  -n, --numeric-sort           compare according to string numerical value\n");
+        puts(out, "  -o, --output=FILE            write result to FILE instead of stdout\n");
+        puts(out, "  -r, --reverse                reverse the result of comparisons\n");
+        puts(out, "  -s, --stable                 stabilize sort by disabling last-resort compare\n");
+        puts(out, "  -t, --field-separator=SEP    use SEP instead of whitespace\n");
+        puts(out, "  -u, --unique                 output only the first of equal lines\n");
+        puts(out, "  -z, --zero-terminated        line delimiter is NUL, not newline\n");
+        puts(out, "      --help                   display this help and exit\n");
+        puts(out, "      --version                output version information and exit\n");
+        return 0;
+    }
+    if plan.version {
+        puts(out, "sort (Novus OS nsh) 1.0\n");
+        return 0;
+    }
     let delim = if plan.zero { 0u8 } else { b'\n' };
     let mut labels: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
     let mut nlabels = 0usize;

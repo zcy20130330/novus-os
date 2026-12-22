@@ -253,6 +253,8 @@ struct Opts {
     warn: bool,
     strict: bool,
     ignore_missing: bool,
+    help: bool,
+    version: bool,
 }
 
 fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Option<(Opts, usize)> {
@@ -266,6 +268,8 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
         warn: false,
         strict: false,
         ignore_missing: false,
+        help: false,
+        version: false,
     };
     let mut nops = 0usize;
     let mut only_operands = false;
@@ -294,7 +298,7 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
             };
             let known = match name {
                 b"binary" | b"text" | b"check" | b"tag" | b"zero" | b"quiet" | b"status"
-                | b"warn" | b"strict" | b"ignore-missing" => true,
+                | b"warn" | b"strict" | b"ignore-missing" | b"help" | b"version" => true,
                 _ => false,
             };
             if !known {
@@ -322,6 +326,8 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
                 b"warn" => o.warn = true,
                 b"strict" => o.strict = true,
                 b"ignore-missing" => o.ignore_missing = true,
+                b"help" => o.help = true,
+                b"version" => o.version = true,
                 _ => {}
             }
             i += 1;
@@ -700,6 +706,27 @@ pub(super) fn cmd_sha256sum(
         Some(v) => v,
         None => return 2,
     };
+    if o.help {
+        out.write(SHA256SUM_USAGE);
+        puts(out, "Print or check SHA-256 (256-bit) checksums.\n\n");
+        puts(out, "  -b, --binary         read in binary mode\n");
+        puts(out, "  -c, --check          read SHA256 sums from FILEs and check them\n");
+        puts(out, "      --tag            create a BSD-style checksum\n");
+        puts(out, "  -t, --text           read in text mode (default)\n");
+        puts(out, "  -z, --zero           end each output line with NUL and disable escaping\n");
+        puts(out, "      --quiet          don't print OK for each verified file\n");
+        puts(out, "      --status         don't output anything, status code shows success\n");
+        puts(out, "      --strict         exit non-zero for improperly formatted lines\n");
+        puts(out, "  -w, --warn           warn about improperly formatted checksum lines\n");
+        puts(out, "      --ignore-missing don't fail or report status for missing files\n");
+        puts(out, "      --help           display this help and exit\n");
+        puts(out, "      --version        output version information and exit\n");
+        return 0;
+    }
+    if o.version {
+        puts(out, "sha256sum (Novus OS nsh) 1.0\n");
+        return 0;
+    }
 
     if o.check {
         if o.tag {

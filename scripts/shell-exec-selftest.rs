@@ -1201,6 +1201,7 @@ fn main() {
     test_shell_posix_503(&mut h);
     test_shell_posix_504(&mut h);
     test_shell_posix_505(&mut h);
+    test_shell_posix_506(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6035,7 +6036,7 @@ fn test_shell_posix_497(h: &mut Harness) {
     h.sh = Shell::new(0);
     sys::vfs::reset();
 
-    const USAGE: &str = "usage: md5sum [-bctw] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+    const USAGE: &str = "usage: md5sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
 
     /* ---- md5sum: digest vectors and output formats ------------------ */
     h.expect("md5.setup", "printf '' > /m0; printf 'a' > /m1; printf 'abc' > /m3; printf 'message digest' > /mm; printf 'x' > /mx; echo ok", 0, "ok\n");
@@ -6494,7 +6495,8 @@ fn test_shell_posix_501(h: &mut Harness) {
     h.expect("sort.check_file", "printf 'b\\na\\n' > /sbad501; sort -c /sbad501", 1, "sort: /sbad501:2: disorder: a\n");
     h.expect("sort.check_unique_bad", "printf 'a\\na\\n' | sort -uc", 1, "sort: -:2: disorder: a\n");
     h.expect("sort.check_unique_ok", "printf 'a\\nb\\n' | sort -uc", 0, "");
-    h.expect("sort.check_fold_ok", "printf 'a\\nA\\n' | sort -fc", 0, "");
+    h.expect("sort.check_fold_bad", "printf 'a\\nA\\n' | sort -fc", 1, "sort: -:2: disorder: A\n");
+    h.expect("sort.check_fold_stable_ok", "printf 'a\\nA\\n' | sort -fs -c", 0, "");
     h.expect("sort.check_reverse", "printf 'c\\nb\\na\\n' | sort -rc", 0, "");
     h.expect("sort.check_reverse_bad", "printf 'a\\nb\\n' | sort -rc", 1, "sort: -:2: disorder: b\n");
     h.expect("sort.check_key_ok", "printf 'x 2\\nx 10\\n' > /schk501; sort -k2,2n -c /schk501", 0, "");
@@ -7093,3 +7095,78 @@ fn test_shell_posix_505(h: &mut Harness) {
     h.expect("xargs.exit_255", "printf 'a\\n' | xargs -I{} exit 255", 255, "xargs: exit: exited with status 255; aborting\n");
     h.sh = Shell::new(0);
 } 
+
+
+/// Round 506: md5sum `-z`/escaped names/help/version parity, sha256sum
+/// help/version, and sort `-g` general numeric comparison (decimal,
+/// exponential, hex, infinities and NaN) plus help/version.
+fn test_shell_posix_506(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    const MD5_USAGE: &str =
+        "usage: md5sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+    const SHA_USAGE: &str =
+        "usage: sha256sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+    const SORT_USAGE: &str =
+        "usage: sort [-bcCdfgimnrRsuz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+
+    h.expect("r506.setup", "printf 'x' > /mx506; printf 'abc' > /mc506; mkdir -p /me506; cd /me506; printf 'x' > 'b\\name'; echo ok", 0, "ok\n");
+
+    /* ---- md5sum: NUL-terminated output (-z) ------------------------- */
+    h.expect("md5.zero", "md5sum -z /mx506", 0, "9dd4e461268c8034f5c8564e155c67a6  /mx506\0");
+    h.expect("md5.zero_long", "md5sum --zero /mx506", 0, "9dd4e461268c8034f5c8564e155c67a6  /mx506\0");
+    h.expect("md5.zero_tag", "md5sum --tag -z /mx506", 0, "MD5 (/mx506) = 9dd4e461268c8034f5c8564e155c67a6\0");
+    h.expect("md5.zero_binary", "md5sum -bz /mx506", 0, "9dd4e461268c8034f5c8564e155c67a6 */mx506\0");
+    h.expect("md5.zero_stdin", "printf 'x' | md5sum -z", 0, "9dd4e461268c8034f5c8564e155c67a6  -\0");
+    h.expect("md5.zero_option_order", "md5sum /mx506 -z", 0, "9dd4e461268c8034f5c8564e155c67a6  /mx506\0");
+
+    /* ---- md5sum: GNU escaped file names ----------------------------- */
+    h.expect("md5.bs", "cd /me506; md5sum 'b\\name'", 0, "\\9dd4e461268c8034f5c8564e155c67a6  b\\\\name\n");
+    h.expect("md5.bs_tag", "cd /me506; md5sum --tag 'b\\name'", 0, "\\MD5 (b\\\\name) = 9dd4e461268c8034f5c8564e155c67a6\n");
+    h.expect("md5.bs_binary", "cd /me506; md5sum -b 'b\\name'", 0, "\\9dd4e461268c8034f5c8564e155c67a6 *b\\\\name\n");
+    h.expect("md5.bs_zero", "cd /me506; md5sum -z 'b\\name'", 0, "9dd4e461268c8034f5c8564e155c67a6  b\\name\0");
+    h.expect("md5.bs_check", "cd /me506; md5sum 'b\\name' > list; md5sum -c list", 0, "b\\name: OK\n");
+    h.expect("md5.bs_check_tag", "cd /me506; md5sum --tag 'b\\name' > tlist; md5sum -c tlist", 0, "b\\name: OK\n");
+    h.expect("md5.bs_check_bad", "cd /me506; printf '\\\\d41d8cd98f00b204e9800998ecf8427e  b\\\\\\\\name\\n' > bad; md5sum -c bad", 1, "b\\name: FAILED\nmd5sum: WARNING: 1 computed checksum did NOT match\n");
+
+    /* ---- md5sum: option conflicts and help/version ------------------ */
+    h.expect("md5.zero_arg", "md5sum --zero=1 /mx506", 2, &format!("md5sum: option '--zero' doesn't allow an argument\n{}", MD5_USAGE));
+    h.expect("md5.tag_check_conflict", "cd /me506; md5sum --tag -c list", 1, "md5sum: the --tag option is meaningless when verifying checksums\nTry 'md5sum --help' for more information.\n");
+    h.expect("md5.zero_check_conflict", "cd /me506; md5sum -c -z list", 1, "md5sum: the --zero option is not supported when verifying checksums\nTry 'md5sum --help' for more information.\n");
+    h.expect("md5.help_usage", "md5sum --help | head -1", 0, MD5_USAGE);
+    h.expect("md5.version", "md5sum --version", 0, "md5sum (Novus OS nsh) 1.0\n");
+    h.expect("md5.version_after_op", "md5sum /mx506 --version", 0, "md5sum (Novus OS nsh) 1.0\n");
+
+    /* ---- sha256sum: help/version ------------------------------------ */
+    h.expect("sha.help_usage", "sha256sum --help | head -1", 0, SHA_USAGE);
+    h.expect("sha.version", "sha256sum --version", 0, "sha256sum (Novus OS nsh) 1.0\n");
+    h.expect("sha.version_after_op", "sha256sum /mx506 --version", 0, "sha256sum (Novus OS nsh) 1.0\n");
+
+    /* ---- sort -g: decimal, exponent, hex, special values ------------ */
+    h.expect("sort.g_setup", "printf '1e3\\n999\\n-1.5\\n1.5\\n1e-2\\n0x10\\nnan\\ninf\\n-inf\\n2\\n' > /sg506; echo ok", 0, "ok\n");
+    h.expect("sort.g_basic", "sort -g /sg506", 0, "nan\n-inf\n-1.5\n1e-2\n1.5\n2\n0x10\n999\n1e3\ninf\n");
+    h.expect("sort.g_long", "sort --general-numeric-sort /sg506", 0, "nan\n-inf\n-1.5\n1e-2\n1.5\n2\n0x10\n999\n1e3\ninf\n");
+    h.expect("sort.g_reverse", "sort -gr /sg506", 0, "inf\n1e3\n999\n0x10\n2\n1.5\n1e-2\n-1.5\n-inf\nnan\n");
+    h.expect("sort.g_invalid", "printf '1abc\\nabc\\nnan\\n-inf\\n0\\n' | sort -g", 0, "abc\nnan\n-inf\n0\n1abc\n");
+    h.expect("sort.g_forms", "printf '.5\\n  +5\\n5.\\n1e\\n1e+2\\n' | sort -g", 0, ".5\n1e\n  +5\n5.\n1e+2\n");
+    h.expect("sort.g_negative_hex", "printf '0x10\\n-0x10\\n0\\n' | sort -g", 0, "-0x10\n0\n0x10\n");
+    h.expect("sort.g_tie_lexical", "printf '1e3\\n1000\\n' | sort -g", 0, "1000\n1e3\n");
+    h.expect("sort.g_stable_tie", "printf '1e3\\n1000\\n' | sort -gs", 0, "1e3\n1000\n");
+    h.expect("sort.g_unique_tie", "printf '1000\\n1e3\\n' | sort -gu", 0, "1000\n");
+    h.expect("sort.g_key", "printf 'x 10\\ny 2\\nz 1e1\\na -3\\n' | sort -k2,2g", 0, "a -3\ny 2\nx 10\nz 1e1\n");
+    h.expect("sort.g_check_ok", "printf '1000\\n1e3\\n' | sort -g -c", 0, "");
+    h.expect("sort.g_check_bad", "printf '1e3\\n1000\\n' | sort -g -c", 1, "sort: -:2: disorder: 1000\n");
+    h.expect("sort.g_check_silent", "printf '1e3\\n1000\\n' | sort -g -C", 1, "");
+    h.expect("sort.g_opt_conflict_n", "printf '100\\n20\\n3\\n' | sort -n -g", 0, "3\n20\n100\n");
+    h.expect("sort.g_opt_conflict_g", "printf '100\\n20\\n3\\n' | sort -g -n", 0, "3\n20\n100\n");
+
+    /* ---- sort help/version and option errors ------------------------ */
+    h.expect("sort.help_usage", "sort --help | head -1", 0, SORT_USAGE);
+    h.expect("sort.version", "sort --version", 0, "sort (Novus OS nsh) 1.0\n");
+    h.expect("sort.version_after_op", "sort /sg506 --version", 0, "sort (Novus OS nsh) 1.0\n");
+    h.expect("sort.g_equals_arg", "sort --general-numeric-sort=1", 2, "sort: option '--general-numeric-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+    h.expect("sort.help_equals_arg", "sort --help=1", 2, "sort: option '--help' doesn't allow an argument\nTry 'sort --help' for more information.\n");
+
+    h.sh = Shell::new(0);
+}

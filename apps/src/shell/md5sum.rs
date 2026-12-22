@@ -9,18 +9,22 @@
 //!   md5sum [FILE]...              classic "<hex>  <name>" (GNU default)
 //!   md5sum -b FILE                binary marker: "<hex> *<name>"
 //!   md5sum --tag FILE             "MD5 (<name>) = <hex>"
+//!   md5sum -z FILE                NUL-terminated lines, no name escaping
 //!   md5sum -c [--quiet] [--status] [--warn] [--strict]
 //!             [--ignore-missing] [LIST]...
 //!                                 verify checksum lines from LIST or stdin
 //!
-//! Checking accepts both GNU classic lines ("hex  name" / "hex *name") and
-//! BSD tag lines ("MD5 (name) = hex"), relative or absolute names.
+//! Like GNU, names containing a backslash or newline are escaped with a
+//! leading backslash on the line and `\\` / `\n` in the name (disabled by
+//! -z), and checking accepts both GNU classic lines ("hex  name" / "hex
+//! *name") and BSD tag lines ("MD5 (name) = hex"), relative or absolute
+//! names.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
 const MD5SUM_USAGE: &[u8] =
-    b"usage: md5sum [-bctw] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+    b"usage: md5sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -294,13 +298,55 @@ fn hash_named(
     }
 }
 
-fn emit_digest(out: &mut dyn Sink, dig: &[u8; 16], name: &[u8], binary: bool, tag: bool) {
+fn needs_escape(name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < name.len() {
+        if name[i] == b'\\' || name[i] == b'\n' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Write a file name as GNU coreutils does: a backslash becomes `\\` and a
+/// newline becomes `\n`. The caller emits the leading line backslash.
+fn emit_escaped(out: &mut dyn Sink, name: &[u8]) {
+    let mut i = 0usize;
+    while i < name.len() {
+        let b = name[i];
+        if b == b'\\' {
+            puts(out, "\\\\");
+        } else if b == b'\n' {
+            puts(out, "\\n");
+        } else {
+            out.write(&[b]);
+        }
+        i += 1;
+    }
+}
+
+fn emit_digest(
+    out: &mut dyn Sink,
+    dig: &[u8; 16],
+    name: &[u8],
+    binary: bool,
+    tag: bool,
+    zero: bool,
+) {
+    let esc = !zero && needs_escape(name);
+    if esc {
+        out.write(b"\\");
+    }
     if tag {
         puts(out, "MD5 (");
-        putb(out, name);
+        if esc {
+            emit_escaped(out, name);
+        } else {
+            putb(out, name);
+        }
         puts(out, ") = ");
         print_hex(out, dig);
-        puts(out, "\n");
     } else {
         print_hex(out, dig);
         if binary {
@@ -308,9 +354,13 @@ fn emit_digest(out: &mut dyn Sink, dig: &[u8; 16], name: &[u8], binary: bool, ta
         } else {
             puts(out, "  ");
         }
-        putb(out, name);
-        puts(out, "\n");
+        if esc {
+            emit_escaped(out, name);
+        } else {
+            putb(out, name);
+        }
     }
+    out.write(&[if zero { 0 } else { b'\n' }]);
 }
 
 /* ---- option parsing ------------------------------------------------ */
@@ -318,24 +368,30 @@ fn emit_digest(out: &mut dyn Sink, dig: &[u8; 16], name: &[u8], binary: bool, ta
 struct Opts {
     binary: bool,
     tag: bool,
+    zero: bool,
     check: bool,
     quiet: bool,
     status: bool,
     warn: bool,
     strict: bool,
     ignore_missing: bool,
+    help: bool,
+    version: bool,
 }
 
 fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Option<(Opts, usize)> {
     let mut o = Opts {
         binary: false,
         tag: false,
+        zero: false,
         check: false,
         quiet: false,
         status: false,
         warn: false,
         strict: false,
         ignore_missing: false,
+        help: false,
+        version: false,
     };
     let mut nops = 0usize;
     let mut only_operands = false;
@@ -363,8 +419,8 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
                 None => body,
             };
             let known = match name {
-                b"binary" | b"text" | b"check" | b"tag" | b"quiet" | b"status" | b"warn"
-                | b"strict" | b"ignore-missing" => true,
+                b"binary" | b"text" | b"check" | b"tag" | b"zero" | b"quiet" | b"status"
+                | b"warn" | b"strict" | b"ignore-missing" | b"help" | b"version" => true,
                 _ => false,
             };
             if !known {
@@ -386,11 +442,14 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
                 b"text" => o.binary = false,
                 b"check" => o.check = true,
                 b"tag" => o.tag = true,
+                b"zero" => o.zero = true,
                 b"quiet" => o.quiet = true,
                 b"status" => o.status = true,
                 b"warn" => o.warn = true,
                 b"strict" => o.strict = true,
                 b"ignore-missing" => o.ignore_missing = true,
+                b"help" => o.help = true,
+                b"version" => o.version = true,
                 _ => {}
             }
             i += 1;
@@ -404,6 +463,7 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
                     b't' => o.binary = false,
                     b'c' => o.check = true,
                     b'w' => o.warn = true,
+                    b'z' => o.zero = true,
                     ch => {
                         puts(out, "md5sum: invalid option -- '");
                         out.write(&[ch]);
@@ -442,32 +502,80 @@ struct ParsedLine<'a> {
     expect: [u8; 16],
 }
 
-fn parse_check_line(line: &[u8]) -> Option<ParsedLine<'_>> {
+/// Decode GNU's `\\` and `\n` name escapes. Returns `None` when the decoded
+/// name would exceed the fixed line buffer.
+fn decode_name<'a>(raw: &'a [u8], escaped: bool, dec: &'a mut [u8; 2048]) -> Option<&'a [u8]> {
+    if !escaped {
+        return Some(raw);
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let mut b = raw[i];
+        if b == b'\\' && i + 1 < raw.len() {
+            i += 1;
+            match raw[i] {
+                b'\\' => b = b'\\',
+                b'n' => b = b'\n',
+                other => {
+                    /* GNU keeps the backslash for an unknown escape. */
+                    if n + 2 > dec.len() {
+                        return None;
+                    }
+                    dec[n] = b'\\';
+                    dec[n + 1] = other;
+                    n += 2;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if n >= dec.len() {
+            return None;
+        }
+        dec[n] = b;
+        n += 1;
+        i += 1;
+    }
+    Some(&dec[..n])
+}
+
+fn parse_check_line<'a>(
+    line: &'a [u8],
+    dec: &'a mut [u8; 2048],
+) -> Option<ParsedLine<'a>> {
+    let (escaped, body) = if line.first() == Some(&b'\\') {
+        (true, &line[1..])
+    } else {
+        (false, line)
+    };
     /* BSD tag form: "MD5 (name) = <hex>" */
-    if line.len() >= 5 && &line[..5] == b"MD5 (" {
-        let mut p = line.len();
+    if body.len() >= 5 && &body[..5] == b"MD5 (" {
+        let mut p = body.len();
         while p > 0 {
             p -= 1;
-            if line[p] == b')' && p + 4 <= line.len() && &line[p + 1..p + 4] == b" = " {
-                let hex = &line[p + 4..];
+            if body[p] == b')' && p + 4 <= body.len() && &body[p + 1..p + 4] == b" = " {
+                let hex = &body[p + 4..];
                 if hex.len() != 32 {
                     return None;
                 }
                 let expect = parse_hex32(hex)?;
-                return Some(ParsedLine { name: &line[5..p], expect });
+                let name = decode_name(&body[5..p], escaped, dec)?;
+                return Some(ParsedLine { name, expect });
             }
         }
         return None;
     }
     /* GNU classic form: "<32 hex><space><space|*><name>" */
-    if line.len() < 34 {
+    if body.len() < 34 {
         return None;
     }
-    let expect = parse_hex32(&line[..32])?;
-    if line[32] != b' ' || (line[33] != b' ' && line[33] != b'*') {
+    let expect = parse_hex32(&body[..32])?;
+    if body[32] != b' ' || (body[33] != b' ' && body[33] != b'*') {
         return None;
     }
-    Some(ParsedLine { name: &line[34..], expect })
+    let name = decode_name(&body[34..], escaped, dec)?;
+    Some(ParsedLine { name, expect })
 }
 
 fn list_line(
@@ -481,7 +589,8 @@ fn list_line(
     out: &mut dyn Sink,
     st: &mut Stats,
 ) {
-    let parsed = if overflow { None } else { parse_check_line(line) };
+    let mut dec = [0u8; 2048];
+    let parsed = if overflow { None } else { parse_check_line(line, &mut dec) };
     let p = match parsed {
         Some(p) => p,
         None => {
@@ -653,19 +762,40 @@ pub(super) fn cmd_md5sum(
         Some(v) => v,
         None => return 2,
     };
+    if o.help {
+        out.write(MD5SUM_USAGE);
+        puts(out, "Print or check MD5 (128-bit) checksums.\n\n");
+        puts(out, "  -b, --binary         read in binary mode\n");
+        puts(out, "  -c, --check          read MD5 sums from FILEs and check them\n");
+        puts(out, "      --tag            create a BSD-style checksum\n");
+        puts(out, "  -t, --text           read in text mode (default)\n");
+        puts(out, "  -z, --zero           end each output line with NUL and disable escaping\n");
+        puts(out, "      --quiet          don't print OK for each verified file\n");
+        puts(out, "      --status         don't output anything, status code shows success\n");
+        puts(out, "      --strict         exit non-zero for improperly formatted lines\n");
+        puts(out, "  -w, --warn           warn about improperly formatted checksum lines\n");
+        puts(out, "      --ignore-missing don't fail or report status for missing files\n");
+        puts(out, "      --help           display this help and exit\n");
+        puts(out, "      --version        output version information and exit\n");
+        return 0;
+    }
+    if o.version {
+        puts(out, "md5sum (Novus OS nsh) 1.0\n");
+        return 0;
+    }
 
     if !o.check {
         let mut rc = 0i32;
         if nops == 0 {
             let dig = hash_stdin(stdin);
-            emit_digest(out, &dig, b"-", o.binary, o.tag);
+            emit_digest(out, &dig, b"-", o.binary, o.tag, o.zero);
             return 0;
         }
         let mut k = 0usize;
         while k < nops {
             let name = cmd.argv[ops[k]];
             match hash_named(shell, name, stdin, true) {
-                Ok(dig) => emit_digest(out, &dig, name, o.binary, o.tag),
+                Ok(dig) => emit_digest(out, &dig, name, o.binary, o.tag, o.zero),
                 Err(e) => {
                     diag(out, name, e);
                     rc = 1;
@@ -676,6 +806,16 @@ pub(super) fn cmd_md5sum(
         return rc;
     }
 
+    if o.tag {
+        puts(out, "md5sum: the --tag option is meaningless when verifying checksums\n");
+        puts(out, "Try 'md5sum --help' for more information.\n");
+        return 1;
+    }
+    if o.zero {
+        puts(out, "md5sum: the --zero option is not supported when verifying checksums\n");
+        puts(out, "Try 'md5sum --help' for more information.\n");
+        return 1;
+    }
     let mut st = Stats { matched: 0, mismatch: 0, unreadable: 0, malformed: 0 };
     let mut list_err = false;
     if nops == 0 {
