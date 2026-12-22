@@ -1,0 +1,664 @@
+//! `nl`: number lines of files (or standard input).
+//!
+//! nsh had no `nl`, so `nl -ba file`, `cmd | nl -w3 -s': '` and the usual
+//! logical-page section delimiters (`\:\:\:` header, `\:\:` body, `\:` footer)
+//! all failed with "command not found". Input is processed as a byte stream:
+//! only a short probe at the start of each line is buffered (enough to test
+//! the delimiter and emptiness), so arbitrarily long lines pass through
+//! without a fixed line buffer.
+//!
+//! Supported options mirror the everyday GNU set: `-b/-h/-f` styles `a`, `t`
+//! and `n`; `-d` two-character section delimiter; `-i` increment; `-l` blank
+//! line group size; `-n` formats `ln`, `rn`, `rz`; `-p` keep numbering across
+//! logical pages; `-s` separator; `-v` starting number and `-w` field width.
+//! The `pBRE` style needs a regular-expression engine the shell does not have
+//! and is rejected with a diagnostic instead of silently numbering nothing.
+
+use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
+use crate::fs;
+
+const NL_USAGE: &[u8] = b"usage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n";
+
+fn puts(out: &mut dyn Sink, s: &str) {
+    out.write(s.as_bytes());
+}
+
+fn putb(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fmt {
+    Left,
+    Right,
+    Zero,
+}
+
+struct Opts {
+    body: u8,
+    header: u8,
+    footer: u8,
+    delim: [u8; 2],
+    dlen: usize,
+    inc: i64,
+    join: usize,
+    fmt: Fmt,
+    no_renumber: bool,
+    sep: [u8; 32],
+    sep_len: usize,
+    start: i64,
+    width: usize,
+}
+
+impl Opts {
+    fn new() -> Opts {
+        let mut o = Opts {
+            body: b't',
+            header: b'n',
+            footer: b'n',
+            delim: [b'\\', b':'],
+            dlen: 2,
+            inc: 1,
+            join: 1,
+            fmt: Fmt::Right,
+            no_renumber: false,
+            sep: [0u8; 32],
+            sep_len: 1,
+            start: 1,
+            width: 6,
+        };
+        o.sep[0] = b'\t';
+        o
+    }
+}
+
+/* Parse a signed decimal integer without overflowing. */
+fn parse_i64(v: &[u8]) -> Option<i64> {
+    if v.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if v[0] == b'-' {
+        (true, &v[1..])
+    } else if v[0] == b'+' {
+        (false, &v[1..])
+    } else {
+        (false, v)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for &c in digits {
+        if !(b'0'..=b'9').contains(&c) {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((c - b'0') as i64)?;
+    }
+    Some(if neg { -n } else { n })
+}
+
+fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
+    if v.len() == 1 && (v[0] == b'a' || v[0] == b't' || v[0] == b'n') {
+        match which {
+            b'b' => o.body = v[0],
+            b'h' => o.header = v[0],
+            _ => o.footer = v[0],
+        }
+        return true;
+    }
+    puts(out, "nl: invalid ");
+    match which {
+        b'b' => puts(out, "body numbering style: '"),
+        b'h' => puts(out, "header numbering style: '"),
+        _ => puts(out, "footer numbering style: '"),
+    }
+    putb(out, v);
+    puts(out, "'\n");
+    false
+}
+
+fn set_fmt(o: &mut Opts, v: &[u8], out: &mut dyn Sink) -> bool {
+    if v == b"ln" {
+        o.fmt = Fmt::Left;
+    } else if v == b"rn" {
+        o.fmt = Fmt::Right;
+    } else if v == b"rz" {
+        o.fmt = Fmt::Zero;
+    } else {
+        puts(out, "nl: invalid line numbering format: '");
+        putb(out, v);
+        puts(out, "'\n");
+        return false;
+    }
+    true
+}
+
+fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
+    let n = match parse_i64(v) {
+        Some(n) => n,
+        None => {
+            puts(out, "nl: invalid number: '");
+            putb(out, v);
+            puts(out, "'\n");
+            return false;
+        }
+    };
+    match which {
+        b'i' => o.inc = n,
+        b'v' => o.start = n,
+        b'l' => {
+            if n <= 0 {
+                puts(out, "nl: invalid line number of blank lines: '");
+                putb(out, v);
+                puts(out, "'\n");
+                return false;
+            }
+            o.join = n as usize;
+        }
+        _ => {
+            if n <= 0 || n > 4096 {
+                puts(out, "nl: invalid line number field width: '");
+                putb(out, v);
+                puts(out, "'\n");
+                return false;
+            }
+            o.width = n as usize;
+        }
+    }
+    true
+}
+
+fn set_sep(o: &mut Opts, v: &[u8]) {
+    let n = v.len().min(o.sep.len());
+    o.sep[..n].copy_from_slice(&v[..n]);
+    o.sep_len = n;
+}
+
+fn set_delim(o: &mut Opts, v: &[u8]) {
+    if v.is_empty() {
+        o.delim = [b'\\', b':'];
+    } else if v.len() == 1 {
+        o.delim = [v[0], b':'];
+    } else {
+        o.delim = [v[0], v[1]];
+    }
+    o.dlen = 2;
+}
+
+fn emit_spaces(out: &mut dyn Sink, n: usize) {
+    let sp = [b' '; 64];
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(sp.len());
+        out.write(&sp[..k]);
+        left -= k;
+    }
+}
+
+fn emit_number(out: &mut dyn Sink, v: i64, width: usize, fmt: Fmt) {
+    let mut tmp = [0u8; 24];
+    let neg = v < 0;
+    /* Work in u64 so i64::MIN does not overflow on negation. */
+    let mut mag: u64 = if neg { (v as i128).unsigned_abs() as u64 } else { v as u64 };
+    let mut n = 0usize;
+    if mag == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while mag > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+            n += 1;
+        }
+    }
+    let body = n + if neg { 1 } else { 0 };
+    let pad = if width > body { width - body } else { 0 };
+    match fmt {
+        Fmt::Right => emit_spaces(out, pad),
+        Fmt::Left => {}
+        Fmt::Zero => {
+            if neg {
+                out.write(b"-");
+            }
+            let z = [b'0'; 24];
+            let mut left = pad;
+            while left > 0 {
+                let k = left.min(z.len());
+                out.write(&z[..k]);
+                left -= k;
+            }
+            for k in (0..n).rev() {
+                out.write(&[tmp[k]]);
+            }
+            return;
+        }
+    }
+    if neg {
+        out.write(b"-");
+    }
+    for k in (0..n).rev() {
+        out.write(&[tmp[k]]);
+    }
+    if fmt == Fmt::Left {
+        emit_spaces(out, pad);
+    }
+}
+
+/// Section kinds: 0 body, 1 header, 2 footer.
+struct Counter {
+    next: i64,
+    section: u8,
+    blank_run: usize,
+}
+
+struct LineState {
+    /* Probe of the current line while its classification is pending. */
+    probe: [u8; 6],
+    plen: usize,
+    /* True once the line prefix has been written and bytes stream through. */
+    emitting: bool,
+    in_line: bool,
+}
+
+impl LineState {
+    fn new() -> LineState {
+        LineState { probe: [0u8; 6], plen: 0, emitting: false, in_line: false }
+    }
+
+    fn reset(&mut self) {
+        self.plen = 0;
+        self.emitting = false;
+        self.in_line = false;
+    }
+}
+
+fn reset_line(o: &Opts, c: &mut Counter) {
+    if !o.no_renumber {
+        c.next = o.start;
+    }
+    c.blank_run = 0;
+}
+
+fn is_delim(probe: &[u8], d: &[u8; 2], copies: usize) -> bool {
+    let need = 2 * copies;
+    if probe.len() != need {
+        return false;
+    }
+    for (k, &b) in probe.iter().enumerate() {
+        if b != d[k % 2] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classify a completed pending line and either print it as a section
+/// delimiter or as a numbered/unnumbered source line.
+fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
+                  add_nl: bool, out: &mut dyn Sink) {
+    let content = &st.probe[..st.plen];
+    let mut delim_kind: Option<u8> = None;
+    if complete {
+        if is_delim(content, &o.delim, 3) {
+            delim_kind = Some(1);
+        } else if is_delim(content, &o.delim, 2) {
+            delim_kind = Some(0);
+        } else if is_delim(content, &o.delim, 1) {
+            delim_kind = Some(2);
+        }
+    }
+    if let Some(kind) = delim_kind {
+        /* Logical page delimiters are shown as an empty line, not numbered.
+         * Without -p any delimiter starts a fresh logical page and resets the
+         * line counter to the starting value. */
+        out.write(b"\n");
+        c.section = kind;
+        reset_line(o, c);
+        st.reset();
+        return;
+    }
+    let style = match c.section {
+        1 => o.header,
+        2 => o.footer,
+        _ => o.body,
+    };
+    let blank = content.is_empty();
+    let mut numbered = false;
+    match style {
+        b'a' => {
+            if blank {
+                c.blank_run += 1;
+                numbered = c.blank_run % o.join == 0;
+            } else {
+                c.blank_run = 0;
+                numbered = true;
+            }
+        }
+        b't' => {
+            c.blank_run = 0;
+            numbered = !blank;
+        }
+        _ => {
+            c.blank_run = 0;
+        }
+    }
+    if numbered {
+        emit_number(out, c.next, o.width, o.fmt);
+        c.next = c.next.wrapping_add(o.inc);
+        out.write(&o.sep[..o.sep_len]);
+    } else {
+        emit_spaces(out, o.width + 1);
+    }
+    out.write(content);
+    if complete && add_nl {
+        out.write(b"\n");
+        st.reset();
+    } else {
+        /* Content flushed early (line longer than any delimiter): keep the
+         * line active so the rest streams through without a break. */
+        st.plen = 0;
+    }
+}
+
+fn feed_pending_byte(o: &Opts, c: &mut Counter, st: &mut LineState, b: u8,
+                     out: &mut dyn Sink) {
+    if b == b'\n' {
+        st.in_line = true;
+        finish_pending(o, c, st, true, true, out);
+        return;
+    }
+    st.in_line = true;
+    if st.plen < 3 * o.dlen {
+        st.probe[st.plen] = b;
+        st.plen += 1;
+    } else {
+        /* Longer than any delimiter line: flush as ordinary content. */
+        finish_pending(o, c, st, false, false, out);
+        st.emitting = true;
+        st.in_line = true;
+        out.write(&[b]);
+    }
+}
+
+fn process_stream(
+    o: &Opts,
+    c: &mut Counter,
+    st: &mut LineState,
+    mut stdin: Option<&mut Stdin>,
+    fd: Option<u64>,
+    out: &mut dyn Sink,
+) -> Result<(), ()> {
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let n = match stdin.as_deref_mut() {
+            Some(s) => s.read(&mut buf),
+            None => {
+                let r = fs::read(fd.unwrap(), &mut buf);
+                if r < 0 {
+                    return Err(());
+                }
+                r as usize
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if st.emitting {
+                out.write(&[b]);
+                if b == b'\n' {
+                    st.reset();
+                }
+            } else {
+                feed_pending_byte(o, c, st, b, out);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// End-of-file handling: a final line without newline is still emitted.
+fn finish_file(o: &Opts, c: &mut Counter, st: &mut LineState, out: &mut dyn Sink) {
+    if st.in_line && !st.emitting {
+        /* EOF without a trailing newline: GNU nl completes the line. */
+        finish_pending(o, c, st, true, true, out);
+    } else if st.in_line && st.emitting {
+        out.write(b"\n");
+        st.reset();
+    } else {
+        st.reset();
+    }
+}
+
+pub(super) fn cmd_nl(
+    shell: &mut Shell,
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut o = Opts::new();
+    let mut files: [&[u8]; 16] = [b""; 16];
+    let mut nfiles = 0usize;
+    let mut only_operands = false;
+    let mut i = 1usize;
+
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !only_operands && a == b"--" {
+            only_operands = true;
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name = match eq_at {
+                Some(k) => &body[..k],
+                None => body,
+            };
+            let eq = eq_at.map(|k| &body[k + 1..]);
+            let (which, needs_val): (u8, bool) = if name == b"body-numbering" {
+                (b'b', true)
+            } else if name == b"header-numbering" {
+                (b'h', true)
+            } else if name == b"footer-numbering" {
+                (b'f', true)
+            } else if name == b"section-delimiter" {
+                (b'd', true)
+            } else if name == b"line-increment" {
+                (b'i', true)
+            } else if name == b"join-blank-lines" {
+                (b'l', true)
+            } else if name == b"number-format" {
+                (b'n', true)
+            } else if name == b"number-separator" {
+                (b's', true)
+            } else if name == b"starting-line-number" {
+                (b'v', true)
+            } else if name == b"number-width" {
+                (b'w', true)
+            } else if name == b"no-renumber" {
+                if eq.is_some() {
+                    puts(out, "nl: option '--no-renumber' doesn't allow an argument\n");
+                    out.write(NL_USAGE);
+                    return 2;
+                }
+                o.no_renumber = true;
+                i += 1;
+                continue;
+            } else {
+                puts(out, "nl: unrecognized option '--");
+                putb(out, body);
+                puts(out, "'\n");
+                out.write(NL_USAGE);
+                return 2;
+            };
+            if needs_val {
+                let val: &[u8] = match eq {
+                    Some(v) => v,
+                    None => {
+                        if i + 1 >= cmd.argc {
+                            puts(out, "nl: option '--");
+                            putb(out, name);
+                            puts(out, "' requires an argument\n");
+                            out.write(NL_USAGE);
+                            return 2;
+                        }
+                        i += 1;
+                        cmd.argv[i]
+                    }
+                };
+                if !apply_opt(&mut o, which, val, out) {
+                    return 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() >= 2 && a[0] == b'-' {
+            let mut j = 1usize;
+            while j < a.len() {
+                let ch = a[j];
+                match ch {
+                    b'p' => {
+                        o.no_renumber = true;
+                        j += 1;
+                    }
+                    b'b' | b'h' | b'f' | b'd' | b'i' | b'l' | b'n' | b's' | b'v' | b'w' => {
+                        let val: &[u8] = if j + 1 < a.len() {
+                            &a[j + 1..]
+                        } else {
+                            if i + 1 >= cmd.argc {
+                                puts(out, "nl: option requires an argument -- '");
+                                out.write(&[ch]);
+                                puts(out, "'\n");
+                                out.write(NL_USAGE);
+                                return 2;
+                            }
+                            i += 1;
+                            cmd.argv[i]
+                        };
+                        if !apply_opt(&mut o, ch, val, out) {
+                            return 1;
+                        }
+                        j = a.len();
+                    }
+                    _ => {
+                        puts(out, "nl: invalid option -- '");
+                        out.write(&[ch]);
+                        puts(out, "'\n");
+                        out.write(NL_USAGE);
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if nfiles >= files.len() {
+            puts(out, "nl: too many files\n");
+            return 1;
+        }
+        files[nfiles] = a;
+        nfiles += 1;
+        i += 1;
+    }
+
+    let mut c = Counter { next: o.start, section: 0, blank_run: 0 };
+    let mut st = LineState::new();
+    let mut rc = 0i32;
+
+    if nfiles == 0 {
+        if process_stream(&o, &mut c, &mut st, Some(stdin), None, out).is_err() {
+            puts(out, "nl: read error\n");
+            rc = 1;
+        }
+        finish_file(&o, &mut c, &mut st, out);
+        return rc;
+    }
+
+    let mut k = 0usize;
+    while k < nfiles {
+        let arg = files[k];
+        if arg == b"-" {
+            if process_stream(&o, &mut c, &mut st, Some(stdin), None, out).is_err() {
+                puts(out, "nl: read error\n");
+                rc = 1;
+            }
+            finish_file(&o, &mut c, &mut st, out);
+            k += 1;
+            continue;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(arg, &mut abs);
+        if n == 0 {
+            puts(out, "nl: bad path\n");
+            rc = 1;
+            k += 1;
+            continue;
+        }
+        let ap = to_str(&abs[..n]);
+        match fs::stat(ap) {
+            Some(s) if s.mode == fs::MODE_DIR => {
+                puts(out, "nl: ");
+                putb(out, arg);
+                puts(out, ": is a directory\n");
+                rc = 1;
+                k += 1;
+                continue;
+            }
+            None => {
+                puts(out, "nl: ");
+                putb(out, arg);
+                puts(out, ": no such file\n");
+                rc = 1;
+                k += 1;
+                continue;
+            }
+            Some(_) => {}
+        }
+        match fs::open(ap, false) {
+            Some(fd) => {
+                if process_stream(&o, &mut c, &mut st, None, Some(fd), out).is_err() {
+                    puts(out, "nl: read error\n");
+                    rc = 1;
+                }
+                fs::close(fd);
+                finish_file(&o, &mut c, &mut st, out);
+            }
+            None => {
+                puts(out, "nl: ");
+                putb(out, arg);
+                puts(out, ": cannot open\n");
+                rc = 1;
+            }
+        }
+        k += 1;
+    }
+    rc
+}
+
+fn apply_opt(o: &mut Opts, which: u8, val: &[u8], out: &mut dyn Sink) -> bool {
+    match which {
+        b'b' | b'h' | b'f' => set_style(o, which, val, out),
+        b'd' => {
+            set_delim(o, val);
+            true
+        }
+        b'i' | b'l' | b'v' | b'w' => set_num(o, which, val, out),
+        b'n' => set_fmt(o, val, out),
+        b's' => {
+            set_sep(o, val);
+            true
+        }
+        _ => true,
+    }
+}

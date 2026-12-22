@@ -1192,6 +1192,7 @@ fn main() {
     test_shell_posix_493(&mut h);
     test_shell_posix_494(&mut h);
     test_shell_posix_495(&mut h);
+    test_shell_posix_496(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5902,6 +5903,122 @@ fn test_shell_posix_495(h: &mut Harness) {
     h.expect("comm.nofile", "comm /nope495 /m2", 1, "comm: /nope495: no such file\n");
     h.expect("comm.directory", "comm / /m2", 1, "comm: /: is a directory\n");
     h.expect("comm.second_nofile", "comm /m1 /nope495", 1, "comm: /nope495: no such file\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 496: `base64` and `nl` builtins.
+fn test_shell_posix_496(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- base64: encoding ------------------------------------------- */
+    h.expect("b64.setup", "printf 'hello' > /b1; printf '' > /b2; printf 'abc' > /b3; echo ok", 0, "ok\n");
+    h.expect("b64.encode_file", "base64 /b1", 0, "aGVsbG8=\n");
+    h.expect("b64.encode_stdin", "printf 'hello' | base64", 0, "aGVsbG8=\n");
+    h.expect("b64.encode_pad1", "base64 /b3", 0, "YWJj\n");
+    h.expect("b64.encode_pad2", "printf 'a' | base64", 0, "YQ==\n");
+    h.expect("b64.encode_pad3", "printf 'ab' | base64", 0, "YWI=\n");
+    h.expect("b64.encode_empty", "base64 /b2", 0, "");
+    h.expect("b64.encode_empty_w0", "base64 -w0 /b2", 0, "");
+    h.expect("b64.wrap0_long", "base64 -w 0 /b1", 0, "aGVsbG8=");
+    h.expect("b64.wrap0_attached", "base64 -w0 /b1", 0, "aGVsbG8=");
+    h.expect("b64.wrap4", "base64 -w 4 /b1", 0, "aGVs\nbG8=\n");
+    h.expect("b64.wrap2", "base64 -w 2 /b1", 0, "aG\nVs\nbG\n8=\n");
+    h.expect("b64.wrap_long_opt", "base64 --wrap=3 /b1", 0, "aGV\nsbG\n8=\n");
+    h.expect("b64.wrap_long_sep", "base64 --wrap 3 /b1", 0, "aGV\nsbG\n8=\n");
+    h.expect("b64.options_after", "base64 /b1 -w0", 0, "aGVsbG8=");
+    h.expect("b64.stdin_dash", "printf 'hi' | base64 -", 0, "aGk=\n");
+    h.expect("b64.long_opt_cluster", "printf '!@#' | base64 --decode --ignore-garbage", 0, "");
+
+    /* ---- base64: decoding ------------------------------------------- */
+    h.expect("b64.decode_nl", "printf 'aGVsbG8=\\n' | base64 -d", 0, "hello");
+    h.expect("b64.decode_no_nl", "printf 'aGVsbG8=' | base64 -d", 0, "hello");
+    h.expect("b64.decode_mid_nl", "printf 'aG\\nVsbG8=\\n' | base64 -d", 0, "hello");
+    h.expect("b64.decode_wrap_ignored", "printf 'aGVsbG8=\\n' | base64 -d -w 2", 0, "hello");
+    h.expect("b64.decode_pad1", "printf 'YQ==' | base64 -d", 0, "a");
+    h.expect("b64.decode_pad2", "printf 'YWI=' | base64 -d", 0, "ab");
+    h.expect("b64.decode_ignore_space", "printf 'aGVs bG8=' | base64 -d", 1, "helbase64: invalid input\n");
+    h.expect("b64.decode_ignore_garbage", "printf 'aGVs!bG8=\\n' | base64 -di", 0, "hello");
+    h.expect("b64.decode_ignore_spaces", "printf ' aG Vs bG8= \\n' | base64 --decode --ignore-garbage", 0, "hello");
+    h.expect("b64.decode_garbage_only", "printf '!@#\\n' | base64 -di", 0, "");
+    h.expect("b64.decode_garbage_reject", "printf '!@#' | base64 -d", 1, "base64: invalid input\n");
+    h.expect("b64.decode_short", "printf 'YQ' | base64 -d", 1, "base64: invalid input\n");
+    h.expect("b64.decode_badpad", "printf 'YQ=' | base64 -d", 1, "base64: invalid input\n");
+    h.expect("b64.decode_badpad2", "printf 'YQ===' | base64 -d", 1, "abase64: invalid input\n");
+    h.expect("b64.decode_two_groups", "printf 'YQ==YQ==' | base64 -d", 0, "aa");
+    h.expect("b64.decode_pad_newline", "printf 'YQ=\\n=' | base64 -d", 0, "a");
+
+    /* ---- base64: large stream and round trip ------------------------ */
+    h.expect("b64.roundtrip", "printf 'Hello, world!\\n' | base64 | base64 -d", 0, "Hello, world!\n");
+    h.expect("b64.large_rt", "seq 1 3000 > /b64big; base64 /b64big | base64 -d > /b64rt; wc -c < /b64rt; wc -c < /b64big", 0, "13893\n13893\n");
+    h.expect("b64.large_cmp", "cat /b64big | base64 -w0 | base64 -d | tail -1", 0, "3000\n");
+
+    /* ---- base64: operand and option errors -------------------------- */
+    h.expect("b64.dashdash_file", "mkdir -p /b64d; cd /b64d; printf 'a' > ./-x; base64 -- -x", 0, "YQ==\n");
+    h.expect("b64.missing", "base64 /nope496", 1, "base64: /nope496: no such file\n");
+    h.expect("b64.directory", "base64 /", 1, "base64: /: is a directory\n");
+    h.expect("b64.extra", "base64 /b1 /b1", 1, "base64: extra operand '/b1'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.bad_short", "base64 -x", 2, "base64: invalid option -- 'x'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.bad_long", "base64 --bogus", 2, "base64: unrecognized option '--bogus'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.missing_w", "base64 -w", 2, "base64: option requires an argument -- 'w'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.missing_wrap", "base64 --wrap", 2, "base64: option '--wrap' requires an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.bad_wrap", "base64 -w abc /b1", 2, "base64: invalid wrap size: 'abc'\n");
+    h.expect("b64.neg_wrap", "base64 -w -1 /b1", 2, "base64: invalid wrap size: '-1'\n");
+    h.expect("b64.decode_arg", "base64 --decode=1 /b1", 2, "base64: option '--decode' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+
+    /* ---- nl: basic numbering ---------------------------------------- */
+    h.expect("nl.setup", "printf 'alpha\\nbeta\\ngamma\\n' > /n1; printf 'one\\n\\ntwo\\n' > /n2; echo ok", 0, "ok\n");
+    h.expect("nl.default", "nl /n1", 0, "     1\talpha\n     2\tbeta\n     3\tgamma\n");
+    h.expect("nl.stdin", "printf 'a\\nb\\n' | nl", 0, "     1\ta\n     2\tb\n");
+    h.expect("nl.stdin_dash", "printf 'a\\n' | nl -", 0, "     1\ta\n");
+    h.expect("nl.blank_not_numbered", "nl /n2", 0, "     1\tone\n       \n     2\ttwo\n");
+    h.expect("nl.body_all", "nl -ba /n2", 0, "     1\tone\n     2\t\n     3\ttwo\n");
+    h.expect("nl.body_none", "nl -bn /n1", 0, "       alpha\n       beta\n       gamma\n");
+    h.expect("nl.body_t_explicit", "nl -bt /n2", 0, "     1\tone\n       \n     2\ttwo\n");
+    h.expect("nl.width", "nl -w 3 /n1", 0, "  1\talpha\n  2\tbeta\n  3\tgamma\n");
+    h.expect("nl.width_attached", "nl -w2 /n1", 0, " 1\talpha\n 2\tbeta\n 3\tgamma\n");
+    h.expect("nl.sep", "nl -s ': ' /n1", 0, "     1: alpha\n     2: beta\n     3: gamma\n");
+    h.expect("nl.sep_empty", "nl -s '' /n1", 0, "     1alpha\n     2beta\n     3gamma\n");
+    h.expect("nl.start", "nl -v 5 /n1", 0, "     5\talpha\n     6\tbeta\n     7\tgamma\n");
+    h.expect("nl.increment", "nl -v 10 -i 2 /n1", 0, "    10\talpha\n    12\tbeta\n    14\tgamma\n");
+    h.expect("nl.format_ln", "nl -n ln /n1", 0, "1     \talpha\n2     \tbeta\n3     \tgamma\n");
+    h.expect("nl.format_rz", "nl -n rz /n1", 0, "000001\talpha\n000002\tbeta\n000003\tgamma\n");
+    h.expect("nl.format_rz_neg", "nl -n rz -v -3 -w 4 /n1", 0, "-003\talpha\n-002\tbeta\n-001\tgamma\n");
+    h.expect("nl.format_ln_w2", "nl -n ln -w 2 /n1", 0, "1 \talpha\n2 \tbeta\n3 \tgamma\n");
+    h.expect("nl.join_blanks", "printf 'x\\n\\n\\n\\n\\ny\\n' > /n3; nl -ba -l 2 /n3", 0, "     1\tx\n       \n     2\t\n       \n     3\t\n     4\ty\n");
+    h.expect("nl.options_after", "nl /n1 -w 2", 0, " 1\talpha\n 2\tbeta\n 3\tgamma\n");
+    h.expect("nl.no_trailing_nl", "printf 'a' | nl", 0, "     1\ta\n");
+    h.expect("nl.long_line", "printf 'abcdefghijklmnop\\n' | nl -w 2", 0, " 1\tabcdefghijklmnop\n");
+    h.expect("nl.bigline", "printf '%04096d\\n' 5 > /nlbig; nl -w 1 -s '' /nlbig | wc -c", 0, "4098\n");
+    h.expect("nl.long_line_delim_like", "printf '\\\\:\\\\:\\\\:x\\n' | nl", 0, "     1\t\\:\\:\\:x\n");
+
+    /* ---- nl: logical page sections ---------------------------------- */
+    h.expect("nl.sections_setup", "printf '%s\\n' 'a' '\\:\\:\\:' 'h' '\\:\\:' 'b' '\\:' 'f' > /nsec; echo ok", 0, "ok\n");
+    h.expect("nl.sections_default", "nl /nsec", 0, "     1\ta\n\n       h\n\n     1\tb\n\n       f\n");
+    h.expect("nl.sections_no_renumber", "nl -p /nsec", 0, "     1\ta\n\n       h\n\n     2\tb\n\n       f\n");
+    h.expect("nl.sections_numbered", "nl -ba -h a -f a /nsec", 0, "     1\ta\n\n     1\th\n\n     1\tb\n\n     1\tf\n");
+    h.expect("nl.sections_numbered_p", "nl -ba -p -h a -f a /nsec", 0, "     1\ta\n\n     2\th\n\n     3\tb\n\n     4\tf\n");
+    h.expect("nl.sections_custom_d", "printf '%s\\n' 'a' '::::::' 'h' '::::' 'b' '::' 'f' > /nsec2; nl -d '::' -ba -h a -f a /nsec2", 0, "     1\ta\n\n     1\th\n\n     1\tb\n\n     1\tf\n");
+    h.expect("nl.delim_partial", "printf '%s\\n' '\\:x' 'y' > /nsec3; nl /nsec3", 0, "     1\t\\:x\n     2\ty\n");
+
+    /* ---- nl: shared state, multi-file and errors -------------------- */
+    h.expect("nl.multi_file", "nl /n1 /n1", 0, "     1\talpha\n     2\tbeta\n     3\tgamma\n     4\talpha\n     5\tbeta\n     6\tgamma\n");
+    h.expect("nl.multi_missing", "nl /n1 /nope496", 1, "     1\talpha\n     2\tbeta\n     3\tgamma\nnl: /nope496: no such file\n");
+    h.expect("nl.directory", "nl /", 1, "nl: /: is a directory\n");
+    h.expect("nl.dashdash_file", "mkdir -p /nld; cd /nld; printf 'x\\n' > ./-b; nl -- -b", 0, "     1\tx\n");
+    h.expect("nl.bad_style", "nl -b x /n1", 1, "nl: invalid body numbering style: 'x'\n");
+    h.expect("nl.bad_style_h", "nl -h q /n1", 1, "nl: invalid header numbering style: 'q'\n");
+    h.expect("nl.p_style_unsupported", "nl -b 'p^a' /n1", 1, "nl: invalid body numbering style: 'p^a'\n");
+    h.expect("nl.bad_format", "nl -n xx /n1", 1, "nl: invalid line numbering format: 'xx'\n");
+    h.expect("nl.width_zero", "nl -w 0 /n1", 1, "nl: invalid line number field width: '0'\n");
+    h.expect("nl.join_zero", "nl -l 0 /n1", 1, "nl: invalid line number of blank lines: '0'\n");
+    h.expect("nl.bad_short", "nl -x", 2, "nl: invalid option -- 'x'\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
+    h.expect("nl.missing_b", "nl -b", 2, "nl: option requires an argument -- 'b'\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
+    h.expect("nl.bad_long", "nl --bogus", 2, "nl: unrecognized option '--bogus'\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
+    h.expect("nl.long_missing", "nl --number-width", 2, "nl: option '--number-width' requires an argument\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
+    h.expect("nl.bool_arg", "nl --no-renumber=1", 2, "nl: option '--no-renumber' doesn't allow an argument\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
+    h.expect("nl.long_all", "nl --body-numbering=a --number-separator=':' --number-width=2 --line-increment=2 --starting-line-number=2 --number-format=rz /n1", 0, "02:alpha\n04:beta\n06:gamma\n");
 
     h.sh = Shell::new(0);
 }

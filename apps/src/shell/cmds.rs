@@ -16,6 +16,8 @@ use super::fold::cmd_fold;
 use super::paste::cmd_paste;
 use super::tee::cmd_tee;
 use super::comm::cmd_comm;
+use super::base64::cmd_base64;
+use super::nl::cmd_nl;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -8322,6 +8324,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("paste", cmd_paste),
     ("tee", cmd_tee),
     ("comm", cmd_comm),
+    ("base64", cmd_base64),
+    ("nl", cmd_nl),
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("unalias", cmd_unalias),
