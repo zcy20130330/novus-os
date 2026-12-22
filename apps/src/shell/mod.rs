@@ -1289,6 +1289,21 @@ impl Shell {
             return -1;
         }
         self.sdepth += 1;
+        /* A command substitution runs in a subshell: assignments, unset,
+         * cd and set -- inside `$(...)` must not reach the parent shell.
+         * Only the option state and exit status were saved before, so
+         * `x=1; y=$(x=2; echo $x)` left x=2 behind and `d=$(cd /; pwd)`
+         * moved the interactive shell to `/`. Snapshot every mutable table
+         * the inner line can touch and put it back on the way out. */
+        let saved_vars = self.vars;
+        let saved_vcount = self.vcount;
+        let saved_aliases = self.aliases;
+        let saved_acount = self.acount;
+        let saved_cwd = self.cwd;
+        let saved_cwd_len = self.cwd_len;
+        let saved_pos = self.pos;
+        let saved_pos_len = self.pos_len;
+        let saved_pcount = self.pcount;
         /* `exit` inside $(...) ends the substitution, not the shell that is
          * expanding it: keep the status as this substitution's result and put
          * the outer shell's own exit state back afterwards. */
@@ -1309,6 +1324,15 @@ impl Shell {
             r = c;
         }
         self.exit_code = outer_exit;
+        self.vars = saved_vars;
+        self.vcount = saved_vcount;
+        self.aliases = saved_aliases;
+        self.acount = saved_acount;
+        self.cwd = saved_cwd;
+        self.cwd_len = saved_cwd_len;
+        self.pos = saved_pos;
+        self.pos_len = saved_pos_len;
+        self.pcount = saved_pcount;
         self.opt_e = saved_e;
         self.opt_x = saved_x;
         self.opt_pipefail = saved_pf;

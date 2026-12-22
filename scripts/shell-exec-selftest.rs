@@ -1170,6 +1170,7 @@ fn main() {
     test_shell_posix_470(&mut h);
     test_shell_posix_471(&mut h);
     test_shell_posix_472(&mut h);
+    test_shell_posix_473(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -4682,6 +4683,91 @@ fn test_shell_posix_472(h: &mut Harness) {
     );
     h.expect("inc.nounset.defined", "set -u; x=; echo $((x++)); echo $x", 0, "0\n1\n");
     h.expect("inc.nounset.dead", "set -u; unset x; echo $((0 && x++)); echo after", 0, "0\nafter\n");
+
+    /* Leave the shell in its default option state for any later test. */
+    h.sh = Shell::new(0);
+}
+
+/// Round 473: command substitution runs in a subshell, so assignments,
+/// `unset`, `cd`/`PWD`, positional parameters, aliases and option changes
+/// inside `$(...)` must not leak into the parent shell. Expected values were
+/// checked against msys bash 5.3.20 (probe473.sh).
+fn test_shell_posix_473(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- variables and unset stay inside the substitution ---- */
+    h.expect("subiso.var", "x=1; y=$(x=2; echo $x); echo \"$x|$y\"", 0, "1|2\n");
+    h.expect("subiso.assign.only", "x=1; y=$(x=2); echo \"$x|$y\"", 0, "1|\n");
+    h.expect("subiso.order", "x=1; echo $(x=2; echo \"$x\") $(echo \"$x\"); echo \"$x\"", 0, "2 1\n1\n");
+    h.expect("subiso.unset", "x=1; echo $(unset x; echo \"${x-unset}\") \"$x\"", 0, "unset 1\n");
+    h.expect("subiso.set", "unset u; echo $(u=9; echo \"$u\"); echo \"${u-unset}\"", 0, "9\nunset\n");
+    h.expect("subiso.empty", "x=old; y=$(x=; echo \"[$x]\"); echo \"$x|$y\"", 0, "old|[]\n");
+    h.expect("subiso.export", "x=1; y=$(export x=2; echo $x); echo \"$x|$y\"", 0, "1|2\n");
+    h.expect("subiso.ifs", "IFS=:; y=$(IFS=,; echo \"[$IFS]\"); echo \"$y|$IFS\"", 0, "[,]|:\n");
+    h.expect("subiso.home", "HOME=/old; y=$(HOME=/new; echo $HOME); echo \"$HOME|$y\"", 0, "/old|/new\n");
+    h.expect("subiso.twice", "x=1; y=$(x=2; echo $x); z=$(x=3; echo $x); echo \"$x|$y|$z\"", 0, "1|2|3\n");
+    h.expect("subiso.compound", "unset z; x=1; y=$(x=2; z=$((x+3)); echo \"$z\"); echo \"$x|$y|${z-unset}\"", 0, "1|5|unset\n");
+    h.expect("subiso.arith", "x=5; y=$(x=7; echo $((x++))); echo \"$x|$y\"", 0, "5|7\n");
+    h.expect("subiso.evalstate", "x=1; y=$(eval 'x=2; echo $x'); echo \"$x|$y\"", 0, "1|2\n");
+    h.expect("subiso.quoted", "x=1; echo \"a$(x=2; echo $x)b\" \"$x\"", 0, "a2b 1\n");
+    h.expect("subiso.exit", "x=1; y=$(x=2; exit 3); echo \"$?|$x|$y\"", 0, "3|1|\n");
+
+    /* ---- nested substitutions restore at each level ---- */
+    h.expect(
+        "subiso.nested.var",
+        "x=1; echo $(x=2; echo \"$x-$(x=3; echo $x)-$x\") \"$x\"",
+        0,
+        "2-3-2 1\n",
+    );
+    h.expect(
+        "subiso.nested.chain",
+        "x=1; y=$(x=2; echo $(x=3; echo $x)-$x); echo \"$x|$y\"",
+        0,
+        "1|3-2\n",
+    );
+
+    /* ---- cd / PWD ---- */
+    h.expect("subiso.setup", "mkdir -p /t473/sub; echo ok", 0, "ok\n");
+    h.expect("subiso.cwd.sub", "cd /t473; y=$(cd sub; pwd); echo \"$y|$(pwd)\"", 0, "/t473/sub|/t473\n");
+    h.expect("subiso.cwd.root", "cd /t473; y=$(cd /; pwd); echo \"$y|$(pwd)\"", 0, "/|/t473\n");
+    h.expect("subiso.cwd.two", "cd /t473; echo $(cd sub; pwd) $(pwd)", 0, "/t473/sub /t473\n");
+    h.expect("subiso.cwd.pwdvar", "cd /t473; y=$(cd sub; echo \"$PWD\"); echo \"$y|$PWD|$(pwd)\"", 0, "/t473/sub|/t473|/t473\n");
+    h.expect(
+        "subiso.cwd.nested",
+        "cd /t473; y=$(cd sub; z=$(cd ..; pwd); echo \"$z|$(pwd)\"); echo \"$y|$(pwd)\"",
+        0,
+        "/t473|/t473/sub|/t473\n",
+    );
+
+    /* ---- positional parameters ---- */
+    h.expect(
+        "subiso.pos.set",
+        "set -- p1 p2; y=$(set -- z1 z2 z3; echo \"$#:$1:$2:$3\"); echo \"[$y][$#][$1][$2]\"",
+        0,
+        "[3:z1:z2:z3][2][p1][p2]\n",
+    );
+    h.expect(
+        "subiso.pos.shift",
+        "set -- p1 p2 p3; y=$(shift 2; echo \"$1:$#\"); echo \"[$y][$#][$1][$2][$3]\"",
+        0,
+        "[p3:1][3][p1][p2][p3]\n",
+    );
+    h.expect(
+        "subiso.pos.nested",
+        "set -- a b; y=$(set -- x; z=$(set -- q r; echo \"$#:$1:$2\"); echo \"$z|$#:$1\"); echo \"$y|$#:$1:$2\"",
+        0,
+        "2:q:r|1:x|2:a:b\n",
+    );
+
+    /* ---- aliases and shell options ---- */
+    h.expect(
+        "subiso.alias",
+        "alias zz='echo old'; y=$(alias zz='echo new'); echo \"[$y]\"; alias zz",
+        0,
+        "[]\nalias zz='echo old'\n",
+    );
+    h.expect("subiso.opt.posix", "set -e; x=1; y=$(x=2; false; echo in); echo \"$?|$x|$y\"", 0, "0|1|in\n");
+    h.expect("subiso.opt.u", "set -u; x=1; y=$(x=2; echo $x); echo \"$x|$y\"", 0, "1|2\n");
 
     /* Leave the shell in its default option state for any later test. */
     h.sh = Shell::new(0);
