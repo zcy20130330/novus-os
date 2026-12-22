@@ -1183,6 +1183,7 @@ fn main() {
     test_shell_posix_483(&mut h);
     test_shell_posix_485(&mut h);
     test_shell_posix_486(&mut h);
+    test_shell_posix_487(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5321,7 +5322,34 @@ fn test_shell_posix_486(h: &mut Harness) {
     h.expect("wcm.stdin.dash", "printf 'éé' | wc -m -", 0, "2 -\n");
     h.expect("wcm.invalid", "printf 'a\\377b' | wc -m", 0, "2\n");
     h.expect("wcm.opt.err", "wc -q /wcm1", 2,
-             "wc: invalid option -- 'q'\nusage: wc [-l] [-w] [-m] [-c] [file...]\n");
+             "wc: invalid option -- 'q'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 487: `wc -L` prints the maximum display line width.
+/// Tabs advance to the next 8-column stop, CJK wide characters take two
+/// columns, combining marks/control bytes/invalid UTF-8 take zero, and the
+/// multi-file total is the maximum across files rather than a sum.
+fn test_shell_posix_487(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("wcL.no_newline", "printf 'abc' | wc -L", 0, "3\n");
+    h.expect("wcL.lines", "printf 'ab\\nabcd\\nx\\n' | wc -L", 0, "4\n");
+    h.expect("wcL.tab", "printf 'a\\tb\\n' | wc -L", 0, "9\n");
+    h.expect("wcL.tab_aligned", "printf '12345678\\tx\\n' | wc -L", 0, "17\n");
+    h.expect("wcL.cjk", "printf '中文\\n' | wc -L", 0, "4\n");
+    h.expect("wcL.combining", "printf 'e\\314\\201\\n' | wc -L", 0, "1\n");
+    h.expect("wcL.soft_hyphen", "printf 'a\\302\\255b\\n' | wc -L", 0, "3\n");
+    h.expect("wcL.invalid", "printf 'a\\377b\\n' | wc -L", 0, "2\n");
+    h.expect("wcL.file.combo", "printf 'abc\\n' > /wcL1; wc -Lc /wcL1", 0,
+             "4 3 /wcL1\n");
+    h.expect("wcL.total.max", "printf 'a\\n' > /wcL2; printf 'abcd\\n' > /wcL3; wc -L /wcL2 /wcL3",
+             0, "1 /wcL2\n4 /wcL3\n4 total\n");
+    h.expect("wcL.stdin.dash", "printf 'abc\\n' | wc -L -", 0, "3 -\n");
+    h.expect("wcL.opt.err", "wc -Lq /wcL1", 2,
+             "wc: invalid option -- 'q'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
 
     h.sh = Shell::new(0);
 }

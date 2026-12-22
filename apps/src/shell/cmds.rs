@@ -9,6 +9,7 @@
 
 use super::{to_str, Capture, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
 use super::update::cmd_update;
+use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
 use crate::fs;
 use crate::sinfo;
@@ -5114,6 +5115,8 @@ struct WcCount {
     words: u64,
     chars: u64,
     bytes: u64,
+    max_line: u64,
+    cur_line: u64,
     in_word: bool,
     /* UTF-8 sequence being assembled across feed() calls: bytes still
      * expected, code point accumulated so far and the shortest value that
@@ -5124,6 +5127,10 @@ struct WcCount {
 }
 
 impl WcCount {
+    fn add_col(&mut self, w: u64) {
+        self.cur_line += w;
+    }
+
     fn wc_byte(&mut self, c: u8) {
         if self.utf8_rem != 0 {
             if c & 0xC0 != 0x80 {
@@ -5139,13 +5146,22 @@ impl WcCount {
                         && !(0xD800..=0xDFFF).contains(&cp)
                     {
                         self.chars += 1;
+                        self.add_col(wcwidth(cp));
                     }
                 }
                 return;
             }
         }
         match c {
-            0x00..=0x7F => self.chars += 1,
+            0x00..=0x7F => {
+                self.chars += 1;
+                if c == b'\t' {
+                    /* Tabs advance to the next 8-column stop. */
+                    self.cur_line = (self.cur_line / 8 + 1) * 8;
+                } else if c >= 0x20 && c != 0x7F {
+                    self.add_col(1);
+                }
+            }
             0xC2..=0xDF => {
                 self.utf8_rem = 1;
                 self.utf8_cp = (c & 0x1F) as u32;
@@ -5172,6 +5188,10 @@ impl WcCount {
             self.wc_byte(c);
             if c == b'\n' {
                 self.lines += 1;
+                if self.cur_line > self.max_line {
+                    self.max_line = self.cur_line;
+                }
+                self.cur_line = 0;
             }
             if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
                 self.in_word = false;
@@ -5179,6 +5199,22 @@ impl WcCount {
                 self.words += 1;
                 self.in_word = true;
             }
+        }
+    }
+
+    fn finish_line_width(&mut self) {
+        if self.cur_line > self.max_line {
+            self.max_line = self.cur_line;
+        }
+    }
+
+    fn merge_total(&mut self, c: &WcCount) {
+        self.lines += c.lines;
+        self.words += c.words;
+        self.chars += c.chars;
+        self.bytes += c.bytes;
+        if c.max_line > self.max_line {
+            self.max_line = c.max_line;
         }
     }
 }
@@ -5189,6 +5225,7 @@ struct WcSel {
     words: bool,
     chars: bool,
     bytes: bool,
+    max_line: bool,
 }
 
 fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]>) {
@@ -5216,6 +5253,13 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
             putc(out, b' ');
         }
         put_dec(out, c.bytes);
+        first = false;
+    }
+    if sel.max_line {
+        if !first {
+            putc(out, b' ');
+        }
+        put_dec(out, c.max_line);
     }
     if let Some(n) = name {
         putc(out, b' ');
@@ -5240,7 +5284,7 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
  * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
  * not a switch: it is the operand that names standard input. */
 fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
-    let mut sel = WcSel { lines: true, words: true, chars: false, bytes: true };
+    let mut sel = WcSel { lines: true, words: true, chars: false, bytes: true, max_line: false };
     let mut mask = 0u64;
     let mut explicit = false;
     for k in 1..cmd.argc.min(64) {
@@ -5252,13 +5296,14 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
         if a.len() < 2 || a[0] != b'-' {
             continue;
         }
-        let (mut l, mut w, mut m, mut c) = (false, false, false, false);
+        let (mut l, mut w, mut m, mut c, mut big_l) = (false, false, false, false, false);
         for &ch in a[1..].iter() {
             match ch {
                 b'l' => l = true,
                 b'w' => w = true,
                 b'm' => m = true,
                 b'c' => c = true,
+                b'L' => big_l = true,
                 _ => {
                     bad_option(out, b"wc", ch, WC_USAGE);
                     return Err(2);
@@ -5267,18 +5312,19 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
         }
         mask |= 1u64 << k;
         if !explicit {
-            sel = WcSel { lines: false, words: false, chars: false, bytes: false };
+            sel = WcSel { lines: false, words: false, chars: false, bytes: false, max_line: false };
             explicit = true;
         }
         sel.lines |= l;
         sel.words |= w;
         sel.chars |= m;
         sel.bytes |= c;
+        sel.max_line |= big_l;
     }
     Ok((sel, mask))
 }
 
-const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-m] [-c] [file...]\n";
+const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n";
 
 /// `<cmd>: invalid option -- 'x'` followed by the usage line, which is how
 /// `grep` already answers a switch it does not know.
@@ -5317,6 +5363,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             }
             c.feed(&buf[..r]);
         }
+        c.finish_line_width();
         print_wc_line(out, &c, sel, None);
         return 0;
     }
@@ -5341,11 +5388,9 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
                 }
                 c.feed(&buf[..r]);
             }
+            c.finish_line_width();
             files += 1;
-            total.lines += c.lines;
-            total.words += c.words;
-            total.chars += c.chars;
-            total.bytes += c.bytes;
+            total.merge_total(&c);
             print_wc_line(out, &c, sel, Some(b"-"));
             continue;
         }
@@ -5402,11 +5447,9 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             c.feed(&buf[..r as usize]);
         }
         fs::close(fd);
+        c.finish_line_width();
         files += 1;
-        total.lines += c.lines;
-        total.words += c.words;
-        total.chars += c.chars;
-        total.bytes += c.bytes;
+        total.merge_total(&c);
         print_wc_line(out, &c, sel, Some(a));
     }
     if files > 1 {
