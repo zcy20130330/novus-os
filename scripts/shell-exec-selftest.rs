@@ -1221,6 +1221,7 @@ fn main() {
     test_shell_posix_523(&mut h);
     test_shell_posix_524(&mut h);
     test_shell_posix_525(&mut h);
+    test_shell_posix_526(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8263,6 +8264,56 @@ fn test_shell_posix_525(h: &mut Harness) {
         " 61 00 62 00 61 00\n");
     h.expect("sedrw.hold_z_H", "printf 'a\\0b\\0' | sed -z -n 'H;$x;p' | od -An -tx1", 0,
         " 61 00 00 61 00 62 00\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_526(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect("sedml.setup", "cd /; echo ok", 0, "ok\n");
+
+    /* ---- P: print first line of pattern space ----------------------- */
+    h.expect("sedml.P_basic", "printf 'a\\nb\\n' | sed -n 'N;P'", 0, "a\n");
+    h.expect("sedml.P_twice", "printf 'a\\nb\\n' | sed -n 'N;P;P'", 0, "a\na\n");
+    h.expect("sedml.P_multiline", "printf 'a\\nb\\n' | sed -n '1h;2{G;P}'", 0, "b\n");
+    h.expect("sedml.P_no_nl", "printf 'a' | sed -n 'P'", 0, "a");
+    h.expect("sedml.P_z", "printf 'a\\0b\\0' | sed -z -n 'N;P' | od -An -tx1", 0, " 61 00\n");
+    h.expect("sedml.P_auto", "printf 'a\\nb\\n' | sed 'P'", 0, "a\na\nb\nb\n");
+    h.expect("sedml.P_then_d", "printf 'a\\nb\\n' | sed -n 'N;P;d'", 0, "a\n");
+
+    /* ---- N: append next line --------------------------------------- */
+    h.expect("sedml.N_join", "printf 'a\\nb\\n' | sed 'N;s/\\n/-/'", 0, "a-b\n");
+    h.expect("sedml.N_last_auto", "printf 'a\\n' | sed 'N'", 0, "a\n");
+    h.expect("sedml.N_last_n", "printf 'a\\n' | sed -n 'N;p'", 0, "");
+    h.expect("sedml.N_z", "printf 'a\\0b\\0' | sed -z -n 'N;p' | od -An -tx1", 0, " 61 00 62 00\n");
+    h.expect("sedml.N_lineno", "printf 'a\\nb\\n' | sed -n 'N;='", 0, "2\n");
+    h.expect("sedml.N_dollar", "printf 'a\\nb\\nc\\n' | sed -n 'N;$p'", 0, "");
+    h.expect("sedml.N_substflag", "printf 'a\\nb\\n' | sed -n 's/a/A/;N;t yes;s/.*/no/;:yes;p'", 0, "no\n");
+    h.expect("sedml.N_pending_after", "printf 'a\\nb\\n' | sed -e '1N' -e '2a Y'", 0, "a\nb\nY\n");
+    h.expect("sedml.N_last_pending", "printf 'a\\n' | sed -e 'a X' -e 'N'", 0, "a\nX\n");
+
+    /* ---- n: print current and load next line ----------------------- */
+    h.expect("sedml.n_basic", "printf 'a\\nb\\nc\\n' | sed 'n;s/b/B/'", 0, "a\nB\nc\n");
+    h.expect("sedml.n_no_auto", "printf 'a\\nb\\nc\\n' | sed -n 'n;p'", 0, "b\n");
+    h.expect("sedml.n_last", "printf 'a\\n' | sed 'n'", 0, "a\n");
+    h.expect("sedml.n_last_n", "printf 'a\\n' | sed -n 'n;p'", 0, "");
+    h.expect("sedml.n_last_no_nl", "printf 'a' | sed 'n'", 0, "a");
+    h.expect("sedml.n_substflag", "printf 'a\\nb\\n' | sed -n 's/a/A/;n;t yes;s/.*/no/;:yes;p'", 0, "no\n");
+    h.expect("sedml.n_pending", "printf 'a\\nb\\n' | sed -e '1a X' -e '1n'", 0, "a\nX\nb\n");
+    h.expect("sedml.n_pending_n", "printf 'a\\nb\\n' | sed -n -e '1a X' -e '1n' -e 'p'", 0, "X\nb\n");
+    h.expect("sedml.n_after_append", "printf 'a\\nb\\nc\\n' | sed -e '1a X' -e '2n'", 0, "a\nX\nb\nc\n");
+    h.expect("sedml.n_nl_no_nl", "printf 'a\\nb' | sed 'n'", 0, "a\nb");
+    h.expect("sedml.n_group", "printf 'a\\nb\\n' | sed -n '1{n;p}'", 0, "b\n");
+    h.expect("sedml.n_then_N", "printf 'a\\nb\\nc\\nd\\n' | sed -n 'n;N;p'", 0, "b\nc\n");
+
+    /* ---- D: delete first line and restart cycle -------------------- */
+    h.expect("sedml.D_loop_n", "printf 'a\\nb\\nc\\n' | sed -n 'N;D;p'", 0, "");
+    h.expect("sedml.D_empty", "printf 'a\\nb\\n' | sed 'D'", 0, "");
+    h.expect("sedml.D_auto", "printf 'a\\nb\\nc\\n' | sed 'N;D'", 0, "c\n");
+    h.expect("sedml.D_P", "printf 'a\\nb\\nc\\n' | sed -n 'N;P;D'", 0, "a\nb\n");
+    h.expect("sedml.D_pending", "printf 'a\\nb\\nc\\n' | sed -e '1a X' -e 'N' -e 'D'", 0, "X\nc\n");
+    h.expect("sedml.D_pending_two", "printf 'a\\nb\\n' | sed -e '1a X' -e 'N' -e 'D'", 0, "X\nb\n");
 
     h.sh = Shell::new(0);
 }

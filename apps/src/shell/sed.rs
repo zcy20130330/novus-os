@@ -7,10 +7,9 @@
 //! `+`, `?`, `{m,n}`, classes/ranges, alternation, groups and backreferences
 //! in `s///` replacements. Supported commands: `s`, `p`, `d`, `q`, `Q`, `=`,
 //! `a`, `i`, `c`, `y`, `h`, `H`, `g`, `G`, `x`, labels and branches
-//! (`:`, `b`, `t`, `T`), `{...}` command groups, `r`/`R` file append and
-//! `w`/`W` file write with line,
-//! `$`, regex, range and `!` addresses, `r` file append, `R` line read,
-//! `w` file write and `W` first-line write, `-n/-E/-r/-e/-f/-z`,
+//! (`:`, `b`, `t`, `T`), `{...}` command groups, `P`/`D`/`n`/`N` multiline
+//! commands, `r`/`R` file append and `w`/`W` file write, `$`, regex, range
+//! and `!` addresses, `-n/-E/-r/-e/-f/-z`,
 //! `-i[SUFFIX]`/`--in-place[=SUFFIX]` in-place editing with optional backup
 //! and multiple files/stdin. Not supported: `e` commands and POSIX collating
 //! locales.
@@ -67,6 +66,10 @@ const C_READ: u8 = 22;
 const C_WRITE: u8 = 23;
 const C_WRITE_FIRST: u8 = 24;
 const C_READ_LINE: u8 = 25;
+const C_PRINT_FIRST: u8 = 26;
+const C_DELETE_FIRST: u8 = 27;
+const C_NEXT: u8 = 28;
+const C_APPEND_NEXT: u8 = 29;
 
 /* address kinds */
 const A_NONE: u8 = 0;
@@ -1418,6 +1421,10 @@ impl<'a> ParseCtx<'a> {
                     cmd.text_len = (end - start) as u16;
                 }
                 b'p' => cmd.kind = C_PRINT,
+                b'P' => cmd.kind = C_PRINT_FIRST,
+                b'D' => cmd.kind = C_DELETE_FIRST,
+                b'n' => cmd.kind = C_NEXT,
+                b'N' => cmd.kind = C_APPEND_NEXT,
                 b'd' => cmd.kind = C_DELETE,
                 b'q' => cmd.kind = C_QUIT,
                 b'Q' => cmd.kind = C_QUITS,
@@ -2571,6 +2578,127 @@ fn jump_group_stack(
     }
 }
 
+fn flush_pending(
+    shell: &Shell,
+    script: &Script,
+    pending: &[u16],
+    npending: usize,
+    out: &mut dyn Sink,
+    ost: &mut OutState,
+    rt: &mut RTable,
+    runtime_rc: &mut i32,
+) {
+    let mut pi = 0usize;
+    while pi < npending {
+        let pend_ci = pending[pi] as usize;
+            let c = script.cmds[pend_ci];
+            if c.kind == C_READ_LINE {
+                let ri = rt.ensure(shell, script, pend_ci, out);
+                if ri == -2 {
+                    *runtime_rc = 4;
+                } else if ri >= 0 {
+                    let fd = rt.fds[ri as usize];
+                    let mut any = false;
+                    loop {
+                        let mut one = [0u8; 1];
+                        let nr = fs::read(fd, &mut one);
+                        if nr < 0 {
+                            puts(out, "sed: read error on ");
+                            putb(out, text_bytes(&c));
+                            puts(out, "\n");
+                            *runtime_rc = 4;
+                            break;
+                        }
+                        if nr == 0 {
+                            break;
+                        }
+                        if !any {
+                            if ost.started && !ost.ended_term {
+                                out.write(&[ost.term]);
+                                ost.ended_term = true;
+                            }
+                            ost.started = true;
+                            any = true;
+                        }
+                        out.write(&one[..1]);
+                        if one[0] == ost.term {
+                            break;
+                        }
+                    }
+                    if any {
+                        ost.ended_term = true;
+                    }
+                }
+            } else if c.kind == C_READ {
+                let name = unsafe {
+                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                };
+                let mut abs = [0u8; PATH_MAX];
+                let an = shell.abs_path(name, &mut abs);
+                if an > 0 {
+                    let ap = to_str(&abs[..an]);
+                    let mut is_dir = false;
+                    match fs::stat(ap) {
+                        None => {
+                            pi += 1;
+                            continue;
+                        }
+                        Some(v) if v.mode == fs::MODE_DIR => is_dir = true,
+                        Some(_) => {}
+                    }
+                    if is_dir {
+                        puts(out, "sed: read error on ");
+                        putb(out, name);
+                        puts(out, ": Is a directory\n");
+                        *runtime_rc = 4;
+                        pi += 1;
+                        continue;
+                    }
+                    if let Some(fd) = fs::open(ap, false) {
+                        let mut rbuf = [0u8; 1024];
+                        let mut started_raw = false;
+                        loop {
+                            let nr = fs::read(fd, &mut rbuf);
+                            if nr < 0 {
+                                fs::close(fd);
+                                puts(out, "sed: read error on ");
+                                putb(out, name);
+                                puts(out, "\n");
+                                *runtime_rc = 4;
+                                break;
+                            }
+                            if nr == 0 {
+                                break;
+                            }
+                            let n = nr as usize;
+                            if !started_raw {
+                                if ost.started && !ost.ended_term {
+                                    out.write(&[ost.term]);
+                                    ost.ended_term = true;
+                                }
+                                ost.started = true;
+                                started_raw = true;
+                            }
+                            out.write(&rbuf[..n]);
+                        }
+                        fs::close(fd);
+                        if started_raw {
+                            ost.ended_term = true;
+                        }
+                    }
+                }
+            } else if c.text_len > 0 {
+                let tx = unsafe {
+                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                };
+                emit_piece(out, ost, tx, true);
+            } else {
+                emit_piece(out, ost, b"", true);
+            }
+            pi += 1;
+        }
+}
+
 fn run_script(
     shell: &Shell,
     script: &Script,
@@ -2873,6 +3001,131 @@ fn run_script(
                             _ => {}
                         }
                     }
+                    C_PRINT_FIRST => {
+                        let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                        let mut sep_at: Option<usize> = None;
+                        let mut k = 0usize;
+                        while k < plen {
+                            if cur[k] == r.term {
+                                sep_at = Some(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        match sep_at {
+                            Some(k) => emit_piece(out, &mut ost, &cur[..k], true),
+                            None => emit_piece(out, &mut ost, cur, r.nl),
+                        }
+                    }
+                    C_DELETE_FIRST => {
+                        let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                        let mut sep_at: Option<usize> = None;
+                        let mut k = 0usize;
+                        while k < plen {
+                            if cur[k] == r.term {
+                                sep_at = Some(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        match sep_at {
+                            Some(k) => {
+                                let drop_n = k + 1;
+                                let remain = plen - drop_n;
+                                unsafe {
+                                    if remain > 0 {
+                                        core::ptr::copy(pat.add(drop_n), pat, remain);
+                                    }
+                                }
+                                plen = remain;
+                                flush_pending(
+                                    shell,
+                                    script,
+                                    &pending[..npending],
+                                    npending,
+                                    out,
+                                    &mut ost,
+                                    rt,
+                                    &mut runtime_rc,
+                                );
+                                npending = 0;
+                                subst_flag = false;
+                                gdepth = 0;
+                                next_ci = 0;
+                            }
+                            None => {
+                                r.deleted = true;
+                            }
+                        }
+                    }
+                    C_NEXT => {
+                        if !r.no_auto {
+                            let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
+                            emit_piece(out, &mut ost, cur, r.nl);
+                        }
+                        flush_pending(
+                            shell,
+                            script,
+                            &pending[..npending],
+                            npending,
+                            out,
+                            &mut ost,
+                            rt,
+                            &mut runtime_rc,
+                        );
+                        npending = 0;
+                        if li + 1 < loaded.nlines {
+                            li += 1;
+                            let rec2 = get_line(li);
+                            let ll = rec2.len as usize;
+                            unsafe {
+                                if ll > 0 {
+                                    core::ptr::copy_nonoverlapping(
+                                        data_ptr().add(rec2.off as usize),
+                                        pat,
+                                        ll,
+                                    );
+                                }
+                            }
+                            plen = ll;
+                            r.lineno = li + 1;
+                            r.is_last = li + 1 == loaded.nlines;
+                            r.nl = rec2.nl;
+                            subst_flag = false;
+                        } else {
+                            r.deleted = true;
+                            r.quit = true;
+                        }
+                    }
+                    C_APPEND_NEXT => {
+                        if li + 1 < loaded.nlines {
+                            let rec2 = get_line(li + 1);
+                            let add = rec2.len as usize;
+                            if plen + 1 + add > PAT_MAX {
+                                out.write_err(b"sed: pattern space too long (limit 16384 bytes)\n");
+                                return 1;
+                            }
+                            unsafe {
+                                *pat.add(plen) = r.term;
+                                plen += 1;
+                                if add > 0 {
+                                    core::ptr::copy_nonoverlapping(
+                                        data_ptr().add(rec2.off as usize),
+                                        pat.add(plen),
+                                        add,
+                                    );
+                                }
+                            }
+                            plen += add;
+                            li += 1;
+                            r.lineno = li + 1;
+                            r.is_last = li + 1 == loaded.nlines;
+                            r.nl = rec2.nl;
+                            subst_flag = false;
+                        } else {
+                            r.quit = true;
+                        }
+                    }
                     C_LABEL => {}
                     C_BRANCH => {
                         next_ci = c.target as usize;
@@ -2903,115 +3156,16 @@ fn run_script(
         if !r.deleted && !r.no_auto {
             emit_piece(out, &mut ost, cur, r.nl);
         }
-        let mut pi = 0usize;
-        while pi < npending {
-            let pend_ci = pending[pi] as usize;
-            let c = script.cmds[pend_ci];
-            if c.kind == C_READ_LINE {
-                let ri = rt.ensure(shell, script, pend_ci, out);
-                if ri == -2 {
-                    runtime_rc = 4;
-                } else if ri >= 0 {
-                    let fd = rt.fds[ri as usize];
-                    let mut any = false;
-                    loop {
-                        let mut one = [0u8; 1];
-                        let nr = fs::read(fd, &mut one);
-                        if nr < 0 {
-                            puts(out, "sed: read error on ");
-                            putb(out, text_bytes(&c));
-                            puts(out, "\n");
-                            runtime_rc = 4;
-                            break;
-                        }
-                        if nr == 0 {
-                            break;
-                        }
-                        if !any {
-                            if ost.started && !ost.ended_term {
-                                out.write(&[ost.term]);
-                                ost.ended_term = true;
-                            }
-                            ost.started = true;
-                            any = true;
-                        }
-                        out.write(&one[..1]);
-                        if one[0] == ost.term {
-                            break;
-                        }
-                    }
-                    if any {
-                        ost.ended_term = true;
-                    }
-                }
-            } else if c.kind == C_READ {
-                let name = unsafe {
-                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
-                };
-                let mut abs = [0u8; PATH_MAX];
-                let an = shell.abs_path(name, &mut abs);
-                if an > 0 {
-                    let ap = to_str(&abs[..an]);
-                    let mut is_dir = false;
-                    match fs::stat(ap) {
-                        None => {
-                            pi += 1;
-                            continue;
-                        }
-                        Some(v) if v.mode == fs::MODE_DIR => is_dir = true,
-                        Some(_) => {}
-                    }
-                    if is_dir {
-                        puts(out, "sed: read error on ");
-                        putb(out, name);
-                        puts(out, ": Is a directory\n");
-                        runtime_rc = 4;
-                        pi += 1;
-                        continue;
-                    }
-                    if let Some(fd) = fs::open(ap, false) {
-                        let mut rbuf = [0u8; 1024];
-                        let mut started_raw = false;
-                        loop {
-                            let nr = fs::read(fd, &mut rbuf);
-                            if nr < 0 {
-                                fs::close(fd);
-                                puts(out, "sed: read error on ");
-                                putb(out, name);
-                                puts(out, "\n");
-                                runtime_rc = 4;
-                                break;
-                            }
-                            if nr == 0 {
-                                break;
-                            }
-                            let n = nr as usize;
-                            if !started_raw {
-                                if ost.started && !ost.ended_term {
-                                    out.write(&[ost.term]);
-                                    ost.ended_term = true;
-                                }
-                                ost.started = true;
-                                started_raw = true;
-                            }
-                            out.write(&rbuf[..n]);
-                        }
-                        fs::close(fd);
-                        if started_raw {
-                            ost.ended_term = true;
-                        }
-                    }
-                }
-            } else if c.text_len > 0 {
-                let tx = unsafe {
-                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
-                };
-                emit_piece(out, &mut ost, tx, true);
-            } else {
-                emit_piece(out, &mut ost, b"", true);
-            }
-            pi += 1;
-        }
+        flush_pending(
+            shell,
+            script,
+            &pending[..npending],
+            npending,
+            out,
+            &mut ost,
+            rt,
+            &mut runtime_rc,
+        );
         if r.quit {
             break;
         }
