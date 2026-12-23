@@ -31,6 +31,7 @@ const SCRIPT_MAX: usize = 8192;
 const PAT_MAX: usize = 16384;
 const MAX_CMDS: usize = 64;
 const MAX_RE: usize = 12;
+const EMPTY_RE: u8 = 255;
 const MAX_NODES: usize = 256;
 const MAX_ALTS: usize = 32;
 const MAX_CLASSES: usize = 8;
@@ -55,6 +56,8 @@ const K_NWORD: u8 = 11;
 const K_SPACE: u8 = 12;
 const K_NSPACE: u8 = 13;
 const K_BACKREF: u8 = 14;
+const K_BBUF_START: u8 = 15;
+const K_BBUF_END: u8 = 16;
 
 /* command kinds */
 const C_SUB: u8 = 1;
@@ -267,7 +270,7 @@ fn is_space_byte(b: u8) -> bool {
 }
 fn is_boundary_kind(kind: u8) -> bool {
     kind == K_BOL || kind == K_EOL || kind == K_WBOUND || kind == K_NWBOUND
-        || kind == K_WSTART || kind == K_WEND
+        || kind == K_WSTART || kind == K_WEND || kind == K_BBUF_START || kind == K_BBUF_END
 }
 
 fn add_posix_class(bits: &mut [u64; 4], name: &[u8]) -> bool {
@@ -569,7 +572,15 @@ impl<'a> ReParser<'a> {
                     self.err_msg = "Invalid preceding regular expression";
                     return None;
                 }
-                /* BRE: quantifier after an anchor/boundary is a literal atom. */
+                /* GNU BRE still rejects interval bounds immediately after a
+                   zero-width anchor/boundary; only `*`, `\+`, `\?` fall
+                   back to a literal atom. */
+                if tok == 4 {
+                    self.err = true;
+                    self.err_msg = "Invalid preceding regular expression";
+                    return None;
+                }
+                /* BRE: `*`, `\+`, `\?` after an anchor/boundary are literal atoms. */
                 return Some(node);
             }
             if !self.prog.extended && applied && (tok == 1 || tok == 4) {
@@ -692,13 +703,6 @@ impl<'a> ReParser<'a> {
             let b = self.pat[self.pos];
             if b == b']' && !first {
                 self.pos += 1;
-                if neg {
-                    let mut k = 0usize;
-                    while k < 4 {
-                        bits[k] = !bits[k];
-                        k += 1;
-                    }
-                }
                 self.prog.classes[ci] = bits;
                 self.prog.n_classes += 1;
                 let mut n = ReNode::simple(K_CLASS, 0);
@@ -853,6 +857,8 @@ impl<'a> ReParser<'a> {
                 return self.add_node(n);
             }
             let gnu_kind = match c {
+                b'`' => Some(K_BBUF_START),
+                b'\'' => Some(K_BBUF_END),
                 b'b' => Some(K_WBOUND),
                 b'B' => Some(K_NWBOUND),
                 b'<' => Some(K_WSTART),
@@ -1130,12 +1136,10 @@ fn lit_eq(a: u8, b: u8, ic: bool) -> bool {
     }
 }
 
-fn class_match(prog: &ReProg, cls: u8, b: u8, ic: bool) -> bool {
+fn class_match(prog: &ReProg, cls: u8, b: u8, ic: bool, neg: bool) -> bool {
     let bits = &prog.classes[cls as usize];
-    if bit_get(bits, b) {
-        return true;
-    }
-    if ic {
+    let mut hit = bit_get(bits, b);
+    if !hit && ic {
         let other = if b.is_ascii_lowercase() {
             b.to_ascii_uppercase()
         } else if b.is_ascii_uppercase() {
@@ -1143,9 +1147,9 @@ fn class_match(prog: &ReProg, cls: u8, b: u8, ic: bool) -> bool {
         } else {
             b
         };
-        return bit_get(bits, other);
+        hit = bit_get(bits, other);
     }
-    false
+    if neg { !hit } else { hit }
 }
 
 fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Caps, st: &MatchState) -> Option<usize> {
@@ -1167,7 +1171,7 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Ca
         K_CLASS => {
             if pos < st.limit
                 && !(st.ml && node.pad != 0 && line[pos] == b'\n')
-                && class_match(prog, node.cls, line[pos], st.ic)
+                && class_match(prog, node.cls, line[pos], st.ic, node.pad != 0)
             {
                 Some(pos + 1)
             } else {
@@ -1187,6 +1191,12 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Ca
             } else {
                 None
             }
+        }
+        K_BBUF_START => {
+            if pos == 0 { Some(pos) } else { None }
+        }
+        K_BBUF_END => {
+            if pos == line.len() { Some(pos) } else { None }
         }
         K_WBOUND => {
             let pw = pos > 0 && is_word(line[pos - 1]);
@@ -1731,7 +1741,7 @@ impl<'a> ParseCtx<'a> {
 
     /* Read up to an unescaped delimiter; strip escapes of the delimiter.
        Returns (raw_start, raw_len, pattern_decoded_len) using a scratch buffer. */
-    fn read_reg_segment(&mut self, delim: u8, scratch: &mut [u8]) -> Option<(usize, usize, usize)> {
+    fn read_reg_segment(&mut self, delim: u8, scratch: &mut [u8], msg: &'static str) -> Option<(usize, usize, usize)> {
         let start = self.pos;
         let mut sn = 0usize;
         while self.pos < self.buf.len() {
@@ -1740,6 +1750,10 @@ impl<'a> ParseCtx<'a> {
                 let raw_len = self.pos - start;
                 self.pos += 1;
                 return Some((start, raw_len, sn));
+            }
+            if b == b'\n' {
+                self.fail(msg);
+                return None;
             }
             if b == b'\\' && self.pos + 1 < self.buf.len() {
                 let c = self.buf[self.pos + 1];
@@ -1784,6 +1798,10 @@ impl<'a> ParseCtx<'a> {
                 let len = self.pos - start;
                 self.pos += 1;
                 return Some((start, len));
+            }
+            if b == b'\n' {
+                self.fail("unterminated `s' command");
+                return None;
             }
             if b == b'\\' && self.pos + 1 < self.buf.len() {
                 self.pos += 2;
@@ -1852,9 +1870,9 @@ impl<'a> ParseCtx<'a> {
 
     fn parse_regex_addr(&mut self, delim: u8) -> Option<Addr> {
         let mut pat = [0u8; 512];
-        let (raw_s, _raw_l, plen) = self.read_reg_segment(delim, &mut pat)?;
-        let re = self.alloc_re(&pat[..plen])?;
-        let _ = raw_s;
+        let (raw_s, raw_l, plen) = self.read_reg_segment(delim, &mut pat, "unterminated address regex")?;
+        let _ = (raw_s, raw_l);
+        let empty_pat = plen == 0;
         let mut ic = false;
         let mut ml = false;
         let mut any = false;
@@ -1880,6 +1898,18 @@ impl<'a> ParseCtx<'a> {
         if !any {
             self.pos = save;
         }
+        if empty_pat && any {
+            self.fail("cannot specify modifiers on empty regexp");
+            return None;
+        }
+        let re = if empty_pat {
+            EMPTY_RE
+        } else {
+            match self.alloc_re(&pat[..plen]) {
+                Some(r) => r,
+                None => return None,
+            }
+        };
         Some(Addr { kind: A_RE, num: 0, re, ic, ml, step: 0 })
     }
 
@@ -2278,7 +2308,7 @@ impl<'a> ParseCtx<'a> {
                     }
                     self.pos += 1;
                     let mut pat = [0u8; 512];
-                    let (_, _, plen) = match self.read_reg_segment(delim, &mut pat) {
+                    let (_, _, plen) = match self.read_reg_segment(delim, &mut pat, "unterminated `s' command") {
                         Some(v) => v,
                         None => return false,
                     };
@@ -2286,13 +2316,17 @@ impl<'a> ParseCtx<'a> {
                         Some(v) => v,
                         None => return false,
                     };
-                    let re = match self.alloc_re(&pat[..plen]) {
-                        Some(r) => r,
-                        None => return false,
+                    let empty_pat = plen == 0;
+                    let re = if empty_pat {
+                        0
+                    } else {
+                        match self.alloc_re(&pat[..plen]) {
+                            Some(r) => r,
+                            None => return false,
+                        }
                     };
-                    cmd.re = re;
                     let mut ri = 0usize;
-                    while ri < rlen {
+                    while ri < rlen && !empty_pat {
                         if self.buf[roff + ri] == b'\\' && ri + 1 < rlen {
                             let rc = self.buf[roff + ri + 1];
                             if rc >= b'1' && rc <= b'9' {
@@ -2413,6 +2447,15 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                     cmd.nth = nth as u16;
+                    if empty_pat {
+                        if (cmd.flags & (4 | 16)) != 0 {
+                            self.fail("cannot specify modifiers on empty regexp");
+                            return false;
+                        }
+                        cmd.re = EMPTY_RE;
+                    } else {
+                        cmd.re = re;
+                    }
                 }
                 b'y' => {
                     cmd.kind = C_TRANS;
@@ -2890,11 +2933,11 @@ fn do_substitute(
     line: &[u8],
     repl: &[u8],
     cmd: &SedCmd,
+    ic: bool,
+    ml: bool,
     out_len: &mut usize,
 ) -> Option<bool> {
     let global = (cmd.flags & 1) != 0;
-    let ic = (cmd.flags & 4) != 0;
-    let ml = (cmd.flags & 16) != 0;
     let nth = cmd.nth as usize;
     let dst = tmp_ptr();
     let mut olen = 0usize;
@@ -2980,7 +3023,22 @@ fn do_substitute(
     Some(changed)
 }
 
-fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
+#[derive(Clone, Copy)]
+struct LastRe {
+    valid: bool,
+    idx: u8,
+    ic: bool,
+    ml: bool,
+    err: bool,
+}
+
+impl LastRe {
+    fn new() -> LastRe {
+        LastRe { valid: false, idx: 0, ic: false, ml: false, err: false }
+    }
+}
+
+fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool, last: &mut LastRe) -> bool {
     match a.kind {
         A_LINE => lineno == a.num as usize,
         A_STEP => {
@@ -2996,18 +3054,31 @@ fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
         }
         A_LAST => is_last,
         A_RE => {
-            let prog = unsafe { &*re_ptr(a.re as usize) };
-            re_search(prog, line, 0, a.ic, a.ml).is_some()
+            if a.re == EMPTY_RE {
+                if !last.valid {
+                    last.err = true;
+                    return false;
+                }
+                let prog = unsafe { &*re_ptr(last.idx as usize) };
+                re_search(prog, line, 0, last.ic, last.ml).is_some()
+            } else {
+                last.valid = true;
+                last.idx = a.re;
+                last.ic = a.ic;
+                last.ml = a.ml;
+                let prog = unsafe { &*re_ptr(a.re as usize) };
+                re_search(prog, line, 0, a.ic, a.ml).is_some()
+            }
         }
         _ => true,
     }
 }
 
-fn range_end_matches(c: &SedCmd, line: &[u8], lineno: usize, is_last: bool, end_line: usize) -> bool {
+fn range_end_matches(c: &SedCmd, line: &[u8], lineno: usize, is_last: bool, end_line: usize, last: &mut LastRe) -> bool {
     match c.a2.kind {
         A_LINE => lineno >= c.a2.num as usize,
         A_REL_PLUS | A_REL_TILDE => lineno >= end_line,
-        _ => addr_matches(&c.a2, line, lineno, is_last),
+        _ => addr_matches(&c.a2, line, lineno, is_last, last),
     }
 }
 
@@ -3538,6 +3609,11 @@ pub(super) fn cmd_sed(
         ei += 1;
     }
 
+    /* POSIX/GNU: a script whose first two characters are exactly `#n`
+       disables automatic printing, even when the script came from -f. */
+    if slen >= 2 && unsafe { *sp == b'#' && *sp.add(1) == b'n' } {
+        no_auto = true;
+    }
     let mut ctx = ParseCtx {
         buf: unsafe { core::slice::from_raw_parts(sp, slen) },
         pos: 0,
@@ -3652,8 +3728,21 @@ const MAX_WFILES: usize = MAX_CMDS;
 struct WTable {
     fds: [u64; MAX_WFILES],
     open: [bool; MAX_WFILES],
+    special: [u8; MAX_WFILES],
     name_cmds: [u16; MAX_WFILES],
     n: usize,
+    last_re: LastRe,
+}
+
+fn wt_write(wt: &WTable, out: &mut dyn Sink, wi: usize, data: &[u8]) -> bool {
+    if wi >= wt.n || !wt.open[wi] {
+        return false;
+    }
+    if wt.special[wi] != 0 {
+        out.write(data);
+        return true;
+    }
+    fs::write_all(wt.fds[wi], data)
 }
 
 impl WTable {
@@ -3661,8 +3750,10 @@ impl WTable {
         WTable {
             fds: [0; MAX_WFILES],
             open: [false; MAX_WFILES],
+            special: [0; MAX_WFILES],
             name_cmds: [0; MAX_WFILES],
             n: 0,
+            last_re: LastRe::new(),
         }
     }
 
@@ -3670,7 +3761,9 @@ impl WTable {
         let mut i = 0usize;
         while i < self.n {
             if self.open[i] {
-                fs::close(self.fds[i]);
+                if self.special[i] == 0 {
+                    fs::close(self.fds[i]);
+                }
                 self.open[i] = false;
             }
             i += 1;
@@ -3698,6 +3791,18 @@ impl WTable {
                 }
                 if let Some(k) = found {
                     script.cmds[j].w_idx = k as u8;
+                } else if name == b"/dev/stdout" || name == b"/dev/stderr" {
+                    if self.n >= MAX_WFILES {
+                        puts(out, "sed: too many w files\n");
+                        return false;
+                    }
+                    let idx = self.n;
+                    self.fds[idx] = 0;
+                    self.open[idx] = true;
+                    self.special[idx] = 1; /* both map to the shell output sink */
+                    self.name_cmds[idx] = j as u16;
+                    self.n += 1;
+                    script.cmds[j].w_idx = idx as u8;
                 } else {
                     if self.n >= MAX_WFILES {
                         puts(out, "sed: too many w files\n");
@@ -4148,7 +4253,7 @@ fn run_script(
                         if c.a1.kind == A_LINE && c.a1.num == 0 && !zero_started[ci] {
                             zero_started[ci] = true;
                             matched = true;
-                            let end = addr_matches(&c.a2, line_bytes, r.lineno, r.is_last);
+                            let end = addr_matches(&c.a2, line_bytes, r.lineno, r.is_last, &mut wt.last_re);
                             if end {
                                 in_range[ci] = false;
                                 range_end_now = true;
@@ -4171,7 +4276,7 @@ fn run_script(
                                     r.lineno >= c.a1.num as usize
                                 }
                             } else if has_a1 {
-                                addr_matches(&c.a1, line_bytes, r.lineno, r.is_last)
+                                addr_matches(&c.a1, line_bytes, r.lineno, r.is_last, &mut wt.last_re)
                             } else {
                                 true
                             };
@@ -4180,7 +4285,7 @@ fn run_script(
                                 let immediate = match c.a2.kind {
                                     A_LINE => r.lineno >= c.a2.num as usize,
                                     A_LAST => r.is_last,
-                                    A_STEP => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
+                                    A_STEP => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last, &mut wt.last_re),
                                     A_REL_PLUS => {
                                         let end = r.lineno.saturating_add(c.a2.num as usize);
                                         range_end_line[ci] = end;
@@ -4222,7 +4327,7 @@ fn run_script(
                         }
                     } else {
                         matched = true;
-                        let end = range_end_matches(&c, line_bytes, r.lineno, r.is_last, range_end_line[ci]);
+                        let end = range_end_matches(&c, line_bytes, r.lineno, r.is_last, range_end_line[ci], &mut wt.last_re);
                         range_end_now = end;
                         if end {
                             in_range[ci] = false;
@@ -4232,12 +4337,16 @@ fn run_script(
                         }
                     }
                 } else if has_a1 {
-                    matched = addr_matches(&c.a1, line_bytes, r.lineno, r.is_last);
+                    matched = addr_matches(&c.a1, line_bytes, r.lineno, r.is_last, &mut wt.last_re);
                 } else {
                     matched = true;
                 }
                 if c.neg {
                     matched = !matched;
+                }
+                if wt.last_re.err {
+                    out.write_err(b"sed: no previous regular expression\n");
+                    return 1;
                 }
             }
             if c.kind == C_BLOCK_OPEN {
@@ -4249,12 +4358,25 @@ fn run_script(
             if matched {
                 match c.kind {
                     C_SUB => {
-                        let prog = unsafe { &*re_ptr(c.re as usize) };
+                        let (re_idx, ic, ml) = if c.re == EMPTY_RE {
+                            if !wt.last_re.valid {
+                                out.write_err(b"sed: no previous regular expression\n");
+                                return 1;
+                            }
+                            (wt.last_re.idx, wt.last_re.ic, wt.last_re.ml)
+                        } else {
+                            wt.last_re.valid = true;
+                            wt.last_re.idx = c.re;
+                            wt.last_re.ic = (c.flags & 4) != 0;
+                            wt.last_re.ml = (c.flags & 16) != 0;
+                            (c.re, wt.last_re.ic, wt.last_re.ml)
+                        };
+                        let prog = unsafe { &*re_ptr(re_idx as usize) };
                         let repl = unsafe {
                             core::slice::from_raw_parts(script_ptr().add(c.repl_off as usize), c.repl_len as usize)
                         };
                         let mut new_len = plen;
-                        let res = do_substitute(prog, line_bytes, repl, &c, &mut new_len);
+                        let res = do_substitute(prog, line_bytes, repl, &c, ic, ml, &mut new_len);
                         match res {
                             None => {
                                 out.write_err(b"sed: output line too long (limit 16384 bytes)\n");
@@ -4303,9 +4425,9 @@ fn run_script(
                                     let wi = c.w_idx as usize;
                                     if wi < wt.n && wt.open[wi] {
                                         let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
-                                        let mut ok = fs::write_all(wt.fds[wi], cur);
+                                        let mut ok = wt_write(&wt, out, wi, cur);
                                         if ok && r.nl {
-                                            ok = fs::write_all(wt.fds[wi], &[r.term]);
+                                            ok = wt_write(&wt, out, wi, &[r.term]);
                                         }
                                         if !ok {
                                             runtime_rc = 4;
@@ -4374,9 +4496,9 @@ fn run_script(
                         let wi = c.w_idx as usize;
                         if wi < wt.n && wt.open[wi] {
                             let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
-                            let mut ok = fs::write_all(wt.fds[wi], cur);
+                            let mut ok = wt_write(&wt, out, wi, cur);
                             if ok && r.nl {
-                                ok = fs::write_all(wt.fds[wi], &[r.term]);
+                                ok = wt_write(&wt, out, wi, &[r.term]);
                             }
                             if !ok {
                                 runtime_rc = 4;
@@ -4398,9 +4520,9 @@ fn run_script(
                                 }
                                 k += 1;
                             }
-                            let mut ok = fs::write_all(wt.fds[wi], &cur[..cut]);
+                            let mut ok = wt_write(&wt, out, wi, &cur[..cut]);
                             if ok && !has_sep && r.nl {
-                                ok = fs::write_all(wt.fds[wi], &[r.term]);
+                                ok = wt_write(&wt, out, wi, &[r.term]);
                             }
                             if !ok {
                                 runtime_rc = 4;

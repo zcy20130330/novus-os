@@ -1250,6 +1250,7 @@ fn main() {
     test_shell_posix_552(&mut h);
     test_shell_posix_553(&mut h);
     test_shell_posix_554(&mut h);
+    test_shell_posix_555(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9901,6 +9902,84 @@ fn test_shell_posix_554(h: &mut Harness) {
     h.expect("sed554.range_n_20", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1N;2p'", 0, "1\n2\n");
     h.expect("sed554.range_n_21", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2N;2,3p'", 0, "2\n3\n");
     h.expect("sed554.range_n_22", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2N;5p'", 0, "5\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_555(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect("sed555.negI_1", "printf 'abcabc\\n' | sed 's/[^a]/X/gI'", 0, "aXXaXX\n");
+    h.expect("sed555.negI_2", "printf 'ABCabc\\n' | sed 's/[^a]/X/gI'", 0, "AXXaXX\n");
+    h.expect("sed555.negI_3", "printf 'ABCabc\\n' | sed 's/[^A]/X/gI'", 0, "AXXaXX\n");
+    h.expect("sed555.negI_4", "printf 'abcABCdef\\n' | sed 's/[^a-c]/X/gI'", 0, "abcABCXXX\n");
+    h.expect("sed555.negI_5", "printf 'aAzZ01\\n' | sed 's/[^a-z]/X/gI'", 0, "aAzZXX\n");
+    h.expect("sed555.negI_6", "printf 'aA1\\n' | sed 's/[^[:alpha:]]/X/gI'", 0, "aAX\n");
+    h.expect("sed555.neg_1", "printf 'abcABCdef\\n' | sed 's/[^a-c]/X/g'", 0, "abcXXXXXX\n");
+    h.expect("sed555.neg_2", "printf 'abc\\n' | sed 's/[^0-9]/X/g'", 0, "XXX\n");
+    h.expect("sed555.bbuf_start_M", "printf 'ab\\ncd\\n' | sed 's/\\`/X/gM'", 0, "Xab\nXcd\n");
+    h.expect("sed555.bbuf_end_M", "printf 'ab\\ncd\\n' | sed \"s/\\\\'/X/gM\"", 0, "abX\ncdX\n");
+    h.expect("sed555.bbuf_start_lit", "printf 'ab\\n' | sed 's/\\`a/X/'", 0, "Xb\n");
+    h.expect("sed555.bbuf_end_lit", "printf 'abc\\n' | sed \"s/c\\\\'/X/\"", 0, "abX\n");
+    h.expect("sed555.bbuf_start_noM", "printf 'ab\\ncd\\n' | sed 's/\\`/X/'", 0, "Xab\nXcd\n");
+    h.expect("sed555.bbuf_end_noM", "printf 'ab\\ncd\\n' | sed \"s/\\\\'/X/\"", 0, "abX\ncdX\n");
+    h.expect("sed555.bbuf_start_N", "printf 'ab\\ncd\\n' | sed -n 'N;s/\\`/X/gMp'", 0, "Xab\ncd\n");
+    h.expect("sed555.hashn_nl", "printf 'a\\nb\\n' | sed '#n\np'", 0, "a\nb\n");
+    h.expect("sed555.hashn_lit", "printf 'a\\nb\\n' | sed '#np'", 0, "");
+    h.expect("sed555.hashn_space", "printf 'a\\nb\\n' | sed '# not\np'", 0, "a\na\nb\nb\n");
+    h.expect("sed555.hashn_leading_space", "printf 'a\\nb\\n' | sed ' #n\np'", 0, "a\na\nb\nb\n");
+    h.expect("sed555.hashn_opt_n", "printf 'a\\nb\\n' | sed -n '#n\np'", 0, "a\nb\n");
+    h.expect("sed555.hashn_multi_e", "printf 'a\\nb\\n' | sed -e '#n' -e p", 0, "a\nb\n");
+    h.expect("sed555.hashn_x", "printf 'a\\nb\\n' | sed '#nx\np'", 0, "a\nb\n");
+    h.expect("sed555.hashn_only", "printf 'a\\nb\\n' | sed '#n'", 0, "");
+    h.expect("sed555.hashn_file", "mkdir -p /sdg555; printf '#n\\np\\n' > /sdg555/s_hn; printf 'a\\nb\\n' | sed -f /sdg555/s_hn", 0, "a\nb\n");
+    h.expect("sed555.re_s_addr", "printf 'a\\nb\\n' | sed '/a/s//X/'", 0, "X\nb\n");
+    h.expect("sed555.re_s_basic", "printf 'ab\\n' | sed 's/a/X/;s//Y/;p'", 0, "Xb\nXb\n");
+    h.expect("sed555.re_s_g", "printf 'aba\\n' | sed 's/a/X/;s//Y/g'", 0, "XbY\n");
+    h.expect("sed555.re_s_I", "printf 'AbA\\n' | sed 's/a/X/I;s//Y/'", 0, "XbY\n");
+    h.expect("sed555.re_s_nth", "printf 'aba\\n' | sed 's/a/X/;s//Y/2'", 0, "Xba\n");
+    h.expect("sed555.re_s_nth_g", "printf 'aba\\n' | sed 's/a/X/;s//Y/2g'", 0, "Xba\n");
+    h.expect("sed555.re_p_neg", "printf 'a\\nb\\n' | sed -n '/a/!p;//p'", 0, "a\nb\n");
+    h.expect("sed555.re_src_b", "printf 'a\\nb\\n' | sed '/b/s//X/'", 0, "a\nX\n");
+    h.expect("sed555.re_p_after_sub", "printf 'a\\n' | sed 's/a/X/;//p'", 0, "X\n");
+    h.expect("sed555.re_d_after_sub", "printf 'a\\n' | sed 's/a/X/;//d'", 0, "X\n");
+    h.expect("sed555.re_nodata_skip", "printf 'a\\nb\\n' | sed 'b x;//p;:x'", 0, "a\nb\n");
+    h.expect("sed555.re_nodata_skip2", "printf 'a\\nb\\n' | sed 'b x;s//Y/;:x'", 0, "a\nb\n");
+    h.expect("sed555.re_empty_input", "printf '' | sed '//p'", 0, "");
+    h.expect("sed555.re_block_skip", "printf 'a\\nb\\n' | sed -n '/b/{//p}'", 0, "b\n");
+    h.expect("sed555.re_block_skip2", "printf 'a\\nb\\n' | sed -n '/a/!{//p}'", 0, "");
+    h.expect("sed555.re_custom_pct", "printf 'a\\nb\\n' | sed -n '/a/p;\\%%p'", 0, "a\na\n");
+    h.expect("sed555.re_custom_bar", "printf 'aba\\n' | sed 's|a|X|;s||Y|'", 0, "XbY\n");
+    h.expect("sed555.re_custom_comma", "printf 'aba\\n' | sed 's,a,X,;s,,Y,'", 0, "XbY\n");
+    h.expect("sed555.re_M_flags", "printf 'ab\\ncd\\n' | sed -n 'N;s/^b/X/M;s//Y/p'", 0, "");
+    h.expect("sed555.re_delim_escape", "printf 'a/b\\n' | sed 's/a\\/b/Z/;s//Q/'", 0, "Z\n");
+    h.expect("sed555.re_s_backslash_rhs", "printf 'a\\n' | sed 's/a\\\\/S/;s//X/'", 0, "a\n");
+    h.expect("sed555.re_empty_repl", "printf 'aa\\n' | sed 's/a/X/;s//Y/'", 0, "XY\n");
+    h.expect("sed555.w_stdout_1", "printf 'a\\nb\\n' | sed '1w /dev/stdout'", 0, "a\na\nb\n");
+    h.expect("sed555.w_stdout_s", "printf 'a\\nb\\n' | sed 's/a/X/w /dev/stdout'", 0, "X\nX\nb\n");
+    h.expect("sed555.W_stdout", "printf 'a\\nb\\n' | sed -n '1W /dev/stdout'", 0, "a\n");
+    h.expect("sed555.w_stdout_group", "printf 'a\\n' | sed '{w /dev/stdout\np}'", 0, "a\na\na\n");
+    h.expect("sed555.w_stdout_2lines", "printf 'a\\nb\\nc\\n' | sed -n '2w /dev/stdout'", 0, "b\n");
+    h.expect("sed555.re_no_prev_p", "printf 'a\\nb\\n' | sed '//p'", 1, "sed: no previous regular expression\n");
+    h.expect("sed555.re_no_prev_s", "printf 'a\\nb\\n' | sed 's//X/'", 1, "sed: no previous regular expression\n");
+    h.expect("sed555.re_mod_I_s", "printf 'AbA\\n' | sed 's/a/X/;s//Y/I'", 1, "sed: cannot specify modifiers on empty regexp\n");
+    h.expect("sed555.re_mod_I_addr", "printf 'AbA\\n' | sed -n '/a/p;//Ip'", 1, "sed: cannot specify modifiers on empty regexp\n");
+    h.expect("sed555.re_mod_I_addr2", "printf 'AbA\\n' | sed '//Ip'", 1, "sed: cannot specify modifiers on empty regexp\n");
+    h.expect("sed555.re_mod_M_addr", "printf 'AbA\\n' | sed '//Mp'", 1, "sed: cannot specify modifiers on empty regexp\n");
+    h.expect("sed555.re_mod_M_s", "printf 'a\\n' | sed 's//X/M'", 1, "sed: cannot specify modifiers on empty regexp\n");
+    h.expect("sed555.re_range_partial", "printf 'a\\nb\\n' | sed -n '1,//p'", 1, "a\nsed: no previous regular expression\n");
+    h.expect("sed555.raw_nl_sub", "mkdir -p /sdg555; printf 's/a\\nb/X/\\n' > /sdg555/s_badsub; printf 'a\\nb\\n' | sed -f /sdg555/s_badsub", 1, "sed: unterminated `s' command\n");
+    h.expect("sed555.raw_nl_addr", "mkdir -p /sdg555; printf '/a\\nb/p\\n' > /sdg555/s_badaddr; printf 'a\\nb\\n' | sed -f /sdg555/s_badaddr", 1, "sed: unterminated address regex\n");
+    h.expect("sed555.esc_nl_cont", "mkdir -p /sdg555; printf 's/a/b\\\\\\nc/\\n' > /sdg555/s_cont; printf 'a\\n' | sed -f /sdg555/s_cont", 0, "b\nc\n");
+    h.expect("sed555.bound_interval_wend", "printf 'ab cd\\n' | sed 's/\\>\\{1,2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_interval_wstart", "printf 'ab cd\\n' | sed 's/\\<\\{1,2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_interval_b", "printf 'ab cd\\n' | sed 's/\\b\\{1,2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_interval_B", "printf 'ab cd\\n' | sed 's/\\B\\{1,2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_interval_bbuf", "printf 'ab cd\\n' | sed 's/\\`\\{1,2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_interval_bol", "printf 'ab cd\\n' | sed 's/^\\{1,2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_interval_dollar_ok", "printf 'ab cd\\n' | sed 's/$\\{1,2\\}/X/'", 0, "ab cd\n");
+    h.expect("sed555.bound_interval_ere", "printf 'ab cd\\n' | sed -E 's/\\>*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed555.bound_star_bre_ok", "printf 'ab cd\\n' | sed 's/\\>*/X/'", 0, "ab cd\n");
+    h.expect("sed555.bound_plus_bre_ok", "printf 'ab cd\\n' | sed 's/\\>\\+/X/'", 0, "ab cd\n");
 
     h.sh = Shell::new(0);
 }
