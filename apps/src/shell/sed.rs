@@ -317,6 +317,7 @@ fn add_posix_class(bits: &mut [u64; 4], name: &[u8]) -> bool {
 struct ReParser<'a> {
     pat: &'a [u8],
     pos: usize,
+    posix: bool,
     prog: ReProg,
     closed_mask: u16,
     err: bool,
@@ -330,10 +331,11 @@ enum BindErr {
 }
 
 impl<'a> ReParser<'a> {
-    fn new(pat: &'a [u8], extended: bool) -> ReParser<'a> {
+    fn new(pat: &'a [u8], extended: bool, posix: bool) -> ReParser<'a> {
         ReParser {
             pat,
             pos: 0,
+            posix,
             prog: ReProg::blank(extended),
             closed_mask: 0,
             err: false,
@@ -388,7 +390,8 @@ impl<'a> ReParser<'a> {
         if self.prog.extended {
             self.pat[self.pos] == b'|'
         } else {
-            self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'\\' && self.pat[self.pos + 1] == b'|'
+            !self.posix && self.pos + 1 < self.pat.len()
+                && self.pat[self.pos] == b'\\' && self.pat[self.pos + 1] == b'|'
         }
     }
 
@@ -544,13 +547,13 @@ impl<'a> ReParser<'a> {
                 next_pos = self.pos + 1;
             } else if b == b'\\' && self.pos + 1 < self.pat.len() {
                 match self.pat[self.pos + 1] {
-                    b'+' => {
+                    b'+' if !self.posix => {
                         tok = 2;
                         qmin = 1;
                         qmax = INF;
                         next_pos = self.pos + 2;
                     }
-                    b'?' => {
+                    b'?' if !self.posix => {
                         tok = 3;
                         qmin = 0;
                         qmax = 1;
@@ -856,18 +859,22 @@ impl<'a> ReParser<'a> {
                 n.child_len = cl;
                 return self.add_node(n);
             }
-            let gnu_kind = match c {
-                b'`' => Some(K_BBUF_START),
-                b'\'' => Some(K_BBUF_END),
-                b'b' => Some(K_WBOUND),
-                b'B' => Some(K_NWBOUND),
-                b'<' => Some(K_WSTART),
-                b'>' => Some(K_WEND),
-                b'w' => Some(K_WORD),
-                b'W' => Some(K_NWORD),
-                b's' => Some(K_SPACE),
-                b'S' => Some(K_NSPACE),
-                _ => None,
+            let gnu_kind = if self.posix {
+                None
+            } else {
+                match c {
+                    b'`' => Some(K_BBUF_START),
+                    b'\'' => Some(K_BBUF_END),
+                    b'b' => Some(K_WBOUND),
+                    b'B' => Some(K_NWBOUND),
+                    b'<' => Some(K_WSTART),
+                    b'>' => Some(K_WEND),
+                    b'w' => Some(K_WORD),
+                    b'W' => Some(K_NWORD),
+                    b's' => Some(K_SPACE),
+                    b'S' => Some(K_NSPACE),
+                    _ => None,
+                }
             };
             let esc_pos = self.pos + 1;
             if let Some(gk) = gnu_kind {
@@ -1074,13 +1081,13 @@ fn decode_pattern(raw: &[u8], out: &mut [u8; 512]) -> Option<usize> {
     Some(n)
 }
 
-fn compile_re(pat: &[u8], extended: bool, dst: *mut ReProg) -> Result<(), &'static str> {
+fn compile_re(pat: &[u8], extended: bool, posix: bool, dst: *mut ReProg) -> Result<(), &'static str> {
     let mut dec = [0u8; 512];
     let dlen = match decode_pattern(pat, &mut dec) {
         Some(v) => v,
         None => return Err("invalid regular expression"),
     };
-    let mut p = ReParser::new(&dec[..dlen], extended);
+    let mut p = ReParser::new(&dec[..dlen], extended, posix);
     let res = p.parse_alts(false);
     if p.err {
         return Err(p.err_msg);
@@ -1557,6 +1564,7 @@ struct SedCmd {
     a1: Addr,
     a2: Addr,
     neg: bool,
+    posix: bool,
     re: u8,
     flags: u8, /* bit0 g, bit1 p, bit2 i, bit3 e, bit4 M, bit5 w file */
     nth: u16,
@@ -1581,6 +1589,7 @@ impl SedCmd {
             a1: Addr::none(),
             a2: Addr::none(),
             neg: false,
+            posix: false,
             re: 0,
             flags: 0,
             nth: 0,
@@ -1699,6 +1708,7 @@ struct ParseCtx<'a> {
     pos: usize,
     extended: bool,
     sandbox: bool,
+    posix: bool,
     nre: usize,
     nmaps: usize,
     group_depth: u8,
@@ -1731,7 +1741,7 @@ impl<'a> ParseCtx<'a> {
             return None;
         }
         let idx = self.nre;
-        if let Err(msg) = compile_re(pat, self.extended, re_ptr(idx)) {
+        if let Err(msg) = compile_re(pat, self.extended, self.posix, re_ptr(idx)) {
             self.fail(msg);
             return None;
         }
@@ -1822,6 +1832,10 @@ impl<'a> ParseCtx<'a> {
         }
         let b = self.buf[self.pos];
         if allow_rel && (b == b'+' || b == b'~') {
+            if self.posix {
+                self.fail("unexpected `,'");
+                return None;
+            }
             self.pos += 1;
             let mut n: u32 = 0;
             while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
@@ -1837,7 +1851,7 @@ impl<'a> ParseCtx<'a> {
                 v = v.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
                 self.pos += 1;
             }
-            if self.pos < self.buf.len() && self.buf[self.pos] == b'~' {
+            if !self.posix && self.pos < self.buf.len() && self.buf[self.pos] == b'~' {
                 self.pos += 1;
                 let mut st: u32 = 0;
                 while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
@@ -1876,27 +1890,29 @@ impl<'a> ParseCtx<'a> {
         let mut ic = false;
         let mut ml = false;
         let mut any = false;
-        let save = self.pos;
-        loop {
-            while self.pos < self.buf.len()
-                && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
-            {
-                self.pos += 1;
+        if !self.posix {
+            let save = self.pos;
+            loop {
+                while self.pos < self.buf.len()
+                    && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                {
+                    self.pos += 1;
+                }
+                if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
+                    ic = true;
+                    any = true;
+                    self.pos += 1;
+                } else if self.pos < self.buf.len() && self.buf[self.pos] == b'M' {
+                    ml = true;
+                    any = true;
+                    self.pos += 1;
+                } else {
+                    break;
+                }
             }
-            if self.pos < self.buf.len() && self.buf[self.pos] == b'I' {
-                ic = true;
-                any = true;
-                self.pos += 1;
-            } else if self.pos < self.buf.len() && self.buf[self.pos] == b'M' {
-                ml = true;
-                any = true;
-                self.pos += 1;
-            } else {
-                break;
+            if !any {
+                self.pos = save;
             }
-        }
-        if !any {
-            self.pos = save;
         }
         if empty_pat && any {
             self.fail("cannot specify modifiers on empty regexp");
@@ -1923,10 +1939,18 @@ impl<'a> ParseCtx<'a> {
             self.fail("expected \\ after `a', `c' or `i'");
             return None;
         }
+        if self.posix && self.buf[self.pos] != b'\\' {
+            self.fail("expected \\ after `a', `c' or `i'");
+            return None;
+        }
         let mut no_text = false;
         if self.buf[self.pos] == b'\\' {
             self.pos += 1;
             if self.pos >= self.buf.len() {
+                if self.posix {
+                    self.fail("incomplete command");
+                    return None;
+                }
                 no_text = true;
             } else if self.buf[self.pos] == b'\n' {
                 self.pos += 1;
@@ -1994,6 +2018,7 @@ impl<'a> ParseCtx<'a> {
                 return false;
             }
             let mut cmd = SedCmd::none();
+            cmd.posix = self.posix;
             let a1 = self.parse_addr(false);
             if self.err {
                 return false;
@@ -2005,6 +2030,10 @@ impl<'a> ParseCtx<'a> {
                     return false;
                 }
                 let zero_first = a.kind == A_LINE && a.num == 0;
+                if self.posix && zero_first {
+                    self.fail("invalid line address 0");
+                    return false;
+                }
                 while self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
                     self.pos += 1;
                 }
@@ -2053,6 +2082,13 @@ impl<'a> ParseCtx<'a> {
             }
             let c = self.buf[self.pos];
             self.pos += 1;
+            if self.posix
+                && (c == b'Q' || c == b'T' || c == b'F' || c == b'W'
+                    || c == b'R' || c == b'z' || c == b'e' || c == b'v')
+            {
+                self.fail("unsupported command");
+                return false;
+            }
             cmd.depth = self.group_depth;
             match c {
                 b':' | b'b' | b't' | b'T' => {
@@ -2193,17 +2229,19 @@ impl<'a> ParseCtx<'a> {
                     {
                         self.pos += 1;
                     }
-                    let start = self.pos;
-                    let mut w: u64 = 0;
-                    while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
-                        w = w.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u64);
-                        if w > u32::MAX as u64 {
-                            w = u32::MAX as u64;
+                    if !self.posix {
+                        let start = self.pos;
+                        let mut w: u64 = 0;
+                        while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_digit() {
+                            w = w.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u64);
+                            if w > u32::MAX as u64 {
+                                w = u32::MAX as u64;
+                            }
+                            self.pos += 1;
                         }
-                        self.pos += 1;
-                    }
-                    if self.pos > start {
-                        cmd.line_len = w as u32;
+                        if self.pos > start {
+                            cmd.line_len = w as u32;
+                        }
                     }
                 }
                 b'v' => {
@@ -2384,9 +2422,25 @@ impl<'a> ParseCtx<'a> {
                                 }
                                 cmd.flags |= 2;
                             }
-                            b'i' | b'I' => cmd.flags |= 4,
-                            b'm' | b'M' => cmd.flags |= 16,
+                            b'i' | b'I' => {
+                                if self.posix {
+                                    self.fail("unknown option to `s'");
+                                    return false;
+                                }
+                                cmd.flags |= 4;
+                            }
+                            b'm' | b'M' => {
+                                if self.posix {
+                                    self.fail("unknown option to `s'");
+                                    return false;
+                                }
+                                cmd.flags |= 16;
+                            }
                             b'e' => {
+                                if self.posix {
+                                    self.fail("unknown option to `s'");
+                                    return false;
+                                }
                                 if self.sandbox {
                                     self.fail("e/r/w commands disabled in sandbox mode");
                                     return false;
@@ -2862,6 +2916,7 @@ fn append_repl(
     repl: &[u8],
     line: &[u8],
     caps: &Caps,
+    posix: bool,
 ) -> bool {
     let mut i = 0usize;
     let mut mode = 0u8;
@@ -2880,21 +2935,21 @@ fn append_repl(
         } else if b == b'\\' && i + 1 < repl.len() {
             let code = i + 1;
             let c = repl[code];
-            if c == b'U' {
+            if !posix && c == b'U' {
                 mode = 1;
                 once = 0;
                 i = code + 1;
-            } else if c == b'L' {
+            } else if !posix && c == b'L' {
                 mode = 2;
                 once = 0;
                 i = code + 1;
-            } else if c == b'u' {
+            } else if !posix && c == b'u' {
                 once = 1;
                 i = code + 1;
-            } else if c == b'l' {
+            } else if !posix && c == b'l' {
                 once = 2;
                 i = code + 1;
-            } else if c == b'E' {
+            } else if !posix && c == b'E' {
                 mode = 0;
                 once = 0;
                 i = code + 1;
@@ -2977,7 +3032,7 @@ fn do_substitute(
             return None;
         }
         if replace {
-            if !append_repl(dst, &mut olen, repl, line, &caps) {
+            if !append_repl(dst, &mut olen, repl, line, &caps, cmd.posix) {
                 return None;
             }
             copy_pos = me;
@@ -3260,6 +3315,7 @@ pub(super) fn cmd_sed(
     let mut in_place = false;
     let mut separate = false;
     let mut sandbox = false;
+    let mut posix = false;
     let mut in_suffix: Option<&[u8]> = None;
     let mut script_entries = [0usize; 0]; /* placeholder to keep arrays simple */
     let _ = &mut script_entries;
@@ -3300,7 +3356,7 @@ pub(super) fn cmd_sed(
                 Some(at) => &raw[..at],
                 None => raw,
             };
-            const LONG_NAMES: [&[u8]; 16] = [
+            const LONG_NAMES: [&[u8]; 17] = [
                 b"expression",
                 b"file",
                 b"in-place",
@@ -3315,6 +3371,7 @@ pub(super) fn cmd_sed(
                 b"unbuffered",
                 b"binary",
                 b"follow-symlinks",
+                b"posix",
                 b"help",
                 b"version",
             ];
@@ -3394,6 +3451,8 @@ pub(super) fn cmd_sed(
                 separate = true;
             } else if name == b"sandbox" {
                 sandbox = true;
+            } else if name == b"posix" {
+                posix = true;
             } else if name == b"unbuffered" {
                 /* output is unbuffered in nsh; accept for compatibility */
             } else if name == b"binary" {
@@ -3619,6 +3678,7 @@ pub(super) fn cmd_sed(
         pos: 0,
         extended,
         sandbox,
+        posix,
         nre: 0,
         nmaps: 0,
         group_depth: 0,
@@ -4105,6 +4165,12 @@ fn flush_pending(
                 let mut abs = [0u8; PATH_MAX];
                 let an = shell.abs_path(name, &mut abs);
                 if an > 0 {
+                    /* GNU r always ends any pending unterminated output,
+                       even when the file is missing, empty, or unreadable. */
+                    if ost.started && !ost.ended_term {
+                        out.write(&[ost.term]);
+                        ost.ended_term = true;
+                    }
                     let ap = to_str(&abs[..an]);
                     let mut is_dir = false;
                     match fs::stat(ap) {
@@ -4465,6 +4531,11 @@ fn run_script(
                         if !r.no_auto {
                             let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
                             emit_piece(out, &mut ost, cur, true);
+                        } else if ost.started && !ost.ended_term {
+                            /* GNU q terminates any pending unterminated output
+                               even under -n (e.g. -n 'p;q' on a no-newline line). */
+                            out.write(&[ost.term]);
+                            ost.ended_term = true;
                         }
                         if runtime_rc == 0 && c.exit_code != 0 {
                             runtime_rc = c.exit_code as i32;
@@ -4784,6 +4855,10 @@ fn run_script(
                             r.src = rec2.src;
                             subst_flag = false;
                         } else {
+                            if c.posix {
+                                /* POSIX: N at EOF exits without auto-printing. */
+                                r.deleted = true;
+                            }
                             r.quit = true;
                         }
                     }
