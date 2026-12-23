@@ -6415,9 +6415,9 @@ fn test_shell_posix_497(h: &mut Harness) {
     h.expect("md5.missing_continue", "md5sum /nope497 /m1", 1, "md5sum: /nope497: no such file\n0cc175b9c0f1b6a831c399e269772661  /m1\n");
     h.expect("md5.directory", "md5sum /", 1, "md5sum: /: is a directory\n");
     h.expect("md5.directory_continue", "md5sum / /m1", 1, "md5sum: /: is a directory\n0cc175b9c0f1b6a831c399e269772661  /m1\n");
-    h.expect("md5.bad_short", "md5sum -x", 2, &format!("md5sum: invalid option -- 'x'\n{}", USAGE));
-    h.expect("md5.bad_long", "md5sum --bogus", 2, &format!("md5sum: unrecognized option '--bogus'\n{}", USAGE));
-    h.expect("md5.bool_arg", "md5sum --tag=1 /mx", 2, &format!("md5sum: option '--tag' doesn't allow an argument\n{}", USAGE));
+    h.expect("md5.bad_short", "md5sum -x", 1, &format!("md5sum: invalid option -- 'x'\nTry 'md5sum --help' for more information.\n"));
+    h.expect("md5.bad_long", "md5sum --bogus", 1, "md5sum: unrecognized option '--bogus'\nTry 'md5sum --help' for more information.\n");
+    h.expect("md5.bool_arg", "md5sum --tag=1 /mx", 1, "md5sum: option '--tag' doesn't allow an argument\nTry 'md5sum --help' for more information.\n");
 
     /* ---- md5sum -c: matching, quiet, status, stdin list ------------- */
     h.expect("md5.check_setup", "printf 'abc' > /mc; md5sum /mc > /mlist; cat /mlist", 0, "900150983cd24fb0d6963f7d28e17f72  /mc\n");
@@ -6469,7 +6469,7 @@ fn test_shell_posix_497(h: &mut Harness) {
     h.expect("md5.check_mixed_warn", "md5sum -c --warn /mmix", 0, "/m3: OK\nmd5sum: /mmix: 2: improperly formatted MD5 checksum line\nmd5sum: /mmix: 3: improperly formatted MD5 checksum line\nmd5sum: WARNING: 2 lines are improperly formatted\n");
     h.expect("md5.check_list_missing", "md5sum -c /nolist497", 1, "md5sum: /nolist497: no such file\n");
     h.expect("md5.check_list_dir", "md5sum -c /", 1, "md5sum: /: is a directory\n");
-    h.expect("md5.check_badopt", "md5sum -c -x", 2, &format!("md5sum: invalid option -- 'x'\n{}", USAGE));
+    h.expect("md5.check_badopt", "md5sum -c -x", 1, "md5sum: invalid option -- 'x'\nTry 'md5sum --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -6701,10 +6701,10 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha.missing_continue", "sha256sum /nope500 /q1", 1, "sha256sum: /nope500: no such file\nca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\n");
     h.expect("sha.directory", "sha256sum /", 1, "sha256sum: /: is a directory\n");
     h.expect("sha.directory_continue", "sha256sum / /q1", 1, "sha256sum: /: is a directory\nca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\n");
-    h.expect("sha.bad_short", "sha256sum -x", 2, &format!("sha256sum: invalid option -- 'x'\n{}", USAGE));
-    h.expect("sha.bad_long", "sha256sum --bogus", 2, &format!("sha256sum: unrecognized option '--bogus'\n{}", USAGE));
-    h.expect("sha.bool_arg", "sha256sum --tag=1 /qx", 2, &format!("sha256sum: option '--tag' doesn't allow an argument\n{}", USAGE));
-    h.expect("sha.zero_arg", "sha256sum --zero=1 /qx", 2, &format!("sha256sum: option '--zero' doesn't allow an argument\n{}", USAGE));
+    h.expect("sha.bad_short", "sha256sum -x", 1, "sha256sum: invalid option -- 'x'\nTry 'sha256sum --help' for more information.\n");
+    h.expect("sha.bad_long", "sha256sum --bogus", 1, "sha256sum: unrecognized option '--bogus'\nTry 'sha256sum --help' for more information.\n");
+    h.expect("sha.bool_arg", "sha256sum --tag=1 /qx", 1, "sha256sum: option '--tag' doesn't allow an argument\nTry 'sha256sum --help' for more information.\n");
+    h.expect("sha.zero_arg", "sha256sum --zero=1 /qx", 1, "sha256sum: option '--zero' doesn't allow an argument\nTry 'sha256sum --help' for more information.\n");
 
     /* ---- sha256sum -c: matching, quiet, status, stdin list ---------- */
     h.expect("sha.check_setup", "sha256sum /q3 > /qlist; sha256sum -c /qlist", 0, "/q3: OK\n");
@@ -6758,7 +6758,7 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha.check_bad_and_good_lists", "sha256sum -c /qbad /qlist", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n/q3: FAILED\nsha256sum: WARNING: 1 computed checksum did NOT match\n");
     h.expect("sha.check_list_missing", "sha256sum -c /nolist500", 1, "sha256sum: /nolist500: no such file\n");
     h.expect("sha.check_list_dir", "sha256sum -c /", 1, "sha256sum: /: is a directory\n");
-    h.expect("sha.check_badopt", "sha256sum -c -x", 2, &format!("sha256sum: invalid option -- 'x'\n{}", USAGE));
+    h.expect("sha.check_badopt", "sha256sum -c -x", 1, "sha256sum: invalid option -- 'x'\nTry 'sha256sum --help' for more information.\n");
     h.expect("sha.tag_check_conflict", "sha256sum --tag -c /qlist", 1, "sha256sum: the --tag option is meaningless when verifying checksums\nTry 'sha256sum --help' for more information.\n");
     h.expect("sha.zero_check_conflict", "sha256sum -c -z /qlist", 1, "sha256sum: the --zero option is not supported when verifying checksums\nTry 'sha256sum --help' for more information.\n");
 
@@ -6789,10 +6789,92 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha512.missing", "sha512sum /nope566", 1, "sha512sum: /nope566: no such file\n");
     h.expect("sha512.help_usage", "sha512sum --help | head -1", 0, "usage: sha512sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
     h.expect("sha512.version", "sha512sum --version", 0, "sha512sum (Novus OS nsh) 1.0\n");
-    h.expect("sha512.bad_short", "sha512sum -Q /q512", 2, "sha512sum: invalid option -- 'Q'\nusage: sha512sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
-    h.expect("sha512.bad_long", "sha512sum --bogus /q512", 2, "sha512sum: unrecognized option '--bogus'\nusage: sha512sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha512.bad_short", "sha512sum -Q /q512", 1, "sha512sum: invalid option -- 'Q'\nTry 'sha512sum --help' for more information.\n");
+    h.expect("sha512.bad_long", "sha512sum --bogus /q512", 1, "sha512sum: unrecognized option '--bogus'\nTry 'sha512sum --help' for more information.\n");
     h.expect("sha512.tag_conflict", "sha512sum --tag -c /l512", 1, "sha512sum: the --tag option is meaningless when verifying checksums\nTry 'sha512sum --help' for more information.\n");
     h.expect("sha512.zero_conflict", "sha512sum -c -z /l512", 1, "sha512sum: the --zero option is not supported when verifying checksums\nTry 'sha512sum --help' for more information.\n");
+
+    /* ---- sha224sum: digest vectors, formats, check mode ------------- */
+    h.expect("sha224.setup", "printf 'abc' > /q224; echo ok", 0, "ok\n");
+    h.expect("sha224.empty_file", "sha224sum /q0", 0, "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f  /q0\n");
+    h.expect("sha224.a_file", "sha224sum /q1", 0, "abd37534c7d9a2efb9465de931cd7055ffdb8879563ae98078d6d6d5  /q1\n");
+    h.expect("sha224.abc_file", "sha224sum /q224", 0, "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7  /q224\n");
+    h.expect("sha224.msg_file", "sha224sum /qm", 0, "2cb21c83ae2f004de7e81c3c7019cbcb65b71ab656b22d6d0c39b8eb  /qm\n");
+    h.expect("sha224.empty_stdin", "printf '' | sha224sum", 0, "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f  -\n");
+    h.expect("sha224.x_stdin", "printf 'x' | sha224sum -", 0, "54a2f7f92a5f975d8096af77a126edda7da60c5aa872ef1b871701ae  -\n");
+    h.expect("sha224.binary", "sha224sum -b /qx", 0, "54a2f7f92a5f975d8096af77a126edda7da60c5aa872ef1b871701ae */qx\n");
+    h.expect("sha224.tag", "sha224sum --tag /qx", 0, "SHA224 (/qx) = 54a2f7f92a5f975d8096af77a126edda7da60c5aa872ef1b871701ae\n");
+    h.expect("sha224.zero", "sha224sum -z /qx", 0, "54a2f7f92a5f975d8096af77a126edda7da60c5aa872ef1b871701ae  /qx\0");
+    h.expect("sha224.multi", "sha224sum /q1 /q224", 0, "abd37534c7d9a2efb9465de931cd7055ffdb8879563ae98078d6d6d5  /q1\n23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7  /q224\n");
+    h.expect("sha224.big_setup", "seq 1 3000 > /sbig224; sha224sum /sbig224", 0, "169d296f68946b4a8be2b92085e0ecfb8781139c72692d0e47cb44b4  /sbig224\n");
+    h.expect("sha224.check_good", "printf '23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7  /q224\n' > /l224; sha224sum -c /l224", 0, "/q224: OK\n");
+    h.expect("sha224.check_bsd", "printf 'SHA224 (/q224) = 23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7\n' > /l224b; sha224sum -c /l224b", 0, "/q224: OK\n");
+    h.expect("sha224.check_wrong", "printf '00000000000000000000000000000000000000000000000000000000  /q224\n' > /l224w; sha224sum -c /l224w", 1, "/q224: FAILED\nsha224sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha224.missing", "sha224sum /nope567", 1, "sha224sum: /nope567: no such file\n");
+    h.expect("sha224.help_usage", "sha224sum --help | head -1", 0, "usage: sha224sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha224.version", "sha224sum --version", 0, "sha224sum (Novus OS nsh) 1.0\n");
+    h.expect("sha224.bad_short", "sha224sum -Q /q224", 1, "sha224sum: invalid option -- 'Q'\nTry 'sha224sum --help' for more information.\n");
+    h.expect("sha224.bad_long", "sha224sum --bogus /q224", 1, "sha224sum: unrecognized option '--bogus'\nTry 'sha224sum --help' for more information.\n");
+
+    /* ---- sha384sum: digest vectors, formats, check mode ------------- */
+    h.expect("sha384.setup", "printf 'abc' > /q384; echo ok", 0, "ok\n");
+    h.expect("sha384.empty_file", "sha384sum /q0", 0, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b  /q0\n");
+    h.expect("sha384.a_file", "sha384sum /q1", 0, "54a59b9f22b0b80880d8427e548b7c23abd873486e1f035dce9cd697e85175033caa88e6d57bc35efae0b5afd3145f31  /q1\n");
+    h.expect("sha384.abc_file", "sha384sum /q384", 0, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7  /q384\n");
+    h.expect("sha384.msg_file", "sha384sum /qm", 0, "473ed35167ec1f5d8e550368a3db39be54639f828868e9454c239fc8b52e3c61dbd0d8b4de1390c256dcbb5d5fd99cd5  /qm\n");
+    h.expect("sha384.empty_stdin", "printf '' | sha384sum", 0, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b  -\n");
+    h.expect("sha384.x_stdin", "printf 'x' | sha384sum -", 0, "d752c2c51fba0e29aa190570a9d4253e44077a058d3297fa3a5630d5bd012622f97c28acaed313b5c83bb990caa7da85  -\n");
+    h.expect("sha384.binary", "sha384sum -b /qx", 0, "d752c2c51fba0e29aa190570a9d4253e44077a058d3297fa3a5630d5bd012622f97c28acaed313b5c83bb990caa7da85 */qx\n");
+    h.expect("sha384.tag", "sha384sum --tag /qx", 0, "SHA384 (/qx) = d752c2c51fba0e29aa190570a9d4253e44077a058d3297fa3a5630d5bd012622f97c28acaed313b5c83bb990caa7da85\n");
+    h.expect("sha384.zero", "sha384sum -z /qx", 0, "d752c2c51fba0e29aa190570a9d4253e44077a058d3297fa3a5630d5bd012622f97c28acaed313b5c83bb990caa7da85  /qx\0");
+    h.expect("sha384.big_setup", "seq 1 3000 > /sbig384; sha384sum /sbig384", 0, "29a054040fad58ecce74ae3ea79cdbe3bcb49854b81dd17ddbc295a88d78cf5c179712c7575861a2196026a6b5e06d95  /sbig384\n");
+    h.expect("sha384.check_good", "printf 'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7  /q384\n' > /l384; sha384sum -c /l384", 0, "/q384: OK\n");
+    h.expect("sha384.check_bsd", "printf 'SHA384 (/q384) = cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7\n' > /l384b; sha384sum -c /l384b", 0, "/q384: OK\n");
+    h.expect("sha384.check_wrong", "printf '000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  /q384\n' > /l384w; sha384sum -c /l384w", 1, "/q384: FAILED\nsha384sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha384.missing", "sha384sum /nope567", 1, "sha384sum: /nope567: no such file\n");
+    h.expect("sha384.help_usage", "sha384sum --help | head -1", 0, "usage: sha384sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha384.version", "sha384sum --version", 0, "sha384sum (Novus OS nsh) 1.0\n");
+    h.expect("sha384.bad_short", "sha384sum -Q /q384", 1, "sha384sum: invalid option -- 'Q'\nTry 'sha384sum --help' for more information.\n");
+    h.expect("sha384.bad_long", "sha384sum --bogus /q384", 1, "sha384sum: unrecognized option '--bogus'\nTry 'sha384sum --help' for more information.\n");
+
+    /* ---- basename and dirname --------------------------------------- */
+    h.expect("basename.simple", "basename /usr/bin/foo", 0, "foo\n");
+    h.expect("basename.trailing_slash", "basename /usr/bin/foo/", 0, "foo\n");
+    h.expect("basename.root", "basename ///", 0, "/\n");
+    h.expect("basename.suffix", "basename foo.txt .txt", 0, "foo\n");
+    h.expect("basename.suffix_equal", "basename foo foo", 0, "foo\n");
+    h.expect("basename.suffix_longer", "basename foo .txt", 0, "foo\n");
+    h.expect("basename.multiple", "basename -a a/b c/d/", 0, "b\nd\n");
+    h.expect("basename.multiple_suffix", "basename -s .txt a.txt b.txt", 0, "a\nb\n");
+    h.expect("basename.long_suffix", "basename --suffix=.sh x.sh y.sh", 0, "x\ny\n");
+    h.expect("basename.zero", "basename -az a/b c/", 0, "b\0c\0");
+    h.expect("basename.dashdash", "basename -- -a", 0, "-a\n");
+    h.expect("basename.empty", "basename ''", 0, "\n");
+    h.expect("basename.option_after_operand", "basename a -s .txt", 1, "basename: extra operand '.txt'\nTry 'basename --help' for more information.\n");
+    h.expect("basename.attached_asz", "basename -asz .txt -- a.txt", 0, ".txt\n--\na.txt\n");
+    h.expect("basename.extra", "basename a b c", 1, "basename: extra operand 'c'\nTry 'basename --help' for more information.\n");
+    h.expect("basename.missing", "basename", 1, "basename: missing operand\nTry 'basename --help' for more information.\n");
+    h.expect("basename.bad_short", "basename -Q a", 1, "basename: invalid option -- 'Q'\nTry 'basename --help' for more information.\n");
+    h.expect("basename.bad_long", "basename --bogus a", 1, "basename: unrecognized option '--bogus'\nTry 'basename --help' for more information.\n");
+    h.expect("basename.suffix_needs_arg", "basename -s", 1, "basename: option requires an argument -- 's'\nTry 'basename --help' for more information.\n");
+    h.expect("basename.help", "basename --help | head -1", 0, "Usage: basename NAME [SUFFIX]\n");
+    h.expect("basename.version", "basename --version", 0, "basename (Novus OS nsh) 1.0\n");
+    h.expect("dirname.simple", "dirname /usr/bin", 0, "/usr\n");
+    h.expect("dirname.trailing_slash", "dirname /usr/bin/", 0, "/usr\n");
+    h.expect("dirname.root", "dirname ///", 0, "/\n");
+    h.expect("dirname.no_slash", "dirname a", 0, ".\n");
+    h.expect("dirname.no_slash_slash", "dirname a/", 0, ".\n");
+    h.expect("dirname.dotdot", "dirname a/b/..", 0, "a/b\n");
+    h.expect("dirname.empty", "dirname ''", 0, ".\n");
+    h.expect("dirname.dot", "dirname .", 0, ".\n");
+    h.expect("dirname.multiple", "dirname a/b c/d/e", 0, "a\nc/d\n");
+    h.expect("dirname.zero", "dirname -z a/b/ -", 0, "a\0.\0");
+    h.expect("dirname.dashdash", "dirname -- -", 0, ".\n");
+    h.expect("dirname.missing", "dirname", 1, "dirname: missing operand\nTry 'dirname --help' for more information.\n");
+    h.expect("dirname.bad_short", "dirname -a a", 1, "dirname: invalid option -- 'a'\nTry 'dirname --help' for more information.\n");
+    h.expect("dirname.bad_long", "dirname --bogus a", 1, "dirname: unrecognized option '--bogus'\nTry 'dirname --help' for more information.\n");
+    h.expect("dirname.help", "dirname --help | head -1", 0, "Usage: dirname [OPTION] NAME...\n");
+    h.expect("dirname.version", "dirname --version", 0, "dirname (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);
 }
@@ -7551,7 +7633,7 @@ fn test_shell_posix_506(h: &mut Harness) {
     h.expect("md5.bs_check_bad", "cd /me506; printf '\\\\d41d8cd98f00b204e9800998ecf8427e  b\\\\\\\\name\\n' > bad; md5sum -c bad", 1, "b\\name: FAILED\nmd5sum: WARNING: 1 computed checksum did NOT match\n");
 
     /* ---- md5sum: option conflicts and help/version ------------------ */
-    h.expect("md5.zero_arg", "md5sum --zero=1 /mx506", 2, &format!("md5sum: option '--zero' doesn't allow an argument\n{}", MD5_USAGE));
+    h.expect("md5.zero_arg", "md5sum --zero=1 /mx506", 1, "md5sum: option '--zero' doesn't allow an argument\nTry 'md5sum --help' for more information.\n");
     h.expect("md5.tag_check_conflict", "cd /me506; md5sum --tag -c list", 1, "md5sum: the --tag option is meaningless when verifying checksums\nTry 'md5sum --help' for more information.\n");
     h.expect("md5.zero_check_conflict", "cd /me506; md5sum -c -z list", 1, "md5sum: the --zero option is not supported when verifying checksums\nTry 'md5sum --help' for more information.\n");
     h.expect("md5.help_usage", "md5sum --help | head -1", 0, MD5_USAGE);

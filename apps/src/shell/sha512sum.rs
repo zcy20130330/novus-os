@@ -257,7 +257,7 @@ struct Opts {
     version: bool,
 }
 
-fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Option<(Opts, usize)> {
+fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Result<(Opts, usize), i32> {
     let mut o = Opts {
         binary: false,
         tag: false,
@@ -305,15 +305,15 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
                 puts(out, "sha512sum: unrecognized option '--");
                 putb(out, body);
                 puts(out, "'\n");
-                out.write(SHA512SUM_USAGE);
-                return None;
+                puts(out, "Try 'sha512sum --help' for more information.\n");
+                return Err(1);
             }
             if eq_at.is_some() {
                 puts(out, "sha512sum: option '--");
                 putb(out, name);
                 puts(out, "' doesn't allow an argument\n");
-                out.write(SHA512SUM_USAGE);
-                return None;
+                puts(out, "Try 'sha512sum --help' for more information.\n");
+                return Err(1);
             }
             match name {
                 b"binary" => o.binary = true,
@@ -346,8 +346,8 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
                         puts(out, "sha512sum: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(SHA512SUM_USAGE);
-                        return None;
+                        puts(out, "Try 'sha512sum --help' for more information.\n");
+                        return Err(1);
                     }
                 }
                 j += 1;
@@ -357,13 +357,13 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
         }
         if nops >= MAX_ARGS {
             puts(out, "sha512sum: too many operands\n");
-            return None;
+            return Err(2);
         }
         ops[nops] = i;
         nops += 1;
         i += 1;
     }
-    Some((o, nops))
+    Ok((o, nops))
 }
 
 /* ---- checksum-list verification ------------------------------------ */
@@ -765,8 +765,8 @@ pub(super) fn cmd_sha512sum(
 ) -> i32 {
     let mut ops = [0usize; MAX_ARGS];
     let (o, nops) = match parse_opts(cmd, out, &mut ops) {
-        Some(v) => v,
-        None => return 2,
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     if o.help {
         out.write(SHA512SUM_USAGE);
