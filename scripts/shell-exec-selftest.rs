@@ -1747,6 +1747,44 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("wc.long_combo", "wc --lines --words /c.txt", "4 4 /c.txt\n");
     h.expect_out("wc.long_after_file", "wc /c.txt --bytes", "24 /c.txt\n");
     h.expect("wc.long_bad", "wc --bogus /c.txt", 2, "wc: unrecognized option '--bogus'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
+
+    /* ---- head/tail: signs, multi-file headers, -q/-v, long counts ---- */
+    sys::vfs::put_file("/ht_a", b"aaa\nbbb\n");
+    sys::vfs::put_file("/ht_b", b"ccc\n");
+    sys::vfs::put_file("/ht_nl", b"xxx");
+    sys::vfs::put_file("/ht_e", b"");
+    h.expect_out("head.plus.n", "head -n +2 /c.txt", "line1\nline2\n");
+    h.expect_out("head.plus.c", "head -c +3 /c.txt", "lin");
+    h.expect_out("head.plus.zero", "head -n +0 /c.txt", "");
+    h.expect_out("tail.minus.n", "tail -n -2 /c.txt", "line3\nline4\n");
+    h.expect_out("head.multi.header", "head /ht_a /ht_b", "==> /ht_a <==\naaa\nbbb\n\n==> /ht_b <==\nccc\n");
+    h.expect_out("tail.multi.header", "tail /ht_a /ht_b", "==> /ht_a <==\naaa\nbbb\n\n==> /ht_b <==\nccc\n");
+    h.expect_out("head.multi.nonl", "head /ht_nl /ht_a", "==> /ht_nl <==\nxxx\n==> /ht_a <==\naaa\nbbb\n");
+    h.expect_out("head.multi.empty", "head /ht_e /ht_a", "==> /ht_e <==\n\n==> /ht_a <==\naaa\nbbb\n");
+    h.expect_out("head.multi.quiet", "head -q /ht_a /ht_b", "aaa\nbbb\nccc\n");
+    h.expect_out("head.multi.quiet_long", "head --quiet /ht_a /ht_b", "aaa\nbbb\nccc\n");
+    h.expect_out("head.multi.silent", "head --silent /ht_a /ht_b", "aaa\nbbb\nccc\n");
+    h.expect_out("head.v.single", "head -v /ht_b", "==> /ht_b <==\nccc\n");
+    h.expect_out("head.verbose", "head --verbose /ht_b", "==> /ht_b <==\nccc\n");
+    h.expect_out("head.qv.order", "head -qv /ht_a /ht_b", "==> /ht_a <==\naaa\nbbb\n\n==> /ht_b <==\nccc\n");
+    h.expect_out("head.vq.order", "head -vq /ht_a /ht_b", "aaa\nbbb\nccc\n");
+    h.expect_out("head.v.stdin", "cat /ht_b | head -v", "==> standard input <==\nccc\n");
+    h.expect_out("head.multi.stdin", "cat /ht_b | head /ht_a -", "==> /ht_a <==\naaa\nbbb\n\n==> standard input <==\nccc\n");
+    h.expect_out("head.vn1", "head -vn1 /ht_a", "==> /ht_a <==\naaa\n");
+    h.expect_out("head.qn1", "head -qn1 /ht_a", "aaa\n");
+    h.expect_out("head.long_lines_eq", "head --lines=2 /c.txt", "line1\nline2\n");
+    h.expect_out("head.long_lines_sp", "head --lines 2 /c.txt", "line1\nline2\n");
+    h.expect_out("head.long_bytes_eq", "head --bytes=3 /c.txt", "lin");
+    h.expect_out("tail.long_lines_plus", "tail --lines=+2 /c.txt", "line2\nline3\nline4\n");
+    h.expect_out("head.long_lines_allbut", "head --lines=-1 /c.txt", "line1\nline2\nline3\n");
+    h.expect_out("head.long_lines_plus2", "head --lines=+2 /c.txt", "line1\nline2\n");
+    h.expect_out("head.permute", "head /c.txt -n 1", "line1\n");
+    h.expect_out("tail.permute", "tail /c.txt -n 1", "line4\n");
+    h.expect_out("head.permute.quiet", "head /ht_a -q /ht_b", "aaa\nbbb\nccc\n");
+    h.expect("head.missing.multi", "head /nope /ht_b", 1, "head: /nope: no such file\n==> /ht_b <==\nccc\n");
+    h.expect("headc.dir", "head -c 1 /dir", 1, "head: /dir: is a directory\n");
+    h.expect("head.long_bad", "head --bogus /c.txt", 2, "head: unrecognized option '--bogus'\nusage: head [-n N|-c N|-N] [file...]\n");
+    h.expect("head.long_missing", "head --lines", 2, "head: option '--lines' requires an argument\nusage: head [-n N|-c N|-N] [file...]\n");
 }
 
 /// Odds and ends the shell promises: globbing, status shortcuts, cd/pwd,
