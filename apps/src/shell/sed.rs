@@ -1196,8 +1196,14 @@ fn match_group_quant_rec(
                 None => break,
             };
             if end == pos {
-                if ((count + 1) as u32) >= node.min {
-                    if let Some(r) = match_chain(prog, next, line, pos, nc, st, depth + 1) {
+                /* A zero-width repetition is only taken when the minimum
+                   repetition count still requires it.  Once the minimum is
+                   met, GNU keeps the earlier capture instead of overwriting
+                   it with an extra empty repetition. */
+                if (count as u32) < node.min {
+                    if let Some(r) = match_group_quant_rec(
+                        prog, node, next, line, end, nc, st, depth + 1, count + 1, limit,
+                    ) {
                         return Some(r);
                     }
                 }
@@ -1207,9 +1213,6 @@ fn match_group_quant_rec(
                 match_group_quant_rec(prog, node, next, line, end, nc, st, depth + 1, count + 1, limit)
             {
                 return Some(r);
-            }
-            if end <= pos {
-                break;
             }
             cap = end - 1;
         }
@@ -1752,7 +1755,7 @@ impl<'a> ParseCtx<'a> {
         Some(Addr { kind: A_RE, num: 0, re, ic, ml, step: 0 })
     }
 
-    fn parse_text_arg(&mut self) -> Option<(usize, usize)> {
+    fn parse_text_arg(&mut self) -> Option<(usize, usize, bool)> {
         while self.pos < self.buf.len()
             && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
         {
@@ -1762,9 +1765,12 @@ impl<'a> ParseCtx<'a> {
             self.fail("expected \\ after `a', `c' or `i'");
             return None;
         }
+        let mut no_text = false;
         if self.buf[self.pos] == b'\\' {
             self.pos += 1;
-            if self.pos < self.buf.len() && self.buf[self.pos] == b'\n' {
+            if self.pos >= self.buf.len() {
+                no_text = true;
+            } else if self.buf[self.pos] == b'\n' {
                 self.pos += 1;
             }
         }
@@ -1776,7 +1782,7 @@ impl<'a> ParseCtx<'a> {
                 self.pos += 1;
             }
         }
-        Some((start, self.pos - start))
+        Some((start, self.pos - start, no_text))
     }
 
     fn decode_y(&self, raw: &[u8], delim: u8, out: &mut [u8; 256]) -> Option<usize> {
@@ -2106,7 +2112,7 @@ impl<'a> ParseCtx<'a> {
                     } else {
                         C_CHANGE
                     };
-                    let (so, sl) = match self.parse_text_arg() {
+                    let (so, sl, no_text) = match self.parse_text_arg() {
                         Some(v) => v,
                         None => return false,
                     };
@@ -2116,6 +2122,9 @@ impl<'a> ParseCtx<'a> {
                     }
                     cmd.text_off = so as u16;
                     cmd.text_len = sl as u16;
+                    if no_text {
+                        cmd.flags |= 128;
+                    }
                 }
                 b's' => {
                     cmd.kind = C_SUB;
@@ -2166,6 +2175,7 @@ impl<'a> ParseCtx<'a> {
                     cmd.repl_off = roff as u16;
                     cmd.repl_len = rlen as u16;
                     let mut nth: u32 = 0;
+                    let mut seen_nth = false;
                     while self.pos < self.buf.len() {
                         let f = self.buf[self.pos];
                         if f == b' ' || f == b'\t' {
@@ -2215,10 +2225,24 @@ impl<'a> ParseCtx<'a> {
                                 cmd.text_len = (self.pos - start) as u16;
                             }
                             b'0'..=b'9' => {
-                                nth = nth.saturating_mul(10).saturating_add((f - b'0') as u32);
-                                if nth > 65535 {
-                                    self.fail("numeric flag too large");
+                                if seen_nth {
+                                    self.fail("multiple number options to `s' command");
                                     return false;
+                                }
+                                seen_nth = true;
+                                nth = (f - b'0') as u32;
+                                while self.pos < self.buf.len()
+                                    && self.buf[self.pos].is_ascii_digit()
+                                {
+                                    nth = nth.saturating_mul(10).saturating_add((self.buf[self.pos] - b'0') as u32);
+                                    self.pos += 1;
+                                }
+                                if nth == 0 {
+                                    self.fail("number option to `s' command may not be zero");
+                                    return false;
+                                }
+                                if nth > 65535 {
+                                    nth = 65535;
                                 }
                             }
                             _ => {
@@ -2897,22 +2921,23 @@ fn emit_list(out: &mut dyn Sink, st: &mut OutState, pat: &[u8], width: u32) {
 }
 
 fn emit_piece(out: &mut dyn Sink, st: &mut OutState, buf: &[u8], with_term: bool) {
-    if !buf.is_empty() || with_term {
-        if st.started && !st.ended_term {
-            out.write(&[st.term]);
-            st.ended_term = true;
-        }
-        if !buf.is_empty() {
-            out.write(buf);
-        }
-        if with_term {
-            out.write(&[st.term]);
-            st.ended_term = true;
-        } else {
-            st.ended_term = false;
-        }
-        st.started = true;
+    /* Even an empty piece without a terminator updates the output state:
+       GNU sed follows it with a terminator before the next piece (e.g.
+       `z;p` on an unterminated line yields one output delimiter). */
+    if st.started && !st.ended_term {
+        out.write(&[st.term]);
+        st.ended_term = true;
     }
+    if !buf.is_empty() {
+        out.write(buf);
+    }
+    if with_term {
+        out.write(&[st.term]);
+        st.ended_term = true;
+    } else {
+        st.ended_term = false;
+    }
+    st.started = true;
 }
 
 fn emit_text(out: &mut dyn Sink, st: &mut OutState, raw: &[u8], term: u8, with_term: bool) {
@@ -2923,9 +2948,22 @@ fn emit_text(out: &mut dyn Sink, st: &mut OutState, raw: &[u8], term: u8, with_t
         }
         let mut i = 0usize;
         while i < raw.len() {
-            if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
-                out.write(&[b'\n']);
-                i += 2;
+            if raw[i] == b'\\' {
+                if i + 1 < raw.len() {
+                    match gnu_escape(raw, i + 1) {
+                        Some((v, adv)) => {
+                            out.write(&[v]);
+                            i += 1 + adv;
+                        }
+                        None => {
+                            out.write(&[b'\\']);
+                            i += 1;
+                        }
+                    }
+                } else {
+                    /* An unescaped trailing backslash at end of script is dropped. */
+                    i += 1;
+                }
             } else {
                 out.write(&raw[i..i + 1]);
                 i += 1;
@@ -3234,10 +3272,14 @@ pub(super) fn cmd_sed(
                 core::ptr::copy_nonoverlapping(text.as_ptr(), sp.add(slen), text.len());
             }
             slen += text.len();
-            unsafe {
-                *sp.add(slen) = b'\n';
+            /* GNU joins -e/-f expressions with a newline, but does not append
+               one after the final expression (a trailing `a\` stays EOF). */
+            if ei + 1 < nexpr {
+                unsafe {
+                    *sp.add(slen) = b'\n';
+                }
+                slen += 1;
             }
-            slen += 1;
         } else {
             let arg = cmd.argv[expr_idx[ei]];
             let name = &arg[expr_off[ei]..];
@@ -3276,7 +3318,7 @@ pub(super) fn cmd_sed(
                         slen += n;
                     }
                     fs::close(f);
-                    if slen == 0 || unsafe { *sp.add(slen - 1) } != b'\n' {
+                    if ei + 1 < nexpr {
                         if slen >= SCRIPT_MAX {
                             puts(out, "sed: script too large (limit 8192 bytes)\n");
                             return 1;
@@ -3812,7 +3854,7 @@ fn flush_pending(
                 /* GNU `a` text is always terminated by a newline, even with -z. */
                 let tterm = if c.kind == C_APPEND { b'\n' } else { ost.term };
                 emit_text(out, ost, tx, tterm, true);
-            } else {
+            } else if (c.flags & 128) == 0 {
                 emit_piece(out, ost, b"", true);
             }
             pi += 1;
@@ -3843,6 +3885,9 @@ fn run_script(
     let mut pending = [0u16; MAX_CMDS];
     let hp = hold_ptr();
     let mut hlen = 0usize;
+    /* GNU tracks whether the hold space ends in a record delimiter; the
+       initial empty hold space is "terminated" just like a fresh line. */
+    let mut hnl = true;
     let mut runtime_rc = loaded.rc;
 
     let line_end = line_start + line_count;
@@ -4115,17 +4160,21 @@ fn run_script(
                             };
                             let tterm = ost.term;
                             emit_text(out, &mut ost, tx, tterm, true);
-                        } else {
+                        } else if (c.flags & 128) == 0 {
                             emit_piece(out, &mut ost, b"", true);
                         }
                     }
                     C_CHANGE => {
-                        if range_end_now && c.text_len > 0 {
-                            let tx = unsafe {
-                                core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
-                            };
-                            let tterm = ost.term;
-                            emit_text(out, &mut ost, tx, tterm, true);
+                        if range_end_now {
+                            if c.text_len > 0 {
+                                let tx = unsafe {
+                                    core::slice::from_raw_parts(script_ptr().add(c.text_off as usize), c.text_len as usize)
+                                };
+                                let tterm = ost.term;
+                                emit_text(out, &mut ost, tx, tterm, true);
+                            } else if (c.flags & 128) == 0 {
+                                emit_piece(out, &mut ost, b"", true);
+                            }
                         }
                         r.deleted = true;
                     }
@@ -4151,6 +4200,7 @@ fn run_script(
                                     }
                                 }
                                 hlen = plen;
+                                hnl = r.nl;
                             }
                             C_HOLD_APPEND => {
                                 if hlen + 1 + plen > PAT_MAX {
@@ -4164,6 +4214,7 @@ fn run_script(
                                     }
                                 }
                                 hlen += 1 + plen;
+                                hnl = r.nl;
                             }
                             C_GET_HOLD => {
                                 unsafe {
@@ -4172,6 +4223,7 @@ fn run_script(
                                     }
                                 }
                                 plen = hlen;
+                                r.nl = hnl;
                             }
                             C_GET_HOLD_APPEND => {
                                 if plen + 1 + hlen > PAT_MAX {
@@ -4185,6 +4237,7 @@ fn run_script(
                                     }
                                 }
                                 plen += 1 + hlen;
+                                r.nl = hnl;
                             }
                             C_EXCHANGE => {
                                 if plen > PAT_MAX || hlen > PAT_MAX {
@@ -4206,6 +4259,9 @@ fn run_script(
                                 let old_plen = plen;
                                 plen = hlen;
                                 hlen = old_plen;
+                                let old_nl = r.nl;
+                                r.nl = hnl;
+                                hnl = old_nl;
                             }
                             _ => {}
                         }

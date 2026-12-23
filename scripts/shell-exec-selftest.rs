@@ -1246,6 +1246,7 @@ fn main() {
     test_shell_posix_548(&mut h);
     test_shell_posix_549(&mut h);
     test_shell_posix_550(&mut h);
+    test_shell_posix_551(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9590,6 +9591,78 @@ fn test_shell_posix_550(h: &mut Harness) {
     h.expect("sed550.grp_bt_quant_alt_aa_g", "printf 'aa\\n' | sed 's/\\(a\\|aa\\)*a/<&>/g'", 0, "<aa>\n");
     h.expect("sed550.grp_bt_anchor_aa", "printf 'aa\\n' | sed 's/^\\(a*\\)\\1$/X/'", 0, "X\n");
     h.expect("sed550.grp_bt_abc_twice", "printf 'abcabc\\n' | sed 's/\\(abc\\)\\1/X/'", 0, "X\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_551(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("sed551.a_esc_space", "printf 'x\\n' | sed '1a a\\ b'", 0, "x\na b\n");
+    h.expect("sed551.a_esc_backslash", "printf 'x\\n' | sed '1a a\\\\b'", 0, "x\na\\b\n");
+    h.expect("sed551.a_esc_tab", "printf 'x\\n' | sed '1a a\\tb'", 0, "x\na\tb\n");
+    h.expect("sed551.a_esc_newline", "printf 'x\\n' | sed '1a a\\nb'", 0, "x\na\nb\n");
+    h.expect("sed551.a_esc_hex", "printf 'x\\n' | sed '1a a\\x41b'", 0, "x\naAb\n");
+    h.expect("sed551.a_esc_unknown", "printf 'x\\n' | sed '1a a\\qb'", 0, "x\naqb\n");
+    h.expect("sed551.a_esc_control", "printf 'x\\n' | sed '1a a\\cAb'", 0, "x\na\x01b\n");
+    h.expect("sed551.a_esc_numeric", "printf 'x\\n' | sed '1a a\\o101\\d066\\x43'", 0, "x\naABC\n");
+    h.expect("sed551.i_esc_space", "printf 'x\\n' | sed '1i a\\ b'", 0, "a b\nx\n");
+    h.expect("sed551.c_esc_space", "printf 'x\\n' | sed '1c a\\ b'", 0, "a b\n");
+    h.expect("sed551.a_trailing_bs", "printf 'x\\n' | sed '1a hello\\'", 0, "x\nhello\n");
+    h.expect("sed551.a_trailing_2bs", "printf 'x\\n' | sed '1a hello\\\\'", 0, "x\nhello\\\n");
+    h.expect("sed551.a_only_bs_eof", "printf 'x\\n' | sed '1a\\'", 0, "x\n");
+    h.expect("sed551.a_space_bs_eof", "printf 'x\\n' | sed '1a \\'", 0, "x\n");
+    h.expect("sed551.i_only_bs_eof", "printf 'x\\n' | sed '1i\\'", 0, "x\n");
+    h.expect("sed551.c_only_bs_eof", "printf 'x\\n' | sed '1c\\'", 0, "");
+    h.expect("sed551.a_2bs", "printf 'x\\n' | sed '1a\\\\'", 0, "x\n\n");
+    h.expect("sed551.i_2bs", "printf 'x\\n' | sed '1i\\\\'", 0, "\nx\n");
+    h.expect("sed551.c_2bs", "printf 'x\\n' | sed '1c\\\\'", 0, "\n");
+    h.expect("sed551.multi_e_a_text", "printf 'a\\nb\\n' | sed -e '1a\\' -e 'X'", 0, "a\nX\nb\n");
+    h.expect("sed551.multi_e_a_empty", "printf 'a\\nb\\n' | sed -e '1a\\' -e ''", 0, "a\n\nb\n");
+    h.expect("sed551.multi_2_a_bs", "printf 'a\\nb\\n' | sed -e '1a\\' -e '2a\\'", 0, "a\n2a\nb\n");
+    h.expect("sed551.one_e_a_bs", "printf 'a\\n' | sed -e '1a\\'", 0, "a\n");
+    h.expect("sed551.num_zero", "printf 'aaaa\\n' | sed 's/a/X/0'", 1, "sed: number option to `s' command may not be zero\n");
+    h.expect("sed551.num_00", "printf 'aaaa\\n' | sed 's/a/X/00'", 1, "sed: number option to `s' command may not be zero\n");
+    h.expect("sed551.num_01", "printf 'aaaa\\n' | sed 's/a/X/01'", 0, "Xaaa\n");
+    h.expect("sed551.num_multi", "printf 'aaaa\\n' | sed 's/a/X/1g2'", 1, "sed: multiple number options to `s' command\n");
+    h.expect("sed551.num_65536", "printf 'aaaa\\n' | sed 's/a/X/65536'", 0, "aaaa\n");
+    h.expect("sed551.num_65535", "printf 'aaaa\\n' | sed 's/a/X/65535'", 0, "aaaa\n");
+    h.expect("sed551.num_2g", "printf 'aaaa\\n' | sed 's/a/X/2g'", 0, "aXXX\n");
+    h.expect("sed551.num_g2", "printf 'aaaa\\n' | sed 's/a/X/g2'", 0, "aXXX\n");
+    h.expect("sed551.chomp_zpp", "printf 'abc' | sed -n 'z;p;p'", 0, "\n");
+    h.expect("sed551.chomp_zp", "printf 'abc' | sed 'z;p'", 0, "\n");
+    h.expect("sed551.chomp_zpp_auto", "printf 'abc' | sed 'z;p;p'", 0, "\n\n");
+    h.expect("sed551.chomp_plain_p", "printf 'abc' | sed -n 'p'", 0, "abc");
+    h.expect("sed551.chomp_gp", "printf 'abc' | sed -n 'g;p'", 0, "\n");
+    h.expect("sed551.chomp_Gp", "printf 'abc' | sed -n 'G;p'", 0, "abc\n\n");
+    h.expect("sed551.chomp_p_term", "printf 'abc\\n' | sed -n 'p'", 0, "abc\n");
+    h.expect("sed551.chomp_Hgp", "printf 'abc' | sed -n 'H;g;p'", 0, "\nabc");
+    h.expect("sed551.chomp_HxGp", "printf 'abc' | sed -n 'H;x;G;p'", 0, "\nabc\nabc");
+    h.expect("sed551.chomp_xp", "printf 'abc' | sed -n 'x;p'", 0, "\n");
+    h.expect("sed551.chomp_hgp", "printf 'abc' | sed -n 'h;g;p'", 0, "abc");
+    h.expect("sed551.chomp_xGp", "printf 'abc' | sed -n 'x;G;p'", 0, "\nabc");
+    h.expect("sed551.chomp_z_p_term", "printf 'abc\\n' | sed -n 'z;p'", 0, "\n");
+    h.expect("sed551.z_p_unterm", "printf 'abc\\n' | sed -z -n 'p'", 0, "abc\n");
+    h.expect("sed551.z_zp", "printf 'abc\\n' | sed -z 'z;p'", 0, "\0");
+    h.expect("sed551.z_zpp", "printf 'abc\\n' | sed -z 'z;p;p'", 0, "\0\0");
+    h.expect("sed551.z_Gp", "printf 'abc\\n' | sed -z 'G;p'", 0, "abc\n\0\0abc\n\0\0");
+    h.expect("sed551.z_Gp_term", "printf 'abc\\000' | sed -z 'G;p'", 0, "abc\0\0abc\0\0");
+    h.expect("sed551.z_Hgp", "printf 'abc\\n' | sed -z -n 'H;g;p'", 0, "\0abc\n");
+    h.expect("sed551.z_xp", "printf 'abc\\n' | sed -z -n 'x;p'", 0, "\0");
+    h.expect("sed551.rq_{2}_a", "printf 'abc\\n' | sed 's/\\(a*\\)\\{2\\}/<&>/'", 0, "<a>bc\n");
+    h.expect("sed551.rq_{2}_ag", "printf 'abc\\n' | sed 's/\\(a*\\)\\{2\\}/<&>/g'", 0, "<a>b<>c<>\n");
+    h.expect("sed551.rq_{2}_AbC", "printf 'AbC\\n' | sed 's/\\(a*\\)\\{2\\}/<&>/'", 0, "<>AbC\n");
+    h.expect("sed551.rq_{2}_AbCg", "printf 'AbC\\n' | sed 's/\\(a*\\)\\{2\\}/<&>/g'", 0, "<>A<>b<>C<>\n");
+    h.expect("sed551.rq_{2,3}_aa", "printf 'aa\\n' | sed 's/\\(a*\\)\\{2,3\\}/<&>/'", 0, "<aa>\n");
+    h.expect("sed551.rq_exact_aa", "printf 'aa\\n' | sed 's/\\(a\\)\\{2\\}/<&>/'", 0, "<aa>\n");
+    h.expect("sed551.rq_exact_cap", "printf 'aa\\n' | sed 's/\\(a\\)\\{2\\}/[\\1]/'", 0, "[a]\n");
+    h.expect("sed551.rq_{0,1}_aa", "printf 'aa\\n' | sed 's/\\(a*\\)\\{0,1\\}/<&>/'", 0, "<aa>\n");
+    h.expect("sed551.rq_ere_a", "printf 'abc\\n' | sed -E 's/(a*){2}/<&>/'", 0, "<a>bc\n");
+    h.expect("sed551.rq_ere_AbC", "printf 'AbC\\n' | sed -E 's/(a*){2}/<&>/'", 0, "<>AbC\n");
+    h.expect("sed551.rq_alt_aa", "printf 'aa\\n' | sed 's/\\(a\\|b\\)\\{2\\}/<&>/'", 0, "<aa>\n");
+    h.expect("sed551.multi_files_last", "mkdir -p /s551; printf 'a\\nb\\n' > /s551/f1; printf 'c\\nd\\n' > /s551/f2; sed -n '$p' /s551/f1 /s551/f2", 0, "d\n");
+    h.expect("sed551.multi_separate_first", "mkdir -p /s551; printf 'a\\nb\\n' > /s551/f1; printf 'c\\nd\\n' > /s551/f2; sed -s -n '1p' /s551/f1 /s551/f2", 0, "a\nc\n");
+    h.expect("sed551.inplace_bak_star", "mkdir -p /s551; printf 'a\\nb\\n' > /s551/f3; sed '-i*.bk' 's/a/X/' /s551/f3; cat /s551/f3; printf '|'; cat /s551/f3.bk", 0, "X\nb\n|a\nb\n");
 
     h.sh = Shell::new(0);
 }
