@@ -6940,6 +6940,10 @@ fn test_shell_posix_502(h: &mut Harness) {
     h.expect("od.addr_oct", "od -Ao -tx1 /odh502", 0, "0000000 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a\n0000014\n");
     h.expect("od.addr_bad", "od -Aq /odh502", 1, "od: invalid output address radix 'q'; it must be one character from [doxn]\n");
     h.expect("od.addr_long", "od --address-radix=x --format=x1 --width=4 --skip-bytes=2 --read-bytes=3 --output-duplicates /odh502", 0, "000002 6c 6c 6f\n000005\n");
+    h.expect("od.addr_multi_dec", "od -Ad2 /odh502", 0, "0000000 062550 066154 020157 067567 066162 005144\n0000012\n");
+    h.expect("od.addr_multi_hex_ignored", "od -Axf /odh502", 0, "000000 062550 066154 020157 067567 066162 005144\n00000c\n");
+    h.expect("od.addr_multi_bad_first", "od -Aqxyz /odh502", 1, "od: invalid output address radix 'q'; it must be one character from [doxn]\n");
+    h.expect("od.addr_long_multi", "od --address-radix=o2 /odh502", 0, "0000000 062550 066154 020157 067567 066162 005144\n0000014\n");
 
     /* ---- widths and numeric types ----------------------------------- */
     h.expect("od.w8", "od -An -tx1 -w8 /odh502", 0, " 68 65 6c 6c 6f 20 77 6f\n 72 6c 64 0a\n");
@@ -7347,6 +7351,13 @@ fn test_shell_posix_505(h: &mut Harness) {
     h.expect("xargs.zero_empty_input", "xargs -0 -a /sxe_505 printf '<%s>\\n'", 0, "<>\n");
     h.expect("xargs.zero_empty_r", "xargs -0 -r -a /sxe_505 echo", 0, "");
     h.expect("xargs.zero_n2", "printf 'a\\0b\\0c\\0' | xargs -0 -n2 echo", 0, "a b\nc\n");
+    h.expect("xargs.delim_nul_cut", "printf 'a\\0b c\\0' | xargs -d ' ' -n1 printf '<%s>\\n'", 0, "<a>\n<c>\n");
+    h.expect("xargs.delim_nul_cut_lines", "printf 'ab\\0cd\\n' | xargs -d '\\n' -n1 printf '<%s>\\n'", 0, "<ab>\n");
+    h.expect("xargs.I_nul_warn", "printf 'a\\0b\\nc\\0d\\ne\\n' | xargs -I @ printf '[%s]\\n' @", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n[a]\n[c]\n[e]\n");
+    h.expect("xargs.I_nul_quotes", "printf 'a\\0\\x27b\\x27\\nc\\n' | xargs -I @ printf '[%s]\\n' @", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n[a]\n[c]\n");
+    h.expect("xargs.I_nul_unmatched", "printf 'a\\0\\x27b\\nc\\n' | xargs -I @ printf '[%s]\\n' @", 1, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\nxargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
+    h.expect("xargs.I_nul_cont", "printf 'a\\0\\\\\\nb\\n' | xargs -I @ printf '[%s]\\n' @", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n[a]\n");
+    h.expect("xargs.I_nul_empty_first", "printf '\\0abc\\n' | xargs -I @ printf '[%s]\\n' @", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n[]\n");
     h.expect("xargs.delim_colon", "xargs -d : -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
     h.expect("xargs.delim_colon_attached", "xargs -d: -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");
     h.expect("xargs.delim_long", "xargs --delimiter=: -a /sxd_505 printf '<%s>\\n'", 0, "<a>\n<b>\n<>\n<c>\n");

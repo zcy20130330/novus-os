@@ -423,7 +423,11 @@ fn parse_type_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
 }
 
 fn set_radix(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
-    if arg.len() == 1 {
+    /* GNU od's `-A`/`--address-radix` parses only the first character and
+     * silently ignores any trailing ones (`-Ad2`, `-Axf`, `-Axxxx` all mean
+     * d/x/x respectively).  Legacy scripts use trailing digits for width
+     * hints, so rejecting a longer argument broke working invocations. */
+    if !arg.is_empty() {
         match arg[0] {
             b'd' => {
                 p.radix = Radix::Dec;
@@ -449,7 +453,9 @@ fn set_radix(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
         }
     }
     puts(out, "od: invalid output address radix '");
-    putb(out, arg);
+    if !arg.is_empty() {
+        out.write(&[arg[0]]);
+    }
     puts(out, "'; it must be one character from [doxn]\n");
     false
 }

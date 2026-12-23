@@ -525,6 +525,26 @@ fn parse_default(
     Ok(Parsed { nitems })
 }
 
+const NUL_WARNING: &[u8] = b"xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n";
+
+/// GNU xargs passes arguments as C strings: in literal delimiter mode (with
+/// a non-NUL delimiter) an embedded NUL cuts the item short at that byte,
+/// while the delimiter still ends the item.
+fn delim_item_len(start: usize, len: usize, delim: u8) -> usize {
+    if delim == 0 {
+        return len;
+    }
+    let d = data_ptr();
+    let mut k = 0usize;
+    while k < len {
+        if unsafe { *d.add(start + k) } == 0 {
+            return k;
+        }
+        k += 1;
+    }
+    len
+}
+
 /* Literal delimiter mode (`-0` / `-d`): every delimiter finishes one item,
  * including empty items between consecutive delimiters; no quotes or
  * backslashes are special. */
@@ -542,10 +562,11 @@ fn parse_delim(
     let mut line_no: u16 = 0;
     while i < data_len && !stop {
         if unsafe { *d.add(i) } == delim {
-            if is_eof_slice(d, start, i - start, eof) {
+            let ilen = delim_item_len(start, i - start, delim);
+            if is_eof_slice(d, start, ilen, eof) {
                 stop = true;
             } else {
-                push_item(start, i - start, line_no, &mut nitems, out)?;
+                push_item(start, ilen, line_no, &mut nitems, out)?;
                 line_no = line_no.saturating_add(1);
             }
             start = i + 1;
@@ -553,10 +574,11 @@ fn parse_delim(
         i += 1;
     }
     if !stop && start < data_len {
-        if is_eof_slice(d, start, data_len - start, eof) {
+        let ilen = delim_item_len(start, data_len - start, delim);
+        if is_eof_slice(d, start, ilen, eof) {
             /* logical EOF stops before adding this last item */
         } else {
-            push_item(start, data_len - start, line_no, &mut nitems, out)?;
+            push_item(start, ilen, line_no, &mut nitems, out)?;
         }
     }
     Ok(Parsed { nitems })
@@ -576,6 +598,7 @@ fn parse_replace_lines(
     let mut w = 0usize;
     let mut nitems = 0usize;
     let mut stopped = false;
+    let mut warned_nul = false;
     while r < data_len && !stopped {
         /* Blank physical lines (spaces/tabs only, or empty) are skipped. */
         while r < data_len {
@@ -597,15 +620,28 @@ fn parse_replace_lines(
         let mut cur_len = 0usize;
         let mut quote = 0u8;
         let mut done = false;
+        let mut trunc = false;
         while r < data_len && !done {
             let c = unsafe { *d.add(r) };
+            if c == 0 {
+                /* GNU -I treats each physical line as a C string: warn once,
+                 * stop appending at the first NUL, but still syntax-check
+                 * quotes/continuations in the tail of the line. */
+                if !warned_nul {
+                    errs(out, NUL_WARNING);
+                    warned_nul = true;
+                }
+                trunc = true;
+                r += 1;
+                continue;
+            }
             if quote == b'\'' || quote == b'"' {
                 if c == b'\n' {
                     return unmatched(quote, out);
                 }
                 if c == quote {
                     quote = 0;
-                } else {
+                } else if !trunc {
                     unsafe {
                         *d.add(w) = c;
                     }
@@ -625,18 +661,22 @@ fn parse_replace_lines(
                     let nxt = unsafe { *d.add(r + 1) };
                     /* backslash-newline keeps the newline in the item and
                      * continues onto the next physical line. */
-                    unsafe {
-                        *d.add(w) = nxt;
+                    if !trunc {
+                        unsafe {
+                            *d.add(w) = nxt;
+                        }
+                        w += 1;
+                        cur_len += 1;
                     }
-                    w += 1;
-                    cur_len += 1;
                     r += 2;
                 } else {
-                    unsafe {
-                        *d.add(w) = b'\\';
+                    if !trunc {
+                        unsafe {
+                            *d.add(w) = b'\\';
+                        }
+                        w += 1;
+                        cur_len += 1;
                     }
-                    w += 1;
-                    cur_len += 1;
                     r += 1;
                 }
                 continue;
@@ -646,11 +686,13 @@ fn parse_replace_lines(
                 r += 1;
                 continue;
             }
-            unsafe {
-                *d.add(w) = c;
+            if !trunc {
+                unsafe {
+                    *d.add(w) = c;
+                }
+                w += 1;
+                cur_len += 1;
             }
-            w += 1;
-            cur_len += 1;
             r += 1;
         }
         if quote != 0 {
