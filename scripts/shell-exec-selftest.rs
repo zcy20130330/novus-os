@@ -1727,7 +1727,7 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("tail.plus", "tail -n +2 /c.txt", "line2\nline3\nline4\n");
     h.expect_out("wc.c", "wc -c /c.txt", "24 /c.txt\n");
     h.expect_out("wc.w", "wc -w /c.txt", "4 /c.txt\n");
-    h.expect_out("wc.all", "wc /c.txt", "4 4 24 /c.txt\n");
+    h.expect_out("wc.all", "wc /c.txt", " 4  4 24 /c.txt\n");
     h.expect_out("wc.redir", "wc -l < /c.txt", "4\n");
     h.expect_out("cat.missing", "cat /nope", "cat: /nope: no such file\n");
     h.expect_rc("cat.missing.rc", "cat /nope", 1);
@@ -1744,9 +1744,34 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("wc.long_bytes", "wc --bytes /c.txt", "24 /c.txt\n");
     h.expect_out("wc.long_chars", "wc --chars /c.txt", "24 /c.txt\n");
     h.expect_out("wc.long_max_line", "wc --max-line-length /c.txt", "5 /c.txt\n");
-    h.expect_out("wc.long_combo", "wc --lines --words /c.txt", "4 4 /c.txt\n");
+    h.expect_out("wc.long_combo", "wc --lines --words /c.txt", " 4  4 /c.txt\n");
     h.expect_out("wc.long_after_file", "wc /c.txt --bytes", "24 /c.txt\n");
     h.expect("wc.long_bad", "wc --bogus /c.txt", 2, "wc: unrecognized option '--bogus'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
+
+    /* ---- wc column alignment (GNU number_width from regular sizes) ---- */
+    h.expect_out("wc.align.default", "printf '1234567890\\n' > /wa1; wc /wa1", " 1  1 11 /wa1\n");
+    h.expect_out("wc.align.single_col", "wc -l /wa1", "1 /wa1\n");
+    h.expect_out("wc.align.multi_col", "wc -lc /wa1", " 1 11 /wa1\n");
+    h.expect_out("wc.align.multi_file", "printf 'a\\n' > /wa2; printf '123456789\\n' > /wa3; wc /wa2 /wa3", " 1  1  2 /wa2\n 1  1 10 /wa3\n 2  2 12 total\n");
+    h.expect_out("wc.align.multi_lines", "wc -l /wa2 /wa3", " 1 /wa2\n 1 /wa3\n 2 total\n");
+    h.expect_out("wc.align.sum_width", "printf '12345678' > /wa4; printf '123456789' > /wa5; wc -c /wa4 /wa5", " 8 /wa4\n 9 /wa5\n17 total\n");
+    h.expect_out("wc.align.stdin_multi", "printf 'ab\\n' | wc -l -c", "      1       3\n");
+
+    /* ---- head/tail GNU count suffixes and overflow refusal ---- */
+    h.expect_out("head.suffix.b", "printf '%02048d' 7 > /hs56; head -c 1b /hs56 | wc -c", "512\n");
+    h.expect_out("head.suffix.k", "head -c 1k /hs56 | wc -c", "1024\n");
+    h.expect_out("head.suffix.KB", "head -c 1KB /hs56 | wc -c", "1000\n");
+    h.expect_out("head.suffix.KiB", "head -c 1KiB /hs56 | wc -c", "1024\n");
+    h.expect_out("head.suffix.2b", "head -c 2b /hs56 | wc -c", "1024\n");
+    h.expect_out("head.suffix.M", "head -c 1M /hs56 | wc -c", "2048\n");
+    h.expect_out("head.suffix.minus", "head -c -1b /hs56 | wc -c", "1536\n");
+    h.expect_out("tail.suffix.kB", "tail -c 1kB /hs56 | wc -c", "1000\n");
+    h.expect_out("head.suffix.long", "head --bytes=1kB /hs56 | wc -c", "1000\n");
+    h.expect_out("head.suffix.n", "seq 1 1200 > /hs56l; head -n 1k /hs56l | wc -l", "1024\n");
+    h.expect_out("tail.suffix.nkB", "tail -n 1kB /hs56l | wc -l", "1000\n");
+    h.expect_out("head.suffix.n2b", "head -n 2b /hs56l | wc -l", "1024\n");
+    h.expect("head.bad.overflow", "head -n 99999999999999999999 /c.txt", 2, "head: invalid number of lines: '99999999999999999999'\nusage: head [-n N|-c N|-N] [file...]\n");
+    h.expect("head.bad.suffix", "head -c 1Z /c.txt", 2, "head: invalid number of bytes: '1Z'\nusage: head [-n N|-c N|-N] [file...]\n");
 
     /* ---- head/tail: signs, multi-file headers, -q/-v, long counts ---- */
     sys::vfs::put_file("/ht_a", b"aaa\nbbb\n");
@@ -1971,7 +1996,7 @@ fn test_shell_posix_452(h: &mut Harness) {
     /* ---- wc on a directory ---- */
     h.expect("wc2.dir", "wc /lsd", 1, "wc: /lsd: is a directory\n");
     h.expect("wc2.missing", "wc /nope", 1, "wc: /nope: no such file\n");
-    h.expect("wc2.dir.and.file", "wc -l /lsd /c.txt", 1, "wc: /lsd: is a directory\n4 /c.txt\n");
+    h.expect("wc2.dir.and.file", "wc -l /lsd /c.txt", 1, "wc: /lsd: is a directory\n      4 /c.txt\n");
     h.expect_out("wc2.file", "wc -l /c.txt", "4 /c.txt\n");
 
     /* ---- tilde expansion in ordinary words ---- */

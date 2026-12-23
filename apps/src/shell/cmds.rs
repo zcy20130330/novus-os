@@ -5373,44 +5373,124 @@ struct WcSel {
     max_line: bool,
 }
 
-fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]>) {
+fn wc_decimal_width(mut v: u64) -> usize {
+    let mut w = 1usize;
+    while v >= 10 {
+        v /= 10;
+        w += 1;
+    }
+    w
+}
+
+fn wc_put_padded(out: &mut dyn Sink, v: u64, width: usize) {
+    let mut d = wc_decimal_width(v);
+    while d < width {
+        putc(out, b' ');
+        d += 1;
+    }
+    put_dec(out, v);
+}
+
+fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]>, width: usize) {
     let mut first = true;
     if sel.lines {
-        put_dec(out, c.lines);
+        wc_put_padded(out, c.lines, width);
         first = false;
     }
     if sel.words {
         if !first {
             putc(out, b' ');
         }
-        put_dec(out, c.words);
+        wc_put_padded(out, c.words, width);
         first = false;
     }
     if sel.chars {
         if !first {
             putc(out, b' ');
         }
-        put_dec(out, c.chars);
+        wc_put_padded(out, c.chars, width);
         first = false;
     }
     if sel.bytes {
         if !first {
             putc(out, b' ');
         }
-        put_dec(out, c.bytes);
+        wc_put_padded(out, c.bytes, width);
         first = false;
     }
     if sel.max_line {
         if !first {
             putc(out, b' ');
         }
-        put_dec(out, c.max_line);
+        wc_put_padded(out, c.max_line, width);
     }
     if let Some(n) = name {
         putc(out, b' ');
         putb(out, n);
     }
     putc(out, b'\n');
+}
+
+/// GNU `wc` aligns every numeric column to one width derived from the input
+/// sizes: the sum of all regular file sizes seen by `stat`, rounded up to the
+/// digits of that total; non-regular inputs (pipes, directories) request the
+/// historical 7-column minimum. The single-file/single-column case is
+/// special-cased to width 1, which is why `wc -l f` has no leading space while
+/// `wc f` and `wc -l f g` do. This replaces the previous unaligned output
+/// (`2 2 4 a` / `1 1 10 b` instead of GNU's column-aligned table).
+fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel) -> usize {
+    let mut nfiles = 0usize;
+    for k in 1..cmd.argc {
+        if !arg_is_opt(opt_mask, k) {
+            nfiles += 1;
+        }
+    }
+    let implicit_stdin = nfiles == 0;
+    if implicit_stdin {
+        nfiles = 1;
+    }
+    let cols = usize::from(sel.lines)
+        + usize::from(sel.words)
+        + usize::from(sel.chars)
+        + usize::from(sel.bytes)
+        + usize::from(sel.max_line);
+    if nfiles == 1 && cols == 1 {
+        return 1;
+    }
+    let mut min_width = 1usize;
+    let mut regular_total = 0u64;
+    if implicit_stdin {
+        min_width = 7;
+    } else {
+        for k in 1..cmd.argc {
+            if arg_is_opt(opt_mask, k) {
+                continue;
+            }
+            let a = cmd.argv[k];
+            if a == b"-" {
+                min_width = 7;
+                continue;
+            }
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(a, &mut abs);
+            if n == 0 {
+                continue;
+            }
+            let ap = to_str(&abs[..n]);
+            match fs::stat(ap) {
+                Some(st) if st.mode == fs::MODE_FILE => {
+                    regular_total = regular_total.saturating_add(st.size);
+                }
+                Some(_) => min_width = 7,
+                None => {}
+            }
+        }
+    }
+    let mut width = wc_decimal_width(regular_total);
+    if width < min_width {
+        width = min_width;
+    }
+    width
 }
 
 /* `wc -l` is the way everyone asks "how many lines is this", but the command
@@ -5525,6 +5605,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
         Ok(v) => v,
         Err(code) => return code,
     };
+    let width = wc_number_width(shell, cmd, opt_mask, sel);
     let mut any_file = false;
     for k in 1..cmd.argc {
         if !arg_is_opt(opt_mask, k) {
@@ -5543,7 +5624,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             c.feed(&buf[..r]);
         }
         c.finish_line_width();
-        print_wc_line(out, &c, sel, None);
+        print_wc_line(out, &c, sel, None, width);
         return 0;
     }
     let mut status = 0;
@@ -5570,7 +5651,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             c.finish_line_width();
             files += 1;
             total.merge_total(&c);
-            print_wc_line(out, &c, sel, Some(b"-"));
+            print_wc_line(out, &c, sel, Some(b"-"), width);
             continue;
         }
         let mut abs = [0u8; PATH_MAX];
@@ -5629,10 +5710,10 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
         c.finish_line_width();
         files += 1;
         total.merge_total(&c);
-        print_wc_line(out, &c, sel, Some(a));
+        print_wc_line(out, &c, sel, Some(a), width);
     }
     if files > 1 {
-        print_wc_line(out, &total, sel, Some(b"total"));
+        print_wc_line(out, &total, sel, Some(b"total"), width);
     }
     status
 }
@@ -6011,24 +6092,46 @@ enum HTMode {
     BytesAllBut(usize),
 }
 
-/// `[+-]?digits`. An empty tail, a letter, or a sign in the middle is not a
-/// count and stays an error.
+/// `[+-]?digits[suffix]`, the count syntax GNU `head`/`tail` accept.
+/// Suffixes follow coreutils' human-count table: `b` is 512-byte blocks,
+/// bare `k`/`K` (and `KiB`) are powers of 1024, and `kB`/`KB`/`MB`/`GB`...
+/// are powers of 1000. Overflow is refused instead of wrapping to a small
+/// count, which used to make `head -n 99999999999999999999` look like it
+/// asked for a few lines.
 fn signed_num(b: &[u8]) -> Option<(Sign, usize)> {
     let (sign, digits) = match b.first() {
         Some(b'+') => (Sign::Plus, &b[1..]),
         Some(b'-') => (Sign::Minus, &b[1..]),
         _ => (Sign::Plain, b),
     };
-    if digits.is_empty() {
+    let mut i = 0usize;
+    let mut v: u128 = 0;
+    while i < digits.len() && digits[i].is_ascii_digit() {
+        v = v.checked_mul(10)?.checked_add((digits[i] - b'0') as u128)?;
+        i += 1;
+    }
+    if i == 0 {
         return None;
     }
-    let mut v = 0usize;
-    for &c in digits.iter() {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        v = v * 10 + (c - b'0') as usize;
-    }
+    let mult: u128 = match &digits[i..] {
+        b"" => 1,
+        b"b" => 512,
+        b"k" | b"K" | b"KiB" => 1024,
+        b"kB" | b"KB" => 1000,
+        b"m" | b"M" | b"MiB" => 1024 * 1024,
+        b"mB" | b"MB" => 1000 * 1000,
+        b"G" | b"GiB" => 1024 * 1024 * 1024,
+        b"GB" => 1000 * 1000 * 1000,
+        b"T" | b"TiB" => 1024u128 * 1024 * 1024 * 1024,
+        b"TB" => 1000u128 * 1000 * 1000 * 1000,
+        b"P" | b"PiB" => 1024u128 * 1024 * 1024 * 1024 * 1024,
+        b"PB" => 1000u128 * 1000 * 1000 * 1000 * 1000,
+        b"E" | b"EiB" => 1024u128 * 1024 * 1024 * 1024 * 1024 * 1024,
+        b"EB" => 1000u128 * 1000 * 1000 * 1000 * 1000 * 1000,
+        _ => return None,
+    };
+    let total = v.checked_mul(mult)?;
+    let v = usize::try_from(total).ok()?;
     Some((sign, v))
 }
 
