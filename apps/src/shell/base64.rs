@@ -14,7 +14,7 @@
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
 
-const BASE64_USAGE: &[u8] = b"usage: base64 [-d] [-i] [-w COLS] [FILE]\n";
+const BASE64_TRY: &[u8] = b"Try 'base64 --help' for more information.\n";
 const BASE64_HELP_USAGE: &[u8] = b"Usage: base64 [OPTION]... [FILE]\n";
 
 /// GNU long options, in table order.  Unique prefixes are accepted
@@ -260,8 +260,8 @@ pub(super) fn cmd_base64(
                     puts(out, "base64: unrecognized option '--");
                     putb(out, body);
                     puts(out, "'\n");
-                    out.write(BASE64_USAGE);
-                    return 2;
+                    out.write(BASE64_TRY);
+                    return 1;
                 }
             };
             if canon == b"decode" || canon == b"ignore-garbage" || canon == b"help"
@@ -271,8 +271,8 @@ pub(super) fn cmd_base64(
                     puts(out, "base64: option '--");
                     putb(out, canon);
                     puts(out, "' doesn't allow an argument\n");
-                    out.write(BASE64_USAGE);
-                    return 2;
+                    out.write(BASE64_TRY);
+                    return 1;
                 }
                 if canon == b"decode" {
                     decode = true;
@@ -289,20 +289,18 @@ pub(super) fn cmd_base64(
                     None => {
                         if i + 1 >= cmd.argc {
                             puts(out, "base64: option '--wrap' requires an argument\n");
-                            out.write(BASE64_USAGE);
-                            return 2;
+                            out.write(BASE64_TRY);
+                            return 1;
                         }
                         i += 1;
                         cmd.argv[i]
                     }
                 };
                 match parse_wrap(val) {
-                    Some(w) => wrap = w,
-                    None => {
-                        puts(out, "base64: invalid wrap size: '");
-                        putb(out, val);
-                        puts(out, "'\n");
-                        return 2;
+                    Ok(w) => wrap = w,
+                    Err(e) => {
+                        bad_wrap(out, val, e);
+                        return 1;
                     }
                 }
             }
@@ -321,19 +319,17 @@ pub(super) fn cmd_base64(
                         } else {
                             if i + 1 >= cmd.argc {
                                 puts(out, "base64: option requires an argument -- 'w'\n");
-                                out.write(BASE64_USAGE);
-                                return 2;
+                                out.write(BASE64_TRY);
+                                return 1;
                             }
                             i += 1;
                             cmd.argv[i]
                         };
                         match parse_wrap(val) {
-                            Some(w) => wrap = w,
-                            None => {
-                                puts(out, "base64: invalid wrap size: '");
-                                putb(out, val);
-                                puts(out, "'\n");
-                                return 2;
+                            Ok(w) => wrap = w,
+                            Err(e) => {
+                                bad_wrap(out, val, e);
+                                return 1;
                             }
                         }
                         j = a.len();
@@ -343,8 +339,8 @@ pub(super) fn cmd_base64(
                         puts(out, "base64: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(BASE64_USAGE);
-                        return 2;
+                        out.write(BASE64_TRY);
+                        return 1;
                     }
                 }
                 j += 1;
@@ -388,7 +384,7 @@ pub(super) fn cmd_base64(
         puts(out, "base64: extra operand '");
         putb(out, x);
         puts(out, "'\n");
-        out.write(BASE64_USAGE);
+        out.write(BASE64_TRY);
         return 1;
     }
 
@@ -518,16 +514,45 @@ pub(super) fn cmd_base64(
     rc
 }
 
-fn parse_wrap(v: &[u8]) -> Option<usize> {
-    if v.is_empty() {
-        return None;
+enum WrapErr {
+    Invalid,
+    Overflow,
+}
+
+fn parse_wrap(v: &[u8]) -> Result<usize, WrapErr> {
+    let mut i = 0usize;
+    while i < v.len() && (v[i] == b' ' || v[i] == b'\t' || v[i] == b'\n'
+        || v[i] == b'\r' || v[i] == b'\x0b' || v[i] == b'\x0c')
+    {
+        i += 1;
     }
-    let mut n: usize = 0;
-    for &c in v {
-        if !(b'0'..=b'9').contains(&c) {
-            return None;
+    if i < v.len() && v[i] == b'+' {
+        i += 1;
+    }
+    if i >= v.len() {
+        return Err(WrapErr::Invalid);
+    }
+    let mut n: u128 = 0;
+    while i < v.len() {
+        let c = v[i];
+        if c < b'0' || c > b'9' {
+            return Err(WrapErr::Invalid);
         }
-        n = n.checked_mul(10)?.checked_add((c - b'0') as usize)?;
+        n = n * 10 + (c - b'0') as u128;
+        if n > usize::MAX as u128 {
+            return Err(WrapErr::Overflow);
+        }
+        i += 1;
     }
-    Some(n)
+    Ok(n as usize)
+}
+
+fn bad_wrap(out: &mut dyn Sink, val: &[u8], err: WrapErr) {
+    puts(out, "base64: invalid wrap size: '");
+    putb(out, val);
+    puts(out, "'");
+    if let WrapErr::Overflow = err {
+        puts(out, ": Value too large for defined data type");
+    }
+    puts(out, "\n");
 }

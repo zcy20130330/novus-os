@@ -18,6 +18,7 @@ use super::unexpand::cmd_unexpand;
 use super::paste::cmd_paste;
 use super::tee::cmd_tee;
 use super::comm::cmd_comm;
+use super::base32::cmd_base32;
 use super::base64::cmd_base64;
 use super::pathops::{cmd_basename, cmd_dirname};
 use super::rev::cmd_rev;
@@ -9180,6 +9181,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("truncate", cmd_truncate),
     ("split", cmd_split),
     ("base64", cmd_base64),
+    ("base32", cmd_base32),
     ("nl", cmd_nl),
     ("md5sum", cmd_md5sum),
     ("sha1sum", cmd_sha1sum),

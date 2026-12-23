@@ -38,6 +38,7 @@ mod paste;
 mod tee;
 mod cksum;
 mod comm;
+mod base32;
 mod base64;
 mod pathops;
 mod nl;

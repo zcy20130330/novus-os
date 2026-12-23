@@ -1366,6 +1366,7 @@ fn main() {
     test_shell_posix_557(&mut h);
     test_shell_posix_558(&mut h);
     test_shell_posix_559(&mut h);
+    test_shell_posix_571(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6022,31 +6023,55 @@ fn test_shell_posix_492(h: &mut Harness) {
     h.expect("fold.backspace", "printf 'ab\\bcd\\n' | fold -w3", 0, "ab\x08cd\n");
     h.expect("fold.cr", "printf 'a\\rbc\\n' | fold -w2", 0, "a\rbc\n");
     h.expect("fold.bytes_tab", "printf 'a\\tb\\n' | fold -b -w2", 0, "a\t\nb\n");
+    h.expect("fold.bytes_cluster", "printf 'abcdef\\n' | fold -bw2", 0, "ab\ncd\nef\n");
     h.expect("fold.long_opt", "printf 'abcdef\\n' | fold --width=4", 0,
              "abcd\nef\n");
+    h.expect("fold.long_prefix", "printf 'abcdef\\n' | fold --w=2", 0,
+             "ab\ncd\nef\n");
     h.expect("fold.attached", "printf 'abcdef\\n' | fold -w4", 0, "abcd\nef\n");
     h.expect("fold.cluster", "printf 'a b c\\n' | fold -sw3", 0, "a \nb c\n");
     h.expect("fold.double_dash", "printf 'abcd\\n' | fold -w2 --", 0, "ab\ncd\n");
+    h.expect("fold.width_plus", "printf 'abcdef\\n' | fold -w +3", 0, "abc\ndef\n");
     h.expect("fold.file", "printf 'abcdef\\n' > /fold1; fold -w3 /fold1", 0,
              "abc\ndef\n");
     h.expect("fold.multi", "printf 'ab\\n' > /fold2; printf 'cdef\\n' > /fold3; fold -w3 /fold2 /fold3",
              0, "ab\ncde\nf\n");
+    h.expect("fold.multi_no_nl", "printf 'ab' > /foldA; printf 'cd\\n' > /foldB; fold -w3 /foldA /foldB",
+             0, "abcd\n");
+    h.expect("fold.multi_tail_no_nl", "printf 'ab\\n' > /foldA; printf 'cd' > /foldB; fold -w3 /foldA /foldB",
+             0, "ab\ncd");
+    h.expect("fold.dash_no_nl", "printf 'ab' > /foldA; printf 'cd\\n' | fold -w3 /foldA -",
+             0, "abcd\n");
     h.expect("fold.stdin_dash", "printf 'abcd\\n' | fold -w2 -", 0, "ab\ncd\n");
     h.expect("fold.missing_then_valid", "printf 'abcd\\n' > /fold4; fold -w2 /nope_fold /fold4",
              1, "fold: /nope_fold: no such file\nab\ncd\n");
-    h.expect("fold.unknown_opt", "fold -q", 2,
-             "fold: invalid option -- 'q'\nusage: fold [-bs] [-w WIDTH] [FILE...]\n");
-    h.expect("fold.unknown_long", "fold --bogus", 2,
-             "fold: unrecognized option '--bogus'\nusage: fold [-bs] [-w WIDTH] [FILE...]\n");
+    h.expect("fold.unknown_opt", "fold -q", 1,
+             "fold: invalid option -- 'q'\nTry 'fold --help' for more information.\n");
+    h.expect("fold.unknown_long", "fold --bogus", 1,
+             "fold: unrecognized option '--bogus'\nTry 'fold --help' for more information.\n");
+    h.expect("fold.flag_arg", "fold --bytes=x", 1,
+             "fold: option '--bytes' doesn't allow an argument\nTry 'fold --help' for more information.\n");
     h.expect("fold.bad_width_zero", "fold -w0", 1,
-             "fold: invalid number of columns: '0'\n");
+             "fold: invalid number of columns: '0': Numerical result out of range\n");
     h.expect("fold.bad_width_text", "fold -w abc", 1,
              "fold: invalid number of columns: 'abc'\n");
-    h.expect("fold.missing_width", "fold -w", 2,
-             "fold: option requires an argument -- 'w'\nusage: fold [-bs] [-w WIDTH] [FILE...]\n");
-    h.expect("fold.missing_file", "fold /nope_fold", 1,
-             "fold: /nope_fold: no such file\n");
+    h.expect("fold.bad_width_trailing", "fold -w '3 '", 1,
+             "fold: invalid number of columns: '3 '\n");
+    h.expect("fold.bad_width_overflow", "fold -w 999999999999999999999", 1,
+             "fold: invalid number of columns: '999999999999999999999': Value too large for defined data type\n");
+    h.expect("fold.bad_width_cap", "fold -w 16385", 1,
+             "fold: invalid number of columns: '16385'\n");
+    h.expect("fold.missing_width", "fold -w", 1,
+             "fold: option requires an argument -- 'w'\nTry 'fold --help' for more information.\n");
+    h.expect("fold.missing_long_width", "fold --width", 1,
+             "fold: option '--width' requires an argument\nTry 'fold --help' for more information.\n");
+    h.expect("fold.missing_file", "fold /nope_fold", 1, "fold: /nope_fold: no such file\n");
     h.expect("fold.dir", "fold /", 1, "fold: /: is a directory\n");
+    h.expect("fold.help", "fold --help", 0,
+             "Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n");
+    h.expect("fold.help_prefix", "fold --h", 0,
+             "Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n");
+    h.expect("fold.version", "fold --version", 0, "fold (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);
 }
@@ -6277,6 +6302,10 @@ fn test_shell_posix_496(h: &mut Harness) {
     h.expect("b64.wrap2", "base64 -w 2 /b1", 0, "aG\nVs\nbG\n8=\n");
     h.expect("b64.wrap_long_opt", "base64 --wrap=3 /b1", 0, "aGV\nsbG\n8=\n");
     h.expect("b64.wrap_long_sep", "base64 --wrap 3 /b1", 0, "aGV\nsbG\n8=\n");
+    h.expect("b64.wrap_plus", "printf 'hello' | base64 -w +4", 0, "aGVs\nbG8=\n");
+    h.expect("b64.wrap_lead_space", "base64 -w ' 4' /b1", 0, "aGVs\nbG8=\n");
+    h.expect("b64.overflow_wrap", "base64 -w 999999999999999999999 /b1", 1,
+             "base64: invalid wrap size: '999999999999999999999': Value too large for defined data type\n");
     h.expect("b64.options_after", "base64 /b1 -w0", 0, "aGVsbG8=");
     h.expect("b64.stdin_dash", "printf 'hi' | base64 -", 0, "aGk=\n");
     h.expect("b64.long_opt_cluster", "printf '!@#' | base64 --decode --ignore-garbage", 0, "");
@@ -6308,14 +6337,14 @@ fn test_shell_posix_496(h: &mut Harness) {
     h.expect("b64.dashdash_file", "mkdir -p /b64d; cd /b64d; printf 'a' > ./-x; base64 -- -x", 0, "YQ==\n");
     h.expect("b64.missing", "base64 /nope496", 1, "base64: /nope496: no such file\n");
     h.expect("b64.directory", "base64 /", 1, "base64: /: is a directory\n");
-    h.expect("b64.extra", "base64 /b1 /b1", 1, "base64: extra operand '/b1'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.bad_short", "base64 -x", 2, "base64: invalid option -- 'x'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.bad_long", "base64 --bogus", 2, "base64: unrecognized option '--bogus'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.missing_w", "base64 -w", 2, "base64: option requires an argument -- 'w'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.missing_wrap", "base64 --wrap", 2, "base64: option '--wrap' requires an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.bad_wrap", "base64 -w abc /b1", 2, "base64: invalid wrap size: 'abc'\n");
-    h.expect("b64.neg_wrap", "base64 -w -1 /b1", 2, "base64: invalid wrap size: '-1'\n");
-    h.expect("b64.decode_arg", "base64 --decode=1 /b1", 2, "base64: option '--decode' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.extra", "base64 /b1 /b1", 1, "base64: extra operand '/b1'\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.bad_short", "base64 -x", 1, "base64: invalid option -- 'x'\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.bad_long", "base64 --bogus", 1, "base64: unrecognized option '--bogus'\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.missing_w", "base64 -w", 1, "base64: option requires an argument -- 'w'\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.missing_wrap", "base64 --wrap", 1, "base64: option '--wrap' requires an argument\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.bad_wrap", "base64 -w abc /b1", 1, "base64: invalid wrap size: 'abc'\n");
+    h.expect("b64.neg_wrap", "base64 -w -1 /b1", 1, "base64: invalid wrap size: '-1'\n");
+    h.expect("b64.decode_arg", "base64 --decode=1 /b1", 1, "base64: option '--decode' doesn't allow an argument\nTry 'base64 --help' for more information.\n");
 
     /* ---- nl: basic numbering ---------------------------------------- */
     h.expect("nl.setup", "printf 'alpha\\nbeta\\ngamma\\n' > /n1; printf 'one\\n\\ntwo\\n' > /n2; echo ok", 0, "ok\n");
@@ -8608,16 +8637,16 @@ fn test_shell_posix_518(h: &mut Harness) {
     h.expect("b64.prefix_decode_file", "base64 -w0 /b518 | base64 --d", 0, "hello");
 
     /* ---- long option diagnostics ----------------------------------- */
-    h.expect("b64.help_eq", "base64 --help=1", 2,
-        "base64: option '--help' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.prefix_version_eq", "base64 --ver=1", 2,
-        "base64: option '--version' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.prefix_decode_eq", "base64 --de=1 /b518", 2,
-        "base64: option '--decode' doesn't allow an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.prefix_wrap_missing", "base64 --w", 2,
-        "base64: option '--wrap' requires an argument\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
-    h.expect("b64.prefix_unknown", "base64 --x", 2,
-        "base64: unrecognized option '--x'\nusage: base64 [-d] [-i] [-w COLS] [FILE]\n");
+    h.expect("b64.help_eq", "base64 --help=1", 1,
+        "base64: option '--help' doesn't allow an argument\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.prefix_version_eq", "base64 --ver=1", 1,
+        "base64: option '--version' doesn't allow an argument\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.prefix_decode_eq", "base64 --de=1 /b518", 1,
+        "base64: option '--decode' doesn't allow an argument\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.prefix_wrap_missing", "base64 --w", 1,
+        "base64: option '--wrap' requires an argument\nTry 'base64 --help' for more information.\n");
+    h.expect("b64.prefix_unknown", "base64 --x", 1,
+        "base64: unrecognized option '--x'\nTry 'base64 --help' for more information.\n");
     h.expect("b64.dashdash_help_file", "base64 -- --help", 1,
         "base64: --help: no such file\n");
 
@@ -10815,5 +10844,74 @@ fn test_shell_posix_557(h: &mut Harness) {
     h.expect("shutil557.comm_delim_empty_suppress1", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm -1 --output-delimiter= /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 00 62 0a 00 63 0a 64 0a\n");
     h.expect("shutil557.comm_delim_empty_total_suppress", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm -1 -2 -3 --total --output-delimiter= /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 31 31 32 74 6f 74 61 6c 0a\n");
 
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_571(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect("b32.setup", "printf 'hello' > /b32_571a; printf '' > /b32_571e; echo ok", 0, "ok\n");
+    h.expect("b32.encode_file", "base32 /b32_571a", 0, "NBSWY3DP\n");
+    h.expect("b32.encode_stdin", "printf 'f' | base32", 0, "MY======\n");
+    h.expect("b32.encode_pad2", "printf 'fo' | base32", 0, "MZXQ====\n");
+    h.expect("b32.encode_pad3", "printf 'foo' | base32", 0, "MZXW6===\n");
+    h.expect("b32.encode_pad4", "printf 'foob' | base32", 0, "MZXW6YQ=\n");
+    h.expect("b32.encode_pad5", "printf 'fooba' | base32", 0, "MZXW6YTB\n");
+    h.expect("b32.encode_pad6", "printf 'foobar' | base32", 0, "MZXW6YTBOI======\n");
+    h.expect("b32.encode_empty", "base32 /b32_571e", 0, "");
+    h.expect("b32.wrap4", "base32 -w4 /b32_571a", 0, "NBSW\nY3DP\n");
+    h.expect("b32.wrap0", "base32 -w 0 /b32_571a", 0, "NBSWY3DP");
+    h.expect("b32.wrap1", "printf 'f' | base32 -w1", 0, "M\nY\n=\n=\n=\n=\n=\n=\n");
+    h.expect("b32.wrap_long_eq", "base32 --wrap=4 /b32_571a", 0, "NBSW\nY3DP\n");
+    h.expect("b32.wrap_long_sep", "base32 --wrap 4 /b32_571a", 0, "NBSW\nY3DP\n");
+    h.expect("b32.wrap_prefix", "base32 --wr=4 /b32_571a", 0, "NBSW\nY3DP\n");
+    h.expect("b32.wrap_plus", "printf 'f' | base32 -w +4", 0, "MY==\n====\n");
+    h.expect("b32.options_after", "base32 /b32_571a -w0", 0, "NBSWY3DP");
+    h.expect("b32.stdin_dash", "printf 'foo' | base32 -", 0, "MZXW6===\n");
+    h.expect("b32.large_rt", "seq 1 3000 > /b32big571; base32 /b32big571 | base32 -d > /b32rt571; wc -c < /b32rt571; wc -c < /b32big571", 0, "13893\n13893\n");
+    h.expect("b32.large_tail", "cat /b32big571 | base32 -w0 | base32 -d | tail -1", 0, "3000\n");
+    h.expect("b32.decode_nl", "printf 'MZXW6===\\n' | base32 -d", 0, "foo");
+    h.expect("b32.decode_no_nl", "printf 'MZXW6===' | base32 -d", 0, "foo");
+    h.expect("b32.decode_mid_nl", "printf 'MZ\\nXW6===\\n' | base32 -d", 0, "foo");
+    h.expect("b32.decode_pad2", "printf 'MY======' | base32 -d", 0, "f");
+    h.expect("b32.decode_pad4", "printf 'MZXQ====' | base32 -d", 0, "fo");
+    h.expect("b32.decode_pad5", "printf 'MZXW6YQ=' | base32 -d", 0, "foob");
+    h.expect("b32.decode_pad7", "printf 'MZXW6YTB' | base32 -d", 0, "fooba");
+    h.expect("b32.decode_full", "printf 'MZXW6YTBOI======' | base32 -d", 0, "foobar");
+    h.expect("b32.decode_wrap_ignored", "printf 'NBSW\\nY3DP' | base32 -d -w4", 0, "hello");
+    h.expect("b32.ignore_lower_space", "printf 'hello MZXW6=== world' | base32 -di", 0, "foo");
+    h.expect("b32.ignore_garbage", "printf 'MZ!XW6===' | base32 -d -i", 0, "foo");
+    h.expect("b32.ignore_garbage_only", "printf '!@#abc' | base32 -di", 0, "");
+    h.expect("b32.decode_garbage_reject", "printf '!@#' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_lower_reject", "printf 'mzxw6===' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_short", "printf 'MZXW6' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_partial_bad_char", "printf 'MZ!XW6===' | base32 -d", 1, "fbase32: invalid input\n");
+    h.expect("b32.decode_badpad_count", "printf 'AAA=====' | base32 -d", 1, "\x00base32: invalid input\n");
+    h.expect("b32.decode_badpad_one", "printf 'A=======' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_badpad_only", "printf '====' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_after_finished", "printf 'MZXW6===X' | base32 -d", 1, "foobase32: invalid input\n");
+    h.expect("b32.decode_pad_mid", "printf 'MZ=ZW6==' | base32 -d", 1, "fbase32: invalid input\n");
+    h.expect("b32.decode_extra_pad", "printf 'AA=======' | base32 -d", 1, "\x00base32: invalid input\n");
+    h.expect("b32.decode_eof_partial", "printf 'MZ' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_concat_pad", "printf 'MZXW6===MZXW6===' | base32 -d", 0, "foofoo");
+    h.expect("b32.decode_pad_after_pad", "printf 'MZXW6===AA======' | base32 -d", 0, "foo\x00");
+    h.expect("b32.decode_badpad_partial_flush", "printf 'FYFB6C==' | base32 -d", 1, ".\n\x1fbase32: invalid input\n");
+    h.expect("b32.decode_bad_after_pad", "printf 'MZXW6===AAA=====' | base32 -d", 1, "foo\x00base32: invalid input\n");
+    h.expect("b32.decode_long_prefix", "printf 'MZXW6===' | base32 --dec", 0, "foo");
+    h.expect("b32.dashdash_file", "mkdir -p /b32d571; cd /b32d571; printf 'f' > ./-x; base32 -- -x", 0, "MY======\n");
+    h.expect("b32.missing", "base32 /nope571", 1, "base32: /nope571: no such file\n");
+    h.expect("b32.directory", "base32 /", 1, "base32: /: is a directory\n");
+    h.expect("b32.extra", "base32 /b32_571a /b32_571a", 1, "base32: extra operand '/b32_571a'\nTry 'base32 --help' for more information.\n");
+    h.expect("b32.bad_short", "base32 -x", 1, "base32: invalid option -- 'x'\nTry 'base32 --help' for more information.\n");
+    h.expect("b32.bad_long", "base32 --bogus", 1, "base32: unrecognized option '--bogus'\nTry 'base32 --help' for more information.\n");
+    h.expect("b32.missing_w", "base32 -w", 1, "base32: option requires an argument -- 'w'\nTry 'base32 --help' for more information.\n");
+    h.expect("b32.missing_wrap", "base32 --wrap", 1, "base32: option '--wrap' requires an argument\nTry 'base32 --help' for more information.\n");
+    h.expect("b32.bad_wrap", "base32 -w abc /b32_571a", 1, "base32: invalid wrap size: 'abc'\n");
+    h.expect("b32.neg_wrap", "base32 -w -1 /b32_571a", 1, "base32: invalid wrap size: '-1'\n");
+    h.expect("b32.overflow_wrap", "base32 -w 999999999999999999999 /b32_571a", 1, "base32: invalid wrap size: '999999999999999999999': Value too large for defined data type\n");
+    h.expect("b32.flag_arg", "base32 --decode=1 /b32_571a", 1, "base32: option '--decode' doesn't allow an argument\nTry 'base32 --help' for more information.\n");
+    h.expect("b32.help", "base32 --help | head -n 1", 0, "Usage: base32 [OPTION]... [FILE]\n");
+    h.expect("b32.help_prefix", "base32 --h | head -n 1", 0, "Usage: base32 [OPTION]... [FILE]\n");
+    h.expect("b32.version", "base32 --version", 0, "base32 (Novus OS nsh) 1.0\n");
     h.sh = Shell::new(0);
 }
