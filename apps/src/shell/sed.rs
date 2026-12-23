@@ -1622,50 +1622,64 @@ fn parse_line_len(arg: &[u8]) -> u32 {
 }
 
 fn version_too_new(tok: &[u8]) -> bool {
+    /* GNU sed compares the `v' argument to its own version with
+       strverscmp().  Match the observed glibc ordering for the current
+       "4.8" baseline: numeric runs compare by value unless the candidate
+       begins with a leading zero (fractional ordering), and any suffix
+       after the baseline makes the candidate newer. */
     if tok.is_empty() {
         return false;
     }
-    let mut comp = [0u64; 4];
-    let mut n = 0usize;
-    let mut cur = 0u64;
-    let mut i = 0usize;
-    loop {
-        if i == tok.len() || tok[i] == b'.' {
-            if n >= comp.len() {
-                return true;
-            }
-            comp[n] = cur;
-            n += 1;
-            cur = 0;
-            if i == tok.len() {
-                break;
-            }
-            i += 1;
-        } else if tok[i].is_ascii_digit() {
-            if cur > 1000000 {
-                return true;
-            }
-            cur = cur * 10 + (tok[i] - b'0') as u64;
-            i += 1;
-        } else {
-            return true;
-        }
-    }
-    let target = [4u64, 8u64];
-    let mut k = 0usize;
-    while k < 2 && k < n {
-        if comp[k] < target[k] {
+    let base = b"4.8";
+    let mut ti = 0usize;
+    let mut bi = 0usize;
+    while bi < base.len() {
+        if ti >= tok.len() {
             return false;
         }
-        if comp[k] > target[k] {
+        let tc = tok[ti];
+        let bc = base[bi];
+        if tc.is_ascii_digit() && bc.is_ascii_digit() {
+            if tc == b'0' {
+                /* Leading zero: strverscmp orders this as a fraction. */
+                if b'0' < bc {
+                    return false;
+                }
+                if b'0' > bc {
+                    return true;
+                }
+                ti += 1;
+                bi += 1;
+                continue;
+            }
+            let mut tv: u64 = 0;
+            while ti < tok.len() && tok[ti].is_ascii_digit() {
+                tv = tv.saturating_mul(10).saturating_add((tok[ti] - b'0') as u64);
+                ti += 1;
+            }
+            let mut bv: u64 = 0;
+            while bi < base.len() && base[bi].is_ascii_digit() {
+                bv = bv * 10 + (base[bi] - b'0') as u64;
+                bi += 1;
+            }
+            if tv < bv {
+                return false;
+            }
+            if tv > bv {
+                return true;
+            }
+            continue;
+        }
+        if tc < bc {
+            return false;
+        }
+        if tc > bc {
             return true;
         }
-        k += 1;
+        ti += 1;
+        bi += 1;
     }
-    if k == 2 {
-        return n > 2;
-    }
-    false
+    ti < tok.len()
 }
 
 struct ParseCtx<'a> {
@@ -2028,8 +2042,10 @@ impl<'a> ParseCtx<'a> {
                     while self.pos < self.buf.len()
                         && self.buf[self.pos] != b';'
                         && self.buf[self.pos] != b'\n'
-                        && self.buf[self.pos] != b'{'
                         && self.buf[self.pos] != b'}'
+                        && self.buf[self.pos] != b' '
+                        && self.buf[self.pos] != b'\t'
+                        && self.buf[self.pos] != b'\r'
                     {
                         self.pos += 1;
                     }
@@ -2168,6 +2184,7 @@ impl<'a> ParseCtx<'a> {
                         && self.buf[self.pos] != b' '
                         && self.buf[self.pos] != b'\t'
                         && self.buf[self.pos] != b'\r'
+                        && self.buf[self.pos] != b'#'
                     {
                         self.pos += 1;
                     }
@@ -2297,10 +2314,32 @@ impl<'a> ParseCtx<'a> {
                         if f == b';' || f == b'\n' || f == b'}' {
                             break;
                         }
+                        if f == b'#' {
+                            while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+                                self.pos += 1;
+                            }
+                            break;
+                        }
                         self.pos += 1;
                         match f {
-                            b'g' => cmd.flags |= 1,
-                            b'p' => cmd.flags |= 2,
+                            b'g' => {
+                                if (cmd.flags & 1) != 0 {
+                                    self.fail("multiple `g' options to `s' command");
+                                    return false;
+                                }
+                                cmd.flags |= 1;
+                            }
+                            b'p' => {
+                                if (cmd.flags & 2) != 0 {
+                                    self.fail("multiple `p' options to `s' command");
+                                    return false;
+                                }
+                                if (cmd.flags & 8) != 0 {
+                                    /* p after e: print after shell evaluation. */
+                                    cmd.flags |= 64;
+                                }
+                                cmd.flags |= 2;
+                            }
                             b'i' | b'I' => cmd.flags |= 4,
                             b'm' | b'M' => cmd.flags |= 16,
                             b'e' => {
@@ -2488,6 +2527,20 @@ impl<'a> ParseCtx<'a> {
             }
             self.script.cmds[self.script.ncmd] = cmd;
             self.script.ncmd += 1;
+            if c != b'{' && c != b'v' && c != b':' && c != b'b' && c != b't' && c != b'T' {
+                while self.pos < self.buf.len()
+                    && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                {
+                    self.pos += 1;
+                }
+                if self.pos < self.buf.len() {
+                    let d = self.buf[self.pos];
+                    if d != b';' && d != b'\n' && d != b'\r' && d != b'#' && d != b'}' {
+                        self.fail("extra characters after command");
+                        return false;
+                    }
+                }
+            }
         }
         if self.group_depth != 0 {
             self.fail("unmatched `{'");
@@ -3058,27 +3111,40 @@ fn emit_text(out: &mut dyn Sink, st: &mut OutState, raw: &[u8], term: u8, with_t
             out.write(&[st.term]);
             st.ended_term = true;
         }
-        let mut i = 0usize;
-        while i < raw.len() {
-            if raw[i] == b'\\' {
-                if i + 1 < raw.len() {
-                    match gnu_escape(raw, i + 1) {
-                        Some((v, adv)) => {
-                            out.write(&[v]);
-                            i += 1 + adv;
+        let mut trail = 0usize;
+        let mut tk = raw.len();
+        while tk > 0 && raw[tk - 1] == b'\\' {
+            trail += 1;
+            tk -= 1;
+        }
+        if (trail & 1) == 1 {
+            /* GNU sed 4.8 quirk: a text argument ending at EOF with an odd
+               run of backslashes skips all escape decoding and drops the
+               final backslash (e.g. `1a a\x41\` emits literal `a\x41`). */
+            out.write(&raw[..raw.len() - 1]);
+        } else {
+            let mut i = 0usize;
+            while i < raw.len() {
+                if raw[i] == b'\\' {
+                    if i + 1 < raw.len() {
+                        match gnu_escape(raw, i + 1) {
+                            Some((v, adv)) => {
+                                out.write(&[v]);
+                                i += 1 + adv;
+                            }
+                            None => {
+                                out.write(&[b'\\']);
+                                i += 1;
+                            }
                         }
-                        None => {
-                            out.write(&[b'\\']);
-                            i += 1;
-                        }
+                    } else {
+                        /* An unescaped trailing backslash at end of script is dropped. */
+                        i += 1;
                     }
                 } else {
-                    /* An unescaped trailing backslash at end of script is dropped. */
+                    out.write(&raw[i..i + 1]);
                     i += 1;
                 }
-            } else {
-                out.write(&raw[i..i + 1]);
-                i += 1;
             }
         }
         if with_term {
@@ -3144,7 +3210,7 @@ pub(super) fn cmd_sed(
                 Some(at) => &raw[..at],
                 None => raw,
             };
-            const LONG_NAMES: [&[u8]; 14] = [
+            const LONG_NAMES: [&[u8]; 15] = [
                 b"expression",
                 b"file",
                 b"in-place",
@@ -3157,6 +3223,7 @@ pub(super) fn cmd_sed(
                 b"separate",
                 b"sandbox",
                 b"unbuffered",
+                b"binary",
                 b"help",
                 b"version",
             ];
@@ -3238,6 +3305,8 @@ pub(super) fn cmd_sed(
                 sandbox = true;
             } else if name == b"unbuffered" {
                 /* output is unbuffered in nsh; accept for compatibility */
+            } else if name == b"binary" {
+                /* no text/binary distinction on Novus-OS */
             } else if name == b"line-length" {
                 if i >= cmd.argc {
                     puts(out, "sed: option requires an argument\n");
@@ -3284,6 +3353,7 @@ pub(super) fn cmd_sed(
                 b'z' => term = 0,
                 b's' => separate = true,
                 b'u' => { /* unbuffered is already the nsh default */ }
+                b'b' => { /* binary mode: no text/binary distinction on Novus-OS */ }
                 b'l' => {
                     let val: &[u8];
                     if j < a.len() {
@@ -4139,7 +4209,10 @@ fn run_script(
                                     core::ptr::copy_nonoverlapping(tmp_ptr(), pat, new_len);
                                 }
                                 plen = new_len;
-                                if (c.flags & 8) != 0 {
+                                let run_e = (c.flags & 8) != 0;
+                                let do_p = (c.flags & 2) != 0;
+                                let p_before_e = do_p && (c.flags & 64) == 0;
+                                if run_e && !p_before_e {
                                     let cur = unsafe {
                                         core::slice::from_raw_parts(pat_cast(), plen)
                                     };
@@ -4153,9 +4226,22 @@ fn run_script(
                                     );
                                 }
                                 subst_flag = true;
-                                if (c.flags & 2) != 0 {
+                                if do_p {
                                     let cur = unsafe { core::slice::from_raw_parts(pat_cast(), plen) };
                                     emit_piece(out, &mut ost, cur, r.nl);
+                                }
+                                if run_e && p_before_e {
+                                    let cur = unsafe {
+                                        core::slice::from_raw_parts(pat_cast(), plen)
+                                    };
+                                    exec_replace_pattern(
+                                        shell,
+                                        cur,
+                                        pat,
+                                        &mut plen,
+                                        r.term,
+                                        out,
+                                    );
                                 }
                                 if (c.flags & 32) != 0 {
                                     let wi = c.w_idx as usize;

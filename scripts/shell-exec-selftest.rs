@@ -1248,6 +1248,7 @@ fn main() {
     test_shell_posix_550(&mut h);
     test_shell_posix_551(&mut h);
     test_shell_posix_552(&mut h);
+    test_shell_posix_553(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9762,6 +9763,89 @@ fn test_shell_posix_552(h: &mut Harness) {
     h.expect("sed552.bre_too_big_open", "printf 'aaa\\n' | sed 's/a\\{32768,\\}/X/'", 1, "sed: Regular expression too big\n");
     h.expect("sed552.bre_too_big_huge", "printf 'aaa\\n' | sed 's/a\\{999999999999\\}/X/'", 1, "sed: Regular expression too big\n");
     h.expect("sed552.bre_too_big_0_32768", "printf 'aaa\\n' | sed 's/a\\{0,32768\\}/X/'", 1, "sed: Regular expression too big\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_553(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("sed553.sflag_dup_g", "printf 'a\\n' | sed 's/a/X/gg'", 1, "sed: multiple `g' options to `s' command\n");
+    h.expect("sed553.sflag_dup_p", "printf 'a\\n' | sed 's/a/X/pp'", 1, "sed: multiple `p' options to `s' command\n");
+    h.expect("sed553.sflag_dup_g_after_p", "printf 'a\\n' | sed 's/a/X/pgg'", 1, "sed: multiple `g' options to `s' command\n");
+    h.expect("sed553.sflag_dup_p_after_g", "printf 'a\\n' | sed 's/a/X/gpp'", 1, "sed: multiple `p' options to `s' command\n");
+    h.expect("sed553.sflag_dup_g_mixed", "printf 'a\\n' | sed 's/a/X/gpg'", 1, "sed: multiple `g' options to `s' command\n");
+    h.expect("sed553.sflag_dup_p_mixed", "printf 'a\\n' | sed 's/a/X/pgp'", 1, "sed: multiple `p' options to `s' command\n");
+    h.expect("sed553.sflag_dup_II_ok", "printf 'a\\n' | sed 's/a/X/II'", 0, "X\n");
+    h.expect("sed553.sflag_dup_MM_ok", "printf 'a\\n' | sed 's/a/X/MM'", 0, "X\n");
+    h.expect("sed553.sflag_pe_order", "printf 'a\\n' | sed 's/a/echo hi/pe'", 0, "echo hi\nhi\n");
+    h.expect("sed553.sflag_pe_order_n", "printf 'a\\n' | sed -n 's/a/echo hi/pe'", 0, "echo hi\n");
+    h.expect("sed553.sflag_ep_order", "printf 'a\\n' | sed 's/a/echo hi/ep'", 0, "hi\nhi\n");
+    h.expect("sed553.sflag_ep_order_n", "printf 'a\\n' | sed -n 's/a/echo hi/ep'", 0, "hi\n");
+    h.expect("sed553.sflag_eep_order", "printf 'a\\n' | sed 's/a/echo hi/eep'", 0, "hi\nhi\n");
+    h.expect("sed553.sflag_pee_order", "printf 'a\\n' | sed 's/a/echo hi/pee'", 0, "echo hi\nhi\n");
+    h.expect("sed553.sflag_hash_comment", "printf 'a\\n' | sed 's/a/X/#c'", 0, "X\n");
+    h.expect("sed553.sflag_hash_comment_n", "printf 'a\\n' | sed -n 's/a/X/#c'", 0, "");
+    h.expect("sed553.sflag_p_hash", "printf 'a\\n' | sed 's/a/X/p#c'", 0, "X\nX\n");
+    h.expect("sed553.sflag_space_hash", "printf 'a\\n' | sed -n 's/a/X/ #c'", 0, "");
+    h.expect("sed553.sflag_g_hash", "printf 'a\\n' | sed -n 's/a/X/g#c'", 0, "");
+    h.expect("sed553.sflag_semi_hash", "printf 'a\\n' | sed -n 's/a/X/;#c'", 0, "");
+    h.expect("sed553.sflag_hash_then_cmd", "printf 'a\\n' | sed 's/a/X/p#c\np'", 0, "X\nX\nX\n");
+    h.expect("sed553.sflag_hash_no_p_next", "printf 'a\\n' | sed -n 's/a/X/g#c\np'", 0, "X\n");
+    h.expect("sed553.space_p_p", "printf 'a\\n' | sed -n 'p p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_p_2p", "printf 'a\\n' | sed -n 'p  p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_tab_p", "printf 'a\\n' | sed -n 'p\tp'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_eq_p", "printf 'a\\n' | sed -n '=p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_d_p", "printf 'a\\n' | sed -n 'd p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_l_p", "printf 'a\\n' | sed -n 'l p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_block_p", "printf 'a\\n' | sed -n '{p p}'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_block_p_open", "printf 'a\\n' | sed -n 'p{'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.space_before_semi", "printf 'a\\n' | sed -n 'p ;p'", 0, "a\na\n");
+    h.expect("sed553.space_after_semi", "printf 'a\\n' | sed -n 'p; p'", 0, "a\na\n");
+    h.expect("sed553.space_both_semi", "printf 'a\\n' | sed -n 'p ; p'", 0, "a\na\n");
+    h.expect("sed553.comment_after_p", "printf 'a\\n' | sed -n 'p #x'", 0, "a\n");
+    h.expect("sed553.comment_after_p_nospace", "printf 'a\\n' | sed -n 'p#x'", 0, "a\n");
+    h.expect("sed553.block_tight", "printf 'a\\n' | sed -n '{p}'", 0, "a\n");
+    h.expect("sed553.block_semi", "printf 'a\\n' | sed -n '{p;}'", 0, "a\n");
+    h.expect("sed553.block_space_close", "printf 'a\\n' | sed -n '{p }'", 0, "a\n");
+    h.expect("sed553.block_space_semi", "printf 'a\\n' | sed -n '{p ;}'", 0, "a\n");
+    h.expect("sed553.block_adjacent_cmd", "printf 'a\\n' | sed -n '{p}p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.block_space_cmd", "printf 'a\\n' | sed -n '{p} p'", 1, "sed: extra characters after command\n");
+    h.expect("sed553.block_semi_cmd", "printf 'a\\n' | sed -n '{p};p'", 0, "a\na\n");
+    h.expect("sed553.block_semi_space_cmd", "printf 'a\\n' | sed -n '{p}; p'", 0, "a\na\n");
+    h.expect("sed553.block_comment", "printf 'a\\n' | sed -n '{p}#x'", 0, "a\n");
+    h.expect("sed553.label_space_cmd", "printf 'a\\n' | sed -n ':x p'", 0, "a\n");
+    h.expect("sed553.label_two_spaces_cmd", "printf 'a\\n' | sed -n ':x  p;p'", 0, "a\na\n");
+    h.expect("sed553.label_tab_cmd", "printf 'a\\n' | sed -n ':x\tp'", 0, "a\n");
+    h.expect("sed553.label_semi_cmd", "printf 'a\\n' | sed -n ':x;p'", 0, "a\n");
+    h.expect("sed553.label_in_block", "printf 'a\\n' | sed -n '{ :x p }'", 0, "a\n");
+    h.expect("sed553.label_brace_junk", "printf 'a\\n' | sed -n ':x{b}'", 1, "sed: unexpected `}'\n");
+    h.expect("sed553.v_token_suffix", "printf 'a\\n' | sed 'v4.2p'", 0, "a\n");
+    h.expect("sed553.v_token_foo", "printf 'a\\n' | sed 'v4.2foo'", 0, "a\n");
+    h.expect("sed553.v_space_p", "printf 'a\\n' | sed 'v 4.2 p'", 0, "a\na\n");
+    h.expect("sed553.v_then_semi", "printf 'a\\n' | sed 'v4.2;p'", 0, "a\na\n");
+    h.expect("sed553.v_hash", "printf 'a\\n' | sed 'v4.8#'", 0, "a\n");
+    h.expect("sed553.v_dot_leading0", "printf 'a\\n' | sed 'v 4.09'", 0, "a\n");
+    h.expect("sed553.v_dot_2digit_high", "printf 'a\\n' | sed 'v 4.10'", 1, "sed: expected newer version of sed\n");
+    h.expect("sed553.v_colon_too_new", "printf 'a\\n' | sed 'v 4:2'", 1, "sed: expected newer version of sed\n");
+    h.expect("sed553.v_99_suffix", "printf 'a\\n' | sed 'v99.99p'", 1, "sed: expected newer version of sed\n");
+    h.expect("sed553.a_odd_1", "printf 'a\\n' | sed '1a X\\'", 0, "a\nX\n");
+    h.expect("sed553.a_odd_3", "printf 'a\\n' | sed '1a X\\\\\\'", 0, "a\nX\\\\\n");
+    h.expect("sed553.a_odd_5", "printf 'a\\n' | sed '1a X\\\\\\\\\\'", 0, "a\nX\\\\\\\\\n");
+    h.expect("sed553.a_odd_escape_before", "printf 'a\\n' | sed '1a a\\\\ b\\\\'", 0, "a\na\\ b\\\n");
+    h.expect("sed553.a_odd_hex_before", "printf 'a\\n' | sed '1a a\\\\x41\\\\'", 0, "a\na\\x41\\\n");
+    h.expect("sed553.a_odd_double_bs_mid", "printf 'a\\n' | sed '1a a\\\\\\\\b\\\\'", 0, "a\na\\\\b\\\n");
+    h.expect("sed553.a_odd_nl_cont", "printf 'a\\n' | sed '1a X\\\\\\nY\\\\'", 0, "a\nX\\\nY\\\n");
+    h.expect("sed553.a_odd_nl_hex_before", "printf 'a\\n' | sed '1a X\\\\\\nY\\\\x41\\\\'", 0, "a\nX\\\nY\\x41\\\n");
+    h.expect("sed553.a_even_2", "printf 'a\\n' | sed '1a X\\\\\\\\'", 0, "a\nX\\\\\n");
+    h.expect("sed553.a_even_nl_decode", "printf 'a\\n' | sed '1a X\\\\\\nY\\\\x41'", 0, "a\nX\\\nY\\x41\n");
+    h.expect("sed553.i_odd_3", "printf 'a\\n' | sed '1i X\\\\\\'", 0, "X\\\\\na\n");
+    h.expect("sed553.c_odd_3", "printf 'a\\n' | sed '1c X\\\\\\'", 0, "X\\\\\n");
+    h.expect("sed553.bopt_b", "printf 'a\\n' | sed -b p", 0, "a\na\n");
+    h.expect("sed553.bopt_bn", "printf 'a\\n' | sed -bn p", 0, "a\n");
+    h.expect("sed553.bopt_binary", "printf 'a\\n' | sed --binary p", 0, "a\na\n");
+    h.expect("sed553.bopt_bin_abbrev", "printf 'a\\n' | sed --bin p", 0, "a\na\n");
+    h.expect("sed553.bopt_binary_arg", "printf 'a\\n' | sed --binary=x p", 1, "sed: option '--binary' doesn't allow an argument\n");
 
     h.sh = Shell::new(0);
 }
