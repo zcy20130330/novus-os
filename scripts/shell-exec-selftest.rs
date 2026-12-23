@@ -6876,6 +6876,71 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("dirname.help", "dirname --help | head -1", 0, "Usage: dirname [OPTION] NAME...\n");
     h.expect("dirname.version", "dirname --version", 0, "dirname (Novus OS nsh) 1.0\n");
 
+    /* ---- sha1sum: digest vectors, formats, check mode --------------- */
+    h.expect("sha1.setup", "printf 'abc' > /q1abc; echo ok", 0, "ok\n");
+    h.expect("sha1.empty_file", "sha1sum /q0", 0, "da39a3ee5e6b4b0d3255bfef95601890afd80709  /q0\n");
+    h.expect("sha1.a_file", "sha1sum /q1", 0, "86f7e437faa5a7fce15d1ddcb9eaeaea377667b8  /q1\n");
+    h.expect("sha1.abc_file", "sha1sum /q1abc", 0, "a9993e364706816aba3e25717850c26c9cd0d89d  /q1abc\n");
+    h.expect("sha1.msg_file", "sha1sum /qm", 0, "c12252ceda8be8994d5fa0290a47231c1d16aae3  /qm\n");
+    h.expect("sha1.empty_stdin", "printf '' | sha1sum", 0, "da39a3ee5e6b4b0d3255bfef95601890afd80709  -\n");
+    h.expect("sha1.x_stdin", "printf 'x' | sha1sum -", 0, "11f6ad8ec52a2984abaafd7c3b516503785c2072  -\n");
+    h.expect("sha1.binary", "sha1sum -b /qx", 0, "11f6ad8ec52a2984abaafd7c3b516503785c2072 */qx\n");
+    h.expect("sha1.tag", "sha1sum --tag /qx", 0, "SHA1 (/qx) = 11f6ad8ec52a2984abaafd7c3b516503785c2072\n");
+    h.expect("sha1.zero", "sha1sum -z /qx", 0, "11f6ad8ec52a2984abaafd7c3b516503785c2072  /qx\0");
+    h.expect("sha1.multi", "sha1sum /q1 /q1abc", 0, "86f7e437faa5a7fce15d1ddcb9eaeaea377667b8  /q1\na9993e364706816aba3e25717850c26c9cd0d89d  /q1abc\n");
+    h.expect("sha1.big_setup", "seq 1 3000 > /sbig1; sha1sum /sbig1", 0, "eabd06e5a4dc0be37040657fcf338eef77adedac  /sbig1\n");
+    h.expect("sha1.check_good", "printf 'a9993e364706816aba3e25717850c26c9cd0d89d  /q1abc\n' > /l1; sha1sum -c /l1", 0, "/q1abc: OK\n");
+    h.expect("sha1.check_bsd", "printf 'SHA1 (/q1abc) = a9993e364706816aba3e25717850c26c9cd0d89d\n' > /l1b; sha1sum -c /l1b", 0, "/q1abc: OK\n");
+    h.expect("sha1.check_wrong", "printf '0000000000000000000000000000000000000000  /q1abc\n' > /l1w; sha1sum -c /l1w", 1, "/q1abc: FAILED\nsha1sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha1.missing", "sha1sum /nope568", 1, "sha1sum: /nope568: no such file\n");
+    h.expect("sha1.help_usage", "sha1sum --help | head -1", 0, "usage: sha1sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha1.version", "sha1sum --version", 0, "sha1sum (Novus OS nsh) 1.0\n");
+    h.expect("sha1.bad_short", "sha1sum -Q /q1abc", 1, "sha1sum: invalid option -- 'Q'\nTry 'sha1sum --help' for more information.\n");
+    h.expect("sha1.bad_long", "sha1sum --bogus /q1abc", 1, "sha1sum: unrecognized option '--bogus'\nTry 'sha1sum --help' for more information.\n");
+    h.expect("sha1.tag_conflict", "sha1sum --tag -c /l1", 1, "sha1sum: the --tag option is meaningless when verifying checksums\nTry 'sha1sum --help' for more information.\n");
+
+    /* ---- rev: line reversal, stdin/files, options ------------------- */
+    h.expect("rev.setup", "printf 'abc\\ndef\\n' > /r1; printf 'xy' > /r2; printf 'q\\n' > /r3; echo ok", 0, "ok\n");
+    h.expect("rev.stdin", "printf 'abc\\ndef\\n' | rev", 0, "cba\nfed\n");
+    h.expect("rev.no_trailing_nl", "printf 'abc' | rev", 0, "cba");
+    h.expect("rev.blank_lines", "printf 'a\\n\\nb\\n' | rev", 0, "a\n\nb\n");
+    h.expect("rev.crlf", "printf 'a\\r\\nb\\r\\n' | rev", 0, "\ra\n\rb\n");
+    h.expect("rev.empty", "printf '' | rev", 0, "");
+    h.expect("rev.file", "rev /r1", 0, "cba\nfed\n");
+    h.expect("rev.file_no_nl", "rev /r2", 0, "yx");
+    h.expect("rev.multi_join", "rev /r1 /r2 /r3", 0, "cba\nfed\nyxq\n");
+    h.expect("rev.missing", "rev /nope568", 1, "rev: cannot open /nope568: No such file or directory\n");
+    h.expect("rev.dash_file", "rev -", 1, "rev: cannot open -: No such file or directory\n");
+    h.expect("rev.directory", "rev /", 1, "rev: /: 0: Is a directory\n");
+    h.expect("rev.valid_then_missing", "rev /r1 /nope568", 1, "cba\nfed\nrev: cannot open /nope568: No such file or directory\n");
+    h.expect("rev.bad_short", "rev -Q", 1, "rev: invalid option -- 'Q'\nTry 'rev --help' for more information.\n");
+    h.expect("rev.bad_long", "rev --bogus", 1, "rev: unrecognized option '--bogus'\nTry 'rev --help' for more information.\n");
+    h.expect("rev.help_short", "rev -h | head -1", 0, "Usage: rev [options] [file ...]\n");
+    h.expect("rev.help_prefix", "rev --he | head -1", 0, "Usage: rev [options] [file ...]\n");
+    h.expect("rev.help_arg", "rev --help=x", 1, "rev: option '--help' doesn't allow an argument\nTry 'rev --help' for more information.\n");
+    h.expect("rev.version", "rev --version", 0, "rev (Novus OS nsh) 1.0\n");
+    h.expect("rev.version_after_operand", "rev /r1 -V", 0, "rev (Novus OS nsh) 1.0\n");
+
+    /* ---- cksum: POSIX CRC-32 and byte count ------------------------- */
+    h.expect("cksum.empty_file", "cksum /q0", 0, "4294967295 0 /q0\n");
+    h.expect("cksum.a_file", "cksum /q1", 0, "1220704766 1 /q1\n");
+    h.expect("cksum.abc_file", "cksum /q1abc", 0, "1219131554 3 /q1abc\n");
+    h.expect("cksum.empty_stdin", "printf '' | cksum", 0, "4294967295 0\n");
+    h.expect("cksum.stdin", "printf 'abc' | cksum", 0, "1219131554 3\n");
+    h.expect("cksum.stdin_dash", "printf 'abc' | cksum -", 0, "1219131554 3 -\n");
+    h.expect("cksum.stdin_dashdash", "printf 'abc' | cksum -- -", 0, "1219131554 3 -\n");
+    h.expect("cksum.multi", "cksum /q1 /q1abc", 0, "1220704766 1 /q1\n1219131554 3 /q1abc\n");
+    h.expect("cksum.mixed_stdin", "printf 'abc' | cksum - /q1", 0, "1219131554 3 -\n1220704766 1 /q1\n");
+    h.expect("cksum.big", "cksum /sbig1", 0, "682271793 13893 /sbig1\n");
+    h.expect("cksum.missing", "cksum /nope568", 1, "cksum: /nope568: No such file or directory\n");
+    h.expect("cksum.directory", "cksum /", 1, "cksum: /: Is a directory\n");
+    h.expect("cksum.valid_then_missing", "cksum /q1 /nope568", 1, "1220704766 1 /q1\ncksum: /nope568: No such file or directory\n");
+    h.expect("cksum.help", "cksum --help | head -1", 0, "Usage: cksum [FILE]...\n");
+    h.expect("cksum.version", "cksum --version", 0, "cksum (Novus OS nsh) 1.0\n");
+    h.expect("cksum.bad_short", "cksum -a /q1", 1, "cksum: invalid option -- 'a'\nTry 'cksum --help' for more information.\n");
+    h.expect("cksum.bad_long", "cksum --bogus", 1, "cksum: unrecognized option '--bogus'\nTry 'cksum --help' for more information.\n");
+    h.expect("cksum.help_arg", "cksum --help=x", 1, "cksum: option '--help' doesn't allow an argument\nTry 'cksum --help' for more information.\n");
+
     h.sh = Shell::new(0);
 }
 

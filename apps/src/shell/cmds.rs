@@ -20,8 +20,11 @@ use super::tee::cmd_tee;
 use super::comm::cmd_comm;
 use super::base64::cmd_base64;
 use super::pathops::{cmd_basename, cmd_dirname};
+use super::rev::cmd_rev;
+use super::cksum::cmd_cksum;
 use super::nl::cmd_nl;
 use super::md5sum::cmd_md5sum;
+use super::sha1sum::cmd_sha1sum;
 use super::sha224sum::cmd_sha224sum;
 use super::sha256sum::cmd_sha256sum;
 use super::sha384sum::cmd_sha384sum;
@@ -9168,9 +9171,12 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("comm", cmd_comm),
     ("basename", cmd_basename),
     ("dirname", cmd_dirname),
+    ("rev", cmd_rev),
+    ("cksum", cmd_cksum),
     ("base64", cmd_base64),
     ("nl", cmd_nl),
     ("md5sum", cmd_md5sum),
+    ("sha1sum", cmd_sha1sum),
     ("sha224sum", cmd_sha224sum),
     ("sha256sum", cmd_sha256sum),
     ("sha384sum", cmd_sha384sum),
