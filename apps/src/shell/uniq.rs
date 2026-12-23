@@ -11,8 +11,13 @@
 use super::{to_str, Cmd, FileSink, Sink, Stdin, Shell, PATH_MAX};
 use crate::fs;
 
-const UNIQ_USAGE: &[u8] =
-    b"usage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n";
+const UNIQ_TRY: &[u8] = b"Try 'uniq --help' for more information.\n";
+const UNIQ_HELP_USAGE: &[u8] = b"Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n";
+const LONG_OPTS: [&[u8]; 12] = [
+    b"count", b"repeated", b"unique", b"ignore-case", b"skip-fields",
+    b"skip-chars", b"check-chars", b"zero-terminated", b"all-repeated",
+    b"group", b"help", b"version",
+];
 
 #[derive(Clone, Copy)]
 struct UniqOpts {
@@ -105,17 +110,47 @@ fn fold(b: u8, ignore_case: bool) -> u8 {
 }
 
 fn parse_u64(s: &[u8]) -> Option<u64> {
-    if s.is_empty() {
+    let mut i = 0usize;
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n'
+        || s[i] == b'\r' || s[i] == b'\x0b' || s[i] == b'\x0c')
+    {
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'+' {
+        i += 1;
+    }
+    if i >= s.len() {
         return None;
     }
     let mut v: u64 = 0;
-    for &b in s.iter() {
+    while i < s.len() {
+        let b = s[i];
         if !b.is_ascii_digit() {
             return None;
         }
         v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+        i += 1;
     }
     Some(v)
+}
+
+const NUM_FIELDS: u8 = 0;
+const NUM_SKIP_CHARS: u8 = 1;
+const NUM_CHECK_CHARS: u8 = 2;
+
+fn bad_num(out: &mut dyn Sink, val: &[u8], kind: u8) {
+    puts(out, "uniq: ");
+    putb(out, val);
+    match kind {
+        NUM_FIELDS => puts(out, ": invalid number of fields to skip\n"),
+        NUM_SKIP_CHARS => puts(out, ": invalid number of bytes to skip\n"),
+        _ => puts(out, ": invalid number of bytes to compare\n"),
+    }
+}
+
+fn put_help(out: &mut dyn Sink) {
+    out.write(UNIQ_HELP_USAGE);
+    puts(out, "Filter adjacent matching lines from INPUT (or standard input),\nwriting to OUTPUT (or standard output).\n\nWith no options, matching lines are merged to the first occurrence.\n\nMandatory arguments to long options are mandatory for short options too.\n  -c, --count           prefix lines by the number of occurrences\n  -d, --repeated        only print duplicate lines, one for each group\n  -D                    print all duplicate lines\n      --all-repeated[=METHOD]  like -D, but allow separating groups\n                                 with an empty line;\n                                 METHOD={none(default),prepend,separate}\n  -f, --skip-fields=N   avoid comparing the first N fields\n      --group[=METHOD]  show all items, separating groups with an empty line;\n                          METHOD={separate(default),prepend,append,both}\n  -i, --ignore-case     ignore differences in case when comparing\n  -s, --skip-chars=N    avoid comparing the first N characters\n  -u, --unique          only print unique lines\n  -z, --zero-terminated     line delimiter is NUL, not newline\n  -w, --check-chars=N   compare no more than N characters in lines\n      --help     display this help and exit\n      --version  output version information and exit\n");
 }
 
 fn scan_line(input: &Input<'_>, start: u64, term: u8) -> Result<(u64, bool), ()> {
@@ -517,25 +552,15 @@ pub(super) fn cmd_uniq(
     let mut operands: [&[u8]; 3] = [b""; 3];
     let mut nops = 0usize;
     let mut i = 1usize;
+    let mut only_operands = false;
     while i < cmd.argc && i < 64 {
         let a = cmd.argv[i];
-        if a == b"--" {
+        if !only_operands && a == b"--" {
+            only_operands = true;
             i += 1;
-            while i < cmd.argc {
-                if nops >= 3 {
-                    puts(out, "uniq: extra operand '");
-                    putb(out, cmd.argv[i]);
-                    puts(out, "'\n");
-                    out.write(UNIQ_USAGE);
-                    return 1;
-                }
-                operands[nops] = cmd.argv[i];
-                nops += 1;
-                i += 1;
-            }
-            break;
+            continue;
         }
-        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+        if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
             let mut eq_at = None;
             for k in 0..body.len() {
@@ -552,100 +577,145 @@ pub(super) fn cmd_uniq(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            if name == b"all-repeated" {
-                if let Some(v) = eq {
-                    let names: [&[u8]; 3] = [b"none", b"prepend", b"separate"];
-                    let mut hit: i32 = -1;
-                    let mut nmatches = 0;
-                    for (idx, cand) in names.iter().enumerate() {
-                        if cand.starts_with(v) {
-                            hit = idx as i32;
-                            nmatches += 1;
-                        }
+            let mut canon: Option<&'static [u8]> = None;
+            let mut hits: [&'static [u8]; 12] = [b""; 12];
+            let mut nhits = 0usize;
+            if !name.is_empty() {
+                for cand in LONG_OPTS.iter() {
+                    if cand.starts_with(name) {
+                        hits[nhits] = cand;
+                        nhits += 1;
+                        canon = Some(cand);
                     }
-                    if nmatches > 1 {
-                        puts(out, "uniq: ambiguous argument '");
-                        putb(out, v);
-                        puts(out, "' for '--all-repeated'\n");
-                    } else if nmatches == 0 {
-                        puts(out, "uniq: invalid argument '");
-                        putb(out, v);
-                        puts(out, "' for '--all-repeated'\n");
-                    } else {
-                        o.dup_all = (hit + 1) as u8;
-                        i += 1;
-                        continue;
-                    }
-                    puts(out, "Valid arguments are:\n  - 'none'\n  - 'prepend'\n  - 'separate'\nTry 'uniq --help' for more information.\n");
-                    return 1;
                 }
-                o.dup_all = 1;
-                i += 1;
-                continue;
             }
-            if name == b"group" {
-                if let Some(v) = eq {
-                    let names: [&[u8]; 4] =
-                        [b"prepend", b"append", b"separate", b"both"];
-                    let mut hit: i32 = -1;
-                    let mut nmatches = 0;
-                    for (idx, cand) in names.iter().enumerate() {
-                        if cand.starts_with(v) {
-                            hit = idx as i32;
-                            nmatches += 1;
-                        }
-                    }
-                    if nmatches > 1 {
-                        puts(out, "uniq: ambiguous argument '");
-                        putb(out, v);
-                        puts(out, "' for '--group'\n");
-                    } else if nmatches == 0 {
-                        puts(out, "uniq: invalid argument '");
-                        putb(out, v);
-                        puts(out, "' for '--group'\n");
-                    } else {
-                        o.group = match hit {
-                            0 => 2,
-                            1 => 3,
-                            2 => 1,
-                            _ => 4,
-                        };
-                        i += 1;
-                        continue;
-                    }
-                    puts(out, "Valid arguments are:\n  - 'prepend'\n  - 'append'\n  - 'separate'\n  - 'both'\nTry 'uniq --help' for more information.\n");
-                    return 1;
-                }
-                o.group = 1;
-                i += 1;
-                continue;
-            }
-            let noarg = name == b"count"
-                || name == b"repeated"
-                || name == b"unique"
-                || name == b"ignore-case"
-                || name == b"zero-terminated";
-            let arg = name == b"skip-fields"
-                || name == b"skip-chars"
-                || name == b"check-chars";
-            if (!noarg && !arg) || (noarg && eq.is_some()) {
-                puts(out, "uniq: unrecognized option '");
+            if nhits > 1 {
+                puts(out, "uniq: option '");
                 putb(out, a);
-                puts(out, "'\n");
-                out.write(UNIQ_USAGE);
-                return 2;
+                puts(out, "' is ambiguous; possibilities:");
+                let mut k = 0usize;
+                while k < nhits {
+                    puts(out, " '--");
+                    putb(out, hits[k]);
+                    puts(out, "'");
+                    k += 1;
+                }
+                puts(out, "\n");
+                out.write(UNIQ_TRY);
+                return 1;
             }
-            if name == b"count" {
-                o.count = true;
-            } else if name == b"repeated" {
-                o.repeated = true;
-            } else if name == b"unique" {
-                o.unique = true;
-            } else if name == b"ignore-case" {
-                o.ignore_case = true;
-            } else if name == b"zero-terminated" {
-                o.term = 0;
-            } else {
+            let canon = match if nhits == 1 { canon } else { None } {
+                Some(c) => c,
+                None => {
+                    puts(out, "uniq: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(UNIQ_TRY);
+                    return 1;
+                }
+            };
+            if canon == b"help" {
+                if eq.is_some() {
+                    puts(out, "uniq: option '--help' doesn't allow an argument\n");
+                    out.write(UNIQ_TRY);
+                    return 1;
+                }
+                put_help(out);
+                return 0;
+            }
+            if canon == b"version" {
+                if eq.is_some() {
+                    puts(out, "uniq: option '--version' doesn't allow an argument\n");
+                    out.write(UNIQ_TRY);
+                    return 1;
+                }
+                puts(out, "uniq (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if canon == b"all-repeated" || canon == b"group" {
+                let is_all = canon == b"all-repeated";
+                if let Some(v) = eq {
+                    let names: &[&[u8]] = if is_all {
+                        &[b"none", b"prepend", b"separate"]
+                    } else {
+                        &[b"prepend", b"append", b"separate", b"both"]
+                    };
+                    let mut hit: i32 = -1;
+                    let mut nmatches = 0;
+                    for (idx, cand) in names.iter().enumerate() {
+                        if cand.starts_with(v) {
+                            hit = idx as i32;
+                            nmatches += 1;
+                        }
+                    }
+                    if nmatches == 1 {
+                        if is_all {
+                            o.dup_all = (hit + 1) as u8;
+                        } else {
+                            o.group = match hit {
+                                0 => 2,
+                                1 => 3,
+                                2 => 1,
+                                _ => 4,
+                            };
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    puts(out, "uniq: ");
+                    if nmatches > 1 {
+                        puts(out, "ambiguous argument '");
+                    } else {
+                        puts(out, "invalid argument '");
+                    }
+                    putb(out, v);
+                    puts(out, "' for '--");
+                    putb(out, canon);
+                    puts(out, "'\nValid arguments are:\n");
+                    if is_all {
+                        puts(out, "  - 'none'\n  - 'prepend'\n  - 'separate'\n");
+                    } else {
+                        puts(out, "  - 'prepend'\n  - 'append'\n  - 'separate'\n  - 'both'\n");
+                    }
+                    out.write(UNIQ_TRY);
+                    return 1;
+                }
+                if is_all {
+                    o.dup_all = 1;
+                } else {
+                    o.group = 1;
+                }
+                i += 1;
+                continue;
+            }
+            let noarg = canon == b"count"
+                || canon == b"repeated"
+                || canon == b"unique"
+                || canon == b"ignore-case"
+                || canon == b"zero-terminated";
+            let arg = canon == b"skip-fields"
+                || canon == b"skip-chars"
+                || canon == b"check-chars";
+            if noarg {
+                if eq.is_some() {
+                    puts(out, "uniq: option '--");
+                    putb(out, canon);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(UNIQ_TRY);
+                    return 1;
+                }
+                if canon == b"count" {
+                    o.count = true;
+                } else if canon == b"repeated" {
+                    o.repeated = true;
+                } else if canon == b"unique" {
+                    o.unique = true;
+                } else if canon == b"ignore-case" {
+                    o.ignore_case = true;
+                } else {
+                    o.term = 0;
+                }
+            } else if arg {
                 let val: &[u8];
                 if let Some(v) = eq {
                     val = v;
@@ -654,23 +724,28 @@ pub(super) fn cmd_uniq(
                     val = cmd.argv[i];
                 } else {
                     puts(out, "uniq: option '--");
-                    putb(out, name);
+                    putb(out, canon);
                     puts(out, "' requires an argument\n");
-                    out.write(UNIQ_USAGE);
-                    return 2;
+                    out.write(UNIQ_TRY);
+                    return 1;
                 }
+                let kind = if canon == b"skip-fields" {
+                    NUM_FIELDS
+                } else if canon == b"skip-chars" {
+                    NUM_SKIP_CHARS
+                } else {
+                    NUM_CHECK_CHARS
+                };
                 let num = match parse_u64(val) {
                     Some(v) => v,
                     None => {
-                        puts(out, "uniq: invalid number: ");
-                        putb(out, val);
-                        puts(out, "\n");
+                        bad_num(out, val, kind);
                         return 1;
                     }
                 };
-                if name == b"skip-fields" {
+                if kind == NUM_FIELDS {
                     o.skip_fields = num;
-                } else if name == b"skip-chars" {
+                } else if kind == NUM_SKIP_CHARS {
                     o.skip_chars = num;
                 } else {
                     o.max_chars = Some(num);
@@ -679,35 +754,17 @@ pub(super) fn cmd_uniq(
             i += 1;
             continue;
         }
-        if a.len() >= 2 && a[0] == b'-' {
+        if !only_operands && a.len() >= 2 && a[0] == b'-' {
             let mut j = 1usize;
             while j < a.len() {
                 let ch = a[j];
                 match ch {
-                    b'c' => {
-                        o.count = true;
-                        j += 1;
-                    }
-                    b'd' => {
-                        o.repeated = true;
-                        j += 1;
-                    }
-                    b'D' => {
-                        o.dup_all = 1;
-                        j += 1;
-                    }
-                    b'u' => {
-                        o.unique = true;
-                        j += 1;
-                    }
-                    b'i' => {
-                        o.ignore_case = true;
-                        j += 1;
-                    }
-                    b'z' => {
-                        o.term = 0;
-                        j += 1;
-                    }
+                    b'c' => { o.count = true; j += 1; }
+                    b'd' => { o.repeated = true; j += 1; }
+                    b'D' => { o.dup_all = 1; j += 1; }
+                    b'u' => { o.unique = true; j += 1; }
+                    b'i' => { o.ignore_case = true; j += 1; }
+                    b'z' => { o.term = 0; j += 1; }
                     b'f' | b's' | b'w' => {
                         let val: &[u8];
                         if j + 1 < a.len() {
@@ -719,21 +776,26 @@ pub(super) fn cmd_uniq(
                             puts(out, "uniq: option requires an argument -- '");
                             out.write(&[ch]);
                             puts(out, "'\n");
-                            out.write(UNIQ_USAGE);
-                            return 2;
+                            out.write(UNIQ_TRY);
+                            return 1;
                         }
+                        let kind = if ch == b'f' {
+                            NUM_FIELDS
+                        } else if ch == b's' {
+                            NUM_SKIP_CHARS
+                        } else {
+                            NUM_CHECK_CHARS
+                        };
                         let num = match parse_u64(val) {
                             Some(v) => v,
                             None => {
-                                puts(out, "uniq: invalid number: ");
-                                putb(out, val);
-                                puts(out, "\n");
+                                bad_num(out, val, kind);
                                 return 1;
                             }
                         };
-                        if ch == b'f' {
+                        if kind == NUM_FIELDS {
                             o.skip_fields = num;
-                        } else if ch == b's' {
+                        } else if kind == NUM_SKIP_CHARS {
                             o.skip_chars = num;
                         } else {
                             o.max_chars = Some(num);
@@ -744,31 +806,24 @@ pub(super) fn cmd_uniq(
                         puts(out, "uniq: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(UNIQ_USAGE);
-                        return 2;
+                        out.write(UNIQ_TRY);
+                        return 1;
                     }
                 }
             }
             i += 1;
             continue;
         }
-        if nops >= 3 {
+        if nops >= 2 {
             puts(out, "uniq: extra operand '");
             putb(out, a);
             puts(out, "'\n");
-            out.write(UNIQ_USAGE);
+            out.write(UNIQ_TRY);
             return 1;
         }
         operands[nops] = a;
         nops += 1;
         i += 1;
-    }
-    if nops > 2 {
-        puts(out, "uniq: extra operand '");
-        putb(out, operands[2]);
-        puts(out, "'\n");
-        out.write(UNIQ_USAGE);
-        return 1;
     }
     if o.group != 0 && (o.count || o.repeated || o.unique || o.dup_all != 0) {
         puts(out, "uniq: --group is mutually exclusive with -c/-d/-D/-u\nTry 'uniq --help' for more information.\n");

@@ -10,41 +10,78 @@
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
-const TEE_USAGE: &[u8] = b"usage: tee [-a] [-i] [-p] [FILE...]\n";
+const TEE_TRY: &[u8] = b"Try 'tee --help' for more information.\n";
+const TEE_HELP_USAGE: &[u8] = b"Usage: tee [OPTION]... [FILE]...\n";
 const MAX_OUTS: usize = MAX_ARGS;
+const LONG_OPTS: [&[u8]; 5] = [
+    b"append", b"ignore-interrupts", b"output-error", b"help", b"version",
+];
+
+fn resolve_long(name: &[u8]) -> Option<&'static [u8]> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut found: Option<&'static [u8]> = None;
+    let mut k = 0usize;
+    while k < LONG_OPTS.len() {
+        let cand = LONG_OPTS[k];
+        if cand.starts_with(name) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(cand);
+        }
+        k += 1;
+    }
+    found
+}
 
 /* GNU tee's `--output-error[=MODE]` accepts four modes and unique prefixes.
- * nsh keeps warn-and-continue write handling (there is no SIGPIPE delivery
- * policy for shell pipes), but rejects unknown/ambiguous mode names exactly
- * like GNU instead of silently accepting any string. */
-fn check_output_mode(v: &[u8], out: &mut dyn Sink) -> bool {
+ * Return Ok(true) for an exit-on-error mode and Ok(false) for warn modes.
+ * nsh has no SIGPIPE delivery policy, so *-nopipe behaves like its base
+ * mode for pipe outputs, while exit modes still abort on non-pipe errors. */
+fn check_output_mode(v: &[u8], out: &mut dyn Sink) -> Result<bool, ()> {
     const MODES: [&[u8]; 4] = [b"warn", b"warn-nopipe", b"exit", b"exit-nopipe"];
-    let mut exact = false;
+    let mut exact: Option<usize> = None;
+    let mut matcher: Option<usize> = None;
     let mut matches = 0usize;
     let mut k = 0usize;
     while k < MODES.len() {
         let m = MODES[k];
         if v == m {
-            exact = true;
-            matches = 1;
+            exact = Some(k);
             break;
         }
         if v.len() <= m.len() && &m[..v.len()] == v {
+            matcher = Some(k);
             matches += 1;
         }
         k += 1;
     }
-    if exact || matches == 1 {
-        return true;
-    }
-    if matches > 1 {
-        puts(out, "tee: ambiguous argument '");
-    } else {
-        puts(out, "tee: invalid argument '");
-    }
-    putb(out, v);
-    puts(out, "' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
-    false
+    let which = match exact {
+        Some(k) => Some(k),
+        None if matches == 1 => matcher,
+        None if matches > 1 => {
+            puts(out, "tee: ambiguous argument '");
+            putb(out, v);
+            puts(out, "' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\n");
+            out.write(TEE_TRY);
+            return Err(());
+        }
+        None => {
+            puts(out, "tee: invalid argument '");
+            putb(out, v);
+            puts(out, "' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\n");
+            out.write(TEE_TRY);
+            return Err(());
+        }
+    };
+    Ok(matches!(which, Some(2) | Some(3)))
+}
+
+fn put_help(out: &mut dyn Sink) {
+    out.write(TEE_HELP_USAGE);
+    puts(out, "Copy standard input to each FILE, and also to standard output.\n\n  -a, --append              append to the given FILEs, do not overwrite\n  -i, --ignore-interrupts   ignore interrupt signals\n  -p                        diagnose errors writing to non pipes\n      --output-error[=MODE]   set behavior on write error.  See MODE below\n      --help     display this help and exit\n      --version  output version information and exit\n\nMODE determines behavior with write errors on the outputs:\n  'warn'         diagnose errors writing to any output\n  'warn-nopipe'  diagnose errors writing to any output not a pipe\n  'exit'         exit on error writing to any output\n  'exit-nopipe'  exit on error writing to any output not a pipe\nThe default MODE for the -p option is 'warn-nopipe'.\n");
 }
 const CHUNK: usize = 4096;
 
@@ -130,6 +167,7 @@ pub(super) fn cmd_tee(
     out: &mut dyn Sink,
 ) -> i32 {
     let mut append = false;
+    let mut exit_on_error = false;
     let mut files: [&[u8]; MAX_OUTS] = [b""; MAX_OUTS];
     let mut nfiles = 0usize;
     let mut i = 1usize;
@@ -161,29 +199,53 @@ pub(super) fn cmd_tee(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            if name == b"append" || name == b"ignore-interrupts" {
+            let canon = match resolve_long(name) {
+                Some(c) => c,
+                None => {
+                    puts(out, "tee: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(TEE_TRY);
+                    return 1;
+                }
+            };
+            if canon == b"help" {
+                if eq.is_some() {
+                    puts(out, "tee: option '--help' doesn't allow an argument\n");
+                    out.write(TEE_TRY);
+                    return 1;
+                }
+                put_help(out);
+                return 0;
+            }
+            if canon == b"version" {
+                if eq.is_some() {
+                    puts(out, "tee: option '--version' doesn't allow an argument\n");
+                    out.write(TEE_TRY);
+                    return 1;
+                }
+                puts(out, "tee (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if canon == b"append" || canon == b"ignore-interrupts" {
                 if eq.is_some() {
                     puts(out, "tee: option '--");
-                    putb(out, name);
+                    putb(out, canon);
                     puts(out, "' doesn't allow an argument\n");
-                    out.write(TEE_USAGE);
-                    return 2;
+                    out.write(TEE_TRY);
+                    return 1;
                 }
-                if name == b"append" {
+                if canon == b"append" {
                     append = true;
                 }
-            } else if name == b"output-error" {
-                if let Some(v) = eq {
-                    if !check_output_mode(v, out) {
-                        return 1;
-                    }
-                }
             } else {
-                puts(out, "tee: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(TEE_USAGE);
-                return 2;
+                match eq {
+                    Some(v) => match check_output_mode(v, out) {
+                        Ok(e) => exit_on_error = e,
+                        Err(()) => return 1,
+                    },
+                    None => exit_on_error = false,
+                }
             }
             i += 1;
             continue;
@@ -198,8 +260,8 @@ pub(super) fn cmd_tee(
                         puts(out, "tee: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(TEE_USAGE);
-                        return 2;
+                        out.write(TEE_TRY);
+                        return 1;
                     }
                 }
                 j += 1;
@@ -222,6 +284,14 @@ pub(super) fn cmd_tee(
     while k < nfiles {
         if !tee_open(shell, files[k], append, out, &mut slots[k]) {
             status = 1;
+            if exit_on_error {
+                let mut c = 0usize;
+                while c < k {
+                    slots[c].close();
+                    c += 1;
+                }
+                return 1;
+            }
         }
         k += 1;
     }
@@ -243,6 +313,14 @@ pub(super) fn cmd_tee(
                     puts(out, ": write error\n");
                     status = 1;
                     slots[w].close();
+                    if exit_on_error {
+                        let mut c = 0usize;
+                        while c < nfiles {
+                            slots[c].close();
+                            c += 1;
+                        }
+                        return 1;
+                    }
                 }
             }
             w += 1;

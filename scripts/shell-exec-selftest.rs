@@ -5869,17 +5869,42 @@ fn test_shell_posix_490(h: &mut Harness) {
     h.expect("uniq.dashdash_file",
              "printf 'x\\nx\\ny\\n' > /ugf; uniq -c -- /ugf", 0,
              "      2 x\n      1 y\n");
-    h.expect("uniq.invalid_num", "printf 'a\\n' | uniq -f x", 1, "uniq: invalid number: x\n");
-    h.expect("uniq.missing_arg", "uniq -f", 2,
-             "uniq: option requires an argument -- 'f'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
-    h.expect("uniq.bad_short", "uniq -q", 2,
-             "uniq: invalid option -- 'q'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
-    h.expect("uniq.bad_long", "uniq --bogus", 2,
-             "uniq: unrecognized option '--bogus'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
+    h.expect("uniq.invalid_num", "printf 'a\\n' | uniq -f x", 1, "uniq: x: invalid number of fields to skip\n");
+    h.expect("uniq.invalid_num_short_s", "uniq -s x", 1, "uniq: x: invalid number of bytes to skip\n");
+    h.expect("uniq.invalid_num_short_w", "uniq -w x", 1, "uniq: x: invalid number of bytes to compare\n");
+    h.expect("uniq.invalid_num_long_f", "uniq --skip-fields=x", 1, "uniq: x: invalid number of fields to skip\n");
+    h.expect("uniq.invalid_num_long_s", "uniq --skip-chars=x", 1, "uniq: x: invalid number of bytes to skip\n");
+    h.expect("uniq.invalid_num_long_w", "uniq --check-chars=x", 1, "uniq: x: invalid number of bytes to compare\n");
+    h.expect("uniq.neg_num", "uniq -f -1", 1, "uniq: -1: invalid number of fields to skip\n");
+    h.expect("uniq.empty_num", "uniq -f ''", 1, "uniq: : invalid number of fields to skip\n");
+    h.expect("uniq.plus_num", "printf 'a\\n' | uniq -f +1", 0, "a\n");
+    h.expect("uniq.space_num", "printf 'a\\n' | uniq -f ' 1'", 0, "a\n");
+    h.expect("uniq.huge_num", "printf 'a\\n' | uniq -f 999999999999999999999", 0, "a\n");
+    h.expect("uniq.long_prefix_rep", "printf 'a\\na\\nb\\n' | uniq --rep", 0, "a\n");
+    h.expect("uniq.long_prefix_un", "printf 'a\\na\\nb\\n' | uniq --un", 0, "b\n");
+    h.expect("uniq.long_prefix_skip", "printf 'a\\n' | uniq --skip-f 1", 0, "a\n");
+    h.expect("uniq.long_ambiguous_c", "uniq --c", 1, "uniq: option '--c' is ambiguous; possibilities: '--count' '--check-chars'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.long_ambiguous_s", "uniq --s", 1, "uniq: option '--s' is ambiguous; possibilities: '--skip-fields' '--skip-chars'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.long_unrecognized_d", "uniq --d", 1, "uniq: unrecognized option '--d'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.long_flag_arg", "uniq --co=1", 1, "uniq: option '--count' doesn't allow an argument\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.long_help_arg", "uniq --help=1", 1, "uniq: option '--help' doesn't allow an argument\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.long_missing_arg", "uniq --skip-fields", 1, "uniq: option '--skip-fields' requires an argument\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.long_all_prefix", "printf 'a\\na\\nb\\n' | uniq --all", 0, "a\na\n");
+    h.expect("uniq.help", "uniq --help | head -n 1", 0, "Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n");
+    h.expect("uniq.help_prefix", "uniq --h | head -n 1", 0, "Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n");
+    h.expect("uniq.help_bypass_extra", "uniq --help a b c d | head -n 1", 0, "Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n");
+    h.expect("uniq.extra_before_help", "uniq a b c --help", 1, "uniq: extra operand 'c'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.version", "uniq --version", 0, "uniq (Novus OS nsh) 1.0\n");
+    h.expect("uniq.missing_arg", "uniq -f", 1,
+             "uniq: option requires an argument -- 'f'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.bad_short", "uniq -q", 1,
+             "uniq: invalid option -- 'q'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.bad_long", "uniq --bogus", 1,
+             "uniq: unrecognized option '--bogus'\nTry 'uniq --help' for more information.\n");
     h.expect("uniq.missing_file", "uniq /nope_uniq", 1, "uniq: /nope_uniq: no such file\n");
     h.expect("uniq.dir", "uniq /", 1, "uniq: /: is a directory\n");
     h.expect("uniq.extra_operand", "uniq a b c", 1,
-             "uniq: extra operand 'c'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
+             "uniq: extra operand 'c'\nTry 'uniq --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -6200,10 +6225,27 @@ h.expect("tee.directory_file", "cat /t17", 0, "e\n");
     h.expect("tee.multi_error_file", "cat /t18", 0, "w\n");
 
     /* Option errors. */
-    h.expect("tee.bad_short", "tee -x", 2, "tee: invalid option -- 'x'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
-    h.expect("tee.bad_cluster", "tee -ax", 2, "tee: invalid option -- 'x'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
-    h.expect("tee.bad_long", "tee --bogus", 2, "tee: unrecognized option '--bogus'\nusage: tee [-a] [-i] [-p] [FILE...]\n");
-    h.expect("tee.long_arg_bool", "tee --append=1", 2, "tee: option '--append' doesn't allow an argument\nusage: tee [-a] [-i] [-p] [FILE...]\n");
+    h.expect("tee.bad_short", "tee -x", 1, "tee: invalid option -- 'x'\nTry 'tee --help' for more information.\n");
+    h.expect("tee.bad_cluster", "tee -ax", 1, "tee: invalid option -- 'x'\nTry 'tee --help' for more information.\n");
+    h.expect("tee.bad_long", "tee --bogus", 1, "tee: unrecognized option '--bogus'\nTry 'tee --help' for more information.\n");
+    h.expect("tee.long_arg_bool", "tee --append=1", 1, "tee: option '--append' doesn't allow an argument\nTry 'tee --help' for more information.\n");
+    h.expect("tee.help", "tee --help | head -n 1", 0, "Usage: tee [OPTION]... [FILE]...\n");
+    h.expect("tee.help_prefix", "tee --h | head -n 1", 0, "Usage: tee [OPTION]... [FILE]...\n");
+    h.expect("tee.version", "tee --version", 0, "tee (Novus OS nsh) 1.0\n");
+    h.expect("tee.long_prefix_out", "printf 'o\\n' | tee --out=warn /t571o; cat /t571o", 0, "o\no\n");
+    h.expect("tee.long_prefix_app", "printf 'p\\n' > /t571p; printf 'q\\n' | tee --app /t571p", 0, "q\n");
+    h.expect("tee.long_prefix_ig", "printf 'i\\n' | tee --ig /t571i; cat /t571i", 0, "i\ni\n");
+    h.expect("tee.exit_missing", "printf 'x\\n' | tee --output-error=exit /nodir571/f /t571ok", 1, "tee: /nodir571/f: cannot open\n");
+    h.expect("tee.exit_data", "printf 'old\\n' > /t571ok; printf 'x\\n' | tee --output-error=exit /nodir571/f /t571ok", 1, "tee: /nodir571/f: cannot open\n");
+    h.expect("tee.exit_file_untouched", "cat /t571ok", 0, "old\n");
+    h.expect("tee.exit_preopen_trunc", "printf 'old\\n' > /t571a; printf 'x\\n' | tee --output-error=exit /t571a /nodir571/f", 1, "tee: /nodir571/f: cannot open\n");
+    h.expect("tee.exit_preopen_empty", "wc -c < /t571a", 0, "0\n");
+    h.expect("tee.exit_nopipe", "printf 'x\\n' | tee --output-error=exit-nopipe /nodir571/f", 1, "tee: /nodir571/f: cannot open\n");
+    h.expect("tee.warn_continues", "printf 'x\\n' | tee --output-error=warn /nodir571/f /t571b", 1, "tee: /nodir571/f: cannot open\nx\n");
+    h.expect("tee.warn_file", "cat /t571b", 0, "x\n");
+    h.expect("tee.output_error_noeq_missing", "printf 'x\\n' | tee --output-error /nodir571/f /t571c", 1, "tee: /nodir571/f: cannot open\nx\n");
+    h.expect("tee.output_error_exact_e", "printf 'x\\n' | tee --output-error=e /t571d", 1, "tee: ambiguous argument 'e' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee.help_arg", "tee --help=1", 1, "tee: option '--help' doesn't allow an argument\nTry 'tee --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -6248,10 +6290,20 @@ fn test_shell_posix_495(h: &mut Harness) {
     h.expect("comm.no_newline_mime", "printf 'a' > /m6; printf 'a\\n' > /m7; comm /m6 /m7", 0, "\t\ta\n");
 
     /* Unsorted input is diagnosed by default; --nocheck-order accepts it. */
-    h.expect("comm.unsorted1", "comm /m3 /m4", 1, "\ta\n\t\tb\ncomm: file 1 is not in sorted order\n");
-    h.expect("comm.unsorted2", "comm /m4 /m3", 1, "a\n\t\tb\ncomm: file 2 is not in sorted order\n");
+    h.expect("comm.unsorted1", "comm /m3 /m4", 1, "\ta\n\t\tb\ncomm: file 1 is not in sorted order\na\ncomm: input is not in sorted order\n");
+    h.expect("comm.unsorted2", "comm /m4 /m3", 1, "a\n\t\tb\ncomm: file 2 is not in sorted order\n\ta\ncomm: input is not in sorted order\n");
     h.expect("comm.nocheck", "comm --nocheck-order /m3 /m4", 0, "\ta\n\t\tb\na\n");
     h.expect("comm.check_explicit", "comm --check-order /m3 /m4", 1, "\ta\n\t\tb\ncomm: file 1 is not in sorted order\n");
+    h.expect("comm.default_pairable_unsorted", "printf 'b\\na\\n' > /ms1; printf 'b\\na\\n' > /ms2; comm /ms1 /ms2", 0, "\t\tb\n\t\ta\n");
+    h.expect("comm.eof_recheck_setup", "printf 'b\\na\\n' > /ms1; printf 'b\\nc\\n' > /ms2; echo ok", 0, "ok\n");
+    h.expect("comm.eof_recheck", "comm /ms1 /ms2", 1, "\t\tb\na\ncomm: file 1 is not in sorted order\n\tc\ncomm: input is not in sorted order\n");
+    h.expect("comm.check_fatal_early", "comm --check-order /ms1 /ms2", 1, "\t\tb\ncomm: file 1 is not in sorted order\n");
+    h.expect("comm.mode_last_wins_nocheck", "comm --check-order --nocheck-order /ms1 /ms2", 0, "\t\tb\na\n\tc\n");
+    h.expect("comm.mode_last_wins_check", "comm --nocheck-order --check-order /ms1 /ms2", 1, "\t\tb\ncomm: file 1 is not in sorted order\n");
+    h.expect("comm.delim_twice_same", "comm --output-delimiter=: --output-delimiter=: /m1 /m2", 0, "a\n::b\n::c\n:d\n");
+    h.expect("comm.delim_twice_diff", "comm --output-delimiter=: --output-delimiter=x /m1 /m2", 1, "comm: multiple output delimiters specified\n");
+    h.expect("comm.delim_twice_empty_same", "comm --output-delimiter= --output-delimiter= /m1 /m2", 0, "a\n\0\0b\n\0\0c\n\0d\n");
+    h.expect("comm.delim_twice_empty_diff", "comm --output-delimiter= --output-delimiter=x /m1 /m2", 1, "comm: multiple output delimiters specified\n");
 
     /* Standard input on either side, and both sides rejected. */
     h.expect("comm.stdin_left", "printf 'b\\nc\\n' | comm - /m1", 0, "\ta\n\t\tb\n\t\tc\n");
@@ -6268,13 +6320,30 @@ fn test_shell_posix_495(h: &mut Harness) {
     h.expect("comm.long_differ", "printf '%04096d\\n' 1 > /ml1; printf '%04096d\\n' 2 > /ml3; comm /ml1 /ml3 | wc -c", 0, "8195\n");
 
     /* Operand and option errors. */
-    h.expect("comm.missing", "comm", 1, "comm: missing operand\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
-    h.expect("comm.missing_one", "comm /m1", 1, "comm: missing operand after '/m1'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
-    h.expect("comm.extra", "comm /m1 /m2 /m1", 1, "comm: extra operand '/m1'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
-    h.expect("comm.bad_short", "comm -x /m1 /m2", 2, "comm: invalid option -- 'x'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
-    h.expect("comm.bad_long", "comm --bogus /m1 /m2", 2, "comm: unrecognized option '--bogus'\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
-    h.expect("comm.total_arg", "comm --total=1 /m1 /m2", 2, "comm: option '--total' doesn't allow an argument\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
-    h.expect("comm.delim_arg_missing", "comm --output-delimiter", 2, "comm: option '--output-delimiter' requires an argument\nusage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n");
+    h.expect("comm.missing", "comm", 1, "comm: missing operand\nTry 'comm --help' for more information.\n");
+    h.expect("comm.missing_one", "comm /m1", 1, "comm: missing operand after '/m1'\nTry 'comm --help' for more information.\n");
+    h.expect("comm.extra", "comm /m1 /m2 /m1", 1, "comm: extra operand '/m1'\nTry 'comm --help' for more information.\n");
+    h.expect("comm.bad_short", "comm -x /m1 /m2", 1, "comm: invalid option -- 'x'\nTry 'comm --help' for more information.\n");
+    h.expect("comm.bad_long", "comm --bogus /m1 /m2", 1, "comm: unrecognized option '--bogus'\nTry 'comm --help' for more information.\n");
+    h.expect("comm.total_arg", "comm --total=1 /m1 /m2", 1, "comm: option '--total' doesn't allow an argument\nTry 'comm --help' for more information.\n");
+    h.expect("comm.delim_arg_missing", "comm --output-delimiter", 1, "comm: option '--output-delimiter' requires an argument\nTry 'comm --help' for more information.\n");
+    h.expect("comm.zero_setup", "printf 'a\\0b\\0c\\0' > /z1; printf 'b\\0c\\0d\\0' > /z2; printf 'a\\0b' > /z3; printf 'a\\0b\\0' > /z4; echo ok", 0, "ok\n");
+    h.expect("comm.zero_basic", "comm -z /z1 /z2", 0, "a\0\t\tb\0\t\tc\0\td\0");
+    h.expect("comm.zero_long", "comm --zero /z1 /z2", 0, "a\0\t\tb\0\t\tc\0\td\0");
+    h.expect("comm.zero_delim", "comm -z --output-delimiter=: /z1 /z2", 0, "a\0::b\0::c\0:d\0");
+    h.expect("comm.zero_total", "comm -z --total /z1 /z2", 0, "a\0\t\tb\0\t\tc\0\td\01\t1\t2\ttotal\0");
+    h.expect("comm.zero_suppress", "comm -123z /z1 /z2", 0, "");
+    h.expect("comm.zero_no_final_nul", "comm -z /z3 /z4", 0, "\t\ta\0\t\tb\0");
+    h.expect("comm.zero_stdin", "printf 'b\\0c\\0' | comm -z - /z1", 0, "\ta\0\t\tb\0\t\tc\0");
+    h.expect("comm.zero_arg", "comm --zero-terminated=1 /z1 /z2", 1, "comm: option '--zero-terminated' doesn't allow an argument\nTry 'comm --help' for more information.\n");
+    h.expect("comm.prefix_c", "comm --c /m1 /m2", 0, "a\n\t\tb\n\t\tc\n\td\n");
+    h.expect("comm.prefix_n", "comm --n /m3 /m4", 0, "\ta\n\t\tb\na\n");
+    h.expect("comm.prefix_o", "comm --o=: /m1 /m2", 0, "a\n::b\n::c\n:d\n");
+    h.expect("comm.prefix_t", "comm --t /m1 /m2", 0, "a\n\t\tb\n\t\tc\n\td\n1\t1\t2\ttotal\n");
+    h.expect("comm.help", "comm --help | head -n 1", 0, "Usage: comm [OPTION]... FILE1 FILE2\n");
+    h.expect("comm.help_prefix", "comm --h | head -n 1", 0, "Usage: comm [OPTION]... FILE1 FILE2\n");
+    h.expect("comm.help_arg", "comm --help=1", 1, "comm: option '--help' doesn't allow an argument\nTry 'comm --help' for more information.\n");
+    h.expect("comm.version", "comm --version", 0, "comm (Novus OS nsh) 1.0\n");
     h.expect("comm.nofile", "comm /nope495 /m2", 1, "comm: /nope495: no such file\n");
     h.expect("comm.directory", "comm / /m2", 1, "comm: /: is a directory\n");
     h.expect("comm.second_nofile", "comm /m1 /nope495", 1, "comm: /nope495: no such file\n");

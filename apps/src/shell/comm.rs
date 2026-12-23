@@ -13,7 +13,35 @@
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX, SPILL_RAM};
 use crate::fs;
 
-const COMM_USAGE: &[u8] = b"usage: comm [-123] [--output-delimiter=STR] [--total] [--check-order] [--nocheck-order] FILE1 FILE2\n";
+const COMM_TRY: &[u8] = b"Try 'comm --help' for more information.\n";
+const COMM_HELP_USAGE: &[u8] = b"Usage: comm [OPTION]... FILE1 FILE2
+Compare sorted files FILE1 and FILE2 line by line.
+
+When FILE1 or FILE2 (not both) is -, read standard input.
+
+With no options, produce three-column output.  Column one contains
+lines unique to FILE1, column two contains lines unique to FILE2,
+and column three contains lines common to both files.
+
+  -1              suppress column 1 (lines unique to FILE1)
+  -2              suppress column 2 (lines unique to FILE2)
+  -3              suppress column 3 (lines that appear in both files)
+
+  --check-order     check that the input is correctly sorted, even
+                      if all input lines are pairable
+  --nocheck-order   do not check that the input is correctly sorted
+  --output-delimiter=STR  separate columns with STR
+  --total           output a summary
+  -z, --zero-terminated    line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+Note, comparisons honor the rules specified by 'LC_COLLATE'.
+
+Examples:
+  comm -12 file1 file2  Print only lines present in both file1 and file2.
+  comm -3 file1 file2  Print lines in file1 not in file2, and vice versa.
+";
 const SCAN_BUF: usize = fs::IO_MAX;
 
 fn puts(out: &mut dyn Sink, s: &str) {
@@ -73,7 +101,7 @@ impl Line {
 /// Advance `line` to the next line starting at `line.pos + line.len + nl`.
 /// Returns Ok(true) when a line was found, Ok(false) at EOF, Err(()) on a
 /// read or seek failure.
-fn advance(src: &Source<'_>, line: &mut Line) -> Result<bool, ()> {
+fn advance(src: &Source<'_>, line: &mut Line, term: u8) -> Result<bool, ()> {
     let start = if line.valid {
         line.pos.saturating_add(line.len).saturating_add(if line.nl { 1 } else { 0 })
     } else {
@@ -96,7 +124,7 @@ fn advance(src: &Source<'_>, line: &mut Line) -> Result<bool, ()> {
         }
         let n = r as usize;
         for k in 0..n {
-            if buf[k] == b'\n' {
+            if buf[k] == term {
                 *line = Line {
                     pos: start,
                     len: off + k as u64,
@@ -150,7 +178,7 @@ fn compare_lines(a_src: &Source<'_>, a: &Line, b_src: &Source<'_>, b: &Line)
 }
 
 /// Emit a line's bytes followed by a newline, in device-sized chunks.
-fn emit_line(src: &Source<'_>, line: &Line, out: &mut dyn Sink) -> Result<(), ()> {
+fn emit_line(src: &Source<'_>, line: &Line, term: u8, out: &mut dyn Sink) -> Result<(), ()> {
     let mut buf = [0u8; SCAN_BUF];
     let mut off: u64 = 0;
     while off < line.len {
@@ -165,7 +193,7 @@ fn emit_line(src: &Source<'_>, line: &Line, out: &mut dyn Sink) -> Result<(), ()
         out.write(&buf[..want]);
         off += want as u64;
     }
-    out.write(b"\n");
+    out.write(&[term]);
     Ok(())
 }
 
@@ -194,7 +222,10 @@ struct CommOpts {
     show2: bool,
     show3: bool,
     total: bool,
-    check_order: bool,
+    /* 0 = default (warn only after an unpairable line), 1 = --check-order
+       (fatal), 2 = --nocheck-order. */
+    order_mode: u8,
+    delim_set: bool,
     /* Line-indent delimiter bytes (empty option becomes one NUL byte). */
     delim: [i16; 64],
     dlen: usize,
@@ -202,6 +233,8 @@ struct CommOpts {
        option value means no separator there, matching GNU comm. */
     total_delim: [u8; 64],
     total_dlen: usize,
+    /* Input line and output record terminator: newline, or NUL with -z. */
+    term: u8,
 }
 
 impl CommOpts {
@@ -215,11 +248,13 @@ impl CommOpts {
             show2: true,
             show3: true,
             total: false,
-            check_order: true,
+            order_mode: 0,
+            delim_set: false,
             delim: d,
             dlen: 1,
             total_delim: td,
             total_dlen: 1,
+            term: b'\n',
         }
     }
 
@@ -280,54 +315,133 @@ fn set_delim(o: &mut CommOpts, arg: &[u8]) {
     o.dlen = n;
 }
 
-fn usage_error(out: &mut dyn Sink, msg: &str) -> i32 {
-    puts(out, msg);
-    2
+/* Long option names in getopt_long lookup order.  Every entry is uniquely
+   identifiable by any non-empty prefix (no two names share a prefix). */
+const LONG_OPTS: [&[u8]; 7] = [
+    b"check-order", b"nocheck-order", b"output-delimiter", b"total",
+    b"zero-terminated", b"help", b"version",
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut k = 0usize;
+    while k < LONG_OPTS.len() {
+        let m = LONG_OPTS[k];
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k);
+        }
+        k += 1;
+    }
+    found
 }
 
-/* Track previous, current line per side and diagnose out-of-order input the
- * first time a line sorts before its predecessor. */
+fn opt_error(out: &mut dyn Sink, msg1: &[u8], name: &[u8], msg2: &[u8]) -> i32 {
+    puts(out, "comm: ");
+    out.write(msg1);
+    out.write(name);
+    out.write(msg2);
+    out.write(COMM_TRY);
+    1
+}
+
+/* Track previous, current line per side and diagnose out-of-order input as
+ * GNU comm does.  In the default mode the check is armed only after an
+ * unpairable line has been seen, is a non-fatal warning once per file, and
+ * an EOF re-check catches a disorder that happened before the arming line.
+ * Explicit --check-order makes the first disorder fatal. */
+struct OrderState {
+    seen_unpairable: bool,
+    issued: [bool; 2],
+    fatal: bool,
+}
+
+impl OrderState {
+    fn new() -> OrderState {
+        OrderState { seen_unpairable: false, issued: [false, false], fatal: false }
+    }
+}
+
+fn check_pair(
+    src: &Source<'_>,
+    prev: &Line,
+    cur: &Line,
+    file_no: u8,
+    o: &CommOpts,
+    st: &mut OrderState,
+    out: &mut dyn Sink,
+) -> bool {
+    if !prev.valid || !cur.valid || o.order_mode == 2 {
+        return true;
+    }
+    if o.order_mode == 0 && !st.seen_unpairable {
+        return true;
+    }
+    let slot = (file_no - 1) as usize;
+    if st.issued[slot] {
+        return true;
+    }
+    match compare_lines(src, prev, src, cur) {
+        Ok(v) if v > 0 => {
+            puts(out, "comm: file ");
+            put_u64(out, file_no as u64);
+            puts(out, " is not in sorted order\n");
+            st.issued[slot] = true;
+            if o.order_mode == 1 {
+                st.fatal = true;
+                return false;
+            }
+            true
+        }
+        Ok(_) => true,
+        Err(()) => {
+            puts(out, "comm: read error\n");
+            false
+        }
+    }
+}
+
 struct Side<'a> {
     src: Source<'a>,
     cur: Line,
     prev: Line,
+    prevprev: Line,
     file_no: u8,
 }
 
 impl<'a> Side<'a> {
     fn new(src: Source<'a>, file_no: u8) -> Side<'a> {
-        Side { src, cur: Line::empty(), prev: Line::empty(), file_no }
+        Side { src, cur: Line::empty(), prev: Line::empty(), prevprev: Line::empty(), file_no }
     }
 
-    fn next(&mut self, o: &CommOpts, out: &mut dyn Sink) -> i32 {
-        /* 1 = have line, 0 = EOF, -1 = error or disorder reported. */
+    fn next(&mut self, o: &CommOpts, st: &mut OrderState, out: &mut dyn Sink) -> i32 {
+        /* 1 = have line, 0 = EOF, -1 = read error, -2 = fatal disorder. */
         if self.cur.valid {
+            self.prevprev = self.prev;
             self.prev = self.cur;
         }
-        match advance(&self.src, &mut self.cur) {
-            Ok(true) => {}
-            Ok(false) => return 0,
+        match advance(&self.src, &mut self.cur, o.term) {
+            Ok(true) => {
+                if !check_pair(&self.src, &self.prev, &self.cur, self.file_no, o, st, out) {
+                    return if st.fatal { -2 } else { -1 };
+                }
+                1
+            }
+            Ok(false) => {
+                /* At EOF, re-check the two lines before it: an unpairable
+                   line may have armed the check after they were read. */
+                if !check_pair(&self.src, &self.prevprev, &self.prev, self.file_no, o, st, out) {
+                    return if st.fatal { -2 } else { -1 };
+                }
+                0
+            }
             Err(()) => {
                 puts(out, "comm: read error\n");
-                return -1;
+                -1
             }
         }
-        if o.check_order && self.prev.valid {
-            match compare_lines(&self.src, &self.prev, &self.src, &self.cur) {
-                Ok(v) if v > 0 => {
-                    puts(out, "comm: file ");
-                    put_u64(out, self.file_no as u64);
-                    puts(out, " is not in sorted order\n");
-                    return -1;
-                }
-                Ok(_) => {}
-                Err(()) => {
-                    puts(out, "comm: read error\n");
-                    return -1;
-                }
-            }
-        }
-        1
     }
 }
 
@@ -400,7 +514,6 @@ pub(super) fn cmd_comm(
     let mut nops = 0usize;
     let mut only_operands = false;
     let mut i = 1usize;
-    let mut bad: Option<i32> = None;
 
     while i < cmd.argc {
         let a = cmd.argv[i];
@@ -422,40 +535,66 @@ pub(super) fn cmd_comm(
             }
             let name = if let Some(e) = eq_at { &body[..e] } else { body };
             let val = eq_at.map(|e| &body[e + 1..]);
-            if name == b"output-delimiter" {
-                if let Some(v) = val {
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "comm: unrecognized option '--");
+                    putb(out, body);
+                    puts(out, "'\n");
+                    out.write(COMM_TRY);
+                    return 1;
+                }
+            };
+            let canon = LONG_OPTS[which];
+            match which {
+                2 => {
+                    /* --output-delimiter */
+                    let v = if let Some(v) = val {
+                        v
+                    } else if i + 1 < cmd.argc {
+                        i += 1;
+                        cmd.argv[i]
+                    } else {
+                        return opt_error(out, b"option '--", canon, b"' requires an argument\n");
+                    };
+                    if o.delim_set
+                        && (o.total_dlen != v.len()
+                            || o.total_delim[..o.total_dlen] != v[..])
+                    {
+                        puts(out, "comm: multiple output delimiters specified\n");
+                        return 1;
+                    }
                     set_delim(&mut o, v);
-                } else if i + 1 < cmd.argc {
-                    /* Required long-option arguments may be the next word. */
-                    i += 1;
-                    set_delim(&mut o, cmd.argv[i]);
-                } else {
-                    bad = Some(usage_error(out, "comm: option '--output-delimiter' requires an argument\n"));
+                    o.delim_set = true;
                 }
-            } else if name == b"total" || name == b"check-order" || name == b"nocheck-order" {
-                if val.is_some() {
-                    puts(out, "comm: option '--");
-                    putb(out, name);
-                    puts(out, "' doesn't allow an argument\n");
-                    bad = Some(2);
-                } else if name == b"total" {
-                    o.total = true;
-                } else if name == b"check-order" {
-                    o.check_order = true;
-                } else {
-                    o.check_order = false;
+                5 => {
+                    if val.is_some() {
+                        return opt_error(out, b"option '--", canon, b"' doesn't allow an argument\n");
+                    }
+                    out.write(COMM_HELP_USAGE);
+                    return 0;
                 }
-            } else {
-                puts(out, "comm: unrecognized option '--");
-                putb(out, body);
-                puts(out, "'\n");
-                bad = Some(2);
-            }
-            if bad.is_some() {
-                if let Some(2) = bad {
-                    out.write(COMM_USAGE);
+                6 => {
+                    if val.is_some() {
+                        return opt_error(out, b"option '--", canon, b"' doesn't allow an argument\n");
+                    }
+                    puts(out, "comm (Novus OS nsh) 1.0\n");
+                    return 0;
                 }
-                return bad.unwrap();
+                _ => {
+                    if val.is_some() {
+                        return opt_error(out, b"option '--", canon, b"' doesn't allow an argument\n");
+                    }
+                    if which == 3 {
+                        o.total = true;
+                    } else if which == 0 {
+                        o.order_mode = 1;
+                    } else if which == 1 {
+                        o.order_mode = 2;
+                    } else {
+                        o.term = 0;
+                    }
+                }
             }
             i += 1;
             continue;
@@ -467,12 +606,13 @@ pub(super) fn cmd_comm(
                     b'1' => o.show1 = false,
                     b'2' => o.show2 = false,
                     b'3' => o.show3 = false,
+                    b'z' => o.term = 0,
                     c => {
                         puts(out, "comm: invalid option -- '");
                         out.write(&[c]);
                         puts(out, "'\n");
-                        out.write(COMM_USAGE);
-                        return 2;
+                        out.write(COMM_TRY);
+                        return 1;
                     }
                 }
                 k += 1;
@@ -484,7 +624,7 @@ pub(super) fn cmd_comm(
             puts(out, "comm: extra operand '");
             putb(out, a);
             puts(out, "'\n");
-            out.write(COMM_USAGE);
+            out.write(COMM_TRY);
             return 1;
         }
         operands[nops] = a;
@@ -499,7 +639,7 @@ pub(super) fn cmd_comm(
         } else {
             puts(out, "comm: missing operand\n");
         }
-        out.write(COMM_USAGE);
+        out.write(COMM_TRY);
         return 1;
     }
     if operands[0] == b"-" && operands[1] == b"-" {
@@ -527,13 +667,14 @@ pub(super) fn cmd_comm(
     };
     let mut a = Side::new(src0, 1);
     let mut b = Side::new(src1, 2);
+    let mut st = OrderState::new();
     let mut c1: u64 = 0;
     let mut c2: u64 = 0;
     let mut c3: u64 = 0;
     let mut rc = 0i32;
 
-    let mut ra = a.next(&o, out);
-    let mut rb = if ra < 0 { -1 } else { b.next(&o, out) };
+    let mut ra = a.next(&o, &mut st, out);
+    let mut rb = if ra < 0 { -1 } else { b.next(&o, &mut st, out) };
 
     while ra > 0 && rb > 0 {
         let ord = match compare_lines(&a.src, &a.cur, &b.src, &b.cur) {
@@ -545,30 +686,32 @@ pub(super) fn cmd_comm(
             }
         };
         if ord < 0 {
+            st.seen_unpairable = true;
             c1 += 1;
             if o.show1 {
-                if emit_line(&a.src, &a.cur, out).is_err() {
+                if emit_line(&a.src, &a.cur, o.term, out).is_err() {
                     puts(out, "comm: read error\n");
                     rc = 1;
                     break;
                 }
             }
-            ra = a.next(&o, out);
+            ra = a.next(&o, &mut st, out);
             if ra < 0 {
                 rc = 1;
                 break;
             }
         } else if ord > 0 {
+            st.seen_unpairable = true;
             c2 += 1;
             if o.show2 {
                 o.emit_indent_before_second(out);
-                if emit_line(&b.src, &b.cur, out).is_err() {
+                if emit_line(&b.src, &b.cur, o.term, out).is_err() {
                     puts(out, "comm: read error\n");
                     rc = 1;
                     break;
                 }
             }
-            rb = b.next(&o, out);
+            rb = b.next(&o, &mut st, out);
             if rb < 0 {
                 rc = 1;
                 break;
@@ -577,19 +720,19 @@ pub(super) fn cmd_comm(
             c3 += 1;
             if o.show3 {
                 o.emit_indent_before_third(out);
-                if emit_line(&a.src, &a.cur, out).is_err() {
+                if emit_line(&a.src, &a.cur, o.term, out).is_err() {
                     puts(out, "comm: read error\n");
                     rc = 1;
                     break;
                 }
             }
-            ra = a.next(&o, out);
+            ra = a.next(&o, &mut st, out);
             if ra < 0 {
                 rc = 1;
                 break;
             }
             /* Both current lines were consumed by the common match. */
-            rb = b.next(&o, out);
+            rb = b.next(&o, &mut st, out);
             if rb < 0 {
                 rc = 1;
                 break;
@@ -597,28 +740,30 @@ pub(super) fn cmd_comm(
         }
     }
     while rc == 0 && ra > 0 {
+        st.seen_unpairable = true;
         c1 += 1;
-        if o.show1 && emit_line(&a.src, &a.cur, out).is_err() {
+        if o.show1 && emit_line(&a.src, &a.cur, o.term, out).is_err() {
             puts(out, "comm: read error\n");
             rc = 1;
             break;
         }
-        ra = a.next(&o, out);
+        ra = a.next(&o, &mut st, out);
         if ra < 0 {
             rc = 1;
         }
     }
     while rc == 0 && rb > 0 {
+        st.seen_unpairable = true;
         c2 += 1;
         if o.show2 {
             o.emit_indent_before_second(out);
-            if emit_line(&b.src, &b.cur, out).is_err() {
+            if emit_line(&b.src, &b.cur, o.term, out).is_err() {
                 puts(out, "comm: read error\n");
                 rc = 1;
                 break;
             }
         }
-        rb = b.next(&o, out);
+        rb = b.next(&o, &mut st, out);
         if rb < 0 {
             rc = 1;
         }
@@ -632,7 +777,14 @@ pub(super) fn cmd_comm(
         o.emit_total_delim(out);
         put_u64(out, c3);
         o.emit_total_delim(out);
-        puts(out, "total\n");
+        puts(out, "total");
+        out.write(&[o.term]);
+    }
+    if st.fatal {
+        rc = 1;
+    } else if rc == 0 && (st.issued[0] || st.issued[1]) {
+        puts(out, "comm: input is not in sorted order\n");
+        rc = 1;
     }
     if let Some(fd) = fd0 {
         fs::close(fd);
