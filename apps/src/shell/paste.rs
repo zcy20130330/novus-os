@@ -11,7 +11,39 @@
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
-const PASTE_USAGE: &[u8] = b"usage: paste [-s] [-z] [-d LIST] [FILE...]\n";
+const PASTE_TRY: &[u8] = b"Try 'paste --help' for more information.\n";
+const PASTE_HELP_USAGE: &[u8] = b"Usage: paste [OPTION]... [FILE]...
+Write lines consisting of the sequentially corresponding lines from
+each FILE, separated by TABs, to standard output.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -d, --delimiters=LIST   reuse characters from LIST instead of TABs
+  -s, --serial            paste one file at a time instead of in parallel
+  -z, --zero-terminated    line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+";
+const LONG_OPTS: [&[u8]; 5] = [
+    b"delimiters", b"serial", b"zero-terminated", b"help", b"version",
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut k = 0usize;
+    while k < LONG_OPTS.len() {
+        let m = LONG_OPTS[k];
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k);
+        }
+        k += 1;
+    }
+    found
+}
 const IO_BUF: usize = 256;
 const DELIM_MAX: usize = 256;
 const MAX_SLOTS: usize = MAX_ARGS;
@@ -49,11 +81,7 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
 }
 
-fn usage_err(out: &mut dyn Sink, msg: &[u8]) -> i32 {
-    out.write(msg);
-    out.write(PASTE_USAGE);
-    2
-}
+
 
 /// Decode GNU paste's `-d` list. A backslash escapes the next byte; the
 /// caret-style names map to control bytes and `\0` is the empty delimiter.
@@ -366,20 +394,18 @@ pub(super) fn cmd_paste(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            if name == b"serial" || name == b"zero-terminated" {
-                if eq.is_some() {
-                    puts(out, "paste: option '--");
-                    putb(out, name);
-                    puts(out, "' doesn't allow an argument\n");
-                    out.write(PASTE_USAGE);
-                    return 2;
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "paste: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(PASTE_TRY);
+                    return 1;
                 }
-                if name == b"serial" {
-                    serial = true;
-                } else {
-                    zero = true;
-                }
-            } else if name == b"delimiters" {
+            };
+            let canon = LONG_OPTS[which];
+            if which == 0 {
                 let val: &[u8];
                 if let Some(v) = eq {
                     val = v;
@@ -387,20 +413,43 @@ pub(super) fn cmd_paste(
                     i += 1;
                     val = cmd.argv[i];
                 } else {
-                    puts(out, "paste: option '--delimiters' requires an argument\n");
-                    out.write(PASTE_USAGE);
-                    return 2;
+                    puts(out, "paste: option '--");
+                    putb(out, canon);
+                    puts(out, "' requires an argument\n");
+                    out.write(PASTE_TRY);
+                    return 1;
                 }
                 match parse_delims(val, out) {
                     Ok(d) => delims = d,
                     Err(rc) => return rc,
                 }
+            } else if which == 3 || which == 4 {
+                if eq.is_some() {
+                    puts(out, "paste: option '--");
+                    putb(out, canon);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(PASTE_TRY);
+                    return 1;
+                }
+                if which == 3 {
+                    out.write(PASTE_HELP_USAGE);
+                } else {
+                    puts(out, "paste (Novus OS nsh) 1.0\n");
+                }
+                return 0;
             } else {
-                puts(out, "paste: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(PASTE_USAGE);
-                return 2;
+                if eq.is_some() {
+                    puts(out, "paste: option '--");
+                    putb(out, canon);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(PASTE_TRY);
+                    return 1;
+                }
+                if which == 1 {
+                    serial = true;
+                } else {
+                    zero = true;
+                }
             }
             i += 1;
             continue;
@@ -427,8 +476,8 @@ pub(super) fn cmd_paste(
                             val = cmd.argv[i];
                         } else {
                             puts(out, "paste: option requires an argument -- 'd'\n");
-                            out.write(PASTE_USAGE);
-                            return 2;
+                            out.write(PASTE_TRY);
+                            return 1;
                         }
                         match parse_delims(val, out) {
                             Ok(d) => delims = d,
@@ -440,8 +489,8 @@ pub(super) fn cmd_paste(
                         puts(out, "paste: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(PASTE_USAGE);
-                        return 2;
+                        out.write(PASTE_TRY);
+                        return 1;
                     }
                 }
             }

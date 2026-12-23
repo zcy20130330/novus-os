@@ -5960,21 +5960,32 @@ fn test_shell_posix_491(h: &mut Harness) {
     h.expect("tr.repeat_set1", "tr '[a*]' X", 1,
              "tr: the [c*] repeat construct may not appear in string1\n");
     h.expect("tr.empty_set2", "tr abc ''", 1, "tr: when not truncating set1, string2 must be non-empty\n");
-    h.expect("tr.missing_operand_short", "tr -s", 1, "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
-    h.expect("tr.missing_operand", "tr", 1, "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
-    h.expect("tr.missing_set2", "tr abc", 1, "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
+    h.expect("tr.missing_operand_short", "tr -s", 1, "tr: missing operand\nTry 'tr --help' for more information.\n");
+    h.expect("tr.missing_operand", "tr", 1, "tr: missing operand\nTry 'tr --help' for more information.\n");
+    h.expect("tr.missing_set2", "tr abc", 1, "tr: missing operand after 'abc'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\n");
     h.expect("tr.missing_ds_set2", "tr -ds abc", 1,
-             "tr: missing operand\nusage: tr [-cdst] SET1 [SET2]\n");
+             "tr: missing operand after 'abc'\nTwo strings must be given when both deleting and squeezing repeats.\nTry 'tr --help' for more information.\n");
     h.expect("tr.extra_operand", "tr a b c", 1,
-             "tr: extra operand 'c'\nusage: tr [-cdst] SET1 [SET2]\n");
+             "tr: extra operand 'c'\nTry 'tr --help' for more information.\n");
     h.expect("tr.delete_extra", "tr -d a b", 1,
-             "tr: extra operand 'b'\nusage: tr [-cdst] SET1 [SET2]\n");
-    h.expect("tr.bad_short", "tr -x a b", 2,
-             "tr: invalid option -- 'x'\nusage: tr [-cdst] SET1 [SET2]\n");
-    h.expect("tr.bad_long", "tr --bogus a b", 2,
-             "tr: unrecognized option '--bogus'\nusage: tr [-cdst] SET1 [SET2]\n");
-    h.expect("tr.delete_truncate", "tr -dt a", 1,
-             "tr: cannot combine --truncate-set1 with --delete\n");
+             "tr: extra operand 'b'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\n");
+    h.expect("tr.bad_short", "tr -x a b", 1,
+             "tr: invalid option -- 'x'\nTry 'tr --help' for more information.\n");
+    h.expect("tr.bad_long", "tr --bogus a b", 1,
+             "tr: unrecognized option '--bogus'\nTry 'tr --help' for more information.\n");
+    h.expect("tr.delete_truncate", "printf 'abc\\n' | tr -dt a", 0, "bc\n");
+    h.expect("tr.delete_squeeze_truncate", "printf 'aabbcc\\n' | tr -dst a bc", 0, "bc\n");
+    h.expect("tr.delete_truncate_extra", "tr -dt ab xy", 1,
+             "tr: extra operand 'xy'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\n");
+    h.expect("tr.upper_C", "printf 'abc123\\n' | tr -C a-z X", 0, "abcXXXX");
+    h.expect("tr.long_prefix_del", "printf 'a1b2\\n' | tr --del 0-9", 0, "ab\n");
+    h.expect("tr.long_prefix_comp", "printf 'ab12\\n' | tr --c 0-9 X", 0, "XX12X");
+    h.expect("tr.long_prefix_trunc", "printf 'abc\\n' | tr --t abc xy", 0, "xyc\n");
+    h.expect("tr.help", "tr --help | head -n 1", 0, "Usage: tr [OPTION]... SET1 [SET2]\n");
+    h.expect("tr.help_prefix", "tr --h | head -n 1", 0, "Usage: tr [OPTION]... SET1 [SET2]\n");
+    h.expect("tr.version", "tr --version", 0, "tr (Novus OS nsh) 1.0\n");
+    h.expect("tr.long_arg", "tr --delete=1 a", 1, "tr: option '--delete' doesn't allow an argument\nTry 'tr --help' for more information.\n");
+    h.expect("tr.help_arg", "tr --help=1", 1, "tr: option '--help' doesn't allow an argument\nTry 'tr --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -6013,19 +6024,34 @@ fn test_shell_posix_492(h: &mut Harness) {
     h.expect("seq.plus", "seq +2 +4", 0, "2\n3\n4\n");
     h.expect("seq.double_dash", "seq -- -2 -1", 0, "-2\n-1\n");
     h.expect("seq.zero_increment", "seq 1 0 3", 1,
-             "seq: invalid Zero increment value: '0'\n");
+             "seq: invalid Zero increment value: '0'\nTry 'seq --help' for more information.\n");
     h.expect("seq.invalid", "seq abc", 1,
-             "seq: invalid floating point argument: 'abc'\n");
+             "seq: invalid floating point argument: 'abc'\nTry 'seq --help' for more information.\n");
     h.expect("seq.extra", "seq 1 2 3 4", 1,
-             "seq: extra operand '4'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
-    h.expect("seq.bad_short", "seq -q 1", 2,
-             "seq: invalid option -- 'q'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
-    h.expect("seq.bad_long", "seq --bogus 1", 2,
-             "seq: unrecognized option '--bogus'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
-    h.expect("seq.missing_sep", "seq -s", 2,
-             "seq: option requires an argument -- 's'\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
-    h.expect("seq.long_missing", "seq --separator", 2,
-             "seq: option '--separator' requires an argument\nusage: seq [-w] [-s STRING] [first [increment]] last\n");
+             "seq: extra operand '4'\nTry 'seq --help' for more information.\n");
+    h.expect("seq.bad_short", "seq -q 1", 1,
+             "seq: invalid option -- 'q'\nTry 'seq --help' for more information.\n");
+    h.expect("seq.bad_long", "seq --bogus 1", 1,
+             "seq: unrecognized option '--bogus'\nTry 'seq --help' for more information.\n");
+    h.expect("seq.missing_sep", "seq -s", 1,
+             "seq: option requires an argument -- 's'\nTry 'seq --help' for more information.\n");
+    h.expect("seq.long_missing", "seq --separator", 1,
+             "seq: option '--separator' requires an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq.prefix_sep", "seq --sep=: 1 3", 0, "1:2:3\n");
+    h.expect("seq.prefix_equ", "seq --equ 8 10", 0, "08\n09\n10\n");
+    h.expect("seq.prefix_fmt", "seq --for=%g 1 2", 0, "1\n2\n");
+    h.expect("seq.help", "seq --help | head -n 1", 0, "Usage: seq [OPTION]... LAST\n");
+    h.expect("seq.help_prefix", "seq --h | head -n 1", 0, "Usage: seq [OPTION]... LAST\n");
+    h.expect("seq.version", "seq --version", 0, "seq (Novus OS nsh) 1.0\n");
+    h.expect("seq.eq_arg", "seq --equ=1 1 2", 1, "seq: option '--equal-width' doesn't allow an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq.help_arg", "seq --help=1", 1, "seq: option '--help' doesn't allow an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq.missing_zero", "seq", 1, "seq: missing operand\nTry 'seq --help' for more information.\n");
+    h.expect("seq.w_leading_zero_last", "seq -w 0001", 0, "0001\n");
+    h.expect("seq.w_leading_zero_mixed", "seq -w --sep=, 0001 0.5 2", 0, "0001.0,0001.5,0002.0\n");
+    h.expect("seq.w_leading_zero_first", "seq -w 0 1.5 0001", 0, "0000.0\n");
+    h.expect("seq.w_exponent_width", "seq -w 0001e1 | head -n 2", 0, "00001\n00002\n");
+    h.expect("seq.w_leading_zero_step", "seq -w 0001 10 2", 0, "0001\n");
+    h.expect("seq.zero_before_bad_last", "seq 1 0 bad", 1, "seq: invalid Zero increment value: '0'\nTry 'seq --help' for more information.\n");
 
     /* fold: byte/column counting, wrapping, space breaks and files. */
     h.expect("fold.basic", "printf 'abcdef\\n' | fold -w 2", 0, "ab\ncd\nef\n");
@@ -6168,11 +6194,19 @@ fn test_shell_posix_493(h: &mut Harness) {
     h.expect("paste.missing_serial_skip", "paste -s /nope /p1", 1, "paste: /nope: no such file\na\tb\n");
     h.expect("paste.dir_serial_skip", "paste -s / /p1", 1, "paste: /: is a directory\na\tb\n");
     h.expect("paste.missing_serial_only", "paste -s /nope", 1, "paste: /nope: no such file\n");
-    h.expect("paste.bad_short", "paste -q", 2, "paste: invalid option -- 'q'\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
-    h.expect("paste.bad_long", "paste --bogus", 2, "paste: unrecognized option '--bogus'\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
-    h.expect("paste.missing_d", "paste -d", 2, "paste: option requires an argument -- 'd'\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
-    h.expect("paste.missing_d_long", "paste --delimiters", 2, "paste: option '--delimiters' requires an argument\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
-    h.expect("paste.long_arg_bool", "paste --serial=x", 2, "paste: option '--serial' doesn't allow an argument\nusage: paste [-s] [-z] [-d LIST] [FILE...]\n");
+    h.expect("paste.bad_short", "paste -q", 1, "paste: invalid option -- 'q'\nTry 'paste --help' for more information.\n");
+    h.expect("paste.bad_long", "paste --bogus", 1, "paste: unrecognized option '--bogus'\nTry 'paste --help' for more information.\n");
+    h.expect("paste.missing_d", "paste -d", 1, "paste: option requires an argument -- 'd'\nTry 'paste --help' for more information.\n");
+    h.expect("paste.missing_d_long", "paste --delimiters", 1, "paste: option '--delimiters' requires an argument\nTry 'paste --help' for more information.\n");
+    h.expect("paste.missing_d_prefix", "paste --del", 1, "paste: option '--delimiters' requires an argument\nTry 'paste --help' for more information.\n");
+    h.expect("paste.long_prefix_ser", "paste --ser /p1 /q2", 0, "a\tb\n1\t2\n");
+    h.expect("paste.long_prefix_del", "paste --del=, /p1 /q2", 0, "a,1\nb,2\n");
+    h.expect("paste.long_prefix_zero", "printf 'a\\0b\\0' | paste --z -s -d,", 0, "a,b\0");
+    h.expect("paste.help", "paste --help | head -n 1", 0, "Usage: paste [OPTION]... [FILE]...\n");
+    h.expect("paste.help_prefix", "paste --h | head -n 1", 0, "Usage: paste [OPTION]... [FILE]...\n");
+    h.expect("paste.version", "paste --version", 0, "paste (Novus OS nsh) 1.0\n");
+    h.expect("paste.help_arg", "paste --help=1", 1, "paste: option '--help' doesn't allow an argument\nTry 'paste --help' for more information.\n");
+    h.expect("paste.long_arg_bool", "paste --serial=x", 1, "paste: option '--serial' doesn't allow an argument\nTry 'paste --help' for more information.\n");
     h.expect("paste.delim_trailing_bs", "paste -d 'x\\' /p1", 1, "paste: delimiter list ends with an unescaped backslash: x\\\n");
 
     h.sh = Shell::new(0);
@@ -7536,6 +7570,18 @@ fn test_shell_posix_503(h: &mut Harness) {
     h.expect("join.bad_o_auto_mix", "join -o auto,1.2 /ja503 /jb503", 1, "join: invalid file number in field spec: 'auto'\n");
     h.expect("join.bad_short", "join -Z /ja503 /jb503", 1, &format!("join: invalid option -- 'Z'\n{}", TRY));
     h.expect("join.bad_long", "join --bogus", 1, &format!("join: unrecognized option '--bogus'\n{}", TRY));
+    h.expect("join.help", "join --help | head -n 1", 0, "Usage: join [OPTION]... FILE1 FILE2\n");
+    h.expect("join.help_prefix", "join --hel | head -n 1", 0, "Usage: join [OPTION]... FILE1 FILE2\n");
+    h.expect("join.version", "join --version", 0, "join (Novus OS nsh) 1.0\n");
+    h.expect("join.version_prefix", "join --v", 0, "join (Novus OS nsh) 1.0\n");
+    h.expect("join.ambiguous_h", "join --h", 1, "join: option '--h' is ambiguous; possibilities: '--header' '--help'\nTry 'join --help' for more information.\n");
+    h.expect("join.ambiguous_he_eq", "join --he=1 a b", 1, "join: option '--he=1' is ambiguous; possibilities: '--header' '--help'\nTry 'join --help' for more information.\n");
+    h.expect("join.prefix_header", "join --hea /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.prefix_check", "join --check /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.prefix_nocheck", "join --nocheck /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.prefix_ignore", "join --i /ja503 /jb503", 0, "a 1 x\nb 2 y\n");
+    h.expect("join.prefix_zero", "join --z /jz1_503 /jz2_503", 0, "a 1 x\0b 2 y\0");
+    h.expect("join.help_arg", "join --help=1", 1, &format!("join: option '--help' doesn't allow an argument\n{}", TRY));
     h.expect("join.missing_a_arg", "join -a", 1, &format!("join: option requires an argument -- 'a'\n{}", TRY));
     h.expect("join.missing_1_arg", "join -1", 1, &format!("join: option requires an argument -- '1'\n{}", TRY));
     h.expect("join.missing_t_arg", "join -t", 1, &format!("join: option requires an argument -- 't'\n{}", TRY));

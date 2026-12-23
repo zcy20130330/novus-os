@@ -8,7 +8,69 @@
 
 use super::{Cmd, Sink, Stdin};
 
-const TR_USAGE: &[u8] = b"usage: tr [-cdst] SET1 [SET2]\n";
+const TR_TRY: &[u8] = b"Try 'tr --help' for more information.\n";
+const TR_HELP_USAGE: &[u8] = b"Usage: tr [OPTION]... SET1 [SET2]
+Translate, squeeze, and/or delete characters from standard input,
+writing to standard output.
+
+  -c, -C, --complement    use the complement of SET1
+  -d, --delete            delete characters in SET1, do not translate
+  -s, --squeeze-repeats   replace each sequence of a repeated character
+                            that is listed in the last specified SET,
+                            with a single occurrence of that character
+  -t, --truncate-set1     first truncate SET1 to length of SET2
+      --help     display this help and exit
+      --version  output version information and exit
+
+SETs are specified as strings of characters.  Most represent themselves.
+Interpreted sequences are:
+
+  \\NNN            character with octal value NNN (1 to 3 octal digits)
+  \\\\              backslash
+  \\a              audible BEL
+  \\b              backspace
+  \\f              form feed
+  \\n              new line
+  \\r              return
+  \\t              horizontal tab
+  \\v              vertical tab
+  CHAR1-CHAR2     all characters from CHAR1 to CHAR2 in ascending order
+  [CHAR*]         in SET2, copies of CHAR until length of SET1
+  [CHAR*REPEAT]   REPEAT copies of CHAR, REPEAT octal if starting with 0
+  [:alnum:]       all letters and digits
+  [:alpha:]       all letters
+  [:blank:]       all horizontal whitespace
+  [:cntrl:]       all control characters
+  [:digit:]       all digits
+  [:graph:]       all printable characters, not including space
+  [:lower:]       all lower case letters
+  [:print:]       all printable characters, including space
+  [:punct:]       all punctuation characters
+  [:space:]       all horizontal or vertical whitespace
+  [:upper:]       all upper case letters
+  [:xdigit:]      all hexadecimal digits
+  [=CHAR=]        all characters which are equivalent to CHAR
+";
+const TR_LONG_OPTS: [&[u8]; 6] = [
+    b"complement", b"delete", b"squeeze-repeats", b"truncate-set1",
+    b"help", b"version",
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut k = 0usize;
+    while k < TR_LONG_OPTS.len() {
+        let m = TR_LONG_OPTS[k];
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k);
+        }
+        k += 1;
+    }
+    found
+}
 const MAX_SET: usize = 1024;
 
 const TAG_START: u8 = 1;
@@ -80,12 +142,6 @@ fn puts(out: &mut dyn Sink, s: &str) {
 
 fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
-}
-
-fn usage_err(out: &mut dyn Sink, msg: &str) -> i32 {
-    puts(out, msg);
-    out.write(TR_USAGE);
-    2
 }
 
 fn class_bits(name: &[u8], bits: &mut [bool; 256]) -> bool {
@@ -435,7 +491,7 @@ pub(super) fn cmd_tr(
                     puts(out, "tr: extra operand '");
                     putb(out, cmd.argv[i]);
                     puts(out, "'\n");
-                    out.write(TR_USAGE);
+                    out.write(TR_TRY);
                     return 1;
                 }
                 operands[nops] = cmd.argv[i];
@@ -445,21 +501,49 @@ pub(super) fn cmd_tr(
             break;
         }
         if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            let name = &a[2..];
-            if name == b"complement" {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name = if let Some(e) = eq_at { &body[..e] } else { body };
+            let val = eq_at.map(|e| &body[e + 1..]);
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "tr: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(TR_TRY);
+                    return 1;
+                }
+            };
+            if val.is_some() {
+                puts(out, "tr: option '--");
+                putb(out, TR_LONG_OPTS[which]);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(TR_TRY);
+                return 1;
+            }
+            if which == 4 {
+                out.write(TR_HELP_USAGE);
+                return 0;
+            } else if which == 5 {
+                puts(out, "tr (Novus OS nsh) 1.0\n");
+                return 0;
+            } else if which == 0 {
                 complement = true;
-            } else if name == b"delete" {
+            } else if which == 1 {
                 delete = true;
-            } else if name == b"squeeze-repeats" {
+            } else if which == 2 {
                 squeeze = true;
-            } else if name == b"truncate-set1" {
-                truncate = true;
             } else {
-                puts(out, "tr: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(TR_USAGE);
-                return 2;
+                truncate = true;
             }
             i += 1;
             continue;
@@ -468,7 +552,7 @@ pub(super) fn cmd_tr(
             let mut j = 1usize;
             while j < a.len() {
                 match a[j] {
-                    b'c' => complement = true,
+                    b'c' | b'C' => complement = true,
                     b'd' => delete = true,
                     b's' => squeeze = true,
                     b't' => truncate = true,
@@ -476,8 +560,8 @@ pub(super) fn cmd_tr(
                         puts(out, "tr: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(TR_USAGE);
-                        return 2;
+                        out.write(TR_TRY);
+                        return 1;
                     }
                 }
                 j += 1;
@@ -489,7 +573,7 @@ pub(super) fn cmd_tr(
             puts(out, "tr: extra operand '");
             putb(out, a);
             puts(out, "'\n");
-            out.write(TR_USAGE);
+            out.write(TR_TRY);
             return 1;
         }
         operands[nops] = a;
@@ -499,35 +583,35 @@ pub(super) fn cmd_tr(
 
     if nops == 0 {
         puts(out, "tr: missing operand\n");
-        out.write(TR_USAGE);
+        out.write(TR_TRY);
         return 1;
     }
     if nops > 2 {
         puts(out, "tr: extra operand '");
         putb(out, operands[2]);
         puts(out, "'\n");
-        out.write(TR_USAGE);
+        out.write(TR_TRY);
         return 1;
     }
     if delete && !squeeze && nops != 1 {
         puts(out, "tr: extra operand '");
         putb(out, operands[1]);
-        puts(out, "'\n");
-        out.write(TR_USAGE);
+        puts(out, "'\nOnly one string may be given when deleting without squeezing repeats.\n");
+        out.write(TR_TRY);
         return 1;
     }
     if delete && squeeze && nops != 2 {
-        puts(out, "tr: missing operand\n");
-        out.write(TR_USAGE);
+        puts(out, "tr: missing operand after '");
+        putb(out, operands[0]);
+        puts(out, "'\nTwo strings must be given when both deleting and squeezing repeats.\n");
+        out.write(TR_TRY);
         return 1;
     }
     if !delete && !squeeze && nops < 2 {
-        puts(out, "tr: missing operand\n");
-        out.write(TR_USAGE);
-        return 1;
-    }
-    if delete && truncate {
-        puts(out, "tr: cannot combine --truncate-set1 with --delete\n");
+        puts(out, "tr: missing operand after '");
+        putb(out, operands[0]);
+        puts(out, "'\nTwo strings must be given when translating.\n");
+        out.write(TR_TRY);
         return 1;
     }
 

@@ -16,6 +16,50 @@ use crate::fs;
 use core::cell::UnsafeCell;
 
 const TRY_HELP: &[u8] = b"Try 'join --help' for more information.\n";
+const JOIN_HELP_USAGE: &[u8] = b"Usage: join [OPTION]... FILE1 FILE2
+For each pair of input lines with identical join fields, write a line to
+standard output.  The default join field is the first, delimited by blanks.
+
+When FILE1 or FILE2 (not both) is -, read standard input.
+
+  -a FILENUM        also print unpairable lines from file FILENUM, where
+                      FILENUM is 1 or 2, corresponding to FILE1 or FILE2
+  -e EMPTY          replace missing input fields with EMPTY
+  -i, --ignore-case  ignore differences in case when comparing fields
+  -j FIELD          equivalent to '-1 FIELD -2 FIELD'
+  -o FORMAT         obey FORMAT while constructing output line
+  -t CHAR           use CHAR as input and output field separator
+  -v FILENUM        like -a FILENUM, but suppress joined output lines
+  -1 FIELD          join on this FIELD of file 1
+  -2 FIELD          join on this FIELD of file 2
+  --check-order     check that the input is correctly sorted, even
+                      if all input lines are pairable
+  --nocheck-order   do not check that the input is correctly sorted
+  --header          treat the first line in each file as field headers,
+                      print them without trying to pair them
+  -z, --zero-terminated     line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+Unless -t CHAR is given, leading blanks separate fields and are ignored,
+else fields are separated by CHAR.  Any FIELD is a field number counted
+from 1.  FORMAT is one or more comma or blank separated specifications,
+each being 'FILENUM.FIELD' or '0'.  Default FORMAT outputs the join field,
+the remaining fields from FILE1, the remaining fields from FILE2, all
+separated by CHAR.  If FORMAT is the keyword 'auto', then the first
+line of each file determines the number of fields output for each line.
+
+Important: FILE1 and FILE2 must be sorted on the join fields.
+E.g., use \"sort -k 1b,1\" if 'join' has no options,
+or use \"join -t ''\" if 'sort' has no options.
+Note, comparisons honor the rules specified by 'LC_COLLATE'.
+If the input is not sorted and some lines cannot be joined, a
+warning message will be given.
+";
+const JOIN_LONG_OPTS: [&[u8]; 7] = [
+    b"ignore-case", b"header", b"check-order", b"nocheck-order",
+    b"zero-terminated", b"help", b"version",
+];
 const DATA_MAX: usize = 96 * 1024;
 const MAX_LINES: usize = 2048;
 const MAX_SPECS: usize = 64;
@@ -176,6 +220,8 @@ struct Plan {
     op1: usize,
     op2: usize,
     nops: usize,
+    /* -1 while parsing; 0 when --help/--version asked for an early exit. */
+    early_exit: i32,
 }
 
 impl Plan {
@@ -205,6 +251,7 @@ impl Plan {
             op1: 0,
             op2: 0,
             nops: 0,
+            early_exit: -1,
         }
     }
 }
@@ -404,36 +451,76 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                 }
                 k += 1;
             }
-            if let Some(at) = eq {
-                let name = &raw[..at];
-                if name == b"ignore-case" || name == b"header" || name == b"check-order"
-                    || name == b"nocheck-order" || name == b"zero-terminated"
-                {
-                    long_no_arg(out, name);
-                } else {
-                    puts(out, "join: unrecognized option '--");
-                    putb(out, raw);
-                    puts(out, "'\n");
-                    try_help(out);
+            let name = match eq {
+                Some(at) => &raw[..at],
+                None => raw,
+            };
+            let mut found: Option<usize> = None;
+            let mut ambiguous = false;
+            let mut q = 0usize;
+            while q < JOIN_LONG_OPTS.len() {
+                let m = JOIN_LONG_OPTS[q];
+                if name.len() <= m.len() && &m[..name.len()] == name {
+                    if found.is_some() {
+                        ambiguous = true;
+                    } else {
+                        found = Some(q);
+                    }
                 }
-                return None;
+                q += 1;
             }
-            if raw == b"ignore-case" {
-                p.ignore_case = true;
-            } else if raw == b"header" {
-                p.header = true;
-            } else if raw == b"check-order" {
-                p.order = OrderMode::Always;
-            } else if raw == b"nocheck-order" {
-                p.order = OrderMode::Never;
-            } else if raw == b"zero-terminated" {
-                p.term = 0;
-            } else {
-                puts(out, "join: unrecognized option '--");
-                putb(out, raw);
-                puts(out, "'\n");
+            if ambiguous {
+                puts(out, "join: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut r = 0usize;
+                while r < JOIN_LONG_OPTS.len() {
+                    let m = JOIN_LONG_OPTS[r];
+                    if name.len() <= m.len() && &m[..name.len()] == name {
+                        puts(out, " '--");
+                        putb(out, m);
+                        puts(out, "'");
+                    }
+                    r += 1;
+                }
+                puts(out, "\n");
                 try_help(out);
                 return None;
+            }
+            let which = match found {
+                Some(w) => w,
+                None => {
+                    puts(out, "join: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return None;
+                }
+            };
+            if eq.is_some() {
+                long_no_arg(out, JOIN_LONG_OPTS[which]);
+                return None;
+            }
+            if which == 5 {
+                out.write(JOIN_HELP_USAGE);
+                p.early_exit = 0;
+                return Some(p);
+            }
+            if which == 6 {
+                puts(out, "join (Novus OS nsh) 1.0\n");
+                p.early_exit = 0;
+                return Some(p);
+            }
+            if which == 0 {
+                p.ignore_case = true;
+            } else if which == 1 {
+                p.header = true;
+            } else if which == 2 {
+                p.order = OrderMode::Always;
+            } else if which == 3 {
+                p.order = OrderMode::Never;
+            } else {
+                p.term = 0;
             }
             continue;
         }
@@ -1123,6 +1210,9 @@ pub(super) fn cmd_join(
         Some(p) => p,
         None => return 1,
     };
+    if plan.early_exit >= 0 {
+        return plan.early_exit;
+    }
     if cmd.argv[plan.op1] == b"-" && cmd.argv[plan.op2] == b"-" {
         puts(out, "join: both files cannot be standard input\n");
         return 1;
