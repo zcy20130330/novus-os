@@ -66,6 +66,30 @@ impl TabStops {
         best
     }
 
+    /// Like `next_after`, but also reports GNU's `last_tab` flag when the
+    /// column is past a finite explicit stop list with no `/N` or `+N`
+    /// continuation.  `unexpand` turns conversion off for the rest of the
+    /// line in that case.
+    pub(super) fn next_with_last(&self, col: u64) -> (u64, bool) {
+        let mut i = 0usize;
+        while i < self.n {
+            if self.stops[i] > col {
+                return (self.stops[i], false);
+            }
+            i += 1;
+        }
+        if self.rep_step > 0 {
+            let cand = if col < self.rep_start {
+                self.rep_start
+            } else {
+                let k = (col - self.rep_start) / self.rep_step + 1;
+                self.rep_start.saturating_add(k.saturating_mul(self.rep_step))
+            };
+            return (cand, false);
+        }
+        (col.saturating_add(1), true)
+    }
+
     /// Parse a `--tabs` list. Empty lists mean the default eight-column
     /// stops, matching GNU expand/unexpand.
     pub(super) fn parse(list: &[u8]) -> Result<Self, TabError> {

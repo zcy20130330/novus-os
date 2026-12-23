@@ -1137,6 +1137,59 @@ impl Harness {
 }
 
 
+fn test_shell_posix_558(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* seq -f/--format: floating formats, long-double %a/%A, GNU
+       extra-number rounding, and format validation errors. */
+    h.expect("seq558.f_float", "seq -f '%.2f' 1 0.5 3", 0, "1.00\n1.50\n2.00\n2.50\n3.00\n");
+    h.expect("seq558.f_long_eq", "seq --format='%03.0f' 1 3", 0, "001\n002\n003\n");
+    h.expect("seq558.f_hex_lower", "seq -f '%a' 1 3", 0, "0x8p-3\n0x8p-2\n0xcp-2\n");
+    h.expect("seq558.f_hex_upper", "seq -f '%A' 1 1", 0, "0X8P-3\n");
+    h.expect("seq558.f_extra_round", "seq -f '%.0f' 0.25 3", 0, "0\n1\n2\n3\n");
+    h.expect("seq558.f_inline", "seq -f 'x%gy' 0.25 0.75", 0, "x0.25y\n");
+    h.expect("seq558.f_no_directive", "seq -f bad 1 2", 1, "seq: format 'bad' has no % directive\n");
+    h.expect("seq558.f_too_many", "seq -f '%g%g' 1 2", 1, "seq: format '%g%g' has too many % directives\n");
+    h.expect("seq558.f_w_conflict", "seq -w -f '%g' 1 2", 1, "seq: format string may not be specified when printing equal width strings\nTry 'seq --help' for more information.\n");
+
+    /* unexpand: GNU pending-blank state machine (single blanks not converted,
+       blank runs reaching a stop become tabs, \b rewinds, finite stops stop
+       conversion after the last tab). */
+    h.expect("exp558.tabstop_single", "printf ' xxbxx\\txa\\na\\r' | unexpand -t 1,3,7 | od -An -tx1", 0, " 09 78 78 62 78 78 09 78 61 0a 61 0d\n");
+    h.expect("exp558.one_space", "printf ' \\n' | unexpand -t 8 | od -An -tx1", 0, " 20 0a\n");
+    h.expect("exp558.three_spaces", "printf '   x\\n' | unexpand -t 8 | od -An -tx1", 0, " 20 20 20 78 0a\n");
+    h.expect("exp558.run_to_tab", "printf 'a       b\\n' | unexpand -t 8 | od -An -tx1", 0, " 61 09 62 0a\n");
+    h.expect("exp558.repeat_stop", "printf '\\t\\t  \\rab\\t b\\ta\\n' | unexpand -t 1,3,5,+2 | od -An -tx1", 0, " 09 09 09 0d 61 62 09 20 62 09 61 0a\n");
+    h.expect("exp558.backspace", "printf 'a\\010\\ta\\n' | unexpand -t 2,5 | od -An -tx1", 0, " 61 08 09 61 0a\n");
+
+    /* join: GNU xfields() blank-line/trailing-blank rules, lazy default order
+       checking after the first unpairable line, fatal --check-order, and
+       newline-as-blank in -z records. */
+    h.expect("join558.trailing_blank", "mkdir -p /tmp; printf ' c \\n' > /tmp/j558a; printf ' c \\n' > /tmp/j558b; join /tmp/j558a /tmp/j558b | od -An -tx1", 0, " 63 20 20 0a\n");
+    h.expect("join558.lazy_no_warn", "mkdir -p /tmp; printf '  A  \\n' > /tmp/j558a; printf '  A  A  1 \\n  b  2  \\n  a A \\n a c  \\n   A  A  \\n' > /tmp/j558b; join -o 1.2 -1 1 /tmp/j558a /tmp/j558b | od -An -tx1", 0, " 0a\n");
+    h.expect("join558.check_order_fatal", "mkdir -p /tmp; printf 'b\\na\\n' > /tmp/j558a; printf 'a\\nb\\n' > /tmp/j558b; join --check-order /tmp/j558a /tmp/j558b", 1, "join: /tmp/j558a:2: is not sorted: a\n");
+    h.expect("join558.z_newline_blank", "mkdir -p /tmp; printf 'a\\nx q\\0b\\0' > /tmp/j558a; printf 'a\\0b\\0' > /tmp/j558b; join -z /tmp/j558a /tmp/j558b | od -An -tx1", 0, " 61 20 78 20 71 00 62 00\n");
+    h.expect("join558.blank_header_tab", "mkdir -p /tmp; printf 'b\\n:c:b\\nb:A:\\n' > /tmp/j558a; printf '\\n' > /tmp/j558b; join -t ':' -e NA --header -2 2 /tmp/j558a /tmp/j558b", 0, "b\n");
+
+    /* tr: string2 validation errors and aligned case-class conversions. */
+    h.expect("tr558.valid_lower_upper", "printf 'abc\\n' | tr '[:lower:]' '[:upper:]'", 0, "ABC\n");
+    h.expect("tr558.valid_prefixed_class", "printf 'aBc\\n' | tr 'a[:lower:]' 'x[:upper:]'", 0, "ABC\n");
+    h.expect("tr558.valid_swap_classes", "printf 'aBcA\\n' | tr '[:upper:][:lower:]' '[:lower:][:upper:]'", 0, "AbCa\n");
+    h.expect("tr558.valid_pad_last", "printf 'abcABC\\n' | tr abc x", 0, "xxxABC\n");
+    h.expect("tr558.err_restricted_class", "printf 'abc\\n' | tr 'a-z' '[:alpha:]'", 1, "tr: when translating, the only character classes that may appear in\nstring2 are 'upper' and 'lower'\n");
+    h.expect("tr558.err_equiv_class", "printf 'abc\\n' | tr 'abc' '[=a=]'", 1, "tr: [=c=] expressions may not appear in string2 when translating\n");
+    h.expect("tr558.err_indef_delete_squeeze", "printf 'abc\\n' | tr -d -s 'abc' '[a*]'", 1, "tr: the [c*] construct may appear in string2 only when translating\n");
+    h.expect("tr558.err_misaligned", "printf 'abc\\n' | tr 'x-z' '[:upper:]'", 1, "tr: misaligned [:upper:] and/or [:lower:] construct\n");
+
+    /* sort: GNU begfield()/limfield() character offsets across separators,
+       and -u -c treats equal keys as disorder without last-resort ordering. */
+    h.expect("sort558.ver_k_end_crosses_sep", "mkdir -p /tmp; printf 'a:b2\\na,b:\\n' > /tmp/s558a; sort -V -k 1,1.2 -t ':' /tmp/s558a", 0, "a,b:\na:b2\n");
+    h.expect("sort558.ver_start_crosses_sep", "mkdir -p /tmp; printf '~10a_\\na10+:10,\\n0_1.A2\\n2b-A-bB\\n.a~_10\\n,_\\n' > /tmp/s558a; sort -V -r -k 1.2 -t '.' /tmp/s558a", 0, "0_1.A2\n,_\n2b-A-bB\n.a~_10\na10+:10,\n~10a_\n");
+    h.expect("sort558.u_check_equal_key", "mkdir -p /tmp; printf ':x:1\\naca\\nx y\\n' > /tmp/s558a; sort -u -k 2,1r -t ':' -c /tmp/s558a", 1, "sort: /tmp/s558a:2: disorder: aca\n");
+    h.expect("sort558.start_char_offset", "mkdir -p /tmp; printf '.a\\n0b\\n' > /tmp/s558a; sort -k 1.2 -t '.' /tmp/s558a", 0, ".a\n0b\n");
+
+    h.sh = Shell::new(0);
+}
+
 fn main() {
     let mut h = Harness::new();
     test_fs_calls(&mut h);
@@ -1253,6 +1306,7 @@ fn main() {
     test_shell_posix_555(&mut h);
     test_shell_posix_556(&mut h);
     test_shell_posix_557(&mut h);
+    test_shell_posix_558(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);

@@ -1696,52 +1696,134 @@ fn cmp_key_slice(a: &[u8], b: &[u8], f: &Flags, seed: &[u8; 16]) -> i32 {
 
 /* Field bounds with `-t SEP`: fields are split on each separator (empty
  * fields included) and never contain the separator. */
-fn t_field(line: &[u8], field: u32, sep: u8) -> Option<(usize, usize)> {
-    let mut start = 0usize;
-    let mut f: u32 = 1;
-    loop {
-        let mut end = start;
-        while end < line.len() && line[end] != sep {
-            end += 1;
+/* Exact ports of GNU sort's begfield()/limfield() (C locale).  A notable
+ * consequence is that a character offset is measured from the start of the
+ * line/field into the rest of the line, not clamped to the end of the
+ * field, so -k 1,1.2 -t : on "a:b" includes the ':' as the second byte, and
+ * -k 1.2 -t . on ".a" starts at 'a'.  The earlier code clamped both offsets
+ * to the field end, giving wrong keys for character-offset specs. */
+fn begfield(line: &[u8], k: &KeySpec, skipsblanks: bool, sep: Option<u8>) -> usize {
+    let lim = line.len();
+    let mut ptr = 0usize;
+    let mut sword = k.sf.saturating_sub(1);
+    match sep {
+        Some(tab) => {
+            while ptr < lim && sword > 0 {
+                sword -= 1;
+                let mut q = ptr;
+                while q < lim && line[q] != tab {
+                    q += 1;
+                }
+                ptr = q;
+                if ptr < lim {
+                    ptr += 1;
+                }
+            }
         }
-        if f == field {
-            return Some((start, end));
+        None => {
+            while ptr < lim && sword > 0 {
+                sword -= 1;
+                while ptr < lim && is_blank(line[ptr]) {
+                    ptr += 1;
+                }
+                while ptr < lim && !is_blank(line[ptr]) {
+                    ptr += 1;
+                }
+            }
         }
-        if end >= line.len() {
-            return None;
-        }
-        start = end + 1;
-        f += 1;
     }
+    if skipsblanks {
+        while ptr < lim && is_blank(line[ptr]) {
+            ptr += 1;
+        }
+    }
+    let off = (k.sc.saturating_sub(1)) as usize;
+    if off < lim - ptr {
+        ptr += off;
+    } else {
+        ptr = lim;
+    }
+    ptr
 }
 
-/* Default blank-separated fields: a field is the run of blanks (if any)
- * followed by the non-blank run, matching GNU sort's default field rule.
- * Returns (raw_start, content_start, raw_end). */
-fn blank_field(line: &[u8], field: u32) -> Option<(usize, usize, usize)> {
-    let mut pos = 0usize;
-    let mut f: u32 = 1;
-    loop {
-        let raw_start = pos;
-        while pos < line.len() && is_blank(line[pos]) {
-            pos += 1;
-        }
-        let content = pos;
-        while pos < line.len() && !is_blank(line[pos]) {
-            pos += 1;
-        }
-        let raw_end = pos;
-        if f == field {
-            if content == raw_end && raw_start == line.len() && field > 1 {
-                return None;
+fn limfield(line: &[u8], k: &KeySpec, skipeblanks: bool, sep: Option<u8>) -> usize {
+    let lim = line.len();
+    let mut ptr = 0usize;
+    let echar = k.ec as usize;
+    let mut eword = k.ef.saturating_sub(1);
+    if echar == 0 {
+        /* GNU does eword++ when there is no character offset: skip the
+           entire end field, leaving ptr just past it (separator excluded
+           with -t, trailing blanks excluded in blank mode). */
+        eword += 1;
+        match sep {
+            Some(tab) => {
+                while ptr < lim && eword > 0 {
+                    eword -= 1;
+                    let mut q = ptr;
+                    while q < lim && line[q] != tab {
+                        q += 1;
+                    }
+                    ptr = q;
+                    if ptr < lim && (eword != 0 || echar != 0) {
+                        ptr += 1;
+                    }
+                }
             }
-            return Some((raw_start, content, raw_end));
+            None => {
+                while ptr < lim && eword > 0 {
+                    eword -= 1;
+                    while ptr < lim && is_blank(line[ptr]) {
+                        ptr += 1;
+                    }
+                    while ptr < lim && !is_blank(line[ptr]) {
+                        ptr += 1;
+                    }
+                }
+            }
         }
-        if raw_end >= line.len() {
-            return None;
-        }
-        f += 1;
+        return ptr;
     }
+    /* With a character offset, move ptr to the start of the end field,
+       optionally skip blanks there, then advance echar bytes, clamped only
+       to the end of the line. */
+    match sep {
+        Some(tab) => {
+            while ptr < lim && eword > 0 {
+                eword -= 1;
+                let mut q = ptr;
+                while q < lim && line[q] != tab {
+                    q += 1;
+                }
+                ptr = q;
+                if ptr < lim && (eword != 0 || echar != 0) {
+                    ptr += 1;
+                }
+            }
+        }
+        None => {
+            while ptr < lim && eword > 0 {
+                eword -= 1;
+                while ptr < lim && is_blank(line[ptr]) {
+                    ptr += 1;
+                }
+                while ptr < lim && !is_blank(line[ptr]) {
+                    ptr += 1;
+                }
+            }
+        }
+    }
+    if skipeblanks {
+        while ptr < lim && is_blank(line[ptr]) {
+            ptr += 1;
+        }
+    }
+    if echar < lim - ptr {
+        ptr += echar;
+    } else {
+        ptr = lim;
+    }
+    ptr
 }
 
 fn key_range(line: &[u8], k: &KeySpec, f: &Flags, sep: Option<u8>) -> (usize, usize) {
@@ -1754,57 +1836,17 @@ fn key_range(line: &[u8], k: &KeySpec, f: &Flags, sep: Option<u8>) -> (usize, us
         }
         return (start, line.len());
     }
-    let start;
-    let mut end;
-    if let Some(ch) = sep {
-        let (fs, fe) = match t_field(line, k.sf, ch) {
-            Some(v) => v,
-            None => return (line.len(), line.len()),
-        };
-        start = fs.saturating_add((k.sc - 1) as usize).min(fe);
-        if k.ef == 0 {
-            end = line.len();
-        } else {
-            end = match t_field(line, k.ef, ch) {
-                Some((efs, efe)) => {
-                    if k.ec != 0 {
-                        efs.saturating_add(k.ec as usize).min(efe)
-                    } else {
-                        efe
-                    }
-                }
-                None => line.len(),
-            };
-        }
+    let mut s = begfield(line, k, f.blanks, sep);
+    let mut end = if k.ef == 0 {
+        line.len()
     } else {
-        let (fs, _cs, fe) = match blank_field(line, k.sf) {
-            Some(v) => v,
-            None => return (line.len(), line.len()),
-        };
-        start = fs.saturating_add((k.sc - 1) as usize).min(fe);
-        if k.ef == 0 {
-            end = line.len();
-        } else {
-            end = match blank_field(line, k.ef) {
-                Some((efs, _ecs, efe)) => {
-                    if k.ec != 0 {
-                        efs.saturating_add(k.ec as usize).min(efe)
-                    } else {
-                        efe
-                    }
-                }
-                None => line.len(),
-            };
-        }
-    }
-    let mut s = start.min(line.len());
-    if f.blanks {
-        while s < line.len() && is_blank(line[s]) {
-            s += 1;
-        }
-    }
+        limfield(line, k, f.blanks, sep)
+    };
     if end < s {
         end = s;
+    }
+    if s > line.len() {
+        s = line.len();
     }
     if end > line.len() {
         end = line.len();
@@ -1968,9 +2010,10 @@ fn run_check(n: usize, plan: &Plan, out: &mut dyn Sink) -> i32 {
         let a = line_slice(i - 1);
         let b = line_slice(i);
         let mut c = cmp_keys_bytes(a, b, plan);
-        if c == 0 && !plan.stable {
+        if c == 0 && !plan.stable && !plan.unique {
             /* Like GNU sort, check mode applies the last-resort whole-line
-             * comparison unless --stable suppresses it. */
+             * comparison unless --stable or -u suppresses it; with -u equal
+             * keys are themselves a disorder (compare() returns 0 early). */
             c = cmp_raw(a, b);
             if plan.global.reverse {
                 c = -c;

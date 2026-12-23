@@ -93,8 +93,8 @@ fn try_help(out: &mut dyn Sink) {
     putb(out, TRY_HELP);
 }
 
-fn is_blank(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+fn is_blank(b: u8, nl_blank: bool) -> bool {
+    b == b' ' || b == b'\t' || (nl_blank && b == b'\n')
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -313,7 +313,7 @@ fn parse_format_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
     let mut i = 0usize;
     loop {
         let start = i;
-        while i < arg.len() && arg[i] != b',' && !is_blank(arg[i]) {
+        while i < arg.len() && arg[i] != b',' && !is_blank(arg[i], false) {
             i += 1;
         }
         let tok = &arg[start..i];
@@ -595,9 +595,20 @@ fn write_usize(out: &mut dyn Sink, mut v: usize) {
 
 /* ---- field splitting --------------------------------------------------- */
 
-fn each_field(line: &[u8], tab: Option<u8>, mut f: impl FnMut(usize, &[u8])) {
+fn each_field(line: &[u8], tab: Option<u8>, nl_blank: bool, mut f: impl FnMut(usize, &[u8])) {
+    /* Mirrors GNU join's xfields(): an empty line has zero fields, a line
+       consisting only of blanks has zero fields in the default mode, and
+       trailing blanks do not create a phantom empty field. */
+    if line.is_empty() {
+        return;
+    }
     match tab {
         Some(s) => {
+            if s == b'\n' {
+                /* GNU skips the splitting loop when TAB is newline. */
+                f(1, line);
+                return;
+            }
             let mut start = 0usize;
             let mut idx = 1usize;
             let mut k = 0usize;
@@ -613,27 +624,29 @@ fn each_field(line: &[u8], tab: Option<u8>, mut f: impl FnMut(usize, &[u8])) {
         }
         None => {
             let mut p = 0usize;
-            while p < line.len() && is_blank(line[p]) {
+            while p < line.len() && is_blank(line[p], nl_blank) {
                 p += 1;
             }
+            /* A line of only blanks (or an empty line) has no fields; GNU
+               xfields() returns early when nothing precedes the terminator. */
             if p >= line.len() {
-                f(1, b"");
                 return;
             }
             let mut idx = 1usize;
             loop {
                 let start = p;
-                while p < line.len() && !is_blank(line[p]) {
+                while p < line.len() && !is_blank(line[p], nl_blank) {
                     p += 1;
                 }
                 f(idx, &line[start..p]);
                 if p >= line.len() {
                     break;
                 }
-                while p < line.len() && is_blank(line[p]) {
+                while p < line.len() && is_blank(line[p], nl_blank) {
                     p += 1;
                 }
                 if p >= line.len() {
+                    /* Trailing blanks yield one final empty field. */
                     idx += 1;
                     f(idx, b"");
                     break;
@@ -644,13 +657,13 @@ fn each_field(line: &[u8], tab: Option<u8>, mut f: impl FnMut(usize, &[u8])) {
     }
 }
 
-fn field_at(line: &[u8], tab: Option<u8>, n: usize) -> &[u8] {
+fn field_at(line: &[u8], tab: Option<u8>, nl_blank: bool, n: usize) -> &[u8] {
     if n == 0 {
         return b"";
     }
     let mut found: &[u8] = b"";
     let mut got = false;
-    each_field(line, tab, |idx, v| {
+    each_field(line, tab, nl_blank, |idx, v| {
         if idx == n && !got {
             /* Cannot return v out of closure; copy pointer through raw slice
                via the static lifetime of line. */
@@ -665,9 +678,9 @@ fn field_at(line: &[u8], tab: Option<u8>, n: usize) -> &[u8] {
     }
 }
 
-fn field_count(line: &[u8], tab: Option<u8>) -> usize {
+fn field_count(line: &[u8], tab: Option<u8>, nl_blank: bool) -> usize {
     let mut n = 0usize;
-    each_field(line, tab, |idx, _| {
+    each_field(line, tab, nl_blank, |idx, _| {
         n = idx;
     });
     n
@@ -868,14 +881,14 @@ fn end_line(out: &mut dyn Sink, p: &Plan) {
 
 fn emit_default_paired(out: &mut dyn Sink, p: &Plan, l1: &[u8], l2: &[u8]) {
     let mut first = true;
-    let k = field_at(l1, p.tab, p.join1);
+    let k = field_at(l1, p.tab, p.term == 0, p.join1);
     emit_one(out, p, &mut first, k);
-    each_field(l1, p.tab, |idx, v| {
+    each_field(l1, p.tab, p.term == 0, |idx, v| {
         if idx != p.join1 {
             emit_one(out, p, &mut first, v);
         }
     });
-    each_field(l2, p.tab, |idx, v| {
+    each_field(l2, p.tab, p.term == 0, |idx, v| {
         if idx != p.join2 {
             emit_one(out, p, &mut first, v);
         }
@@ -886,9 +899,9 @@ fn emit_default_paired(out: &mut dyn Sink, p: &Plan, l1: &[u8], l2: &[u8]) {
 fn emit_default_unpaired(out: &mut dyn Sink, p: &Plan, line: &[u8], which: usize) {
     let mut first = true;
     let jf = if which == 0 { p.join1 } else { p.join2 };
-    let k = field_at(line, p.tab, jf);
+    let k = field_at(line, p.tab, p.term == 0, jf);
     emit_one(out, p, &mut first, k);
-    each_field(line, p.tab, |idx, v| {
+    each_field(line, p.tab, p.term == 0, |idx, v| {
         if idx != jf {
             emit_one(out, p, &mut first, v);
         }
@@ -909,23 +922,23 @@ fn emit_explicit(
         let val = match sp.kind {
             Kind::Key => {
                 if let Some(a) = l1 {
-                    field_at(a, p.tab, p.join1)
+                    field_at(a, p.tab, p.term == 0, p.join1)
                 } else if let Some(b) = l2 {
-                    field_at(b, p.tab, p.join2)
+                    field_at(b, p.tab, p.term == 0, p.join2)
                 } else {
                     b""
                 }
             }
             Kind::F1 => {
                 if let Some(a) = l1 {
-                    field_at(a, p.tab, sp.field)
+                    field_at(a, p.tab, p.term == 0, sp.field)
                 } else {
                     b""
                 }
             }
             Kind::F2 => {
                 if let Some(b) = l2 {
-                    field_at(b, p.tab, sp.field)
+                    field_at(b, p.tab, p.term == 0, sp.field)
                 } else {
                     b""
                 }
@@ -961,8 +974,8 @@ fn emit_unpaired(out: &mut dyn Sink, p: &Plan, line: &[u8], which: usize) {
 }
 
 fn build_auto(p: &mut Plan, n1: usize, n2: usize, out: &mut dyn Sink) -> bool {
-    let c1 = if n1 > 0 { field_count(line_slice(0, 0), p.tab) } else { 0 };
-    let c2 = if n2 > 0 { field_count(line_slice(1, 0), p.tab) } else { 0 };
+    let c1 = if n1 > 0 { field_count(line_slice(0, 0), p.tab, p.term == 0) } else { 0 };
+    let c2 = if n2 > 0 { field_count(line_slice(1, 0), p.tab, p.term == 0) } else { 0 };
     let n1extra = if c1 >= p.join1 { c1 - 1 } else { c1 };
     let n2extra = if c2 >= p.join2 { c2 - 1 } else { c2 };
     if 1 + n1extra + n2extra > MAX_SPECS {
@@ -992,27 +1005,12 @@ fn build_auto(p: &mut Plan, n1: usize, n2: usize, out: &mut dyn Sink) -> bool {
     true
 }
 
-fn find_disorder(
-    p: &Plan,
-    which: usize,
-    start: usize,
-    nlines: usize,
-) -> Option<usize> {
-    if nlines <= start + 1 {
-        return None;
-    }
-    let jf = if which == 0 { p.join1 } else { p.join2 };
-    let mut prev = field_at(line_slice(which, start), p.tab, jf);
-    let mut i = start + 1;
-    while i < nlines {
-        let cur = field_at(line_slice(which, i), p.tab, jf);
-        if cmp_keys(prev, cur, p.ignore_case) > 0 {
-            return Some(i);
-        }
-        prev = cur;
-        i += 1;
-    }
-    None
+struct OrderState {
+    issued: [bool; 2],
+    prev: [Option<usize>; 2],
+    seen_unpairable: bool,
+    next: [usize; 2],
+    n: [usize; 2],
 }
 
 fn report_disorder(
@@ -1031,6 +1029,46 @@ fn report_disorder(
     puts(out, ": is not sorted: ");
     putb(out, line_slice(which, idx));
     puts(out, "\n");
+}
+
+/* Mirrors GNU get_line()'s check_order(): order is verified only when
+ * --check-order is active, or in the default mode once an unpairable line
+ * has been seen.  Warnings are issued at most once per file and appear at
+ * the line that reveals the disorder.  Returns Err(1) only for the fatal
+ * --check-order case, which exits immediately like GNU's error(). */
+fn read_next(
+    out: &mut dyn Sink,
+    cmd: &Cmd,
+    p: &Plan,
+    st: &mut OrderState,
+    which: usize,
+) -> Result<Option<usize>, i32> {
+    let idx = st.next[which];
+    if idx >= st.n[which] {
+        return Ok(None);
+    }
+    st.next[which] = idx + 1;
+    if let Some(prev) = st.prev[which] {
+        let active = match p.order {
+            OrderMode::Always => true,
+            OrderMode::Never => false,
+            OrderMode::Default => st.seen_unpairable,
+        };
+        if active && !st.issued[which] {
+            let jf = if which == 0 { p.join1 } else { p.join2 };
+            let a = field_at(line_slice(which, prev), p.tab, p.term == 0, jf);
+            let b = field_at(line_slice(which, idx), p.tab, p.term == 0, jf);
+            if cmp_keys(a, b, p.ignore_case) > 0 {
+                report_disorder(out, cmd, p, which, idx);
+                st.issued[which] = true;
+                if matches!(p.order, OrderMode::Always) {
+                    return Err(1);
+                }
+            }
+        }
+    }
+    st.prev[which] = Some(idx);
+    Ok(Some(idx))
 }
 
 pub(super) fn cmd_join(
@@ -1061,116 +1099,203 @@ pub(super) fn cmd_join(
         }
     }
 
-    let start1 = if plan.header && n1 > 0 { 1 } else { 0 };
-    let start2 = if plan.header && n2 > 0 { 1 } else { 0 };
+    let mut st = OrderState {
+        issued: [false; 2],
+        prev: [None; 2],
+        seen_unpairable: false,
+        next: [0; 2],
+        n: [n1, n2],
+    };
 
-    let dis1 = find_disorder(&plan, 0, start1, n1);
-    let dis2 = find_disorder(&plan, 1, start2, n2);
-    if plan.order == OrderMode::Always {
-        if let Some(idx) = dis1 {
-            report_disorder(out, cmd, &plan, 0, idx);
-            return 1;
+    /* Read the first line of each file (no order check: no predecessor). */
+    let mut cur: [Option<usize>; 2] = [None, None];
+    match read_next(out, cmd, &plan, &mut st, 0) {
+        Ok(v) => cur[0] = v,
+        Err(rc) => return rc,
+    }
+    match read_next(out, cmd, &plan, &mut st, 1) {
+        Ok(v) => cur[1] = v,
+        Err(rc) => return rc,
+    }
+
+    if plan.header && (cur[0].is_some() || cur[1].is_some()) {
+        match (cur[0], cur[1]) {
+            (Some(a), Some(b)) => {
+                emit_paired(out, &plan, line_slice(0, a), line_slice(1, b), true);
+            }
+            (Some(a), None) => emit_unpaired(out, &plan, line_slice(0, a), 0),
+            (None, Some(b)) => emit_unpaired(out, &plan, line_slice(1, b), 1),
+            (None, None) => {}
         }
-        if let Some(idx) = dis2 {
-            report_disorder(out, cmd, &plan, 1, idx);
-            return 1;
+        /* GNU resets prevline[] after the header and advances each input
+           that had a header line; the first data line has no predecessor. */
+        st.prev = [None, None];
+        if cur[0].is_some() {
+            match read_next(out, cmd, &plan, &mut st, 0) {
+                Ok(v) => cur[0] = v,
+                Err(rc) => return rc,
+            }
+        }
+        if cur[1].is_some() {
+            match read_next(out, cmd, &plan, &mut st, 1) {
+                Ok(v) => cur[1] = v,
+                Err(rc) => return rc,
+            }
         }
     }
 
-    if plan.header {
-        if n1 > 0 && n2 > 0 {
-            let a = line_slice(0, 0);
-            let b = line_slice(1, 0);
-            emit_paired(out, &plan, a, b, true);
-        } else if n1 > 0 {
-            emit_unpaired(out, &plan, line_slice(0, 0), 0);
-        } else if n2 > 0 {
-            emit_unpaired(out, &plan, line_slice(1, 0), 1);
-        }
-    }
-
-    let mut i = start1;
-    let mut j = start2;
-    let mut had_unpaired = false;
-    while i < n1 && j < n2 {
+    while let (Some(i), Some(j)) = (cur[0], cur[1]) {
         let l1 = line_slice(0, i);
         let l2 = line_slice(1, j);
-        let k1 = field_at(l1, plan.tab, plan.join1);
-        let k2 = field_at(l2, plan.tab, plan.join2);
+        let k1 = field_at(l1, plan.tab, plan.term == 0, plan.join1);
+        let k2 = field_at(l2, plan.tab, plan.term == 0, plan.join2);
         let c = cmp_keys(k1, k2, plan.ignore_case);
-        if c == 0 {
-            let mut i2 = i + 1;
-            while i2 < n1 {
-                let kk = field_at(line_slice(0, i2), plan.tab, plan.join1);
-                if cmp_keys(k1, kk, plan.ignore_case) != 0 {
-                    break;
-                }
-                i2 += 1;
-            }
-            let mut j2 = j + 1;
-            while j2 < n2 {
-                let kk = field_at(line_slice(1, j2), plan.tab, plan.join2);
-                if cmp_keys(k2, kk, plan.ignore_case) != 0 {
-                    break;
-                }
-                j2 += 1;
-            }
-            let mut a = i;
-            while a < i2 {
-                let mut b = j;
-                while b < j2 {
-                    let la = line_slice(0, a);
-                    let lb = line_slice(1, b);
-                    emit_paired(out, &plan, la, lb, false);
-                    b += 1;
-                }
-                a += 1;
-            }
-            i = i2;
-            j = j2;
-        } else if c < 0 {
-            had_unpaired = true;
+        if c < 0 {
             if plan.emit1 {
                 emit_unpaired(out, &plan, l1, 0);
             }
-            i += 1;
-        } else {
-            had_unpaired = true;
+            match read_next(out, cmd, &plan, &mut st, 0) {
+                Ok(v) => cur[0] = v,
+                Err(rc) => return rc,
+            }
+            st.seen_unpairable = true;
+            continue;
+        }
+        if c > 0 {
             if plan.emit2 {
                 emit_unpaired(out, &plan, l2, 1);
             }
-            j += 1;
+            match read_next(out, cmd, &plan, &mut st, 1) {
+                Ok(v) => cur[1] = v,
+                Err(rc) => return rc,
+            }
+            st.seen_unpairable = true;
+            continue;
         }
-    }
-    while i < n1 {
-        had_unpaired = true;
-        if plan.emit1 {
-            emit_unpaired(out, &plan, line_slice(0, i), 0);
+
+        /* Equal key group: keep reading each file while keys still match
+           the common key; the first mismatching line becomes that file's
+           next front line, exactly like GNU's swap/seq.count=1 dance. */
+        let g1_first = i;
+        let mut g1_end = i + 1;
+        let mut mismatch1: Option<usize> = None;
+        loop {
+            match read_next(out, cmd, &plan, &mut st, 0) {
+                Ok(Some(idx)) => {
+                    let k = field_at(
+                        line_slice(0, idx),
+                        plan.tab,
+                        plan.term == 0,
+                        plan.join1,
+                    );
+                    if cmp_keys(k, k1, plan.ignore_case) == 0 {
+                        g1_end = idx + 1;
+                    } else {
+                        mismatch1 = Some(idx);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(rc) => return rc,
+            }
         }
-        i += 1;
-    }
-    while j < n2 {
-        had_unpaired = true;
-        if plan.emit2 {
-            emit_unpaired(out, &plan, line_slice(1, j), 1);
+        let g2_first = j;
+        let mut g2_end = j + 1;
+        let mut mismatch2: Option<usize> = None;
+        loop {
+            match read_next(out, cmd, &plan, &mut st, 1) {
+                Ok(Some(idx)) => {
+                    let k = field_at(
+                        line_slice(1, idx),
+                        plan.tab,
+                        plan.term == 0,
+                        plan.join2,
+                    );
+                    if cmp_keys(k, k1, plan.ignore_case) == 0 {
+                        g2_end = idx + 1;
+                    } else {
+                        mismatch2 = Some(idx);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(rc) => return rc,
+            }
         }
-        j += 1;
+        let mut a = g1_first;
+        while a < g1_end {
+            let mut b = g2_first;
+            while b < g2_end {
+                emit_paired(
+                    out,
+                    &plan,
+                    line_slice(0, a),
+                    line_slice(1, b),
+                    false,
+                );
+                b += 1;
+            }
+            a += 1;
+        }
+        cur[0] = mismatch1;
+        cur[1] = mismatch2;
     }
 
-    if plan.order == OrderMode::Default && had_unpaired {
-        if let Some(idx) = dis1 {
-            report_disorder(out, cmd, &plan, 0, idx);
-            if let Some(idx2) = dis2 {
-                report_disorder(out, cmd, &plan, 1, idx2);
+    /* Tail: GNU reads remaining lines to verify order when still checking;
+       reading the tail of one file sets seen_unpairable only if the other
+       file still had a pending line, otherwise there is nothing to join. */
+    let checktail = !matches!(plan.order, OrderMode::Never)
+        && !(st.issued[0] && st.issued[1]);
+    if (plan.emit1 || checktail) && cur[0].is_some() {
+        if plan.emit1 {
+            let a = cur[0].unwrap();
+            emit_unpaired(out, &plan, line_slice(0, a), 0);
+        }
+        if cur[1].is_some() {
+            st.seen_unpairable = true;
+        }
+        loop {
+            match read_next(out, cmd, &plan, &mut st, 0) {
+                Ok(Some(idx)) => {
+                    if plan.emit1 {
+                        emit_unpaired(out, &plan, line_slice(0, idx), 0);
+                    }
+                    if st.issued[0] && !plan.emit1 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(rc) => return rc,
             }
-            puts(out, "join: input is not in sorted order\n");
-            return 1;
         }
-        if let Some(idx2) = dis2 {
-            report_disorder(out, cmd, &plan, 1, idx2);
-            puts(out, "join: input is not in sorted order\n");
-            return 1;
+    }
+    if (plan.emit2 || checktail) && cur[1].is_some() {
+        if plan.emit2 {
+            let b = cur[1].unwrap();
+            emit_unpaired(out, &plan, line_slice(1, b), 1);
         }
+        if cur[0].is_some() {
+            st.seen_unpairable = true;
+        }
+        loop {
+            match read_next(out, cmd, &plan, &mut st, 1) {
+                Ok(Some(idx)) => {
+                    if plan.emit2 {
+                        emit_unpaired(out, &plan, line_slice(1, idx), 1);
+                    }
+                    if st.issued[1] && !plan.emit2 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(rc) => return rc,
+            }
+        }
+    }
+
+    if st.issued[0] || st.issued[1] {
+        puts(out, "join: input is not in sorted order\n");
+        return 1;
     }
     0
 }

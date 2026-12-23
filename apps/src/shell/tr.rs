@@ -11,21 +11,43 @@ use super::{Cmd, Sink, Stdin};
 const TR_USAGE: &[u8] = b"usage: tr [-cdst] SET1 [SET2]\n";
 const MAX_SET: usize = 256;
 
+const TAG_START: u8 = 1;
+const TAG_UPPER: u8 = 2;
+const TAG_LOWER: u8 = 4;
+
 struct Set {
     data: [u8; MAX_SET],
+    tags: [u8; MAX_SET],
     len: usize,
+    has_equiv: bool,
+    has_char_class: bool,
+    has_restricted_class: bool,
+    n_indefinite: usize,
 }
 
 impl Set {
     fn new() -> Set {
-        Set { data: [0u8; MAX_SET], len: 0 }
+        Set {
+            data: [0u8; MAX_SET],
+            tags: [0u8; MAX_SET],
+            len: 0,
+            has_equiv: false,
+            has_char_class: false,
+            has_restricted_class: false,
+            n_indefinite: 0,
+        }
     }
 
     fn push(&mut self, b: u8) -> bool {
+        self.push_tag(b, 0)
+    }
+
+    fn push_tag(&mut self, b: u8, tag: u8) -> bool {
         if self.len >= MAX_SET {
             return false;
         }
         self.data[self.len] = b;
+        self.tags[self.len] = tag;
         self.len += 1;
         true
     }
@@ -169,11 +191,28 @@ fn parse_set(
                     puts(errs, "'\n");
                     return 1;
                 }
+                dst.has_char_class = true;
+                let is_upper = name == b"upper";
+                let is_lower = name == b"lower";
+                if !is_upper && !is_lower {
+                    dst.has_restricted_class = true;
+                }
                 let mut b = 0usize;
+                let mut first = true;
                 while b < 256 {
-                    if bits[b] && !dst.push(b as u8) {
-                        puts(errs, "tr: too many characters in set\n");
-                        return 1;
+                    if bits[b] {
+                        let mut tag = 0u8;
+                        if is_upper || is_lower {
+                            tag = if is_upper { TAG_UPPER } else { TAG_LOWER };
+                            if first {
+                                tag |= TAG_START;
+                            }
+                            first = false;
+                        }
+                        if !dst.push_tag(b as u8, tag) {
+                            puts(errs, "tr: too many characters in set\n");
+                            return 1;
+                        }
                     }
                     b += 1;
                 }
@@ -192,6 +231,7 @@ fn parse_set(
                 k += 1;
             }
             if k + 1 < spec.len() {
+                dst.has_equiv = true;
                 let body = &spec[i + 2..k];
                 let mut p = 0usize;
                 let ch = read_char(body, &mut p);
@@ -220,6 +260,9 @@ fn parse_set(
                     if !is_set2 {
                         puts(errs, "tr: the [c*] repeat construct may not appear in string1\n");
                         return 1;
+                    }
+                    if !have_count || count == 0 {
+                        dst.n_indefinite += 1;
                     }
                     let n = if have_count {
                         count
@@ -275,6 +318,25 @@ fn parse_set(
         }
     }
     0
+}
+
+/* Mirrors GNU validate_case_classes(): when string2 contains any case
+ * class, every [:upper:]/[:lower:] construct in string2 must start at the
+ * same expanded position as an [:upper:]/[:lower:] construct in string1.
+ * Normal bytes and the interior of a range construct therefore misalign. */
+fn case_classes_aligned(s1: &Set, s2: &Set) -> bool {
+    let mut p = 0usize;
+    while p < s1.len && p < s2.len {
+        let t2 = s2.tags[p];
+        if (t2 & TAG_START) != 0 && (t2 & (TAG_UPPER | TAG_LOWER)) != 0 {
+            let t1 = s1.tags[p];
+            if (t1 & TAG_START) == 0 || (t1 & (TAG_UPPER | TAG_LOWER)) == 0 {
+                return false;
+            }
+        }
+        p += 1;
+    }
+    true
 }
 
 fn emit_bytes(out: &mut dyn Sink, buf: &mut [u8], len: &mut usize) {
@@ -444,6 +506,10 @@ pub(super) fn cmd_tr(
         if rc != 0 {
             return rc;
         }
+        if squeeze_set.n_indefinite > 0 {
+            puts(out, "tr: the [c*] construct may appear in string2 only when translating\n");
+            return 1;
+        }
         squeeze_set.mark(&mut sq);
     } else if nops == 1 {
         // `tr -s SET1` (or `-cs SET1`): squeeze runs of SET1 bytes.
@@ -478,16 +544,82 @@ pub(super) fn cmd_tr(
         if rc != 0 {
             return rc;
         }
+        if seq2.n_indefinite > 1 {
+            puts(out, "tr: only one [c*] repeat construct may appear in string2\n");
+            return 1;
+        }
+        if seq2.has_equiv {
+            puts(out, "tr: [=c=] expressions may not appear in string2 when translating\n");
+            return 1;
+        }
+        if seq2.has_restricted_class {
+            puts(out, "tr: when translating, the only character classes that may appear in\n");
+            puts(out, "string2 are 'upper' and 'lower'\n");
+            return 1;
+        }
+        if !complement && seq2.has_char_class && !case_classes_aligned(&seq1, &seq2) {
+            puts(out, "tr: misaligned [:upper:] and/or [:lower:] construct\n");
+            return 1;
+        }
         if seq2.len == 0 {
             puts(out, "tr: when not truncating set1, string2 must be non-empty\n");
             return 1;
         }
-        let n = if truncate { seq1.len.min(seq2.len) } else { seq1.len };
+        /* Map the two expanded streams positionally, but mirror GNU's
+         * special handling of aligned case-class constructs: [:lower:] ->
+         * [:upper:] converts the whole lowercase domain (overriding any
+         * earlier literal mapping, e.g. tr 'a[:lower:]' 'x[:upper:]' maps
+         * a->A, not a->x), and vice versa.  Same-case class pairs are a
+         * no-op for the rest of the construct. */
         let mut p = 0usize;
-        while p < n {
-            let to = if p < seq2.len { seq2.data[p] } else { seq2.data[seq2.len - 1] };
+        while p < seq1.len && p < seq2.len {
+            let t2 = seq2.tags[p];
+            if (t2 & TAG_START) != 0
+                && (t2 & (TAG_UPPER | TAG_LOWER)) != 0
+                && (seq1.tags[p] & TAG_START) != 0
+            {
+                let k1 = seq1.tags[p] & (TAG_UPPER | TAG_LOWER);
+                let k2 = t2 & (TAG_UPPER | TAG_LOWER);
+                if k1 == TAG_LOWER && k2 == TAG_UPPER {
+                    let mut b = b'a';
+                    while b <= b'z' {
+                        map[b as usize] = b - 32;
+                        b += 1;
+                    }
+                } else if k1 == TAG_UPPER && k2 == TAG_LOWER {
+                    let mut b = b'A';
+                    while b <= b'Z' {
+                        map[b as usize] = b + 32;
+                        b += 1;
+                    }
+                }
+                let mut q1 = p + 1;
+                while q1 < seq1.len
+                    && (seq1.tags[q1] & TAG_START) == 0
+                    && (seq1.tags[q1] & (TAG_UPPER | TAG_LOWER)) != 0
+                {
+                    q1 += 1;
+                }
+                let mut q2 = p + 1;
+                while q2 < seq2.len
+                    && (seq2.tags[q2] & TAG_START) == 0
+                    && (seq2.tags[q2] & (TAG_UPPER | TAG_LOWER)) != 0
+                {
+                    q2 += 1;
+                }
+                p = q1.min(q2);
+                continue;
+            }
+            let to = seq2.data[p];
             map[seq1.data[p] as usize] = to;
             p += 1;
+        }
+        if !truncate && p < seq1.len && seq2.len > 0 {
+            let to = seq2.data[seq2.len - 1];
+            while p < seq1.len {
+                map[seq1.data[p] as usize] = to;
+                p += 1;
+            }
         }
         if squeeze {
             seq2.mark(&mut sq);

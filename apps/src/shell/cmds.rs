@@ -1821,6 +1821,7 @@ fn pf_hexfloat(
     zero: bool,
     prec: Option<usize>,
     upper: bool,
+    long_double: bool,
     status: &mut i32,
 ) {
     let (neg, mant, exp10) = match pf_float_arg(out, arg, status) {
@@ -1834,7 +1835,7 @@ fn pf_hexfloat(
             return;
         }
     };
-    let (sig, top, over) = if mant == 0 {
+    let (sig, top0, over) = if mant == 0 {
         (0u64, 0i32, false)
     } else {
         pf_dec_to_bin(mant, exp10)
@@ -1850,59 +1851,127 @@ fn pf_hexfloat(
     let mut pad_zeros = 0usize;
     let mut lead = if sig == 0 { b'0' } else { b'1' };
     let mut dot = false;
-    match prec {
-        None => {
-            if sig != 0 {
-                let frac64 = (sig & 0x7fff_ffff_ffff_ffff) << 1;
-                for j in 0..16 {
-                    digs[j] = pf_a_nib(((frac64 >> (60 - 4 * j)) & 15) as u8, upper);
+    let mut top = top0;
+    if long_double && sig != 0 {
+        /* x86 glibc's `%La` (used by GNU seq for every `-f` format) keeps
+         * the explicit integer bit as a leading hex digit in 8..f and
+         * decrements the binary exponent by 3, e.g. 1 -> 0x8p-3. */
+        match prec {
+            None => {
+                lead = pf_a_nib((sig >> 60) as u8, upper);
+                let frac = sig & ((1u64 << 60) - 1);
+                for j in 0..15 {
+                    digs[j] = pf_a_nib(((frac >> (56 - 4 * j)) & 15) as u8, upper);
                 }
-                ndigs = 16;
+                ndigs = 15;
                 while ndigs > 0 && digs[ndigs - 1] == b'0' {
                     ndigs -= 1;
                 }
+                dot = ndigs > 0 || alt;
+                top = top0 - 3;
             }
-            dot = ndigs > 0 || alt;
-        }
-        Some(p) => {
-            dot = p > 0 || alt;
-            if p < 16 {
-                if sig != 0 {
-                    let k = 4 * p;
-                    let sh = 63 - k;
-                    let mut q = sig >> sh;
-                    let round = ((sig >> (sh - 1)) & 1) != 0;
-                    let low = if sh > 1 {
-                        (sig & ((1u64 << (sh - 1)) - 1)) != 0
+            Some(p) => {
+                dot = p > 0 || alt;
+                if p < 15 {
+                    let keep_bits = 4 + 4 * p;
+                    let shift = (64 - keep_bits) as u32;
+                    let mut q = sig >> shift;
+                    let round = ((sig >> (shift - 1)) & 1) != 0;
+                    let low = if shift > 1 {
+                        (sig & ((1u64 << (shift - 1)) - 1)) != 0
                     } else {
                         false
                     };
                     if round && (low || (q & 1) != 0) {
                         q += 1;
                     }
-                    if q == (1u64 << (k + 1)) {
-                        lead = b'2';
+                    if q == (1u64 << keep_bits) {
+                        /* Rounded up to the next power of two: glibc prints
+                         * the normalized 0x1p+N form rather than 0x10p+N. */
+                        lead = b'1';
+                        top = top0 + 1;
                         pad_zeros = p;
-                    } else if p > 0 {
-                        let kk = k as u32;
-                        for j in 0..p {
-                            digs[j] = pf_a_nib(((q >> (kk - 4 - 4 * j as u32)) & 15) as u8, upper);
+                    } else {
+                        lead = pf_a_nib((q >> (4 * p)) as u8, upper);
+                        top = top0 - 3;
+                        if p > 0 {
+                            for j in 0..p {
+                                digs[j] = pf_a_nib(
+                                    ((q >> (4 * (p - 1 - j))) & 15) as u8, upper,
+                                );
+                            }
+                            ndigs = p;
                         }
-                        ndigs = p;
                     }
                 } else {
-                    pad_zeros = p;
+                    lead = pf_a_nib((sig >> 60) as u8, upper);
+                    let frac = sig & ((1u64 << 60) - 1);
+                    for j in 0..15 {
+                        digs[j] = pf_a_nib(((frac >> (56 - 4 * j)) & 15) as u8, upper);
+                    }
+                    ndigs = 15;
+                    if p > 15 {
+                        pad_zeros = p - 15;
+                    }
+                    top = top0 - 3;
                 }
-            } else if p >= 16 {
+            }
+        }
+    } else {
+        match prec {
+            None => {
                 if sig != 0 {
                     let frac64 = (sig & 0x7fff_ffff_ffff_ffff) << 1;
                     for j in 0..16 {
                         digs[j] = pf_a_nib(((frac64 >> (60 - 4 * j)) & 15) as u8, upper);
                     }
                     ndigs = 16;
-                    pad_zeros = p - 16;
-                } else {
-                    pad_zeros = p;
+                    while ndigs > 0 && digs[ndigs - 1] == b'0' {
+                        ndigs -= 1;
+                    }
+                }
+                dot = ndigs > 0 || alt;
+            }
+            Some(p) => {
+                dot = p > 0 || alt;
+                if p < 16 {
+                    if sig != 0 {
+                        let k = 4 * p;
+                        let sh = 63 - k;
+                        let mut q = sig >> sh;
+                        let round = ((sig >> (sh - 1)) & 1) != 0;
+                        let low = if sh > 1 {
+                            (sig & ((1u64 << (sh - 1)) - 1)) != 0
+                        } else {
+                            false
+                        };
+                        if round && (low || (q & 1) != 0) {
+                            q += 1;
+                        }
+                        if q == (1u64 << (k + 1)) {
+                            lead = b'2';
+                            pad_zeros = p;
+                        } else if p > 0 {
+                            let kk = k as u32;
+                            for j in 0..p {
+                                digs[j] = pf_a_nib(((q >> (kk - 4 - 4 * j as u32)) & 15) as u8, upper);
+                            }
+                            ndigs = p;
+                        }
+                    } else {
+                        pad_zeros = p;
+                    }
+                } else if p >= 16 {
+                    if sig != 0 {
+                        let frac64 = (sig & 0x7fff_ffff_ffff_ffff) << 1;
+                        for j in 0..16 {
+                            digs[j] = pf_a_nib(((frac64 >> (60 - 4 * j)) & 15) as u8, upper);
+                        }
+                        ndigs = 16;
+                        pad_zeros = p - 16;
+                    } else {
+                        pad_zeros = p;
+                    }
                 }
             }
         }
@@ -1934,6 +2003,45 @@ fn pf_hexfloat(
         putc(out, b'0');
         putc(out, xch);
         pf_a_body(out, lead, dot, &digs[..ndigs], pad_zeros, top, upper);
+    }
+}
+
+/// Format one already-parsed decimal string with a single floating
+/// conversion, for `seq -f/--format`.  The `seq` builtin validates the
+/// directive itself; this helper only reuses printf's integer-arithmetic
+/// rounding and layout so `-f` output matches `printf`/GNU seq.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seq_emit_float(
+    out: &mut dyn Sink,
+    conv: u8,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+    arg: &[u8],
+) {
+    let mut status = 0i32;
+    match conv {
+        b'f' | b'F' => pf_fixed(
+            out, Some(arg), plus, space, alt, width, left, zero, prec,
+            conv == b'F', &mut status,
+        ),
+        b'e' | b'E' => pf_scientific(
+            out, Some(arg), plus, space, alt, width, left, zero, prec,
+            conv == b'E', &mut status,
+        ),
+        b'g' | b'G' => pf_general(
+            out, Some(arg), plus, space, alt, width, left, zero, prec,
+            conv == b'G', &mut status,
+        ),
+        b'a' | b'A' => pf_hexfloat(
+            out, Some(arg), plus, space, alt, width, left, zero, prec,
+            conv == b'A', true, &mut status,
+        ),
+        _ => {}
     }
 }
 
@@ -2774,7 +2882,7 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                 }
                 b'a' | b'A' => {
                     let a = next_arg(args, &mut ai);
-                    pf_hexfloat(out, a, plus, space, alt, width, left, zero, prec, conv == b'A', &mut status);
+                    pf_hexfloat(out, a, plus, space, alt, width, left, zero, prec, conv == b'A', false, &mut status);
                 }
                 _ => {
                     eputs(out, "printf: %");

@@ -25,105 +25,141 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
 struct Unexpander {
     tabs: TabStops,
     all_blanks: bool,
-    initial: bool,
-    col: u64,
-    run_active: bool,
-    run_start: u64,
-    run_end: u64,
+    /* State reset at each newline, following GNU unexpand's per-line loop. */
+    convert: bool,
+    column: u64,
+    one_blank_before_tab_stop: bool,
+    first_blank_len: usize,
+    prev_blank: bool,
+    pending: usize,
+    pending_first_tab: bool,
 }
 
 impl Unexpander {
-    fn flush_run(&mut self, out: &mut dyn Sink) {
-        if !self.run_active {
-            return;
+    fn new(tabs: TabStops, all_blanks: bool) -> Unexpander {
+        Unexpander {
+            tabs,
+            all_blanks,
+            convert: true,
+            column: 0,
+            one_blank_before_tab_stop: false,
+            first_blank_len: 0,
+            prev_blank: true,
+            pending: 0,
+            pending_first_tab: false,
         }
-        let end = self.run_end;
-        let mut c = self.run_start;
-        loop {
-            match self.tabs.next_after(c) {
-                Some(stop) if stop <= end => {
-                    out.write(b"\t");
-                    c = stop;
-                }
-                _ => break,
-            }
-        }
-        if c < end {
-            emit_spaces(out, end - c);
-        }
-        self.col = end;
-        self.run_active = false;
     }
 
-    fn begin_run(&mut self) {
-        if !self.run_active {
-            self.run_active = true;
-            self.run_start = self.col;
-            self.run_end = self.col;
+    fn reset_line(&mut self) {
+        self.convert = true;
+        self.column = 0;
+        self.one_blank_before_tab_stop = false;
+        self.first_blank_len = 0;
+        self.prev_blank = true;
+        self.pending = 0;
+        self.pending_first_tab = false;
+    }
+
+    /* Flush pending blanks the way GNU unexpand does: if the first blank
+     * landed exactly on a tab stop and more blanks followed, replace that
+     * first blank with a tab; otherwise emit the pending bytes verbatim
+     * (with a leading tab if pending_blank[0] was overwritten). */
+    fn flush_pending(&mut self, out: &mut dyn Sink) {
+        if self.pending == 0 {
+            self.pending_first_tab = false;
+            return;
         }
+        let mut n = self.pending;
+        if self.one_blank_before_tab_stop && self.first_blank_len < n {
+            out.write(b"\t");
+            n -= self.first_blank_len;
+            emit_spaces(out, n as u64);
+        } else {
+            if self.pending_first_tab {
+                out.write(b"\t");
+                n -= 1;
+            }
+            if n > 0 {
+                emit_spaces(out, n as u64);
+            }
+        }
+        self.pending = 0;
+        self.pending_first_tab = false;
+        self.one_blank_before_tab_stop = false;
     }
 
     fn feed(&mut self, data: &[u8], out: &mut dyn Sink) {
         let mut i = 0usize;
         while i < data.len() {
             let b = data[i];
-            match b {
-                b'\n' => {
-                    self.flush_run(out);
-                    out.write(b"\n");
-                    self.col = 0;
-                    self.initial = true;
-                }
-                b' ' => {
-                    if self.all_blanks || self.initial {
-                        self.begin_run();
-                        self.col = self.col.saturating_add(1);
-                        self.run_end = self.col;
-                    } else {
-                        out.write(b" ");
-                        self.col = self.col.saturating_add(1);
+            i += 1;
+            let mut emit = true;
+            if self.convert {
+                let blank = b == b' ' || b == b'\t';
+                if blank {
+                    let (next_tab, last_tab) = self.tabs.next_with_last(self.column);
+                    if last_tab {
+                        self.convert = false;
                     }
-                }
-                b'\t' => {
-                    let target = self.tabs.next_after(self.col);
-                    if self.all_blanks || self.initial {
-                        match target {
-                            Some(stop) => {
-                                self.begin_run();
-                                self.col = stop;
-                                self.run_end = self.col;
+                    if self.convert {
+                        if b == b'\t' {
+                            self.column = next_tab;
+                            if self.pending > 0 {
+                                self.pending_first_tab = true;
                             }
-                            None => {
-                                /* Past an explicit finite stop list: keep the
-                                 * tab rather than inventing new stops. */
-                                self.flush_run(out);
-                                out.write(b"\t");
-                                self.col = self.col.saturating_add(1);
+                        } else {
+                            self.column = self.column.saturating_add(1);
+                            if !(self.prev_blank && self.column >= next_tab) {
+                                if self.column == next_tab {
+                                    self.one_blank_before_tab_stop = true;
+                                    self.first_blank_len = 1;
+                                }
+                                if self.pending == 0 {
+                                    self.pending_first_tab = false;
+                                }
+                                self.pending += 1;
+                                self.prev_blank = true;
+                                continue;
                             }
+                            /* Replace the pending blanks by a tab or two;
+                             * GNU drops the current blank byte (g.len=0). */
+                            out.write(b"\t");
+                            self.pending_first_tab = true;
+                            emit = false;
                         }
-                    } else {
-                        out.write(b"\t");
-                        match target {
-                            Some(stop) => self.col = stop,
-                            None => self.col = self.col.saturating_add(1),
+                        /* Discard pending blanks unless it was a single
+                         * blank just before the previous tab stop. */
+                        self.pending = if self.one_blank_before_tab_stop { 1 } else { 0 };
+                        if self.pending == 0 {
+                            self.pending_first_tab = false;
                         }
                     }
-                }
-                b'\x08' => {
-                    self.flush_run(out);
-                    out.write(&[b]);
-                    self.col = self.col.saturating_sub(1);
-                    self.initial = false;
-                }
-                _ => {
-                    self.flush_run(out);
-                    out.write(&[b]);
-                    self.col = self.col.saturating_add(1);
-                    self.initial = false;
+                    self.flush_pending(out);
+                    self.prev_blank = true;
+                    self.convert = self.convert && (self.all_blanks || true);
+                } else if b == b'\x08' {
+                    self.column = self.column.saturating_sub(1);
+                    self.flush_pending(out);
+                    self.prev_blank = false;
+                    self.convert = self.convert && self.all_blanks;
+                } else {
+                    self.column = self.column.saturating_add(1);
+                    self.flush_pending(out);
+                    self.prev_blank = false;
+                    self.convert = self.convert && self.all_blanks;
                 }
             }
-            i += 1;
+            if emit {
+                out.write(&[b]);
+            }
+            if b == b'\n' {
+                self.reset_line();
+            }
         }
+    }
+
+    fn finish(&mut self, out: &mut dyn Sink) {
+        self.flush_pending(out);
     }
 }
 
@@ -294,18 +330,10 @@ pub(super) fn cmd_unexpand(
         i += 1;
     }
 
-    let mut u = Unexpander {
-        tabs,
-        all_blanks,
-        initial: true,
-        col: 0,
-        run_active: false,
-        run_start: 0,
-        run_end: 0,
-    };
+    let mut u = Unexpander::new(tabs, all_blanks);
     if nfiles == 0 {
         let rc = unexpand_stdin(stdin, &mut u, out);
-        u.flush_run(out);
+        u.finish(out);
         return rc;
     }
     let mut status = 0;
@@ -366,6 +394,6 @@ pub(super) fn cmd_unexpand(
         }
         k += 1;
     }
-    u.flush_run(out);
+    u.finish(out);
     status
 }

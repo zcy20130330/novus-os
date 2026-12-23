@@ -216,6 +216,227 @@ fn numeric_operand_start(a: &[u8]) -> bool {
     a[1] == b'.' && a.len() >= 3 && is_digit(a[2])
 }
 
+/// Parsed `seq -f FORMAT` specification.  GNU seq accepts exactly one
+/// floating conversion (after optional flags, width, precision and `L`
+/// length modifier) plus literal text and `%%` escapes; backslashes are
+/// ordinary bytes because seq does not interpret C escapes in the format.
+#[derive(Clone, Copy)]
+struct SeqFmt {
+    start: usize,
+    end: usize,
+    conv: u8,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    left: bool,
+    zero: bool,
+    prec: Option<usize>,
+}
+
+fn seq_fmt_err_head(out: &mut dyn Sink, fmt: &[u8], tail: &[u8]) {
+    puts(out, "seq: format '");
+    out.write(fmt);
+    puts(out, "' ");
+    out.write(tail);
+}
+
+fn parse_seq_fmt(fmt: &[u8], out: &mut dyn Sink) -> Option<SeqFmt> {
+    let mut k = 0usize;
+    let mut got: Option<SeqFmt> = None;
+    while k < fmt.len() {
+        if fmt[k] != b'%' {
+            k += 1;
+            continue;
+        }
+        if k + 1 >= fmt.len() {
+            seq_fmt_err_head(out, fmt, b"ends in %\n");
+            return None;
+        }
+        if fmt[k + 1] == b'%' {
+            k += 2;
+            continue;
+        }
+        if got.is_some() {
+            seq_fmt_err_head(out, fmt, b"has too many % directives\n");
+            return None;
+        }
+        let start = k;
+        k += 1;
+        let mut plus = false;
+        let mut space = false;
+        let mut alt = false;
+        let mut left = false;
+        let mut zero = false;
+        while k < fmt.len() {
+            match fmt[k] {
+                b'-' => left = true,
+                b'+' => plus = true,
+                b' ' => space = true,
+                b'#' => alt = true,
+                b'0' => zero = true,
+                _ => break,
+            }
+            k += 1;
+        }
+        let mut width = 0usize;
+        while k < fmt.len() && is_digit(fmt[k]) {
+            width = width
+                .saturating_mul(10)
+                .saturating_add((fmt[k] - b'0') as usize)
+                .min(1_000_000);
+            k += 1;
+        }
+        let mut prec: Option<usize> = None;
+        if k < fmt.len() && fmt[k] == b'.' {
+            k += 1;
+            let mut p = 0usize;
+            while k < fmt.len() && is_digit(fmt[k]) {
+                p = p
+                    .saturating_mul(10)
+                    .saturating_add((fmt[k] - b'0') as usize)
+                    .min(1_000_000);
+                k += 1;
+            }
+            prec = Some(p);
+        }
+        while k < fmt.len() && fmt[k] == b'L' {
+            k += 1;
+        }
+        if k >= fmt.len() {
+            seq_fmt_err_head(out, fmt, b"ends in %\n");
+            return None;
+        }
+        let conv = fmt[k];
+        if !matches!(conv, b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G') {
+            out.write(b"seq: format '");
+            out.write(fmt);
+            out.write(b"' has unknown %");
+            out.write(&[conv]);
+            out.write(b" directive\n");
+            return None;
+        }
+        k += 1;
+        got = Some(SeqFmt {
+            start,
+            end: k,
+            conv,
+            plus,
+            space,
+            alt,
+            width,
+            left,
+            zero,
+            prec,
+        });
+    }
+    if got.is_none() {
+        seq_fmt_err_head(out, fmt, b"has no % directive\n");
+        return None;
+    }
+    got
+}
+
+fn emit_seq_literals(out: &mut dyn Sink, part: &[u8]) {
+    let mut k = 0usize;
+    while k < part.len() {
+        if part[k] == b'%' && k + 1 < part.len() && part[k + 1] == b'%' {
+            out.write(b"%");
+            k += 2;
+        } else {
+            out.write(&part[k..k + 1]);
+            k += 1;
+        }
+    }
+}
+
+/// Small fixed capture used to compare the formatted rounding of the
+/// next (out-of-range) term with LAST, mirroring GNU seq's extra-number
+/// check for formats like `%.0f`.  Oversized fields fall back to direct
+/// streaming formatting.
+struct SeqCap {
+    buf: [u8; 512],
+    len: usize,
+    over: bool,
+}
+
+impl SeqCap {
+    fn new() -> SeqCap {
+        SeqCap { buf: [0u8; 512], len: 0, over: false }
+    }
+}
+
+impl Sink for SeqCap {
+    fn write(&mut self, data: &[u8]) {
+        if self.len + data.len() > self.buf.len() {
+            self.over = true;
+            return;
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seq_render(
+    out: &mut dyn Sink,
+    shown: i128,
+    scale: u32,
+    equal_width: bool,
+    width: usize,
+    sf: Option<SeqFmt>,
+) {
+    if let Some(sf) = sf {
+        let mut vb = [0u8; FMT_MAX];
+        let vn = format_fixed(shown, scale, &mut vb);
+        super::cmds::seq_emit_float(
+            out, sf.conv, sf.plus, sf.space, sf.alt, sf.width, sf.left,
+            sf.zero, sf.prec, &vb[..vn],
+        );
+    } else if equal_width {
+        write_padded(out, shown, scale, width);
+    } else {
+        let mut b = [0u8; FMT_MAX];
+        let n = format_fixed(shown, scale, &mut b);
+        out.write(&b[..n]);
+    }
+}
+
+fn seq_emit_captured(
+    out: &mut dyn Sink,
+    fmt: Option<&[u8]>,
+    sf: Option<SeqFmt>,
+    cap: &SeqCap,
+) {
+    if let (Some(fmt), Some(sf)) = (fmt, sf) {
+        emit_seq_literals(out, &fmt[..sf.start]);
+        out.write(&cap.buf[..cap.len]);
+        emit_seq_literals(out, &fmt[sf.end..]);
+    } else {
+        out.write(&cap.buf[..cap.len]);
+    }
+}
+
+fn dec_trim_eq(bytes: &[u8], last: Dec) -> bool {
+    let mut a = 0usize;
+    let mut b = bytes.len();
+    while a < b && (bytes[a] == b' ' || bytes[a] == b'\t') {
+        a += 1;
+    }
+    while b > a && (bytes[b - 1] == b' ' || bytes[b - 1] == b'\t') {
+        b -= 1;
+    }
+    let d = match parse_dec(&bytes[a..b]) {
+        Some(v) => v,
+        None => return false,
+    };
+    let sc = d.scale.max(last.scale);
+    match (scale_to(d, sc), scale_to(last, sc)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 pub(super) fn cmd_seq(
     _shell: &mut super::Shell,
     cmd: &Cmd,
@@ -224,6 +445,7 @@ pub(super) fn cmd_seq(
 ) -> i32 {
     let mut sep: &[u8] = b"\n";
     let mut equal_width = false;
+    let mut format_opt: Option<&[u8]> = None;
     let mut operands: [&[u8]; 3] = [b""; 3];
     let mut nops = 0usize;
     let mut i = 1usize;
@@ -267,14 +489,17 @@ pub(super) fn cmd_seq(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            if name == b"equal-width" {
+            let is_eq = !name.is_empty() && b"equal-width".starts_with(name);
+            let is_sep = !name.is_empty() && b"separator".starts_with(name);
+            let is_fmt = !name.is_empty() && b"format".starts_with(name);
+            if is_eq {
                 if eq.is_some() {
                     puts(out, "seq: option '--equal-width' doesn't allow an argument\n");
                     out.write(SEQ_USAGE);
                     return 2;
                 }
                 equal_width = true;
-            } else if name == b"separator" {
+            } else if is_sep {
                 if let Some(v) = eq {
                     sep = v;
                 } else if i + 1 < cmd.argc {
@@ -282,6 +507,17 @@ pub(super) fn cmd_seq(
                     sep = cmd.argv[i];
                 } else {
                     puts(out, "seq: option '--separator' requires an argument\n");
+                    out.write(SEQ_USAGE);
+                    return 2;
+                }
+            } else if is_fmt {
+                if let Some(v) = eq {
+                    format_opt = Some(v);
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    format_opt = Some(cmd.argv[i]);
+                } else {
+                    puts(out, "seq: option '--format' requires an argument\n");
                     out.write(SEQ_USAGE);
                     return 2;
                 }
@@ -321,6 +557,19 @@ pub(super) fn cmd_seq(
                         }
                         j = a.len();
                     }
+                    b'f' => {
+                        if j + 1 < a.len() {
+                            format_opt = Some(&a[j + 1..]);
+                        } else if i + 1 < cmd.argc {
+                            i += 1;
+                            format_opt = Some(cmd.argv[i]);
+                        } else {
+                            puts(out, "seq: option requires an argument -- 'f'\n");
+                            out.write(SEQ_USAGE);
+                            return 2;
+                        }
+                        j = a.len();
+                    }
                     _ => {
                         puts(out, "seq: invalid option -- '");
                         out.write(&[ch]);
@@ -347,6 +596,20 @@ pub(super) fn cmd_seq(
             out.write(SEQ_USAGE);
             return 1;
         }
+    };
+    let seq_fmt = match format_opt {
+        Some(fmt) => {
+            if equal_width {
+                puts(out, "seq: format string may not be specified when printing equal width strings\n");
+                puts(out, "Try 'seq --help' for more information.\n");
+                return 1;
+            }
+            match parse_seq_fmt(fmt, out) {
+                Some(v) => Some(v),
+                None => return 1,
+            }
+        }
+        None => None,
     };
     let first = match parse_dec(first_s) {
         Some(v) => v,
@@ -415,20 +678,42 @@ pub(super) fn cmd_seq(
         }
         first_out = false;
         let shown = cur / unit;
-        if equal_width {
-            write_padded(out, shown, scale, width);
+        let mut cap_cur = SeqCap::new();
+        seq_render(&mut cap_cur, shown, scale, equal_width, width, seq_fmt);
+        if cap_cur.over {
+            seq_render(out, shown, scale, equal_width, width, seq_fmt);
         } else {
-            let mut b = [0u8; FMT_MAX];
-            let n = format_fixed(shown, scale, &mut b);
-            out.write(&b[..n]);
+            seq_emit_captured(out, format_opt, seq_fmt, &cap_cur);
         }
-        match cur.checked_add(s) {
-            Some(next) => cur = next,
+        let next = match cur.checked_add(s) {
+            Some(v) => v,
             None => {
                 puts(out, "\nseq: number out of range\n");
                 return 1;
             }
+        };
+        let next_out = (s > 0 && next > l) || (s < 0 && next < l);
+        if !next_out {
+            cur = next;
+            continue;
         }
+        /* GNU seq prints one extra rounded term when the first term past
+         * LAST formats to a value equal to LAST but differs from the last
+         * printed term (e.g. `seq -f %.0f 0.25 3` ends with 3). */
+        let is_hex = matches!(seq_fmt, Some(sf) if matches!(sf.conv, b'a' | b'A'));
+        if !is_hex {
+            let mut cap_next = SeqCap::new();
+            seq_render(&mut cap_next, next / unit, scale, equal_width, width, seq_fmt);
+            if !cap_cur.over
+                && !cap_next.over
+                && cap_next.buf[..cap_next.len] != cap_cur.buf[..cap_cur.len]
+                && dec_trim_eq(&cap_next.buf[..cap_next.len], last)
+            {
+                out.write(sep);
+                seq_emit_captured(out, format_opt, seq_fmt, &cap_next);
+            }
+        }
+        break;
     }
     if !first_out {
         out.write(b"\n");
