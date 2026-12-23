@@ -7,15 +7,39 @@
 //! the delimiter and emptiness), so arbitrarily long lines pass through
 //! without a fixed line buffer.
 //!
-//! Supported options mirror the everyday GNU set: `-b/-h/-f` styles `a`, `t`
-//! and `n`; `-d` two-character section delimiter; `-i` increment; `-l` blank
-//! line group size; `-n` formats `ln`, `rn`, `rz`; `-p` keep numbering across
-//! logical pages; `-s` separator; `-v` starting number and `-w` field width.
-//! The `pBRE` style needs a regular-expression engine the shell does not have
-//! and is rejected with a diagnostic instead of silently numbering nothing.
+//! Supported options mirror the everyday GNU set: `-b/-h/-f` styles `a`, `t`,
+//! `n` and `pBRE`; `-d` two-character section delimiter; `-i` increment; `-l`
+//! blank line group size; `-n` formats `ln`, `rn`, `rz`; `-p` keep numbering
+//! across logical pages; `-s` separator; `-v` starting number and `-w` field
+//! width. The `pBRE` style reuses the shell's allocator-free BRE engine from
+//! `sed.rs` and buffers one physical line (up to `LINE_MAX`) for matching.
 
+use super::sed::{compile_re, re_is_match, ReProg};
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
+use core::cell::UnsafeCell;
+
+const PAT_CAP: usize = 512;
+const LINE_MAX: usize = 64 * 1024;
+
+/* Three compiled patterns (body/header/footer) and one line buffer for the
+ * `pBRE` style. nsh is single-threaded and executes one builtin at a time. */
+struct NlStore {
+    re: UnsafeCell<[ReProg; 3]>,
+    line: UnsafeCell<[u8; LINE_MAX]>,
+}
+unsafe impl Sync for NlStore {}
+static NL: NlStore = NlStore {
+    re: UnsafeCell::new([ReProg::blank(false); 3]),
+    line: UnsafeCell::new([0u8; LINE_MAX]),
+};
+
+fn re_ptr(i: usize) -> *mut ReProg {
+    unsafe { (NL.re.get() as *mut ReProg).add(i) }
+}
+fn line_ptr() -> *mut u8 {
+    NL.line.get() as *mut u8
+}
 
 const NL_USAGE: &[u8] = b"usage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n";
 
@@ -48,6 +72,9 @@ struct Opts {
     sep_len: usize,
     start: i64,
     width: usize,
+    pat: [[u8; PAT_CAP]; 3],
+    plen: [usize; 3],
+    pat_always: [bool; 3],
 }
 
 impl Opts {
@@ -66,9 +93,16 @@ impl Opts {
             sep_len: 1,
             start: 1,
             width: 6,
+            pat: [[0u8; PAT_CAP]; 3],
+            plen: [0; 3],
+            pat_always: [false; 3],
         };
         o.sep[0] = b'\t';
         o
+    }
+
+    fn has_p(&self) -> bool {
+        self.body == b'p' || self.header == b'p' || self.footer == b'p'
     }
 }
 
@@ -98,6 +132,36 @@ fn parse_i64(v: &[u8]) -> Option<i64> {
 }
 
 fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
+    let idx = match which {
+        b'b' => 0usize,
+        b'h' => 1,
+        _ => 2,
+    };
+    if !v.is_empty() && v[0] == b'p' {
+        /* GNU nl `pBRE`: number lines matching the basic regular expression
+         * after the leading `p`.  A bare `p` has an empty regex, which
+         * matches every line (including blank ones). */
+        let pat = &v[1..];
+        if pat.len() > PAT_CAP {
+            puts(out, "nl: Invalid regular expression\n");
+            return false;
+        }
+        o.pat[idx][..pat.len()].copy_from_slice(pat);
+        o.plen[idx] = pat.len();
+        o.pat_always[idx] = pat.is_empty();
+        if !pat.is_empty() {
+            if compile_re(pat, false, false, re_ptr(idx)).is_err() {
+                puts(out, "nl: Invalid regular expression\n");
+                return false;
+            }
+        }
+        match idx {
+            0 => o.body = b'p',
+            1 => o.header = b'p',
+            _ => o.footer = b'p',
+        }
+        return true;
+    }
     if v.len() == 1 && (v[0] == b'a' || v[0] == b't' || v[0] == b'n') {
         match which {
             b'b' => o.body = v[0],
@@ -300,11 +364,12 @@ fn is_delim(probe: &[u8], d: &[u8; 2], copies: usize) -> bool {
     true
 }
 
-/// Classify a completed pending line and either print it as a section
-/// delimiter or as a numbered/unnumbered source line.
-fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
-                  add_nl: bool, out: &mut dyn Sink) {
-    let content = &st.probe[..st.plen];
+/// Classify and emit one line (a section delimiter or a numbered/unnumbered
+/// source line). Returns true when the caller should reset its line state
+/// (delimiter or completed line with newline), false when content is an
+/// early flush and the rest of the line still streams through.
+fn emit_content(o: &Opts, c: &mut Counter, content: &[u8], complete: bool,
+                add_nl: bool, out: &mut dyn Sink) -> bool {
     let mut delim_kind: Option<u8> = None;
     if complete {
         if is_delim(content, &o.delim, 3) {
@@ -322,13 +387,12 @@ fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
         out.write(b"\n");
         c.section = kind;
         reset_line(o, c);
-        st.reset();
-        return;
+        return true;
     }
-    let style = match c.section {
-        1 => o.header,
-        2 => o.footer,
-        _ => o.body,
+    let (style, si) = match c.section {
+        1 => (o.header, 1usize),
+        2 => (o.footer, 2),
+        _ => (o.body, 0),
     };
     let blank = content.is_empty();
     let mut numbered = false;
@@ -346,6 +410,11 @@ fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
             c.blank_run = 0;
             numbered = !blank;
         }
+        b'p' => {
+            c.blank_run = 0;
+            let prog = unsafe { &*re_ptr(si) };
+            numbered = o.pat_always[si] || re_is_match(prog, content);
+        }
         _ => {
             c.blank_run = 0;
         }
@@ -361,6 +430,17 @@ fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
     out.write(content);
     if complete && add_nl {
         out.write(b"\n");
+        return true;
+    }
+    false
+}
+
+/// Classify a completed pending line and either print it as a section
+/// delimiter or as a numbered/unnumbered source line.
+fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
+                  add_nl: bool, out: &mut dyn Sink) {
+    let reset = emit_content(o, c, &st.probe[..st.plen], complete, add_nl, out);
+    if reset {
         st.reset();
     } else {
         /* Content flushed early (line longer than any delimiter): keep the
@@ -436,6 +516,97 @@ fn finish_file(o: &Opts, c: &mut Counter, st: &mut LineState, out: &mut dyn Sink
         st.reset();
     } else {
         st.reset();
+    }
+}
+
+/// Buffered line reader used when any section uses `pBRE`, because regex
+/// matching needs the full line (the streaming path only keeps a 6-byte
+/// delimiter probe). A line longer than LINE_MAX is reported explicitly
+/// instead of being matched against a truncated buffer.
+fn process_stream_buffered(
+    o: &Opts,
+    c: &mut Counter,
+    mut stdin: Option<&mut Stdin>,
+    fd: Option<u64>,
+    out: &mut dyn Sink,
+) -> Result<(), u8> {
+    let lp = line_ptr();
+    let mut len = 0usize;
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut read_err = false;
+    loop {
+        let n = match stdin.as_deref_mut() {
+            Some(s) => s.read(&mut buf),
+            None => {
+                let r = fs::read(fd.unwrap(), &mut buf);
+                if r < 0 {
+                    read_err = true;
+                    0
+                } else {
+                    r as usize
+                }
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                let content = unsafe { core::slice::from_raw_parts(lp, len) };
+                emit_content(o, c, content, true, true, out);
+                len = 0;
+            } else if len < LINE_MAX {
+                unsafe {
+                    *lp.add(len) = b;
+                }
+                len += 1;
+            } else {
+                return Err(2);
+            }
+        }
+    }
+    if len > 0 {
+        let content = unsafe { core::slice::from_raw_parts(lp, len) };
+        emit_content(o, c, content, true, true, out);
+    }
+    if read_err {
+        Err(1)
+    } else {
+        Ok(())
+    }
+}
+
+/// Run one input stream through the right parser and finish its final line.
+/// Returns 0 on success or 1 after printing a diagnostic.
+fn process_and_finish(
+    o: &Opts,
+    c: &mut Counter,
+    st: &mut LineState,
+    stdin: Option<&mut Stdin>,
+    fd: Option<u64>,
+    out: &mut dyn Sink,
+) -> i32 {
+    if o.has_p() {
+        match process_stream_buffered(o, c, stdin, fd, out) {
+            Ok(()) => 0,
+            Err(2) => {
+                puts(out, "nl: line too long (limit 65536 bytes)\n");
+                1
+            }
+            Err(_) => {
+                puts(out, "nl: read error\n");
+                1
+            }
+        }
+    } else {
+        let r = process_stream(o, c, st, stdin, fd, out);
+        let mut rc = 0;
+        if r.is_err() {
+            puts(out, "nl: read error\n");
+            rc = 1;
+        }
+        finish_file(o, c, st, out);
+        rc
     }
 }
 
@@ -586,11 +757,9 @@ pub(super) fn cmd_nl(
     let mut rc = 0i32;
 
     if nfiles == 0 {
-        if process_stream(&o, &mut c, &mut st, Some(stdin), None, out).is_err() {
-            puts(out, "nl: read error\n");
+        if process_and_finish(&o, &mut c, &mut st, Some(stdin), None, out) != 0 {
             rc = 1;
         }
-        finish_file(&o, &mut c, &mut st, out);
         return rc;
     }
 
@@ -598,11 +767,9 @@ pub(super) fn cmd_nl(
     while k < nfiles {
         let arg = files[k];
         if arg == b"-" {
-            if process_stream(&o, &mut c, &mut st, Some(stdin), None, out).is_err() {
-                puts(out, "nl: read error\n");
+            if process_and_finish(&o, &mut c, &mut st, Some(stdin), None, out) != 0 {
                 rc = 1;
             }
-            finish_file(&o, &mut c, &mut st, out);
             k += 1;
             continue;
         }
@@ -636,12 +803,10 @@ pub(super) fn cmd_nl(
         }
         match fs::open(ap, false) {
             Some(fd) => {
-                if process_stream(&o, &mut c, &mut st, None, Some(fd), out).is_err() {
-                    puts(out, "nl: read error\n");
+                if process_and_finish(&o, &mut c, &mut st, None, Some(fd), out) != 0 {
                     rc = 1;
                 }
                 fs::close(fd);
-                finish_file(&o, &mut c, &mut st, out);
             }
             None => {
                 puts(out, "nl: ");

@@ -12,6 +12,40 @@ use crate::fs;
 
 const TEE_USAGE: &[u8] = b"usage: tee [-a] [-i] [-p] [FILE...]\n";
 const MAX_OUTS: usize = MAX_ARGS;
+
+/* GNU tee's `--output-error[=MODE]` accepts four modes and unique prefixes.
+ * nsh keeps warn-and-continue write handling (there is no SIGPIPE delivery
+ * policy for shell pipes), but rejects unknown/ambiguous mode names exactly
+ * like GNU instead of silently accepting any string. */
+fn check_output_mode(v: &[u8], out: &mut dyn Sink) -> bool {
+    const MODES: [&[u8]; 4] = [b"warn", b"warn-nopipe", b"exit", b"exit-nopipe"];
+    let mut exact = false;
+    let mut matches = 0usize;
+    let mut k = 0usize;
+    while k < MODES.len() {
+        let m = MODES[k];
+        if v == m {
+            exact = true;
+            matches = 1;
+            break;
+        }
+        if v.len() <= m.len() && &m[..v.len()] == v {
+            matches += 1;
+        }
+        k += 1;
+    }
+    if exact || matches == 1 {
+        return true;
+    }
+    if matches > 1 {
+        puts(out, "tee: ambiguous argument '");
+    } else {
+        puts(out, "tee: invalid argument '");
+    }
+    putb(out, v);
+    puts(out, "' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    false
+}
 const CHUNK: usize = 4096;
 
 fn puts(out: &mut dyn Sink, s: &str) {
@@ -139,10 +173,11 @@ pub(super) fn cmd_tee(
                     append = true;
                 }
             } else if name == b"output-error" {
-                /* nsh has no signal-delivery policy for write errors on
-                 * pipes; accept GNU's spelling so scripts that pass it keep
-                 * working, with the default warn-and-continue behaviour. */
-                let _ = eq;
+                if let Some(v) = eq {
+                    if !check_output_mode(v, out) {
+                        return 1;
+                    }
+                }
             } else {
                 puts(out, "tee: unrecognized option '");
                 putb(out, a);

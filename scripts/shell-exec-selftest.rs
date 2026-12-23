@@ -6147,6 +6147,12 @@ fn test_shell_posix_494(h: &mut Harness) {
     h.expect("tee.long_append", "printf '1\\n' > /t11; printf '2\\n' | tee --append /t11 > /dev/null; cat /t11", 0, "1\n2\n");
     h.expect("tee.long_ignore", "printf 'k\\n' | tee --ignore-interrupts /t12; cat /t12", 0, "k\nk\n");
     h.expect("tee.long_output_error", "printf 'o\\n' | tee --output-error=warn /t13; cat /t13", 0, "o\no\n");
+    h.expect("tee.output_error_noarg", "printf 'x\\n' | tee --output-error", 0, "x\n");
+    h.expect("tee.output_error_abbrev", "printf 'x\\n' | tee --output-error=warn-n", 0, "x\n");
+    h.expect("tee.output_error_exit_abbrev", "printf 'x\\n' | tee --output-error=exit-n", 0, "x\n");
+    h.expect("tee.output_error_invalid", "printf 'x\\n' | tee --output-error=bogus", 1, "tee: invalid argument 'bogus' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee.output_error_ambiguous", "printf 'x\\n' | tee --output-error=w", 1, "tee: ambiguous argument 'w' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee.output_error_empty", "printf 'x\\n' | tee --output-error=", 1, "tee: ambiguous argument '' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
     h.expect("tee.options_after", "printf 'a\\n' > /t14; printf 'b\\n' | tee /t14 -a > /dev/null; cat /t14", 0, "a\nb\n");
 
     /* Large input must be split into short device writes without losing tail. */
@@ -6353,7 +6359,13 @@ fn test_shell_posix_496(h: &mut Harness) {
     h.expect("nl.dashdash_file", "mkdir -p /nld; cd /nld; printf 'x\\n' > ./-b; nl -- -b", 0, "     1\tx\n");
     h.expect("nl.bad_style", "nl -b x /n1", 1, "nl: invalid body numbering style: 'x'\n");
     h.expect("nl.bad_style_h", "nl -h q /n1", 1, "nl: invalid header numbering style: 'q'\n");
-    h.expect("nl.p_style_unsupported", "nl -b 'p^a' /n1", 1, "nl: invalid body numbering style: 'p^a'\n");
+    h.expect("nl.p_style_basic", "nl -b 'p^a' /n1", 0, "     1\talpha\n       beta\n       gamma\n");
+    h.expect("nl.p_style_empty_re", "nl -b p /n2", 0, "     1\tone\n     2\t\n     3\ttwo\n");
+    h.expect("nl.p_style_anchor", "printf 'alpha\nbeta\nzebra\n' | nl -b 'p^b.*a$'", 0, "       alpha\n     1\tbeta\n       zebra\n");
+    h.expect("nl.p_style_invalid", "nl -b 'p[' /n1", 1, "nl: Invalid regular expression\n");
+    h.expect("nl.p_style_sections", "nl -b 'p^a' -h 'p^h' -f 'p^f' /nsec", 0, "     1\ta\n\n     1\th\n\n       b\n\n     1\tf\n");
+    h.expect("nl.p_style_no_newline", "printf 'alpha\nbeta' | nl -b 'p^a'", 0, "     1\talpha\n       beta\n");
+    h.expect("nl.p_style_bre", "printf 'x1\nx22\ny3\n' | nl -b 'p^[a-z][0-9]\\{2\\}$'", 0, "       x1\n     1\tx22\n       y3\n");
     h.expect("nl.bad_format", "nl -n xx /n1", 1, "nl: invalid line numbering format: 'xx'\n");
     h.expect("nl.width_zero", "nl -w 0 /n1", 1, "nl: invalid line number field width: '0'\n");
     h.expect("nl.join_zero", "nl -l 0 /n1", 1, "nl: invalid line number of blank lines: '0'\n");

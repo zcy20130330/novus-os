@@ -157,7 +157,7 @@ impl ReNode {
 }
 
 #[derive(Clone, Copy)]
-struct ReProg {
+pub(super) struct ReProg {
     nodes: [ReNode; MAX_NODES],
     n_nodes: u16,
     alt_first: [u16; MAX_ALTS],
@@ -172,7 +172,7 @@ struct ReProg {
 }
 
 impl ReProg {
-    const fn blank(extended: bool) -> ReProg {
+    pub(super) const fn blank(extended: bool) -> ReProg {
         ReProg {
             nodes: [ReNode::simple(K_LIT, 0); MAX_NODES],
             n_nodes: 0,
@@ -1081,7 +1081,7 @@ fn decode_pattern(raw: &[u8], out: &mut [u8; 512]) -> Option<usize> {
     Some(n)
 }
 
-fn compile_re(pat: &[u8], extended: bool, posix: bool, dst: *mut ReProg) -> Result<(), &'static str> {
+pub(super) fn compile_re(pat: &[u8], extended: bool, posix: bool, dst: *mut ReProg) -> Result<(), &'static str> {
     let mut dec = [0u8; 512];
     let dlen = match decode_pattern(pat, &mut dec) {
         Some(v) => v,
@@ -1538,6 +1538,11 @@ fn re_search(
         s += 1;
     }
     None
+}
+
+/* Shared BRE matcher for other shell builtins (`nl pBRE`). */
+pub(super) fn re_is_match(prog: &ReProg, line: &[u8]) -> bool {
+    re_search(prog, line, 0, false, false).is_some()
 }
 
 /* ---- script model ------------------------------------------------------ */
