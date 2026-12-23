@@ -195,15 +195,21 @@ struct CommOpts {
     show3: bool,
     total: bool,
     check_order: bool,
-    /* Delimiter bytes, or -1 entries for an empty string. */
+    /* Line-indent delimiter bytes (empty option becomes one NUL byte). */
     delim: [i16; 64],
     dlen: usize,
+    /* Raw --output-delimiter bytes used on the --total line; an empty
+       option value means no separator there, matching GNU comm. */
+    total_delim: [u8; 64],
+    total_dlen: usize,
 }
 
 impl CommOpts {
     fn new() -> CommOpts {
         let mut d = [-1i16; 64];
         d[0] = b'\t' as i16;
+        let mut td = [0u8; 64];
+        td[0] = b'\t';
         CommOpts {
             show1: true,
             show2: true,
@@ -212,6 +218,8 @@ impl CommOpts {
             check_order: true,
             delim: d,
             dlen: 1,
+            total_delim: td,
+            total_dlen: 1,
         }
     }
 
@@ -222,6 +230,10 @@ impl CommOpts {
                 out.write(&[b as u8]);
             }
         }
+    }
+
+    fn emit_total_delim(&self, out: &mut dyn Sink) {
+        out.write(&self.total_delim[..self.total_dlen]);
     }
 
     /* GNU comm writes one delimiter for every earlier column that is
@@ -244,34 +256,25 @@ impl CommOpts {
 }
 
 fn set_delim(o: &mut CommOpts, arg: &[u8]) {
+    /* GNU comm copies --output-delimiter bytes literally (no backslash
+       escape decoding); an empty argument selects a single NUL byte for
+       line indentation but an empty string on the --total line. */
     let mut d = [-1i16; 64];
-    let mut n = 0usize;
-    let mut i = 0usize;
-    while i < arg.len() && n < d.len() {
-        let b = arg[i];
-        if b == b'\\' && i + 1 < arg.len() {
-            i += 1;
-            let c = arg[i];
-            let v: i16 = match c {
-                b'0' => -1,
-                b'n' => b'\n' as i16,
-                b't' => b'\t' as i16,
-                b'\\' => b'\\' as i16,
-                b'b' => 0x08,
-                b'f' => 0x0c,
-                b'r' => b'\r' as i16,
-                b'v' => 0x0b,
-                other => other as i16,
-            };
-            if v >= 0 {
-                d[n] = v;
-                n += 1;
-            }
-        } else {
-            d[n] = b as i16;
-            n += 1;
-        }
-        i += 1;
+    let mut td = [0u8; 64];
+    let n = arg.len().min(d.len());
+    let mut k = 0usize;
+    while k < n {
+        d[k] = arg[k] as i16;
+        td[k] = arg[k];
+        k += 1;
+    }
+    o.total_delim = td;
+    o.total_dlen = n;
+    if arg.is_empty() {
+        d[0] = 0;
+        o.delim = d;
+        o.dlen = 1;
+        return;
     }
     o.delim = d;
     o.dlen = n;
@@ -624,11 +627,11 @@ pub(super) fn cmd_comm(
         /* GNU comm --total always prints all three counts, even when a
          * column is suppressed; every field is followed by the delimiter. */
         put_u64(out, c1);
-        o.emit_delim(out);
+        o.emit_total_delim(out);
         put_u64(out, c2);
-        o.emit_delim(out);
+        o.emit_total_delim(out);
         put_u64(out, c3);
-        o.emit_delim(out);
+        o.emit_total_delim(out);
         puts(out, "total\n");
     }
     if let Some(fd) = fd0 {

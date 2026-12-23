@@ -144,7 +144,15 @@ fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
         }
     };
     match which {
-        b'i' => o.inc = n,
+        b'i' => {
+            if n <= 0 {
+                puts(out, "nl: invalid line number increment: '");
+                putb(out, v);
+                puts(out, "': Numerical result out of range\n");
+                return false;
+            }
+            o.inc = n;
+        }
         b'v' => o.start = n,
         b'l' => {
             if n <= 0 {
@@ -347,7 +355,8 @@ fn finish_pending(o: &Opts, c: &mut Counter, st: &mut LineState, complete: bool,
         c.next = c.next.wrapping_add(o.inc);
         out.write(&o.sep[..o.sep_len]);
     } else {
-        emit_spaces(out, o.width + 1);
+        /* GNU nl pads an unnumbered line with width + separator bytes. */
+        emit_spaces(out, o.width + o.sep_len);
     }
     out.write(content);
     if complete && add_nl {

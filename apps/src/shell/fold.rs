@@ -80,18 +80,7 @@ impl<'a> Folder<'a> {
         }
         let mut guard = 0usize;
         loop {
-            if self.len == 0 {
-                let next = advance(0, b, self.byte_mode);
-                if next > self.width {
-                    /* A single byte wider than a whole line (a tab with a
-                     * small width), or an absurd width: GNU fold puts it on
-                     * its own line instead of looping. */
-                    self.buf[0] = b;
-                    self.len = 1;
-                    self.emit_line(out, true);
-                    return;
-                }
-            } else {
+            if self.len > 0 {
                 let next = advance(self.col, b, self.byte_mode);
                 if next > self.width {
                     if self.break_spaces {

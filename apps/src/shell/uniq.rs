@@ -24,6 +24,8 @@ struct UniqOpts {
     skip_chars: u64,
     max_chars: Option<u64>,
     term: u8,
+    /* 0 = off, 1 = -D/none, 2 = --all-repeated=prepend, 3 = ...=separate */
+    dup_all: u8,
 }
 
 impl UniqOpts {
@@ -37,6 +39,7 @@ impl UniqOpts {
             skip_chars: 0,
             max_chars: None,
             term: b'\n',
+            dup_all: 0,
         }
     }
 }
@@ -295,9 +298,67 @@ fn emit_group(
     }
 }
 
+fn emit_group_all(
+    input: &Input<'_>,
+    group_start: u64,
+    count: u64,
+    o: &UniqOpts,
+    out: &mut dyn Sink,
+    emitted_any: &mut bool,
+) -> i32 {
+    /* GNU uniq -D prints every line of duplicate groups.  With -u alone the
+       final line of each group is suppressed (count-1 copies), matching GNU;
+       -d has no effect on -D output. */
+    if count <= 1 {
+        return 0;
+    }
+    let show = if o.unique { count - 1 } else { count };
+    if show == 0 {
+        return 0;
+    }
+    if o.dup_all == 2 {
+        out.write(&[o.term]);
+    } else if o.dup_all == 3 {
+        if *emitted_any {
+            out.write(&[o.term]);
+        } else {
+            *emitted_any = true;
+        }
+    }
+    let mut pos = group_start;
+    let mut k = 0u64;
+    while k < show {
+        let (len, has_term) = match scan_line(input, pos, o.term) {
+            Ok(v) => v,
+            Err(()) => {
+                puts(out, "uniq: read error\n");
+                return 1;
+            }
+        };
+        let line = LineRef {
+            start: pos,
+            len,
+            key_off: pos,
+            key_len: len,
+        };
+        if !emit_raw(input, &line, o, out) {
+            puts(out, "uniq: read error\n");
+            return 1;
+        }
+        pos = pos.saturating_add(len).saturating_add(if has_term { 1 } else { 0 });
+        if !has_term {
+            break;
+        }
+        k += 1;
+    }
+    0
+}
+
 fn run_uniq(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
     let mut prev: Option<LineRef> = None;
     let mut prev_count: u64 = 0;
+    let mut group_start: u64 = 0;
+    let mut emitted_any = false;
     let mut next_start: u64 = 0;
     loop {
         let (len, has_term) = match scan_line(input, next_start, o.term) {
@@ -327,6 +388,7 @@ fn run_uniq(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
             None => {
                 prev = Some(cur);
                 prev_count = 1;
+                group_start = next_start;
             }
             Some(p) => {
                 let same = match same_line(input, &p, &cur, o) {
@@ -339,11 +401,17 @@ fn run_uniq(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
                 if same {
                     prev_count += 1;
                 } else {
-                    if emit_group(input, &p, prev_count, o, out) != 0 {
+                    let erc = if o.dup_all != 0 {
+                        emit_group_all(input, group_start, prev_count, o, out, &mut emitted_any)
+                    } else {
+                        emit_group(input, &p, prev_count, o, out)
+                    };
+                    if erc != 0 {
                         return 1;
                     }
                     prev = Some(cur);
                     prev_count = 1;
+                    group_start = next_start;
                 }
             }
         }
@@ -354,7 +422,12 @@ fn run_uniq(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
         }
     }
     if let Some(p) = prev {
-        if emit_group(input, &p, prev_count, o, out) != 0 {
+        let erc = if o.dup_all != 0 {
+            emit_group_all(input, group_start, prev_count, o, out, &mut emitted_any)
+        } else {
+            emit_group(input, &p, prev_count, o, out)
+        };
+        if erc != 0 {
             return 1;
         }
     }
@@ -406,6 +479,37 @@ pub(super) fn cmd_uniq(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
+            if name == b"all-repeated" {
+                if let Some(v) = eq {
+                    let names: [&[u8]; 3] = [b"none", b"prepend", b"separate"];
+                    let mut hit: i32 = -1;
+                    let mut nmatches = 0;
+                    for (idx, cand) in names.iter().enumerate() {
+                        if cand.starts_with(v) {
+                            hit = idx as i32;
+                            nmatches += 1;
+                        }
+                    }
+                    if nmatches > 1 {
+                        puts(out, "uniq: ambiguous argument '");
+                        putb(out, v);
+                        puts(out, "' for '--all-repeated'\n");
+                    } else if nmatches == 0 {
+                        puts(out, "uniq: invalid argument '");
+                        putb(out, v);
+                        puts(out, "' for '--all-repeated'\n");
+                    } else {
+                        o.dup_all = (hit + 1) as u8;
+                        i += 1;
+                        continue;
+                    }
+                    puts(out, "Valid arguments are:\n  - 'none'\n  - 'prepend'\n  - 'separate'\nTry 'uniq --help' for more information.\n");
+                    return 1;
+                }
+                o.dup_all = 1;
+                i += 1;
+                continue;
+            }
             let noarg = name == b"count"
                 || name == b"repeated"
                 || name == b"unique"
@@ -476,6 +580,10 @@ pub(super) fn cmd_uniq(
                     }
                     b'd' => {
                         o.repeated = true;
+                        j += 1;
+                    }
+                    b'D' => {
+                        o.dup_all = 1;
                         j += 1;
                     }
                     b'u' => {
@@ -550,6 +658,10 @@ pub(super) fn cmd_uniq(
         putb(out, operands[2]);
         puts(out, "'\n");
         out.write(UNIQ_USAGE);
+        return 1;
+    }
+    if o.dup_all != 0 && o.count {
+        puts(out, "uniq: printing all duplicated lines and repeat counts is meaningless\nTry 'uniq --help' for more information.\n");
         return 1;
     }
 

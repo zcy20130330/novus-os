@@ -1252,6 +1252,7 @@ fn main() {
     test_shell_posix_554(&mut h);
     test_shell_posix_555(&mut h);
     test_shell_posix_556(&mut h);
+    test_shell_posix_557(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -5912,9 +5913,9 @@ fn test_shell_posix_495(h: &mut Harness) {
     /* Output delimiter: one copy per preceding displayed column. */
     h.expect("comm.delim_eq", "comm --output-delimiter=: /m1 /m2", 0, "a\n::b\n::c\n:d\n");
     h.expect("comm.delim_sep", "comm --output-delimiter : /m1 /m2", 0, "a\n::b\n::c\n:d\n");
-    h.expect("comm.delim_empty", "comm --output-delimiter= /m1 /m2", 0, "a\nb\nc\nd\n");
+    h.expect("comm.delim_empty", "comm --output-delimiter= /m1 /m2", 0, "a\n\0\0b\n\0\0c\n\0d\n");
     h.expect("comm.delim_multi", "comm --output-delimiter=-- /m1 /m2", 0, "a\n----b\n----c\n--d\n");
-    h.expect("comm.delim_tab_escape", "comm --output-delimiter='\\t' /m1 /m2", 0, "a\n\t\tb\n\t\tc\n\td\n");
+    h.expect("comm.delim_tab_escape", "comm --output-delimiter='\\t' /m1 /m2", 0, "a\n\\t\\tb\n\\t\\tc\n\\td\n");
     h.expect("comm.delim_suppressed", "comm -1 --output-delimiter=: /m1 /m2", 0, ":b\n:c\nd\n");
 
     /* --total always reports all three counts, each followed by the delimiter. */
@@ -10117,6 +10118,64 @@ fn test_shell_posix_556(h: &mut Harness) {
     h.expect("sed556.r_under_dir", "mkdir -p /tmp; printf 'a' | sed 'r /tmp'", 4, "a\nsed: read error on /tmp: Is a directory\n");
     h.expect("sed556.r_under_n_p_dir", "mkdir -p /tmp; printf 'a' | sed -n 'p;r /tmp'", 4, "a\nsed: read error on /tmp: Is a directory\n");
     h.expect("sed556.r_under_two", "printf 'a' | sed -n -e 'r /nonexist556' -e 'r /nonexist556b'", 0, "");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_557(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect("shutil557.fold_tab_nl", "printf '\\t\\n' | fold -w1", 0, "\t\n");
+    h.expect("shutil557.fold_tab_tab", "printf '\\t\\t' | fold -w1", 0, "\t\n\t");
+    h.expect("shutil557.fold_tab_cr", "printf '\\t\\r\\n' | fold -w1", 0, "\t\r\n");
+    h.expect("shutil557.fold_x_tab_cr", "printf 'x\\t\\r\\n' | fold -w2", 0, "x\n\t\r\n");
+    h.expect("shutil557.fold_tab_bs", "printf '\\t\\b' | fold -w1", 0, "\t\n\x08");
+    h.expect("shutil557.fold_x_tab_bs", "printf 'x\\t\\b' | fold -w1", 0, "x\n\t\n\x08");
+    h.expect("shutil557.fold_s_blanks", "printf ' \\r\\r\\t\\r' | fold -s -w4", 0, " \n\r\r\n\t\r");
+    h.expect("shutil557.fold_s_wide", "printf 'ab\\t\\r ab\\n' | fold -s -w2 | od -An -tx1", 0, " 61 62 0a 09 0d 20 0a 61 62 0a\n");
+    h.expect("shutil557.fold_wide_tab_across", "printf '1x\\n\\t\\rax\\n' | fold -w1 | od -An -tx1", 0, " 31 0a 78 0a 09 0d 61 0a 78 0a\n");
+    h.expect("shutil557.nl_inc_zero", "printf 'a\\n' | nl -i 0", 1, "nl: invalid line number increment: '0': Numerical result out of range\n");
+    h.expect("shutil557.nl_inc_neg", "printf 'a\\n' | nl -i -2", 1, "nl: invalid line number increment: '-2': Numerical result out of range\n");
+    h.expect("shutil557.nl_inc_plus2", "printf 'a\\na\\n' | nl -i +2", 0, "     1\ta\n     3\ta\n");
+    h.expect("shutil557.nl_inc_zero_long", "printf 'a\\n' | nl --line-increment=0", 1, "nl: invalid line number increment: '0': Numerical result out of range\n");
+    h.expect("shutil557.nl_blank_w3_s_empty", "printf 'a\\n\\nb\\n' | nl -w3 -s ''", 0, "  1a\n   \n  2b\n");
+    h.expect("shutil557.nl_blank_w3_s_colons", "printf 'a\\n\\nb\\n' | nl -w3 -s ':::'", 0, "  1:::a\n      \n  2:::b\n");
+    h.expect("shutil557.nl_blank_w1_s_abc", "printf 'a\\n\\nb\\n' | nl -w1 -s 'abc'", 0, "1abca\n    \n2abcb\n");
+    h.expect("shutil557.nl_blank_only_w5_s_empty", "printf '\\n' | nl -w5 -s ''", 0, "     \n");
+    h.expect("shutil557.nl_blank_body_none", "printf 'a\\nb\\n' | nl -bn -w2 -s '::'", 0, "    a\n    b\n");
+    h.expect("shutil557.uniq_D_basic", "printf 'a\\na\\nb\\nb\\nb\\nc\\n' | uniq -D", 0, "a\na\nb\nb\nb\n");
+    h.expect("shutil557.uniq_D_d", "printf 'a\\na\\nb\\nb\\nb\\nc\\n' | uniq -D -d", 0, "a\na\nb\nb\nb\n");
+    h.expect("shutil557.uniq_D_u", "printf 'a\\na\\na\\nb\\nb\\nc\\n' | uniq -D -u", 0, "a\na\nb\n");
+    h.expect("shutil557.uniq_D_long", "printf 'a\\na\\nb\\nc\\nc\\n' | uniq --all-repeated", 0, "a\na\nc\nc\n");
+    h.expect("shutil557.uniq_D_none", "printf 'a\\na\\nb\\nb\\nb\\nc\\n' | uniq --all-repeated=none", 0, "a\na\nb\nb\nb\n");
+    h.expect("shutil557.uniq_D_prepend", "printf 'a\\na\\nb\\nb\\nb\\nc\\n' | uniq --all-repeated=prepend", 0, "\na\na\n\nb\nb\nb\n");
+    h.expect("shutil557.uniq_D_separate", "printf 'a\\na\\nb\\nb\\nb\\nc\\n' | uniq --all-repeated=separate", 0, "a\na\n\nb\nb\nb\n");
+    h.expect("shutil557.uniq_D_prepend_pfx", "printf 'a\\na\\nb\\nb\\n' | uniq --all-repeated=p", 0, "\na\na\n\nb\nb\n");
+    h.expect("shutil557.uniq_D_separate_pfx", "printf 'a\\na\\nb\\nb\\n' | uniq --all-repeated=sep", 0, "a\na\n\nb\nb\n");
+    h.expect("shutil557.uniq_D_none_pfx", "printf 'a\\na\\nb\\nb\\n' | uniq --all-repeated=n", 0, "a\na\nb\nb\n");
+    h.expect("shutil557.uniq_D_sep_gap", "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -D --all-repeated=separate", 0, "a\na\n\nc\nc\n");
+    h.expect("shutil557.uniq_D_sep_single", "printf 'a\\na\\nb\\n' | uniq -D --all-repeated=separate", 0, "a\na\n");
+    h.expect("shutil557.uniq_D_prepend_gap", "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -D --all-repeated=prepend", 0, "\na\na\n\nc\nc\n");
+    h.expect("shutil557.uniq_D_no_dup", "printf 'a\\nb\\nc\\n' | uniq -D --all-repeated=prepend", 0, "");
+    h.expect("shutil557.uniq_D_empty", "printf '' | uniq -D", 0, "");
+    h.expect("shutil557.uniq_D_z", "printf 'a\\0a\\0b\\0b\\0c\\0' | uniq -z -D | od -An -tx1", 0, " 61 00 61 00 62 00 62 00\n");
+    h.expect("shutil557.uniq_D_prepend_z", "printf 'a\\0a\\0b\\0b\\0c\\0' | uniq -z -D --all-repeated=prepend | od -An -tx1", 0, " 00 61 00 61 00 00 62 00 62 00\n");
+    h.expect("shutil557.uniq_D_sep_z", "printf 'a\\0a\\0b\\0b\\0c\\0' | uniq -z -D --all-repeated=separate | od -An -tx1", 0, " 61 00 61 00 00 62 00 62 00\n");
+    h.expect("shutil557.uniq_D_i", "printf 'A\\na\\nb\\nB\\n' | uniq -D -i", 0, "A\na\nb\nB\n");
+    h.expect("shutil557.uniq_D_f", "printf 'x a\\ny a\\nx b\\n' | uniq -D -f1", 0, "x a\ny a\n");
+    h.expect("shutil557.uniq_D_file", "mkdir -p /tmp; printf 'a\\na\\nb\\n' > /tmp/ur557; uniq -D /tmp/ur557", 0, "a\na\n");
+    h.expect("shutil557.uniq_D_out", "mkdir -p /tmp; printf 'a\\na\\nb\\n' > /tmp/ur557; uniq -D /tmp/ur557 /tmp/uo557; cat /tmp/uo557", 0, "a\na\n");
+    h.expect("shutil557.uniq_D_count_err", "printf 'a\\na\\n' | uniq -D -c", 1, "uniq: printing all duplicated lines and repeat counts is meaningless\nTry 'uniq --help' for more information.\n");
+    h.expect("shutil557.uniq_D_badarg", "printf 'a\\na\\n' | uniq --all-repeated=bogus", 1, "uniq: invalid argument 'bogus' for '--all-repeated'\nValid arguments are:\n  - 'none'\n  - 'prepend'\n  - 'separate'\nTry 'uniq --help' for more information.\n");
+    h.expect("shutil557.uniq_D_emptyarg", "printf 'a\\na\\n' | uniq --all-repeated=", 1, "uniq: ambiguous argument '' for '--all-repeated'\nValid arguments are:\n  - 'none'\n  - 'prepend'\n  - 'separate'\nTry 'uniq --help' for more information.\n");
+    h.expect("shutil557.comm_delim_empty_indent", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --output-delimiter= /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 61 0a 00 00 62 0a 00 00 63 0a 00 64 0a\n");
+    h.expect("shutil557.comm_delim_empty_total", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --total --output-delimiter= /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 61 0a 00 00 62 0a 00 00 63 0a 00 64 0a 31 31 32\n 74 6f 74 61 6c 0a\n");
+    h.expect("shutil557.comm_delim_bs_t_lit", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --output-delimiter='\\t' /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 61 0a 5c 74 5c 74 62 0a 5c 74 5c 74 63 0a 5c 74\n 64 0a\n");
+    h.expect("shutil557.comm_delim_bs_n_lit", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --output-delimiter='\\n' /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 61 0a 5c 6e 5c 6e 62 0a 5c 6e 5c 6e 63 0a 5c 6e\n 64 0a\n");
+    h.expect("shutil557.comm_delim_bs_bs", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --output-delimiter='\\\\' /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 61 0a 5c 5c 5c 5c 62 0a 5c 5c 5c 5c 63 0a 5c 5c\n 64 0a\n");
+    h.expect("shutil557.comm_delim_0_lit", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --output-delimiter='\\0' /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 61 0a 5c 30 5c 30 62 0a 5c 30 5c 30 63 0a 5c 30\n 64 0a\n");
+    h.expect("shutil557.comm_delim_multi_total", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm --total --output-delimiter=-- /tmp/c1 /tmp/c2", 0, "a\n----b\n----c\n--d\n1--1--2--total\n");
+    h.expect("shutil557.comm_delim_empty_suppress1", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm -1 --output-delimiter= /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 00 62 0a 00 63 0a 64 0a\n");
+    h.expect("shutil557.comm_delim_empty_total_suppress", "mkdir -p /tmp; printf 'a\\nb\\nc\\n' > /tmp/c1; printf 'b\\nc\\nd\\n' > /tmp/c2; comm -1 -2 -3 --total --output-delimiter= /tmp/c1 /tmp/c2 | od -An -tx1", 0, " 31 31 32 74 6f 74 61 6c 0a\n");
 
     h.sh = Shell::new(0);
 }
