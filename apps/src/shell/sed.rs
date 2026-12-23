@@ -317,11 +317,31 @@ struct ReParser<'a> {
     prog: ReProg,
     closed_mask: u16,
     err: bool,
+    err_msg: &'static str,
+}
+
+enum BindErr {
+    Unmatched,
+    Content,
+    TooBig,
 }
 
 impl<'a> ReParser<'a> {
     fn new(pat: &'a [u8], extended: bool) -> ReParser<'a> {
-        ReParser { pat, pos: 0, prog: ReProg::blank(extended), closed_mask: 0, err: false }
+        ReParser {
+            pat,
+            pos: 0,
+            prog: ReProg::blank(extended),
+            closed_mask: 0,
+            err: false,
+            err_msg: "invalid regular expression",
+        }
+    }
+
+    fn fail_re(&mut self, msg: &'static str) -> Option<u16> {
+        self.err = true;
+        self.err_msg = msg;
+        None
     }
 
     fn add_node(&mut self, n: ReNode) -> Option<u16> {
@@ -417,6 +437,23 @@ impl<'a> ReParser<'a> {
         Some((start as u16, count as u8))
     }
 
+    fn wrap_repeat(&mut self, node: u16, min: u32, max: u32) -> Option<u16> {
+        if self.prog.n_alts as usize >= MAX_ALTS {
+            return self.fail_re("Regular expression too big");
+        }
+        self.prog.nodes[node as usize].next = NONE16;
+        let ai = self.prog.n_alts as usize;
+        self.prog.alt_first[ai] = node;
+        self.prog.n_alts += 1;
+        let mut w = ReNode::simple(K_GROUP, 0);
+        w.group = 0;
+        w.child_start = ai as u16;
+        w.child_len = 1;
+        w.min = min;
+        w.max = max;
+        self.add_node(w)
+    }
+
     fn parse_seq(&mut self, in_group: bool) -> Option<u16> {
         let mut first: u16 = NONE16;
         let mut last: u16 = NONE16;
@@ -428,11 +465,20 @@ impl<'a> ReParser<'a> {
                 break;
             }
             let at_start = first == NONE16;
-            let node = self.parse_atom(in_group, at_start)?;
-            let quant = self.parse_quantifier(node);
-            if quant.is_none() {
-                return None;
+            if at_start {
+                let b = self.pat[self.pos];
+                if self.prog.extended {
+                    if b == b'*' || b == b'+' || b == b'?' || b == b'{' {
+                        return self.fail_re("Invalid preceding regular expression");
+                    }
+                } else if b == b'\\' && self.pos + 1 < self.pat.len()
+                    && self.pat[self.pos + 1] == b'{'
+                {
+                    return self.fail_re("Invalid preceding regular expression");
+                }
             }
+            let node = self.parse_atom(in_group, at_start)?;
+            let node = self.parse_quantifier(node)?;
             if first == NONE16 {
                 first = node;
             } else {
@@ -443,112 +489,174 @@ impl<'a> ReParser<'a> {
         Some(first)
     }
 
-    fn parse_quantifier(&mut self, node: u16) -> Option<()> {
+    fn parse_quantifier(&mut self, mut node: u16) -> Option<u16> {
         if self.pos >= self.pat.len() {
-            return Some(());
+            return Some(node);
         }
         let kind = self.prog.nodes[node as usize].kind;
-        if is_boundary_kind(kind) {
-            return Some(());
-        }
-        let b = self.pat[self.pos];
-        let mut min: u32 = 1;
-        let mut max: u32 = 1;
-        let mut matched = false;
-        if b == b'*' {
-            self.pos += 1;
-            min = 0;
-            max = INF;
-            matched = true;
-        } else if self.prog.extended {
-            if b == b'+' {
-                self.pos += 1;
-                min = 1;
-                max = INF;
-                matched = true;
-            } else if b == b'?' {
-                self.pos += 1;
-                min = 0;
-                max = 1;
-                matched = true;
-            } else if b == b'{' {
-                if let Some((lo, hi, adv)) = self.parse_bounds(self.pos + 1, false) {
-                    self.pos += 1 + adv;
-                    let (mn, mx) = (lo, hi);
-                    if mn > mx {
+        let boundary = is_boundary_kind(kind);
+        let mut applied = false;
+        loop {
+            if self.pos >= self.pat.len() {
+                return Some(node);
+            }
+            let b = self.pat[self.pos];
+            /* tok: 1='*', 2='+', 3='?', 4=bounds */
+            let tok: u8;
+            let mut qmin: u32 = 1;
+            let mut qmax: u32 = 1;
+            let mut next_pos = self.pos;
+            let mut bound_start = 0usize;
+            let mut bound_bre = false;
+            if self.prog.extended {
+                match b {
+                    b'*' => {
+                        tok = 1;
+                        qmin = 0;
+                        qmax = INF;
+                        next_pos = self.pos + 1;
+                    }
+                    b'+' => {
+                        tok = 2;
+                        qmin = 1;
+                        qmax = INF;
+                        next_pos = self.pos + 1;
+                    }
+                    b'?' => {
+                        tok = 3;
+                        qmin = 0;
+                        qmax = 1;
+                        next_pos = self.pos + 1;
+                    }
+                    b'{' => {
+                        tok = 4;
+                        bound_start = self.pos + 1;
+                    }
+                    _ => break,
+                }
+            } else if b == b'*' {
+                tok = 1;
+                qmin = 0;
+                qmax = INF;
+                next_pos = self.pos + 1;
+            } else if b == b'\\' && self.pos + 1 < self.pat.len() {
+                match self.pat[self.pos + 1] {
+                    b'+' => {
+                        tok = 2;
+                        qmin = 1;
+                        qmax = INF;
+                        next_pos = self.pos + 2;
+                    }
+                    b'?' => {
+                        tok = 3;
+                        qmin = 0;
+                        qmax = 1;
+                        next_pos = self.pos + 2;
+                    }
+                    b'{' => {
+                        tok = 4;
+                        bound_start = self.pos + 2;
+                        bound_bre = true;
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+            if boundary {
+                if self.prog.extended {
+                    self.err = true;
+                    self.err_msg = "Invalid preceding regular expression";
+                    return None;
+                }
+                /* BRE: quantifier after an anchor/boundary is a literal atom. */
+                return Some(node);
+            }
+            if !self.prog.extended && applied && (tok == 1 || tok == 4) {
+                self.err = true;
+                self.err_msg = "Invalid preceding regular expression";
+                return None;
+            }
+            if tok == 4 {
+                match self.parse_bounds(bound_start, bound_bre) {
+                    Ok((lo, hi, end)) => {
+                        qmin = lo;
+                        qmax = hi;
+                        self.pos = end;
+                    }
+                    Err(e) => {
                         self.err = true;
+                        self.err_msg = match e {
+                            BindErr::Unmatched => "Unmatched \\{",
+                            BindErr::Content => "Invalid content of \\{\\}",
+                            BindErr::TooBig => "Regular expression too big",
+                        };
                         return None;
                     }
-                    min = mn;
-                    max = mx;
-                    matched = true;
-                } else {
-                    /* literal '{' is handled as a normal atom next cycle */
-                    return Some(());
                 }
+            } else {
+                self.pos = next_pos;
             }
-        } else if b == b'\\' && self.pos + 1 < self.pat.len() {
-            let c = self.pat[self.pos + 1];
-            if c == b'+' {
-                self.pos += 2;
-                min = 1;
-                max = INF;
-                matched = true;
-            } else if c == b'?' {
-                self.pos += 2;
-                min = 0;
-                max = 1;
-                matched = true;
-            } else if c == b'{' {
-                if let Some((lo, hi, adv)) = self.parse_bounds(self.pos + 2, true) {
-                    self.pos += 2 + adv;
-                    if lo > hi {
-                        self.err = true;
-                        return None;
-                    }
-                    min = lo;
-                    max = hi;
-                    matched = true;
-                }
+            if !applied {
+                self.prog.nodes[node as usize].min = qmin;
+                self.prog.nodes[node as usize].max = qmax;
+                applied = true;
+            } else {
+                node = self.wrap_repeat(node, qmin, qmax)?;
+                applied = true;
             }
         }
-        if matched {
-            self.prog.nodes[node as usize].min = min;
-            self.prog.nodes[node as usize].max = max;
-        }
-        Some(())
+        Some(node)
     }
 
-    /* Parse `m`, `m,`, `,n`, `m,n` ending at `}` (or `\}` in BRE).
-       Returns (min,max,bytes_consumed_including_close). */
-    fn parse_bounds(&self, start: usize, bre: bool) -> Option<(u32, u32, usize)> {
-        let mut p = start;
+    /* Parse `m`, `m,`, `,n`, `m,n` or empty comma bounds ending at `}` (or `\}` in BRE).
+       On success returns (min,max,index_after_closing_delimiter). */
+    fn parse_bounds(&self, start: usize, bre: bool) -> Result<(u32, u32, usize), BindErr> {
         let len = self.pat.len();
+        /* Locate the closing delimiter first so malformed content can be
+           distinguished from an unclosed interval. */
+        let mut close = start;
+        let mut close_len = 0usize;
+        while close < len {
+            if !bre && self.pat[close] == b'}' {
+                close_len = 1;
+                break;
+            }
+            if bre && self.pat[close] == b'\\' && close + 1 < len && self.pat[close + 1] == b'}' {
+                close_len = 2;
+                break;
+            }
+            close += 1;
+        }
+        if close_len == 0 {
+            return Err(BindErr::Unmatched);
+        }
         let mut nums = [0u32; 2];
         let mut have = [false; 2];
         let mut which = 0usize;
         let mut saw_comma = false;
-        while p < len {
-            let b = self.pat[p];
-            if b == b'}' || (bre && b == b'\\' && p + 1 < len && self.pat[p + 1] == b'}') {
-                break;
-            }
-            if b == b',' && !saw_comma {
+        let mut p = start;
+        while p < close {
+            let c = self.pat[p];
+            if c == b',' {
+                if saw_comma {
+                    return Err(BindErr::Content);
+                }
                 saw_comma = true;
                 which = 1;
                 p += 1;
                 continue;
             }
-            if b.is_ascii_digit() {
+            if c.is_ascii_digit() {
                 have[which] = true;
-                nums[which] = nums[which].saturating_mul(10).saturating_add((b - b'0') as u32);
+                nums[which] = nums[which].saturating_mul(10).saturating_add((c - b'0') as u32);
                 p += 1;
                 continue;
             }
-            return None;
+            return Err(BindErr::Content);
         }
-        if p >= len || (!have[0] && !(saw_comma && have[1])) {
-            return None;
+        if !saw_comma && !have[0] {
+            return Err(BindErr::Content);
         }
         let lo = if have[0] { nums[0] } else { 0 };
         let hi = if saw_comma {
@@ -556,8 +664,13 @@ impl<'a> ReParser<'a> {
         } else {
             lo
         };
-        let adv = if bre { p + 2 - start } else { p + 1 - start };
-        Some((lo, hi, adv))
+        if lo > hi {
+            return Err(BindErr::Content);
+        }
+        if lo > 32767 || (hi != INF && hi > 32767) {
+            return Err(BindErr::TooBig);
+        }
+        Ok((lo, hi, close + close_len))
     }
 
     fn parse_class(&mut self) -> Option<u16> {
@@ -703,15 +816,11 @@ impl<'a> ReParser<'a> {
             return self.add_node(ReNode::simple(K_BOL, 0));
         }
         if b == b'$' {
-            let mut end = self.pos + 1 >= self.pat.len();
+            let mut end = self.prog.extended || self.pos + 1 >= self.pat.len();
             if !end {
                 let p2 = self.pos + 1;
-                if self.prog.extended {
-                    end = self.pat[p2] == b')' || self.pat[p2] == b'|';
-                } else {
-                    end = self.pat[p2] == b'\\' && p2 + 1 < self.pat.len()
-                        && (self.pat[p2 + 1] == b')' || self.pat[p2 + 1] == b'|');
-                }
+                end = self.pat[p2] == b'\\' && p2 + 1 < self.pat.len()
+                    && (self.pat[p2 + 1] == b')' || self.pat[p2 + 1] == b'|');
             }
             if end {
                 self.pos += 1;
@@ -959,27 +1068,30 @@ fn decode_pattern(raw: &[u8], out: &mut [u8; 512]) -> Option<usize> {
     Some(n)
 }
 
-fn compile_re(pat: &[u8], extended: bool, dst: *mut ReProg) -> bool {
+fn compile_re(pat: &[u8], extended: bool, dst: *mut ReProg) -> Result<(), &'static str> {
     let mut dec = [0u8; 512];
     let dlen = match decode_pattern(pat, &mut dec) {
         Some(v) => v,
-        None => return false,
+        None => return Err("invalid regular expression"),
     };
     let mut p = ReParser::new(&dec[..dlen], extended);
     let res = p.parse_alts(false);
-    if p.err || p.pos < p.pat.len() || res.is_none() {
-        return false;
+    if p.err {
+        return Err(p.err_msg);
+    }
+    if p.pos < p.pat.len() || res.is_none() {
+        return Err("invalid regular expression");
     }
     let (ts, tl) = res.unwrap();
     p.prog.top_start = ts as u8;
     p.prog.top_len = tl;
     if p.prog.n_alts == 0 || tl == 0 {
-        return false;
+        return Err("invalid regular expression");
     }
     unsafe {
         *dst = p.prog;
     }
-    true
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1152,7 +1264,7 @@ fn match_group_once(
         };
         if let Some((end, mut c)) = r {
             let g = node.group as usize;
-            if g < 10 && g * 2 + 1 < c.sp.len() {
+            if g > 0 && g < 10 && g * 2 + 1 < c.sp.len() {
                 c.sp[g * 2] = pos as u32;
                 c.sp[g * 2 + 1] = end as u32;
             }
@@ -1593,8 +1705,8 @@ impl<'a> ParseCtx<'a> {
             return None;
         }
         let idx = self.nre;
-        if !compile_re(pat, self.extended, re_ptr(idx)) {
-            self.fail("invalid regular expression");
+        if let Err(msg) = compile_re(pat, self.extended, re_ptr(idx)) {
+            self.fail(msg);
             return None;
         }
         self.nre += 1;

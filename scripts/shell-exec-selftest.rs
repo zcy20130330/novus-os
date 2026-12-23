@@ -1247,6 +1247,7 @@ fn main() {
     test_shell_posix_549(&mut h);
     test_shell_posix_550(&mut h);
     test_shell_posix_551(&mut h);
+    test_shell_posix_552(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9663,6 +9664,104 @@ fn test_shell_posix_551(h: &mut Harness) {
     h.expect("sed551.multi_files_last", "mkdir -p /s551; printf 'a\\nb\\n' > /s551/f1; printf 'c\\nd\\n' > /s551/f2; sed -n '$p' /s551/f1 /s551/f2", 0, "d\n");
     h.expect("sed551.multi_separate_first", "mkdir -p /s551; printf 'a\\nb\\n' > /s551/f1; printf 'c\\nd\\n' > /s551/f2; sed -s -n '1p' /s551/f1 /s551/f2", 0, "a\nc\n");
     h.expect("sed551.inplace_bak_star", "mkdir -p /s551; printf 'a\\nb\\n' > /s551/f3; sed '-i*.bk' 's/a/X/' /s551/f3; cat /s551/f3; printf '|'; cat /s551/f3.bk", 0, "X\nb\n|a\nb\n");
+
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_552(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("sed552.bre_bounds_q_aaa", "printf 'aaa\\n' | sed 's/a\\{2\\}?/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_bounds_q_a", "printf 'a\\n' | sed 's/a\\{2\\}?/X/'", 0, "a\n");
+    h.expect("sed552.bre_bounds_plus_aaa", "printf 'aaa\\n' | sed 's/a\\{2\\}+/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_bounds_plus_aaaa", "printf 'aaaa\\n' | sed 's/a\\{2\\}+/X/'", 0, "aaaa\n");
+    h.expect("sed552.bre_bounds_plus_a", "printf 'a\\n' | sed 's/a\\{2\\}+/X/'", 0, "a\n");
+    h.expect("sed552.bre_q_plus_aaa", "printf 'aaa\\n' | sed 's/a?+/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_q_plus_b", "printf 'b\\n' | sed 's/a?+/X/'", 0, "b\n");
+    h.expect("sed552.bre_q_q_aaa", "printf 'aaa\\n' | sed 's/a??/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_star_q_aaa", "printf 'aaa\\n' | sed 's/a*?/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_star_plus_aaa", "printf 'aaa\\n' | sed 's/a*+/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_02_q_aaa", "printf 'aaa\\n' | sed 's/a\\{0,2\\}?/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_02_plus_aaa", "printf 'aaa\\n' | sed 's/a\\{0,2\\}+/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_grp_bounds_q", "printf 'ababab\\n' | sed 's/\\(ab\\)\\{2\\}?/X/'", 0, "ababab\n");
+    h.expect("sed552.bre_grp_bounds_plus", "printf 'ababab\\n' | sed 's/\\(ab\\)\\{2\\}+/X/'", 0, "ababab\n");
+    h.expect("sed552.bre_bounds_q_b", "printf 'aaab\\n' | sed 's/a\\{2\\}?b/X/'", 0, "aaab\n");
+    h.expect("sed552.bre_bounds_max", "printf 'aaa\\n' | sed 's/a\\{32767\\}/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_bounds_open_max", "printf 'aaa\\n' | sed 's/a\\{32767,\\}/X/'", 0, "aaa\n");
+    h.expect("sed552.bre_bounds_left_only", "printf 'aaa\\n' | sed 's/a\\{,2\\}/X/'", 0, "Xa\n");
+    h.expect("sed552.bre_bounds_right_only", "printf 'aaa\\n' | sed 's/a\\{2,\\}/X/'", 0, "X\n");
+    h.expect("sed552.bre_bounds_range", "printf 'aaa\\n' | sed 's/a\\{2,3\\}/X/'", 0, "X\n");
+    h.expect("sed552.bre_bounds_comma_only", "printf 'aaa\\n' | sed 's/a\\{,\\}/X/'", 0, "X\n");
+    h.expect("sed552.bre_bounds_comma_only_b", "printf 'bbb\\n' | sed 's/a\\{,\\}/X/'", 0, "Xbbb\n");
+    h.expect("sed552.bre_lead_star_lit", "printf '*a\\n' | sed 's/*a/X/'", 0, "X\n");
+    h.expect("sed552.bre_lead_plus_lit", "printf '+a\\n' | sed 's/\\+a/X/'", 0, "X\n");
+    h.expect("sed552.bre_lead_q_lit", "printf '?a\\n' | sed 's/\\?a/X/'", 0, "X\n");
+    h.expect("sed552.bre_bol_star", "printf '*x\\n' | sed 's/^*x/X/'", 0, "X\n");
+    h.expect("sed552.ere_bounds_q_aaa", "printf 'aaa\\n' | sed -E 's/a{2}?/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_bounds_plus_aaa", "printf 'aaa\\n' | sed -E 's/a{2}+/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_bounds_star_aaa", "printf 'aaa\\n' | sed -E 's/a{2}*/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_bounds_3_aaaaa", "printf 'aaaaa\\n' | sed -E 's/a{2}{3}/X/'", 0, "aaaaa\n");
+    h.expect("sed552.ere_bounds_2_aaaaa", "printf 'aaaaa\\n' | sed -E 's/a{2}{2}/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_bounds_23_aaaaa", "printf 'aaaaa\\n' | sed -E 's/a{2}{2,3}/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_star_bounds_aaa", "printf 'aaa\\n' | sed -E 's/a*{2}/X/'", 0, "X\n");
+    h.expect("sed552.ere_plus_bounds_aaa", "printf 'aaa\\n' | sed -E 's/a+{2}/X/'", 0, "X\n");
+    h.expect("sed552.ere_q_bounds_aaa", "printf 'aaa\\n' | sed -E 's/a?{2}/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_q_q_aaa", "printf 'aaa\\n' | sed -E 's/a??/X/'", 0, "Xaa\n");
+    h.expect("sed552.ere_grp_stack_aaaa", "printf 'aaaa\\n' | sed -E 's/(a){2}{2}/X/'", 0, "X\n");
+    h.expect("sed552.ere_grp_ab_stack", "printf 'abababab\\n' | sed -E 's/(ab){2}{2}/X/'", 0, "X\n");
+    h.expect("sed552.ere_grp_plus_stack", "printf 'aaaaaaa\\n' | sed -E 's/(a{2})+{2}/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_comma_only_aaa", "printf 'aaa\\n' | sed -E 's/a{,}/X/'", 0, "X\n");
+    h.expect("sed552.ere_left_only_aaa", "printf 'aaa\\n' | sed -E 's/a{,2}/X/'", 0, "Xa\n");
+    h.expect("sed552.ere_bounds_32767", "printf 'aaa\\n' | sed -E 's/a{32767}/X/'", 0, "aaa\n");
+    h.expect("sed552.ere_dollar_mid_lit", "printf 'a$b\\n' | sed -E 's/a$b/X/'", 0, "a$b\n");
+    h.expect("sed552.ere_dollar_mid_no", "printf 'ab\\n' | sed -E 's/a$b/X/'", 0, "ab\n");
+    h.expect("sed552.ere_dollar_escaped", "printf 'a$b\\n' | sed -E 's/a\\$b/X/'", 0, "X\n");
+    h.expect("sed552.ere_dollar_escaped_star", "printf 'aaa\\n' | sed -E 's/a\\$*/X/'", 0, "Xaa\n");
+    h.expect("sed552.ere_bad_star", "printf 'aaa\\n' | sed -E 's/*a/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_plus", "printf 'aaa\\n' | sed -E 's/+a/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_q", "printf 'aaa\\n' | sed -E 's/?a/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_brace_lead", "printf 'aaa\\n' | sed -E 's/{2}a/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_group_star", "printf 'aaa\\n' | sed -E 's/(*a)/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_alt_star", "printf 'aba\\n' | sed -E 's/a|*b/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_bol_star", "printf 'aaa\\n' | sed -E 's/^*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_dollar_star", "printf 'aaa\\n' | sed -E 's/$*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_a_dollar_star", "printf 'aaa\\n' | sed -E 's/a$*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_wbound_star", "printf 'aaa\\n' | sed -E 's/\\b*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_bad_wstart_star", "printf 'aaa\\n' | sed -E 's/\\<*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.ere_unmatched_brace", "printf 'aaa\\n' | sed -E 's/a{/X/'", 1, "sed: Unmatched \\{\n");
+    h.expect("sed552.ere_unmatched_brace_num", "printf 'aaa\\n' | sed -E 's/a{2,/X/'", 1, "sed: Unmatched \\{\n");
+    h.expect("sed552.ere_invalid_content_empty", "printf 'aaa\\n' | sed -E 's/a{}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.ere_invalid_content_rev", "printf 'aaa\\n' | sed -E 's/a{2,1}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.ere_invalid_content_letter", "printf 'aaa\\n' | sed -E 's/a{x}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.ere_invalid_content_commas", "printf 'aaa\\n' | sed -E 's/a{2,3,4}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.ere_invalid_content_rev_big", "printf 'aaa\\n' | sed -E 's/a{32768,1}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.ere_too_big_32768", "printf 'aaa\\n' | sed -E 's/a{32768}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.ere_too_big_1_32768", "printf 'aaa\\n' | sed -E 's/a{1,32768}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.ere_too_big_open", "printf 'aaa\\n' | sed -E 's/a{32768,}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.bre_bad_double_star", "printf 'aaa\\n' | sed 's/a**/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_star_bounds", "printf 'aaa\\n' | sed 's/a*\\{2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_plus_bounds", "printf 'aaa\\n' | sed 's/a\\+\\{2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_q_bounds", "printf 'aaa\\n' | sed 's/a\\?\\{2\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_bounds_star", "printf 'aaa\\n' | sed 's/a\\{2\\}*/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_bounds_bounds", "printf 'aaa\\n' | sed 's/a\\{2\\}\\{3\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_bounds_range", "printf 'aaa\\n' | sed 's/a\\{2\\}\\{2,3\\}/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_bad_lead_bounds", "printf 'aaa\\n' | sed 's/\\{2\\}a/X/'", 1, "sed: Invalid preceding regular expression\n");
+    h.expect("sed552.bre_unmatched_brace", "printf 'aaa\\n' | sed 's/a\\{/X/'", 1, "sed: Unmatched \\{\n");
+    h.expect("sed552.bre_unmatched_brace_num", "printf 'aaa\\n' | sed 's/a\\{2/X/'", 1, "sed: Unmatched \\{\n");
+    h.expect("sed552.bre_unmatched_brace_comma", "printf 'aaa\\n' | sed 's/a\\{2,/X/'", 1, "sed: Unmatched \\{\n");
+    h.expect("sed552.bre_unmatched_brace_left", "printf 'aaa\\n' | sed 's/a\\{,2/X/'", 1, "sed: Unmatched \\{\n");
+    h.expect("sed552.bre_invalid_content_empty", "printf 'aaa\\n' | sed 's/a\\{\\}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.bre_invalid_content_rev", "printf 'aaa\\n' | sed 's/a\\{2,1\\}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.bre_invalid_content_letter", "printf 'aaa\\n' | sed 's/a\\{x\\}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.bre_invalid_content_2x", "printf 'aaa\\n' | sed 's/a\\{2x\\}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.bre_invalid_content_commas", "printf 'aaa\\n' | sed 's/a\\{2,3,4\\}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.bre_invalid_content_rev_big", "printf 'aaa\\n' | sed 's/a\\{40000,30000\\}/X/'", 1, "sed: Invalid content of \\{\\}\n");
+    h.expect("sed552.bre_too_big_32768", "printf 'aaa\\n' | sed 's/a\\{32768\\}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.bre_too_big_1_32768", "printf 'aaa\\n' | sed 's/a\\{1,32768\\}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.bre_too_big_open", "printf 'aaa\\n' | sed 's/a\\{32768,\\}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.bre_too_big_huge", "printf 'aaa\\n' | sed 's/a\\{999999999999\\}/X/'", 1, "sed: Regular expression too big\n");
+    h.expect("sed552.bre_too_big_0_32768", "printf 'aaa\\n' | sed 's/a\\{0,32768\\}/X/'", 1, "sed: Regular expression too big\n");
 
     h.sh = Shell::new(0);
 }
