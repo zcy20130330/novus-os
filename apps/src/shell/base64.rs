@@ -111,6 +111,21 @@ impl<'a> Encoder<'a> {
     }
 }
 
+/// Emit whatever complete bytes the leading sextets of a partial quartet
+/// already determine.  GNU base64 flushes these before diagnosing a missing
+/// pad or an invalid character in the middle of a quartet.
+fn flush_partial(q: &[i8; 4], n: usize, out: &mut dyn Sink) {
+    if n >= 2 && q[0] >= 0 && q[1] >= 0 {
+        let a = q[0] as u8;
+        let b = q[1] as u8;
+        out.write(&[(a << 2) | (b >> 4)]);
+        if n >= 3 && q[2] >= 0 {
+            let c = q[2] as u8;
+            out.write(&[(b << 4) | (c >> 2)]);
+        }
+    }
+}
+
 /// One decoding pass. When `ignore` is true non-alphabet bytes are skipped;
 /// otherwise only newlines are skipped and anything else is an error. Padding
 /// rules follow GNU base64: `=` may only complete the fourth or third and
@@ -134,6 +149,8 @@ fn decode_stream(
             if ignore {
                 continue;
             }
+            flush_partial(q, *n, out);
+            *n = 0;
             return Err(());
         }
         q[*n] = v;
@@ -141,16 +158,20 @@ fn decode_stream(
         if *n == 4 {
             let (a, b, c, d) = (q[0], q[1], q[2], q[3]);
             if a < 0 || b < 0 {
+                *n = 0;
                 return Err(());
             }
             let mut buf = [0u8; 3];
             let m;
             if c < 0 {
+                buf[0] = ((a as u8) << 2) | ((b as u8) >> 4);
+                m = 1;
+                *n = 0;
+                out.write(&buf[..m]);
                 if d >= 0 {
                     return Err(());
                 }
-                buf[0] = ((a as u8) << 2) | ((b as u8) >> 4);
-                m = 1;
+                continue;
             } else if d < 0 {
                 buf[0] = ((a as u8) << 2) | ((b as u8) >> 4);
                 buf[1] = ((b as u8) << 4) | ((c as u8) >> 2);
@@ -451,6 +472,9 @@ pub(super) fn cmd_base64(
             puts(out, "base64: read error\n");
             rc = 1;
         } else if bad || n != 0 {
+            if !bad && n != 0 {
+                flush_partial(&q, n, out);
+            }
             puts(out, "base64: invalid input\n");
             rc = 1;
         }

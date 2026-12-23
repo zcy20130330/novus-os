@@ -1190,6 +1190,64 @@ fn test_shell_posix_558(h: &mut Harness) {
     h.sh = Shell::new(0);
 }
 
+fn test_shell_posix_559(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* join: -t '' selects newline (whole-line field plus newline output
+       separator), -t '\0' selects NUL, repeated -t must agree, and the
+       multi-character diagnostic quotes the argument like GNU quote(). */
+    h.expect("join559.t_empty_default", "mkdir -p /tmp; printf 'a b c\\na b d\\n' > /tmp/j559a; printf 'a b c\\na b e\\n' > /tmp/j559b; join -t '' /tmp/j559a /tmp/j559b", 0, "a b c\n");
+    h.expect("join559.t_empty_oflist", "mkdir -p /tmp; printf 'a b c\\na b d\\n' > /tmp/j559a; printf 'a b c\\na b e\\n' > /tmp/j559b; join -t '' -o '1.1 2.1' /tmp/j559a /tmp/j559b", 0, "a b c\na b c\n");
+    h.expect("join559.t_nul_bytes", "mkdir -p /tmp; printf 'a b c\\na b d\\n' > /tmp/j559a; printf 'a b c\\na b e\\n' > /tmp/j559b; join -t '\\0' -o '1.1 2.1' /tmp/j559a /tmp/j559b | od -An -tx1", 0, " 61 20 62 20 63 00 61 20 62 20 63 0a\n");
+    h.expect("join559.t_repeat_same", "mkdir -p /tmp; printf 'a\\n' > /tmp/j559a; printf 'a\\n' > /tmp/j559b; join -t ':' -t ':' /tmp/j559a /tmp/j559b", 0, "a\n");
+    h.expect("join559.t_repeat_diff", "mkdir -p /tmp; printf 'a:b\\n' > /tmp/j559a; printf 'a:b\\n' > /tmp/j559b; join -t ':' -t ',' /tmp/j559a /tmp/j559b", 1, "join: incompatible tabs\n");
+    h.expect("join559.t_multichar_quote", "mkdir -p /tmp; printf 'a\\tb\\n' > /tmp/j559a; printf 'a\\tb\\n' > /tmp/j559b; join -t '\\t' /tmp/j559a /tmp/j559b", 1, "join: multi-character tab '\\\\t'\n");
+    h.expect("join559.t_multichar_apos", "mkdir -p /tmp; printf 'a:b\\n' > /tmp/j559a; printf 'a:b\\n' > /tmp/j559b; join -t \"a'b\" /tmp/j559a /tmp/j559b", 1, "join: multi-character tab 'a\\'b'\n");
+
+    /* tr: SET1 bounded repeats, octal/zero repeat counts, clipped SET2
+       repeats, GNU validation ordering, and empty SET2 truncate/identity. */
+    h.expect("tr559.s1_bounded", "printf 'abcd\\n' | tr 'a[b*2]c' xy", 0, "xyyd\n");
+    h.expect("tr559.s1_bounded_trunc", "printf 'abcd\\n' | tr -t 'a[b*2]c' xy", 0, "xycd\n");
+    h.expect("tr559.s1_long_bounded", "printf 'abcd\\n' | tr 'a[b*257]c' xy", 0, "xyyd\n");
+    h.expect("tr559.err_s1_unbounded", "printf 'abcd\\n' | tr 'a[b*]c' xy", 1, "tr: the [c*] repeat construct may not appear in string1\n");
+    h.expect("tr559.err_s1_zero", "printf 'abcd\\n' | tr 'a[b*0]c' xy", 1, "tr: the [c*] repeat construct may not appear in string1\n");
+    h.expect("tr559.s2_zero_indef", "printf 'abcd\\n' | tr a '[x*0]'", 0, "xbcd\n");
+    h.expect("tr559.s2_octal_zero", "printf 'abcd\\n' | tr a '[x*000]'", 0, "xbcd\n");
+    h.expect("tr559.s2_clip_257", "printf 'abcd\\n' | tr a '[x*257]'", 0, "xbcd\n");
+    h.expect("tr559.s2_clip_1000", "printf 'abcd\\n' | tr a '[x*1000]'", 0, "xbcd\n");
+    h.expect("tr559.err_bad_count", "printf 'abcd\\n' | tr a '[x*y]'", 1, "tr: invalid repeat count 'y' in [c*n] construct\n");
+    h.expect("tr559.err_bad_octal", "printf 'abcd\\n' | tr a '[x*09]'", 1, "tr: invalid repeat count '09' in [c*n] construct\n");
+    h.expect("tr559.empty_both", "printf 'abcd\\n' | tr '' ''", 0, "abcd\n");
+    h.expect("tr559.trunc_empty_s2", "printf 'abcd\\n' | tr -t a ''", 0, "abcd\n");
+    h.expect("tr559.err_empty_s2", "printf 'abcd\\n' | tr a ''", 1, "tr: when not truncating set1, string2 must be non-empty\n");
+    h.expect("tr559.comp_align_err", "printf 'abcd\\n' | tr -c '[:lower:]' '[:upper:]'", 1, "tr: when translating with string1 longer than string2,\nthe latter string must not end with a character class\n");
+    h.expect("tr559.comp_alpha_upper_err", "printf 'abcd\\n' | tr -c '[:alpha:]' '[:upper:]'", 1, "tr: misaligned [:upper:] and/or [:lower:] construct\n");
+    h.expect("tr559.comp_trunc_class_err", "printf 'abcd\\n' | tr -ct '[:alpha:]' x", 1, "tr: when translating with complemented character classes,\nstring2 must map all characters in the domain to one\n");
+    h.expect("tr559.comp_trunc_indef_ok", "printf 'a1!\\n' | tr -ct '[:alpha:]' '[x*]'", 0, "axxx");
+    h.expect("tr559.comp_literal_ok", "printf 'a1!\\n' | tr -c '[:alpha:]' x", 0, "axxx");
+    h.expect("tr559.s2_class_nonalign", "printf 'abcd\\n' | tr '[:alpha:]' '[:lower:]'", 1, "tr: misaligned [:upper:] and/or [:lower:] construct\n");
+    h.expect("tr559.unbounded_suffix", "printf 'abcd\\n' | tr 'abcd' 'a[b*]c'", 0, "abbc\n");
+    h.expect("tr559.unbounded_zero_suffix", "printf 'ABCZ\\n' | tr -t 'A-Z' 'a[b*0]c'", 0, "abbc\n");
+    h.expect("tr559.unbounded_zero_squeeze", "printf 'aa' | tr -s '[a*2]' 'a[b*0]c'", 0, "c");
+    h.expect("tr559.unbounded_empty_s2", "printf 'Aaa\\n' | tr -s '' '[a*]'", 0, "Aaa\n");
+    h.expect("tr559.err_s1_unbounded_after_s2syntax", "printf 'abcd\\n' | tr -t '[x*]' 'z-a'", 1, "tr: range-endpoints of 'z-a' are in reverse collating sequence order\n");
+    h.expect("tr559.err_bad_repeat_before_s1", "printf 'abcd\\n' | tr -s '[a*]' '[x*09]'", 1, "tr: invalid repeat count '09' in [c*n] construct\n");
+
+    /* base64: GNU flushes decodable bytes from a partial or badly padded
+       final quartet before reporting "invalid input", and stops cleanly on
+       an invalid character after valid sextets. */
+    h.expect("b64_559.partial2", "printf 'aG' | base64 -d", 1, "hbase64: invalid input\n");
+    h.expect("b64_559.partial3", "printf 'aGV' | base64 -d", 1, "hebase64: invalid input\n");
+    h.expect("b64_559.partial_after_full", "printf 'aGVsbG8' | base64 -d", 1, "hellobase64: invalid input\n");
+    h.expect("b64_559.bad_char_partial", "printf 'aG!' | base64 -d", 1, "hbase64: invalid input\n");
+    h.expect("b64_559.bad_char_after_full", "printf 'aGVsbG8!' | base64 -d", 1, "hellobase64: invalid input\n");
+    h.expect("b64_559.badpad_mid", "printf 'aG=a' | base64 -d", 1, "hbase64: invalid input\n");
+    h.expect("b64_559.badpad_trailing", "printf 'aG===' | base64 -d", 1, "hbase64: invalid input\n");
+    h.expect("b64_559.badpad_tail_only", "printf 'aG=' | base64 -d", 1, "hbase64: invalid input\n");
+    h.expect("b64_559.two_groups_pad_tail", "printf 'aG==YQ==' | base64 -d", 0, "ha");
+
+    h.sh = Shell::new(0);
+}
+
 fn main() {
     let mut h = Harness::new();
     test_fs_calls(&mut h);
@@ -1307,6 +1365,7 @@ fn main() {
     test_shell_posix_556(&mut h);
     test_shell_posix_557(&mut h);
     test_shell_posix_558(&mut h);
+    test_shell_posix_559(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6057,8 +6116,8 @@ fn test_shell_posix_496(h: &mut Harness) {
     h.expect("b64.decode_ignore_spaces", "printf ' aG Vs bG8= \\n' | base64 --decode --ignore-garbage", 0, "hello");
     h.expect("b64.decode_garbage_only", "printf '!@#\\n' | base64 -di", 0, "");
     h.expect("b64.decode_garbage_reject", "printf '!@#' | base64 -d", 1, "base64: invalid input\n");
-    h.expect("b64.decode_short", "printf 'YQ' | base64 -d", 1, "base64: invalid input\n");
-    h.expect("b64.decode_badpad", "printf 'YQ=' | base64 -d", 1, "base64: invalid input\n");
+    h.expect("b64.decode_short", "printf 'YQ' | base64 -d", 1, "abase64: invalid input\n");
+    h.expect("b64.decode_badpad", "printf 'YQ=' | base64 -d", 1, "abase64: invalid input\n");
     h.expect("b64.decode_badpad2", "printf 'YQ===' | base64 -d", 1, "abase64: invalid input\n");
     h.expect("b64.decode_two_groups", "printf 'YQ==YQ==' | base64 -d", 0, "aa");
     h.expect("b64.decode_pad_newline", "printf 'YQ=\\n=' | base64 -d", 0, "a");

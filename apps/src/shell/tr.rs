@@ -9,7 +9,7 @@
 use super::{Cmd, Sink, Stdin};
 
 const TR_USAGE: &[u8] = b"usage: tr [-cdst] SET1 [SET2]\n";
-const MAX_SET: usize = 256;
+const MAX_SET: usize = 1024;
 
 const TAG_START: u8 = 1;
 const TAG_UPPER: u8 = 2;
@@ -22,6 +22,7 @@ struct Set {
     has_equiv: bool,
     has_char_class: bool,
     has_restricted_class: bool,
+    ends_with_class: bool,
     n_indefinite: usize,
 }
 
@@ -34,6 +35,7 @@ impl Set {
             has_equiv: false,
             has_char_class: false,
             has_restricted_class: false,
+            ends_with_class: false,
             n_indefinite: 0,
         }
     }
@@ -180,7 +182,10 @@ fn parse_set(
     errs: &mut dyn Sink,
 ) -> i32 {
     let mut i = 0usize;
+    let mut unbounded_pos: Option<usize> = None;
+    let mut unbounded_ch: u8 = 0;
     while i < spec.len() {
+        dst.ends_with_class = false;
         // Class and equivalence constructs.
         if spec[i] == b'[' && i + 1 < spec.len() && spec[i + 1] == b':' {
             if let Some((name, next)) = parse_class(spec, i + 2) {
@@ -216,6 +221,7 @@ fn parse_set(
                     }
                     b += 1;
                 }
+                dst.ends_with_class = true;
                 i = next;
                 // A class cannot be the start of a range.
                 if i < spec.len() && spec[i] == b'-' && i + 1 < spec.len() {
@@ -243,46 +249,80 @@ fn parse_set(
                 continue;
             }
         }
-        // Repeat construct `[c*]` / `[c*N]`.
+        // Repeat construct `[c*]` / `[c*n]`.  GNU allows bounded repeats in
+        // both strings (only an unbounded [c*] / [c*0] is invalid in SET1),
+        // parses a leading zero as octal, and diagnoses bad counts.
         if spec[i] == b'[' && i + 2 < spec.len() {
             let mut p = i + 1;
             let ch = read_char(spec, &mut p);
             if p < spec.len() && spec[p] == b'*' {
                 p += 1;
-                let mut count: usize = 0;
-                let mut have_count = false;
-                while p < spec.len() && spec[p].is_ascii_digit() {
-                    have_count = true;
-                    count = count.saturating_mul(10).saturating_add((spec[p] - b'0') as usize);
-                    p += 1;
+                let mut q = p;
+                let mut close: Option<usize> = None;
+                while q < spec.len() {
+                    if spec[q] == b'\\' && q + 1 < spec.len() {
+                        q += 2;
+                        continue;
+                    }
+                    if spec[q] == b']' {
+                        close = Some(q);
+                        break;
+                    }
+                    q += 1;
                 }
-                if p < spec.len() && spec[p] == b']' {
-                    if !is_set2 {
-                        puts(errs, "tr: the [c*] repeat construct may not appear in string1\n");
+                if let Some(end) = close {
+                    let digits = &spec[p..end];
+                    let base: usize = if digits.first() == Some(&b'0') { 8 } else { 10 };
+                    let mut count: usize = 0;
+                    let mut have_count = false;
+                    let mut ok = true;
+                    let mut d = 0usize;
+                    while d < digits.len() {
+                        let v = if digits[d] >= b'0' && digits[d] <= b'9' {
+                            (digits[d] - b'0') as usize
+                        } else {
+                            ok = false;
+                            break;
+                        };
+                        if v >= base {
+                            ok = false;
+                            break;
+                        }
+                        have_count = true;
+                        count = count.saturating_mul(base).saturating_add(v);
+                        d += 1;
+                    }
+                    if !ok {
+                        puts(errs, "tr: invalid repeat count '");
+                        putb(errs, digits);
+                        puts(errs, "' in [c*n] construct\n");
                         return 1;
                     }
-                    if !have_count || count == 0 {
+                    let unbounded = !have_count || count == 0;
+                    if unbounded {
+                        /* GNU records the repeat element with length 0 and
+                         * only later (after parsing the whole string) expands
+                         * it to len(SET1) minus the other SET2 elements.  We
+                         * omit it here and insert the padding at the end of
+                         * parse_set so a suffix such as [b*]c keeps its
+                         * position at the end. */
                         dst.n_indefinite += 1;
-                    }
-                    let n = if have_count {
-                        count
-                    } else {
-                        let remain = if repeat_need > dst.len {
-                            repeat_need - dst.len
-                        } else {
-                            0
-                        };
-                        if remain == 0 { 1 } else { remain }
-                    };
-                    let mut k = 0usize;
-                    while k < n {
-                        if !dst.push(ch) {
-                            puts(errs, "tr: too many characters in set\n");
-                            return 1;
+                        if unbounded_pos.is_none() {
+                            unbounded_pos = Some(dst.len);
+                            unbounded_ch = ch;
                         }
-                        k += 1;
+                    } else {
+                        /* Capacity is the input domain; extra repeats are
+                         * accepted (GNU allows arbitrarily long SET2) but clipped. */
+                        let mut k = 0usize;
+                        while k < count && dst.len < MAX_SET {
+                            if !dst.push(ch) {
+                                break;
+                            }
+                            k += 1;
+                        }
                     }
-                    i = p + 1;
+                    i = end + 1;
                     continue;
                 }
             }
@@ -314,6 +354,33 @@ fn parse_set(
             if !dst.push(ch) {
                 puts(errs, "tr: too many characters in set\n");
                 return 1;
+            }
+        }
+    }
+    if is_set2 && dst.n_indefinite == 1 {
+        if let Some(pos) = unbounded_pos {
+            let total_other = dst.len;
+            let count = if repeat_need >= total_other {
+                repeat_need - total_other
+            } else {
+                0
+            };
+            let room = MAX_SET.saturating_sub(total_other);
+            let add = if count < room { count } else { room };
+            if add > 0 {
+                let mut k = dst.len;
+                while k > pos {
+                    k -= 1;
+                    dst.data[k + add] = dst.data[k];
+                    dst.tags[k + add] = dst.tags[k];
+                }
+                let mut j = 0usize;
+                while j < add {
+                    dst.data[pos + j] = unbounded_ch;
+                    dst.tags[pos + j] = 0;
+                    j += 1;
+                }
+                dst.len += add;
             }
         }
     }
@@ -484,6 +551,10 @@ pub(super) fn cmd_tr(
     }
 
     if delete && !squeeze {
+        if set1.n_indefinite > 0 {
+            puts(out, "tr: the [c*] repeat construct may not appear in string1\n");
+            return 1;
+        }
         set1.mark(&mut del);
         if complement {
             let mut b = 0usize;
@@ -506,6 +577,10 @@ pub(super) fn cmd_tr(
         if rc != 0 {
             return rc;
         }
+        if set1.n_indefinite > 0 {
+            puts(out, "tr: the [c*] repeat construct may not appear in string1\n");
+            return 1;
+        }
         if squeeze_set.n_indefinite > 0 {
             puts(out, "tr: the [c*] construct may appear in string2 only when translating\n");
             return 1;
@@ -513,6 +588,10 @@ pub(super) fn cmd_tr(
         squeeze_set.mark(&mut sq);
     } else if nops == 1 {
         // `tr -s SET1` (or `-cs SET1`): squeeze runs of SET1 bytes.
+        if set1.n_indefinite > 0 {
+            puts(out, "tr: the [c*] repeat construct may not appear in string1\n");
+            return 1;
+        }
         set1.mark(&mut sq);
         if complement {
             let mut b = 0usize;
@@ -524,6 +603,14 @@ pub(super) fn cmd_tr(
     } else {
         // Translation with two SETs.  Build the complemented SET1 sequence in
         // ascending byte order so mapping to SET2 matches GNU byte semantics.
+        let set1_has_class = set1.has_char_class;
+        let set1_indef = set1.n_indefinite;
+        /* GNU lets a complemented SET1 that begins with [:lower:]/[:upper:]
+         * pass validate_case_classes (its class tracking runs on the
+         * uncomplemented head); later checks still diagnose the command. */
+        let comp_starts_case_class = complement
+            && (set1.tags[0] & TAG_START) != 0
+            && (set1.tags[0] & (TAG_UPPER | TAG_LOWER)) != 0;
         let mut seq1 = Set::new();
         if complement {
             let mut present = [false; 256];
@@ -544,6 +631,10 @@ pub(super) fn cmd_tr(
         if rc != 0 {
             return rc;
         }
+        if set1_indef > 0 {
+            puts(out, "tr: the [c*] repeat construct may not appear in string1\n");
+            return 1;
+        }
         if seq2.n_indefinite > 1 {
             puts(out, "tr: only one [c*] repeat construct may appear in string2\n");
             return 1;
@@ -557,13 +648,44 @@ pub(super) fn cmd_tr(
             puts(out, "string2 are 'upper' and 'lower'\n");
             return 1;
         }
-        if !complement && seq2.has_char_class && !case_classes_aligned(&seq1, &seq2) {
+        if seq2.has_char_class && !comp_starts_case_class && !case_classes_aligned(&seq1, &seq2) {
             puts(out, "tr: misaligned [:upper:] and/or [:lower:] construct\n");
             return 1;
         }
-        if seq2.len == 0 {
-            puts(out, "tr: when not truncating set1, string2 must be non-empty\n");
-            return 1;
+        if seq1.len > seq2.len && !truncate {
+            if seq2.len == 0 {
+                puts(out, "tr: when not truncating set1, string2 must be non-empty\n");
+                return 1;
+            }
+            if seq2.ends_with_class {
+                puts(out, "tr: when translating with string1 longer than string2,\nthe latter string must not end with a character class\n");
+                return 1;
+            }
+            /* GNU string2_extend(): pad with the final character. */
+            let last = seq2.data[seq2.len - 1];
+            let target = if seq1.len < MAX_SET { seq1.len } else { MAX_SET };
+            while seq2.len < target {
+                if !seq2.push(last) {
+                    break;
+                }
+            }
+            seq2.ends_with_class = false;
+        }
+        if complement && set1_has_class {
+            let mut homogeneous = seq2.len > 0;
+            let first = if seq2.len > 0 { seq2.data[0] } else { 0 };
+            let mut h = 1usize;
+            while h < seq2.len {
+                if seq2.data[h] != first {
+                    homogeneous = false;
+                    break;
+                }
+                h += 1;
+            }
+            if !(seq2.len == seq1.len && homogeneous) {
+                puts(out, "tr: when translating with complemented character classes,\nstring2 must map all characters in the domain to one\n");
+                return 1;
+            }
         }
         /* Map the two expanded streams positionally, but mirror GNU's
          * special handling of aligned case-class constructs: [:lower:] ->

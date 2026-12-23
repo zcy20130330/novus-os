@@ -93,6 +93,32 @@ fn try_help(out: &mut dyn Sink) {
     putb(out, TRY_HELP);
 }
 
+/* GNU quote() in the C locale: wrap in single quotes, escape backslash and
+ * apostrophe, and use short/octal escapes for control bytes.  join uses this
+ * for the multi-character -t diagnostic. */
+fn put_quoted(out: &mut dyn Sink, b: &[u8]) {
+    puts(out, "'");
+    for &ch in b {
+        match ch {
+            b'\'' => puts(out, "\\'"),
+            b'\\' => puts(out, "\\\\"),
+            0x07 => puts(out, "\\a"),
+            0x08 => puts(out, "\\b"),
+            b'\t' => puts(out, "\\t"),
+            b'\n' => puts(out, "\\n"),
+            0x0b => puts(out, "\\v"),
+            0x0c => puts(out, "\\f"),
+            b'\r' => puts(out, "\\r"),
+            0x20..=0x7e => out.write(&[ch]),
+            _ => {
+                puts(out, "\\");
+                out.write(&[b'0' + (ch >> 6), b'0' + ((ch >> 3) & 7), b'0' + (ch & 7)]);
+            }
+        }
+    }
+    puts(out, "'");
+}
+
 fn is_blank(b: u8, nl_blank: bool) -> bool {
     b == b' ' || b == b'\t' || (nl_blank && b == b'\n')
 }
@@ -519,13 +545,29 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                             }
                         }
                         b't' => {
-                            if val.len() > 1 {
-                                puts(out, "join: multi-character tab '");
-                                putb(out, val);
-                                puts(out, "'\n");
+                            let newtab;
+                            if val.is_empty() {
+                                /* GNU: '' splits on (and outputs) newlines,
+                                 * i.e. the whole record is one field. */
+                                newtab = b'\n';
+                            } else if val.len() == 1 {
+                                newtab = val[0];
+                            } else if val == b"\\0" {
+                                /* GNU: -t '\0' selects NUL as separator. */
+                                newtab = 0;
+                            } else {
+                                puts(out, "join: multi-character tab ");
+                                put_quoted(out, val);
+                                puts(out, "\n");
                                 return None;
                             }
-                            p.tab = Some(if val.is_empty() { 0 } else { val[0] });
+                            if let Some(old) = p.tab {
+                                if old != newtab {
+                                    puts(out, "join: incompatible tabs\n");
+                                    return None;
+                                }
+                            }
+                            p.tab = Some(newtab);
                         }
                         _ => {}
                     }
