@@ -22,6 +22,8 @@ use super::base64::cmd_base64;
 use super::pathops::{cmd_basename, cmd_dirname};
 use super::rev::cmd_rev;
 use super::cksum::cmd_cksum;
+use super::tac::cmd_tac;
+use super::truncate::cmd_truncate;
 use super::nl::cmd_nl;
 use super::md5sum::cmd_md5sum;
 use super::sha1sum::cmd_sha1sum;
@@ -9173,6 +9175,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dirname", cmd_dirname),
     ("rev", cmd_rev),
     ("cksum", cmd_cksum),
+    ("tac", cmd_tac),
+    ("truncate", cmd_truncate),
     ("base64", cmd_base64),
     ("nl", cmd_nl),
     ("md5sum", cmd_md5sum),

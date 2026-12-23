@@ -6941,6 +6941,82 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("cksum.bad_long", "cksum --bogus", 1, "cksum: unrecognized option '--bogus'\nTry 'cksum --help' for more information.\n");
     h.expect("cksum.help_arg", "cksum --help=x", 1, "cksum: option '--help' doesn't allow an argument\nTry 'cksum --help' for more information.\n");
 
+    /* ---- tac: reverse records, separators, multi-file --------------- */
+    h.expect("tac.setup", "printf '1\\n2\\n3\\n' > /t1; printf '4\\n5\\n' > /t2; printf 'a,b,c' > /tc; echo ok", 0, "ok\n");
+    h.expect("tac.stdin", "printf 'a\\nb\\nc\\n' | tac", 0, "c\nb\na\n");
+    h.expect("tac.stdin_no_final_nl", "printf 'a\\nb\\nc' | tac", 0, "cb\na\n");
+    h.expect("tac.empty_stdin", "printf '' | tac", 0, "");
+    h.expect("tac.only_nl", "printf '\\n' | tac", 0, "\n");
+    h.expect("tac.blank_line", "printf 'a\\n\\nb\\n' | tac", 0, "b\n\na\n");
+    h.expect("tac.before", "printf 'a\\nb\\nc\\n' | tac -b", 0, "\n\nc\nba");
+    h.expect("tac.before_no_final_nl", "printf 'a\\nb\\nc' | tac -b", 0, "\nc\nba");
+    h.expect("tac.before_two", "printf 'a\\nb\\n' | tac -b", 0, "\n\nba");
+    h.expect("tac.sep_comma", "printf 'a,b,c' | tac -s,", 0, "cb,a,");
+    h.expect("tac.sep_comma_trailing", "printf 'a,b,c,' | tac -s,", 0, "c,b,a,");
+    h.expect("tac.sep_comma_before", "printf 'a,b,c' | tac -b -s,", 0, ",c,ba");
+    h.expect("tac.sep_comma_before_trailing", "printf 'a,b,c,' | tac -b -s,", 0, ",,c,ba");
+    h.expect("tac.sep_multibyte", "printf 'ab--cd--ef' | tac -s '--'", 0, "efcd--ab--");
+    h.expect("tac.sep_multibyte_before", "printf 'ab--cd--ef' | tac -b -s '--'", 0, "--ef--cdab");
+    h.expect("tac.sep_empty", "printf 'abc' | tac -s ''", 0, "abc");
+    h.expect("tac.sep_long", "printf 'a,b,c' | tac --separator=,", 0, "cb,a,");
+    h.expect("tac.sep_prefix", "printf 'a,b,c' | tac --sep=,", 0, "cb,a,");
+    h.expect("tac.before_prefix", "printf 'a,b,c' | tac --bef -s,", 0, ",c,ba");
+    h.expect("tac.combined_short", "printf 'a,b,c' | tac -bs,", 0, ",c,ba");
+    h.expect("tac.file", "tac /t1", 0, "3\n2\n1\n");
+    h.expect("tac.multi_files", "tac /t1 /t2", 0, "3\n2\n1\n5\n4\n");
+    h.expect("tac.file_and_stdin", "printf '4\\n5\\n' | tac /t1 -", 0, "3\n2\n1\n5\n4\n");
+    h.expect("tac.file_sep", "tac -s, /tc", 0, "cb,a,");
+    h.expect("tac.before_after_operand", "tac /tc -b -s,", 0, ",c,ba");
+    h.expect("tac.big_file", "seq 1 15000 > /tacbig; tac /tacbig | head -1", 0, "15000\n");
+    h.expect("tac.missing", "tac /nope569", 1, "tac: failed to open '/nope569' for reading: No such file or directory\n");
+    h.expect("tac.directory", "tac /", 1, "tac: /: read error: Is a directory\n");
+    h.expect("tac.bad_option", "tac --bogus", 1, "tac: unrecognized option '--bogus'\nTry 'tac --help' for more information.\n");
+    h.expect("tac.missing_arg", "tac --separator", 1, "tac: option '--separator' requires an argument\nTry 'tac --help' for more information.\n");
+    h.expect("tac.help", "tac --help | head -1", 0, "Usage: tac [OPTION]... [FILE]...\n");
+    h.expect("tac.version", "tac --version", 0, "tac (Novus OS nsh) 1.0\n");
+    h.expect("tac.regex_unsupported", "printf 'a1b2' | tac -r -s '[0-9]'", 1, "tac: regular expression separators (-r) are not supported\n");
+
+    /* ---- truncate: set/adjust sizes, create/no-create, reference ----- */
+    h.expect("truncate.extend", "printf 'abcd' > /tr1; truncate -s 10 /tr1; wc -c < /tr1; cksum /tr1", 0, "10\n3303802166 10 /tr1\n");
+    h.expect("truncate.shrink", "printf 'abcd' > /tr2; truncate -s 2 /tr2; wc -c < /tr2; cksum /tr2", 0, "2\n2072780115 2 /tr2\n");
+    h.expect("truncate.zero", "printf 'abcd' > /tr3; truncate -s 0 /tr3; wc -c < /tr3", 0, "0\n");
+    h.expect("truncate.create", "rm -f /trnew; truncate -s 5 /trnew; wc -c < /trnew; cksum /trnew", 0, "5\n3896153236 5 /trnew\n");
+    h.expect("truncate.no_create_missing", "rm -f /trgone; truncate -c -s 5 /trgone; echo rc=$?", 0, "rc=0\n");
+    h.expect("truncate.no_create_existing", "printf 'abc' > /trex; truncate -c -s 7 /trex; wc -c < /trex", 0, "7\n");
+    h.expect("truncate.add", "printf '12345' > /trm; truncate -s +5 /trm; wc -c < /trm", 0, "10\n");
+    h.expect("truncate.sub", "printf '12345' > /trm; truncate -s -2 /trm; wc -c < /trm", 0, "3\n");
+    h.expect("truncate.sub_clamp", "printf '12345' > /trm; truncate -s -99 /trm; wc -c < /trm", 0, "0\n");
+    h.expect("truncate.at_most", "printf '12345' > /trm; truncate -s '<7' /trm; wc -c < /trm", 0, "5\n");
+    h.expect("truncate.at_least", "printf '12345' > /trm; truncate -s '>12' /trm; wc -c < /trm", 0, "12\n");
+    h.expect("truncate.round_down", "printf '12345' > /trm; truncate -s /4 /trm; wc -c < /trm", 0, "4\n");
+    h.expect("truncate.round_up", "printf '12345' > /trm; truncate -s %4 /trm; wc -c < /trm", 0, "8\n");
+    h.expect("truncate.kib", "printf 'x' > /trm; truncate -s 1K /trm; wc -c < /trm", 0, "1024\n");
+    h.expect("truncate.kb", "printf 'x' > /trm; truncate -s 1KB /trm; wc -c < /trm", 0, "1000\n");
+    h.expect("truncate.kib_long", "printf 'x' > /trm; truncate -s 1KiB /trm; wc -c < /trm", 0, "1024\n");
+    h.expect("truncate.io_blocks", "rm -f /trblk; truncate -o -s 1 /trblk; wc -c < /trblk", 0, "4096\n");
+    h.expect("truncate.reference", "printf '1234567' > /trref; printf 'x' > /trf; truncate -r /trref /trf; wc -c < /trf", 0, "7\n");
+    h.expect("truncate.reference_relative", "printf '1234567' > /trref; printf 'x' > /trf; truncate -r /trref -s +2 /trf; wc -c < /trf", 0, "9\n");
+    h.expect("truncate.reference_long", "printf '1234567' > /trref; printf 'xx' > /trf; truncate --reference=/trref --size=-2 /trf; wc -c < /trf", 0, "5\n");
+    h.expect("truncate.reference_abs_conflict", "printf '1234567' > /trref; truncate -r /trref -s 3 /trf", 1, "truncate: you must specify a relative '--size' with '--reference'\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.reference_missing", "truncate -r /nope569 /trf", 1, "truncate: cannot stat '/nope569': No such file or directory\n");
+    h.expect("truncate.long_size", "printf 'abc' > /trm; truncate --size=5 /trm; wc -c < /trm", 0, "5\n");
+    h.expect("truncate.attached_short", "printf 'abc' > /trm; truncate -s4 /trm; wc -c < /trm", 0, "4\n");
+    h.expect("truncate.option_after_operand", "printf 'abc' > /trm; truncate /trm -s 9; wc -c < /trm", 0, "9\n");
+    h.expect("truncate.before_dashdash", "printf 'abc' > /trm; truncate -s 3 -- /trm; wc -c < /trm", 0, "3\n");
+    h.expect("truncate.no_size", "truncate", 1, "truncate: you must specify either '--size' or '--reference'\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.file_only", "truncate /trm", 1, "truncate: you must specify either '--size' or '--reference'\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.no_file", "truncate -s 5", 1, "truncate: missing file operand\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.invalid_number", "truncate -s bogus /trm", 1, "truncate: Invalid number: 'bogus'\n");
+    h.expect("truncate.invalid_plus_modifier", "truncate -s '+<5' /trm", 1, "truncate: Invalid number: '+<5'\n");
+    h.expect("truncate.multiple_modifiers", "truncate -s '<+5' /trm", 1, "truncate: multiple relative modifiers specified\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.div_zero", "truncate -s /0 /trm", 1, "truncate: division by zero\n");
+    h.expect("truncate.directory", "truncate -s 5 /", 1, "truncate: cannot open '/' for writing: Is a directory\n");
+    h.expect("truncate.missing_parent", "truncate -s 5 /no/such/dir569/x", 1, "truncate: cannot open '/no/such/dir569/x' for writing: No such file or directory\n");
+    h.expect("truncate.bad_long", "truncate --bogus", 1, "truncate: unrecognized option '--bogus'\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.bad_short", "truncate -Z", 1, "truncate: invalid option -- 'Z'\nTry 'truncate --help' for more information.\n");
+    h.expect("truncate.help", "truncate --help | head -1", 0, "Usage: truncate OPTION... FILE...\n");
+    h.expect("truncate.version", "truncate --version", 0, "truncate (Novus OS nsh) 1.0\n");
+
     h.sh = Shell::new(0);
 }
 
