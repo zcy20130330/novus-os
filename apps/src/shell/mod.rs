@@ -39,6 +39,7 @@ mod base64;
 mod nl;
 mod md5sum;
 mod sha256sum;
+mod sha512sum;
 mod sort;
 mod od;
 mod join;

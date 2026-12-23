@@ -6762,6 +6762,38 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha.tag_check_conflict", "sha256sum --tag -c /qlist", 1, "sha256sum: the --tag option is meaningless when verifying checksums\nTry 'sha256sum --help' for more information.\n");
     h.expect("sha.zero_check_conflict", "sha256sum -c -z /qlist", 1, "sha256sum: the --zero option is not supported when verifying checksums\nTry 'sha256sum --help' for more information.\n");
 
+    /* ---- sha512sum: digest vectors, formats, check mode --------------- */
+    h.expect("sha512.setup", "printf 'abc' > /q512; echo ok", 0, "ok\n");
+    h.expect("sha512.empty_file", "sha512sum /q0", 0, "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e  /q0\n");
+    h.expect("sha512.a_file", "sha512sum /q1", 0, "1f40fc92da241694750979ee6cf582f2d5d7d28e18335de05abc54d0560e0f5302860c652bf08d560252aa5e74210546f369fbbbce8c12cfc7957b2652fe9a75  /q1\n");
+    h.expect("sha512.abc_file", "sha512sum /q512", 0, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  /q512\n");
+    h.expect("sha512.msg_file", "sha512sum /qm", 0, "107dbf389d9e9f71a3a95f6c055b9251bc5268c2be16d6c13492ea45b0199f3309e16455ab1e96118e8a905d5597b72038ddb372a89826046de66687bb420e7c  /qm\n");
+    h.expect("sha512.empty_stdin", "printf '' | sha512sum", 0, "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e  -\n");
+    h.expect("sha512.x_stdin", "printf 'x' | sha512sum -", 0, "a4abd4448c49562d828115d13a1fccea927f52b4d5459297f8b43e42da89238bc13626e43dcb38ddb082488927ec904fb42057443983e88585179d50551afe62  -\n");
+    h.expect("sha512.binary", "sha512sum -b /qx", 0, "a4abd4448c49562d828115d13a1fccea927f52b4d5459297f8b43e42da89238bc13626e43dcb38ddb082488927ec904fb42057443983e88585179d50551afe62 */qx\n");
+    h.expect("sha512.tag", "sha512sum --tag /qx", 0, "SHA512 (/qx) = a4abd4448c49562d828115d13a1fccea927f52b4d5459297f8b43e42da89238bc13626e43dcb38ddb082488927ec904fb42057443983e88585179d50551afe62\n");
+    h.expect("sha512.tag_stdin", "printf 'abc' | sha512sum --tag", 0, "SHA512 (-) = ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f\n");
+    h.expect("sha512.zero", "sha512sum -z /qx", 0, "a4abd4448c49562d828115d13a1fccea927f52b4d5459297f8b43e42da89238bc13626e43dcb38ddb082488927ec904fb42057443983e88585179d50551afe62  /qx\0");
+    h.expect("sha512.multi", "sha512sum /q1 /q512", 0, "1f40fc92da241694750979ee6cf582f2d5d7d28e18335de05abc54d0560e0f5302860c652bf08d560252aa5e74210546f369fbbbce8c12cfc7957b2652fe9a75  /q1\nddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  /q512\n");
+    h.expect("sha512.big_setup", "seq 1 3000 > /sbig512; sha512sum /sbig512", 0, "2204d1def9cbd08c17ab7b760b2766ae9f804cf1744af44acb1b4443843002fafab817ea947f692aadb660c427abc18bd898336961008b2bd0cc29515770919c  /sbig512\n");
+    h.expect("sha512.big_pipe", "cat /sbig512 | sha512sum", 0, "2204d1def9cbd08c17ab7b760b2766ae9f804cf1744af44acb1b4443843002fafab817ea947f692aadb660c427abc18bd898336961008b2bd0cc29515770919c  -\n");
+    h.expect("sha512.big_roundtrip", "sha512sum /sbig512 > /sbig512.list; sha512sum -c /sbig512.list", 0, "/sbig512: OK\n");
+    h.expect("sha512.check_good", "printf 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  /q512\n' > /l512; sha512sum -c /l512", 0, "/q512: OK\n");
+    h.expect("sha512.check_star", "printf 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f */q512\n' > /l512s; sha512sum -c /l512s", 0, "/q512: OK\n");
+    h.expect("sha512.check_bsd", "printf 'SHA512 (/q512) = ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f\n' > /l512b; sha512sum -c /l512b", 0, "/q512: OK\n");
+    h.expect("sha512.check_wrong", "printf '00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  /q512\n' > /l512w; sha512sum -c /l512w", 1, "/q512: FAILED\nsha512sum: WARNING: 1 computed checksum did NOT match\n");
+    h.expect("sha512.check_strict", "printf 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  /q512\nbadline\n' > /l512m; sha512sum -c --strict /l512m", 1, "/q512: OK\nsha512sum: WARNING: 1 line is improperly formatted\n");
+    h.expect("sha512.check_silent_strict", "printf 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  /q512\nbadline\n' > /l512q; sha512sum -c --strict --quiet /l512q", 1, "sha512sum: WARNING: 1 line is improperly formatted\n");
+    h.expect("sha512.check_badonly", "printf 'badline\n' > /l512x; sha512sum -c /l512x", 1, "sha512sum: /l512x: no properly formatted SHA512 checksum lines found\n");
+    h.expect("sha512.check_status", "printf 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  /q512\n' > /l512st; sha512sum -c --status /l512st", 0, "");
+    h.expect("sha512.missing", "sha512sum /nope566", 1, "sha512sum: /nope566: no such file\n");
+    h.expect("sha512.help_usage", "sha512sum --help | head -1", 0, "usage: sha512sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha512.version", "sha512sum --version", 0, "sha512sum (Novus OS nsh) 1.0\n");
+    h.expect("sha512.bad_short", "sha512sum -Q /q512", 2, "sha512sum: invalid option -- 'Q'\nusage: sha512sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha512.bad_long", "sha512sum --bogus /q512", 2, "sha512sum: unrecognized option '--bogus'\nusage: sha512sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n");
+    h.expect("sha512.tag_conflict", "sha512sum --tag -c /l512", 1, "sha512sum: the --tag option is meaningless when verifying checksums\nTry 'sha512sum --help' for more information.\n");
+    h.expect("sha512.zero_conflict", "sha512sum -c -z /l512", 1, "sha512sum: the --zero option is not supported when verifying checksums\nTry 'sha512sum --help' for more information.\n");
+
     h.sh = Shell::new(0);
 }
 

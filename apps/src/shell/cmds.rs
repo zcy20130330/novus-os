@@ -22,6 +22,7 @@ use super::base64::cmd_base64;
 use super::nl::cmd_nl;
 use super::md5sum::cmd_md5sum;
 use super::sha256sum::cmd_sha256sum;
+use super::sha512sum::cmd_sha512sum;
 use super::sort::cmd_sort;
 use super::od::cmd_od;
 use super::join::cmd_join;
@@ -9166,6 +9167,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("nl", cmd_nl),
     ("md5sum", cmd_md5sum),
     ("sha256sum", cmd_sha256sum),
+    ("sha512sum", cmd_sha512sum),
     ("sort", cmd_sort),
     ("od", cmd_od),
     ("join", cmd_join),
