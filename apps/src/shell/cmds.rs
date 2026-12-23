@@ -5508,10 +5508,11 @@ fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel) -> usize
  * "wc: -x: no such file" and then counted the file anyway, so a typo looked
  * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
  * not a switch: it is the operand that names standard input. */
-fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
+fn parse_wc_flags<'a>(cmd: &Cmd<'a>, out: &mut dyn Sink) -> Result<(WcSel, u64, Option<&'a [u8]>), i32> {
     let mut sel = WcSel { lines: true, words: true, chars: false, bytes: true, max_line: false };
     let mut mask = 0u64;
     let mut explicit = false;
+    let mut files0: Option<&[u8]> = None;
     for k in 1..cmd.argc.min(64) {
         let a = cmd.argv[k];
         if a == b"--" {
@@ -5519,6 +5520,23 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
             break;
         }
         if a.len() < 2 || a[0] != b'-' {
+            continue;
+        }
+        if a == b"--files0-from"
+            || (a.len() > 13 && a.starts_with(b"--files0-from="))
+        {
+            let val: &[u8];
+            if a.len() > 13 {
+                val = &a[14..];
+            } else if k + 1 < cmd.argc {
+                mask |= 1u64 << (k + 1);
+                val = cmd.argv[k + 1];
+            } else {
+                puts(out, "wc: option '--files0-from' requires an argument\nTry 'wc --help' for more information.\n");
+                return Err(1);
+            }
+            files0 = Some(val);
+            mask |= 1u64 << k;
             continue;
         }
         if a.len() > 2 && a[1] == b'-' {
@@ -5580,10 +5598,351 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
         sel.bytes |= c;
         sel.max_line |= big_l;
     }
-    Ok((sel, mask))
+    Ok((sel, mask, files0))
 }
 
 const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n";
+
+/* `wc --files0-from=F` has to know every name before printing its first
+ * result: GNU derives the numeric column width from the total size of all
+ * regular files in the list.  Keep the NUL-separated list in a fixed arena
+ * (the same allocator-free approach `sort --files0-from` uses). */
+const WC_F0_BYTES: usize = 64 * 1024;
+const WC_F0_NAMES: usize = 1024;
+
+struct WcF0Store {
+    data: core::cell::UnsafeCell<[u8; WC_F0_BYTES]>,
+    spans: core::cell::UnsafeCell<[(u32, u32); WC_F0_NAMES]>,
+}
+
+unsafe impl Sync for WcF0Store {}
+
+static WC_F0: WcF0Store = WcF0Store {
+    data: core::cell::UnsafeCell::new([0u8; WC_F0_BYTES]),
+    spans: core::cell::UnsafeCell::new([(0, 0); WC_F0_NAMES]),
+};
+
+fn wc_f0_store(count: &mut usize, arena: &mut usize, tok: &[u8]) -> bool {
+    if *count >= WC_F0_NAMES || *arena + tok.len() > WC_F0_BYTES {
+        return false;
+    }
+    unsafe {
+        let dst = (WC_F0.data.get() as *mut u8).add(*arena);
+        for (k, &b) in tok.iter().enumerate() {
+            *dst.add(k) = b;
+        }
+        *((WC_F0.spans.get() as *mut (u32, u32)).add(*count)) =
+            (*arena as u32, tok.len() as u32);
+    }
+    *arena += tok.len();
+    *count += 1;
+    true
+}
+
+fn wc_f0_name(i: usize) -> &'static [u8] {
+    unsafe {
+        let sp = *((WC_F0.spans.get() as *const (u32, u32)).add(i));
+        core::slice::from_raw_parts(
+            (WC_F0.data.get() as *const u8).add(sp.0 as usize),
+            sp.1 as usize,
+        )
+    }
+}
+
+fn wc_f0_feed(
+    chunk: &[u8],
+    tok: &mut [u8; PATH_MAX],
+    tlen: &mut usize,
+    count: &mut usize,
+    arena: &mut usize,
+    too_long: &mut bool,
+) -> bool {
+    for &b in chunk {
+        if b == 0 {
+            if !wc_f0_store(count, arena, &tok[..*tlen]) {
+                return false;
+            }
+            *tlen = 0;
+        } else if *tlen < PATH_MAX {
+            tok[*tlen] = b;
+            *tlen += 1;
+        } else {
+            *too_long = true;
+            return false;
+        }
+    }
+    true
+}
+
+/// Read the NUL-separated name list from `src` (`-` means stdin).  Returns
+/// `None` after printing a diagnostic when the list itself cannot be read.
+fn wc_read_files0(
+    shell: &mut Shell,
+    src: &[u8],
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> Option<usize> {
+    let mut tok = [0u8; PATH_MAX];
+    let mut tlen = 0usize;
+    let mut count = 0usize;
+    let mut arena = 0usize;
+    let mut too_long = false;
+    let mut buf = [0u8; fs::IO_MAX];
+    if src == b"-" {
+        loop {
+            let n = stdin.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            if !wc_f0_feed(&buf[..n], &mut tok, &mut tlen, &mut count, &mut arena, &mut too_long) {
+                if too_long {
+                    puts(out, "wc: file name too long\n");
+                } else {
+                    puts(out, "wc: too many file names\n");
+                }
+                return None;
+            }
+        }
+    } else {
+        if src.is_empty() {
+            puts(out, "wc: cannot open '' for reading: No such file or directory\n");
+            return None;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(src, &mut abs);
+        if n == 0 {
+            puts(out, "wc: cannot open '");
+            putb(out, src);
+            puts(out, "' for reading: No such file or directory\n");
+            return None;
+        }
+        let ap = to_str(&abs[..n]);
+        match fs::stat(ap) {
+            None => {
+                puts(out, "wc: cannot open '");
+                putb(out, src);
+                puts(out, "' for reading: No such file or directory\n");
+                return None;
+            }
+            Some(st) if st.mode == fs::MODE_DIR => {
+                puts(out, "wc: ");
+                putb(out, src);
+                puts(out, ": read error: Is a directory\n");
+                return None;
+            }
+            Some(_) => {}
+        }
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "wc: cannot open '");
+                putb(out, src);
+                puts(out, "' for reading: Permission denied\n");
+                return None;
+            }
+        };
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                fs::close(fd);
+                puts(out, "wc: ");
+                putb(out, src);
+                puts(out, ": read error: Input/output error\n");
+                return None;
+            }
+            if r == 0 {
+                break;
+            }
+            if !wc_f0_feed(&buf[..r as usize], &mut tok, &mut tlen, &mut count, &mut arena, &mut too_long) {
+                fs::close(fd);
+                if too_long {
+                    puts(out, "wc: file name too long\n");
+                } else {
+                    puts(out, "wc: too many file names\n");
+                }
+                return None;
+            }
+        }
+        fs::close(fd);
+    }
+    if tlen > 0 {
+        if !wc_f0_store(&mut count, &mut arena, &tok[..tlen]) {
+            puts(out, "wc: too many file names\n");
+            return None;
+        }
+    }
+    Some(count)
+}
+
+fn wc_files0_width(shell: &Shell, count: usize, sel: WcSel, list_stdin: bool) -> usize {
+    let cols = usize::from(sel.lines)
+        + usize::from(sel.words)
+        + usize::from(sel.chars)
+        + usize::from(sel.bytes)
+        + usize::from(sel.max_line);
+    if count == 1 && cols == 1 {
+        return 1;
+    }
+    let mut min_width = 1usize;
+    let mut regular_total = 0u64;
+    for k in 0..count {
+        let a = wc_f0_name(k);
+        if a.is_empty() || (list_stdin && a == b"-") {
+            continue;
+        }
+        if a == b"-" {
+            min_width = 7;
+            continue;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(a, &mut abs);
+        if n == 0 {
+            continue;
+        }
+        let ap = to_str(&abs[..n]);
+        match fs::stat(ap) {
+            Some(st) if st.mode == fs::MODE_FILE => {
+                regular_total = regular_total.saturating_add(st.size);
+            }
+            Some(_) => min_width = 7,
+            None => {}
+        }
+    }
+    let mut width = wc_decimal_width(regular_total);
+    if width < min_width {
+        width = min_width;
+    }
+    width
+}
+
+fn wc_count_stdin(stdin: &mut Stdin) -> WcCount {
+    let mut c = WcCount::default();
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let r = stdin.read(&mut buf);
+        if r == 0 {
+            break;
+        }
+        c.feed(&buf[..r]);
+    }
+    c.finish_line_width();
+    c
+}
+
+/// GNU 8.32 `--files0-from` mode: read names from a NUL-separated list,
+/// process each name (with the same streaming counters as normal `wc`) and
+/// keep the GNU diagnostics/exit status for empty names, missing files,
+/// directories and the stdin-list `-` prohibition.
+fn wc_run_files0(
+    shell: &mut Shell,
+    src: &[u8],
+    sel: WcSel,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let count = match wc_read_files0(shell, src, stdin, out) {
+        Some(n) => n,
+        None => return 1,
+    };
+    if count == 0 {
+        return 0;
+    }
+    let list_stdin = src == b"-";
+    let width = wc_files0_width(shell, count, sel, list_stdin);
+    let mut status = 0;
+    let mut total = WcCount::default();
+    for k in 0..count {
+        let a = wc_f0_name(k);
+        if a.is_empty() {
+            puts(out, "wc: ");
+            putb(out, src);
+            putc(out, b':');
+            put_dec(out, (k + 1) as u64);
+            puts(out, ": invalid zero-length file name\n");
+            status = 1;
+            continue;
+        }
+        if list_stdin && a == b"-" {
+            puts(out, "wc: when reading file names from stdin, no file name of '-' allowed\n");
+            status = 1;
+            continue;
+        }
+        if a == b"-" {
+            let c = wc_count_stdin(stdin);
+            total.merge_total(&c);
+            print_wc_line(out, &c, sel, Some(b"-"), width);
+            continue;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(a, &mut abs);
+        if n == 0 {
+            puts(out, "wc: ");
+            putb(out, a);
+            puts(out, ": No such file or directory\n");
+            status = 1;
+            continue;
+        }
+        let ap = to_str(&abs[..n]);
+        match fs::stat(ap) {
+            Some(st) if st.mode == fs::MODE_DIR => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": Is a directory\n");
+                let zero = WcCount::default();
+                print_wc_line(out, &zero, sel, Some(a), width);
+                status = 1;
+                continue;
+            }
+            None => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": No such file or directory\n");
+                status = 1;
+                continue;
+            }
+            Some(_) => {}
+        }
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": Permission denied\n");
+                status = 1;
+                continue;
+            }
+        };
+        let mut c = WcCount::default();
+        let mut buf = [0u8; fs::IO_MAX];
+        let mut read_err = false;
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                read_err = true;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            c.feed(&buf[..r as usize]);
+        }
+        fs::close(fd);
+        if read_err {
+            puts(out, "wc: ");
+            putb(out, a);
+            puts(out, ": read error\n");
+            status = 1;
+            continue;
+        }
+        c.finish_line_width();
+        total.merge_total(&c);
+        print_wc_line(out, &c, sel, Some(a), width);
+    }
+    if count > 1 {
+        print_wc_line(out, &total, sel, Some(b"total"), width);
+    }
+    status
+}
 
 /// `<cmd>: invalid option -- 'x'` followed by the usage line, which is how
 /// `grep` already answers a switch it does not know.
@@ -5601,18 +5960,31 @@ fn arg_is_opt(mask: u64, k: usize) -> bool {
 }
 
 fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let (sel, opt_mask) = match parse_wc_flags(cmd, out) {
+    let (sel, opt_mask, files0) = match parse_wc_flags(cmd, out) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let width = wc_number_width(shell, cmd, opt_mask, sel);
     let mut any_file = false;
+    let mut first_operand: &[u8] = b"";
     for k in 1..cmd.argc {
         if !arg_is_opt(opt_mask, k) {
+            if !any_file {
+                first_operand = cmd.argv[k];
+            }
             any_file = true;
             break;
         }
     }
+    if let Some(src) = files0 {
+        if any_file {
+            puts(out, "wc: extra operand '");
+            putb(out, first_operand);
+            puts(out, "'\nfile operands cannot be combined with --files0-from\nTry 'wc --help' for more information.\n");
+            return 1;
+        }
+        return wc_run_files0(shell, src, sel, stdin, out);
+    }
+    let width = wc_number_width(shell, cmd, opt_mask, sel);
     if !any_file {
         let mut c = WcCount::default();
         let mut buf = [0u8; fs::IO_MAX];

@@ -26,6 +26,8 @@ struct UniqOpts {
     term: u8,
     /* 0 = off, 1 = -D/none, 2 = --all-repeated=prepend, 3 = ...=separate */
     dup_all: u8,
+    /* 0 = off, 1 = separate, 2 = prepend, 3 = append, 4 = both */
+    group: u8,
 }
 
 impl UniqOpts {
@@ -40,6 +42,7 @@ impl UniqOpts {
             max_chars: None,
             term: b'\n',
             dup_all: 0,
+            group: 0,
         }
     }
 }
@@ -354,7 +357,77 @@ fn emit_group_all(
     0
 }
 
+/// `--group[=METHOD]`: print every input line, inserting a blank record
+/// (`o.term`) around groups of adjacent equivalent lines.  `separate` only
+/// separates groups, `prepend`/`append` also add a record before the first /
+/// after the last group, and `both` does all three without doubling the
+/// separator between adjacent groups.
+fn run_uniq_group(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
+    let mut prev: Option<LineRef> = None;
+    let mut seen_any = false;
+    let mut next_start: u64 = 0;
+    loop {
+        let (len, has_term) = match scan_line(input, next_start, o.term) {
+            Ok(v) => v,
+            Err(()) => {
+                puts(out, "uniq: read error\n");
+                return 1;
+            }
+        };
+        if len == 0 && !has_term {
+            break;
+        }
+        let (key_off, key_len) = match key_range(input, next_start, len, o) {
+            Ok(v) => v,
+            Err(()) => {
+                puts(out, "uniq: read error\n");
+                return 1;
+            }
+        };
+        let cur = LineRef {
+            start: next_start,
+            len,
+            key_off,
+            key_len,
+        };
+        if !seen_any {
+            if o.group == 2 || o.group == 4 {
+                out.write(&[o.term]);
+            }
+            seen_any = true;
+        } else if let Some(p) = prev {
+            let same = match same_line(input, &p, &cur, o) {
+                Ok(v) => v,
+                Err(()) => {
+                    puts(out, "uniq: read error\n");
+                    return 1;
+                }
+            };
+            if !same {
+                out.write(&[o.term]);
+            }
+        }
+        if !emit_raw(input, &cur, o, out) {
+            puts(out, "uniq: read error\n");
+            return 1;
+        }
+        prev = Some(cur);
+        if has_term {
+            next_start = next_start.saturating_add(len).saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if seen_any && (o.group == 3 || o.group == 4) {
+        out.write(&[o.term]);
+    }
+    0
+}
+
 fn run_uniq(input: &Input<'_>, o: &UniqOpts, out: &mut dyn Sink) -> i32 {
+    if o.group != 0 {
+        return run_uniq_group(input, o, out);
+    }
     let mut prev: Option<LineRef> = None;
     let mut prev_count: u64 = 0;
     let mut group_start: u64 = 0;
@@ -510,6 +583,43 @@ pub(super) fn cmd_uniq(
                 i += 1;
                 continue;
             }
+            if name == b"group" {
+                if let Some(v) = eq {
+                    let names: [&[u8]; 4] =
+                        [b"prepend", b"append", b"separate", b"both"];
+                    let mut hit: i32 = -1;
+                    let mut nmatches = 0;
+                    for (idx, cand) in names.iter().enumerate() {
+                        if cand.starts_with(v) {
+                            hit = idx as i32;
+                            nmatches += 1;
+                        }
+                    }
+                    if nmatches > 1 {
+                        puts(out, "uniq: ambiguous argument '");
+                        putb(out, v);
+                        puts(out, "' for '--group'\n");
+                    } else if nmatches == 0 {
+                        puts(out, "uniq: invalid argument '");
+                        putb(out, v);
+                        puts(out, "' for '--group'\n");
+                    } else {
+                        o.group = match hit {
+                            0 => 2,
+                            1 => 3,
+                            2 => 1,
+                            _ => 4,
+                        };
+                        i += 1;
+                        continue;
+                    }
+                    puts(out, "Valid arguments are:\n  - 'prepend'\n  - 'append'\n  - 'separate'\n  - 'both'\nTry 'uniq --help' for more information.\n");
+                    return 1;
+                }
+                o.group = 1;
+                i += 1;
+                continue;
+            }
             let noarg = name == b"count"
                 || name == b"repeated"
                 || name == b"unique"
@@ -658,6 +768,10 @@ pub(super) fn cmd_uniq(
         putb(out, operands[2]);
         puts(out, "'\n");
         out.write(UNIQ_USAGE);
+        return 1;
+    }
+    if o.group != 0 && (o.count || o.repeated || o.unique || o.dup_all != 0) {
+        puts(out, "uniq: --group is mutually exclusive with -c/-d/-D/-u\nTry 'uniq --help' for more information.\n");
         return 1;
     }
     if o.dup_all != 0 && o.count {

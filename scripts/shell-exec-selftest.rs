@@ -1756,6 +1756,52 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("wc.align.multi_lines", "wc -l /wa2 /wa3", " 1 /wa2\n 1 /wa3\n 2 total\n");
     h.expect_out("wc.align.sum_width", "printf '12345678' > /wa4; printf '123456789' > /wa5; wc -c /wa4 /wa5", " 8 /wa4\n 9 /wa5\n17 total\n");
     h.expect_out("wc.align.stdin_multi", "printf 'ab\\n' | wc -l -c", "      1       3\n");
+    /* Round 563: --files0-from=F reads NUL-separated names with GNU width,
+       total, empty-name, stdin-list and conflict semantics. */
+    h.expect_out("wc.f0.mkdir", "mkdir /wdd563", "");
+    let wc563 = "printf 'a b\\nc\\n' > /wca; printf 'x\\n' > /wcb; \
+                 printf '/wca\\0/wcb\\0' > /wl0; printf '/wca\\0' > /wl1; \
+                 printf '' > /wle; printf '/wca\\0\\0/wcb\\0' > /wlz; \
+                 printf 'nope\\0/wca\\0' > /wlm; printf '/wca\\0/wca' > /wln; \
+                 printf '/wdd563\\0' > /wld; \
+                 printf '/wca\\0-\\0' > /wldash; ";
+    let run563 = |c: &str| format!("{}{}", wc563, c);
+    h.expect_out("wc.f0.two", &run563("wc --files0-from=/wl0"),
+                 "2 3 6 /wca\n1 1 2 /wcb\n3 4 8 total\n");
+    h.expect_out("wc.f0.one", &run563("wc --files0-from=/wl1"),
+                 "2 3 6 /wca\n");
+    h.expect_out("wc.f0.empty_list", &run563("wc --files0-from=/wle"), "");
+    h.expect("wc.f0.empty_name", &run563("wc --files0-from=/wlz"), 1,
+             "2 3 6 /wca\nwc: /wlz:2: invalid zero-length file name\n1 1 2 /wcb\n3 4 8 total\n");
+    h.expect("wc.f0.missing", &run563("wc --files0-from=/wlm"), 1,
+             "wc: nope: No such file or directory\n2 3 6 /wca\n2 3 6 total\n");
+    h.expect_out("wc.f0.no_trailing_nul", &run563("wc --files0-from=/wln"),
+                 " 2  3  6 /wca\n 2  3  6 /wca\n 4  6 12 total\n");
+    h.expect("wc.f0.dir", &run563("wc --files0-from=/wld"), 1,
+             "wc: /wdd563: Is a directory\n      0       0       0 /wdd563\n");
+    h.expect_out("wc.f0.dash_stdin", &run563("wc --files0-from=/wldash"),
+                 "      2       3       6 /wca\n      0       0       0 -\n      2       3       6 total\n");
+    h.expect_out("wc.f0.single_col", &run563("wc -l --files0-from=/wl1"),
+                 "2 /wca\n");
+    h.expect_out("wc.f0.bytes", &run563("wc --files0-from=/wl0 -c"),
+                 "6 /wca\n2 /wcb\n8 total\n");
+    h.expect("wc.f0.bad_list", &run563("wc --files0-from=/nope"), 1,
+             "wc: cannot open '/nope' for reading: No such file or directory\n");
+    h.expect("wc.f0.empty_arg", &run563("wc --files0-from="), 1,
+             "wc: cannot open '' for reading: No such file or directory\n");
+    h.expect("wc.f0.list_is_dir", &run563("wc --files0-from=/wdd563"), 1,
+             "wc: /wdd563: read error: Is a directory\n");
+    h.expect("wc.f0.extra_operand", &run563("wc --files0-from=/wl0 /wca"), 1,
+             "wc: extra operand '/wca'\nfile operands cannot be combined with --files0-from\nTry 'wc --help' for more information.\n");
+    h.expect("wc.f0.missing_arg", &run563("wc --files0-from"), 1,
+             "wc: option '--files0-from' requires an argument\nTry 'wc --help' for more information.\n");
+    h.expect_out("wc.f0.from_stdin",
+                 "printf '/wca\\0/wcb\\0' | wc --files0-from=-",
+                 "2 3 6 /wca\n1 1 2 /wcb\n3 4 8 total\n");
+    h.expect("wc.f0.stdin_dash", "printf '/wca\\0-\\0' | wc --files0-from=-", 1,
+             "2 3 6 /wca\nwc: when reading file names from stdin, no file name of '-' allowed\n2 3 6 total\n");
+    h.expect("wc.f0.stdin_empty_name", "printf '\\0' | wc --files0-from=-", 1,
+             "wc: -:1: invalid zero-length file name\n");
 
     /* ---- head/tail GNU count suffixes and overflow refusal ---- */
     h.expect_out("head.suffix.b", "printf '%02048d' 7 > /hs56; head -c 1b /hs56 | wc -c", "512\n");
@@ -5768,6 +5814,60 @@ fn test_shell_posix_490(h: &mut Harness) {
     h.expect("uniq.long_case_unique", "printf 'A\\na\\nB\\n' | uniq --ignore-case --unique", 0,
              "B\n");
     h.expect("uniq.long_zero", "printf 'a\\0a\\0b\\0' | uniq --zero-terminated", 0, "a\0b\0");
+    /* Round 563: --group[=METHOD] prints all lines with group separators. */
+    h.expect("uniq.group.default",
+             "printf 'a\\na\\nb\\nb\\nb\\na\\n' | uniq --group", 0,
+             "a\na\n\nb\nb\nb\n\na\n");
+    h.expect("uniq.group.separate",
+             "printf 'a\\na\\nb\\na\\n' | uniq --group=separate", 0,
+             "a\na\n\nb\n\na\n");
+    h.expect("uniq.group.prepend",
+             "printf 'a\\na\\nb\\na\\n' | uniq --group=prepend", 0,
+             "\na\na\n\nb\n\na\n");
+    h.expect("uniq.group.append",
+             "printf 'a\\na\\nb\\na\\n' | uniq --group=append", 0,
+             "a\na\n\nb\n\na\n\n");
+    h.expect("uniq.group.both",
+             "printf 'a\\na\\nb\\na\\n' | uniq --group=both", 0,
+             "\na\na\n\nb\n\na\n\n");
+    h.expect("uniq.group.prefix",
+             "printf 'a\\na\\nb\\n' | uniq --group=b", 0,
+             "\na\na\n\nb\n\n");
+    h.expect("uniq.group.prefix_sep",
+             "printf 'a\\na\\nb\\n' | uniq --group=sep", 0,
+             "a\na\n\nb\n");
+    h.expect("uniq.group.last_wins",
+             "printf 'a\\na\\nb\\n' | uniq --group=prepend --group=append", 0,
+             "a\na\n\nb\n\n");
+    h.expect("uniq.group.single_unterminated",
+             "printf 'x' | uniq --group=both", 0, "\nx\n\n");
+    h.expect("uniq.group.empty", "printf '' | uniq --group=both", 0, "");
+    h.expect("uniq.group.neg_no_trailing_blank",
+             "printf 'a\\na\\nb' | uniq --group", 0, "a\na\n\nb\n");
+    h.expect("uniq.group.zero",
+             "printf 'a\\0a\\0b\\0' | uniq --group=both -z", 0,
+             "\0a\0a\0\0b\0\0");
+    h.expect("uniq.group.ignore_case",
+             "printf 'a\\nA\\nb\\n' | uniq --group=both -i", 0,
+             "\na\nA\n\nb\n\n");
+    h.expect("uniq.group.skip_fields",
+             "printf '1 a\\n2 a\\n3 b\\n' | uniq --group=both -f1", 0,
+             "\n1 a\n2 a\n\n3 b\n\n");
+    h.expect("uniq.group.conflict_count",
+             "printf 'a\\n' | uniq --group -c", 1,
+             "uniq: --group is mutually exclusive with -c/-d/-D/-u\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.group.conflict_all_repeated",
+             "printf 'a\\n' | uniq --all-repeated --group", 1,
+             "uniq: --group is mutually exclusive with -c/-d/-D/-u\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.group.invalid_arg",
+             "printf 'a\\n' | uniq --group=none", 1,
+             "uniq: invalid argument 'none' for '--group'\nValid arguments are:\n  - 'prepend'\n  - 'append'\n  - 'separate'\n  - 'both'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.group.ambiguous_arg",
+             "printf 'a\\n' | uniq --group=", 1,
+             "uniq: ambiguous argument '' for '--group'\nValid arguments are:\n  - 'prepend'\n  - 'append'\n  - 'separate'\n  - 'both'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq.dashdash_file",
+             "printf 'x\\nx\\ny\\n' > /ugf; uniq -c -- /ugf", 0,
+             "      2 x\n      1 y\n");
     h.expect("uniq.invalid_num", "printf 'a\\n' | uniq -f x", 1, "uniq: invalid number: x\n");
     h.expect("uniq.missing_arg", "uniq -f", 2,
              "uniq: option requires an argument -- 'f'\nusage: uniq [-c] [-d] [-u] [-i] [-f N] [-s N] [-w N] [-z] [input [output]]\n");
