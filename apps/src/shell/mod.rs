@@ -47,6 +47,7 @@ mod sha224sum;
 mod sha256sum;
 mod sha384sum;
 mod sha512sum;
+mod split;
 mod sort;
 mod od;
 mod join;

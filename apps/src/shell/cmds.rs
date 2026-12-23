@@ -24,6 +24,7 @@ use super::rev::cmd_rev;
 use super::cksum::cmd_cksum;
 use super::tac::cmd_tac;
 use super::truncate::cmd_truncate;
+use super::split::cmd_split;
 use super::nl::cmd_nl;
 use super::md5sum::cmd_md5sum;
 use super::sha1sum::cmd_sha1sum;
@@ -9177,6 +9178,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("cksum", cmd_cksum),
     ("tac", cmd_tac),
     ("truncate", cmd_truncate),
+    ("split", cmd_split),
     ("base64", cmd_base64),
     ("nl", cmd_nl),
     ("md5sum", cmd_md5sum),

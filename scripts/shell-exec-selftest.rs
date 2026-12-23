@@ -7017,6 +7017,52 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("truncate.help", "truncate --help | head -1", 0, "Usage: truncate OPTION... FILE...\n");
     h.expect("truncate.version", "truncate --version", 0, "truncate (Novus OS nsh) 1.0\n");
 
+    /* ---- split: lines/bytes, suffixes, separators, diagnostics -------- */
+    h.expect("split.setup", "mkdir -p /sp570; printf 'abcdef' > /sp570/in; printf 'a\\nb\\nc\\nd\\ne' > /sp570/lines; printf 'a,b,c,d' > /sp570/csv; echo ok", 0, "ok\n");
+    h.expect("split.bytes", "cd /sp570; split -b 2 in; cksum xaa xab xac", 0, "2072780115 2 xaa\n2649488379 2 xab\n969576166 2 xac\n");
+    h.expect("split.lines", "cd /sp570; rm -f x*; split -l 2 lines; cksum xaa xab xac", 0, "2174511615 4 xaa\n391466487 4 xab\n233199703 1 xac\n");
+    h.expect("split.default_1000_lines", "cd /sp570; rm -f x*; split lines; cksum xaa; test -e xab; echo $?", 0, "2424381741 9 xaa\n1\n");
+    h.expect("split.no_final_nl", "cd /sp570; rm -f x*; printf 'a\\nb' | split -l 1; cksum xaa xab; test -e xac; echo $?", 0, "2418082923 2 xaa\n975775277 1 xab\n1\n");
+    h.expect("split.stdin", "cd /sp570; rm -f x*; printf 'abcdef' | split -b 2; cksum xaa xab xac", 0, "2072780115 2 xaa\n2649488379 2 xab\n969576166 2 xac\n");
+    h.expect("split.stdin_dash_prefix", "cd /sp570; rm -f p*; printf 'abcdef' | split -b 2 - p; cksum paa pab pac", 0, "2072780115 2 paa\n2649488379 2 pab\n969576166 2 pac\n");
+    h.expect("split.file_prefix", "cd /sp570; rm -f q*; split -b 2 in q; cksum qaa qab qac", 0, "2072780115 2 qaa\n2649488379 2 qab\n969576166 2 qac\n");
+    h.expect("split.suffix_len_1", "cd /sp570; rm -f r*; split -b 2 -a 1 in r; cksum ra rb rc", 0, "2072780115 2 ra\n2649488379 2 rb\n969576166 2 rc\n");
+    h.expect("split.numeric", "cd /sp570; rm -f x*; split -b 2 -d in; cksum x00 x01 x02", 0, "2072780115 2 x00\n2649488379 2 x01\n969576166 2 x02\n");
+    h.expect("split.numeric_start", "cd /sp570; rm -f x*; split -b 2 --numeric-suffixes=9 in; cksum x09 x10 x11", 0, "2072780115 2 x09\n2649488379 2 x10\n969576166 2 x11\n");
+    h.expect("split.hex", "cd /sp570; rm -f x*; split -b 2 -x in; cksum x00 x01 x02", 0, "2072780115 2 x00\n2649488379 2 x01\n969576166 2 x02\n");
+    h.expect("split.hex_start", "cd /sp570; rm -f x*; split -b 2 --hex-suffixes=15 in; cksum x15 x16 x17", 0, "2072780115 2 x15\n2649488379 2 x16\n969576166 2 x17\n");
+    h.expect("split.additional_suffix", "cd /sp570; rm -f x*; split -b 2 --additional-suffix=.dat in; cksum xaa.dat xab.dat xac.dat", 0, "2072780115 2 xaa.dat\n2649488379 2 xab.dat\n969576166 2 xac.dat\n");
+    h.expect("split.verbose", "cd /sp570; rm -f x*; split -b 2 --verbose in > /sp570/vout; cat /sp570/vout", 0, "creating file 'xaa'\ncreating file 'xab'\ncreating file 'xac'\n");
+    h.expect("split.verbose_stream", "cd /sp570; rm -f x*; split -b 2 --verbose in", 0, "creating file 'xaa'\ncreating file 'xab'\ncreating file 'xac'\n");
+    h.expect("split.separator_comma", "cd /sp570; rm -f x*; split -l 2 -t , csv; cksum xaa xab", 0, "1861206610 4 xaa\n3208806635 3 xab\n");
+    h.expect("split.separator_nul", "cd /sp570; rm -f x*; printf 'a\\0b\\0c' | split -l 1 -t '\\0'; cksum xaa xab xac", 0, "3130775862 2 xaa\n3102878911 2 xab\n3895519217 1 xac\n");
+    h.expect("split.long_bytes", "cd /sp570; rm -f x*; split --bytes=2 in; cksum xaa xab xac", 0, "2072780115 2 xaa\n2649488379 2 xab\n969576166 2 xac\n");
+    h.expect("split.long_lines", "cd /sp570; rm -f x*; split --lines=2 lines; cksum xaa xab xac", 0, "2174511615 4 xaa\n391466487 4 xab\n233199703 1 xac\n");
+    h.expect("split.long_prefix", "cd /sp570; rm -f p*; split --suf=1 --bytes=2 in p; cksum pa pb pc", 0, "2072780115 2 pa\n2649488379 2 pb\n969576166 2 pc\n");
+    h.expect("split.long_additional_prefix", "cd /sp570; rm -f p*; split --add=.z -b 2 in p; cksum paa.z pab.z pac.z", 0, "2072780115 2 paa.z\n2649488379 2 pab.z\n969576166 2 pac.z\n");
+    h.expect("split.attached_short", "cd /sp570; rm -f x*; split -b2 -a3 in; cksum xaaa xaab xaac", 0, "2072780115 2 xaaa\n2649488379 2 xaab\n969576166 2 xaac\n");
+    h.expect("split.legacy_number", "cd /sp570; rm -f x*; split -2 lines; cksum xaa xab xac", 0, "2174511615 4 xaa\n391466487 4 xab\n233199703 1 xac\n");
+    h.expect("split.bytes_kib", "cd /sp570; rm -f x*; split -b 1K in; cksum xaa; test -e xab; echo $?", 0, "773139377 6 xaa\n1\n");
+    h.expect("split.big_file", "cd /sp570; seq 1 20000 > big; split -l 5000 big; wc -l < xaa; wc -l < xad; test -e xae; echo $?", 0, "5000\n5000\n1\n");
+    h.expect("split.empty_input", "cd /sp570; rm -f x*; printf '' | split -l 1; test -e xaa; echo $?", 0, "1\n");
+    h.expect("split.suffix_exhausted", "cd /sp570; rm -f x*; printf 'abcdefghij' | split -b 1 -a 1 --numeric-suffixes=9", 1, "split: output file suffixes exhausted\n");
+    h.expect("split.missing", "split /nope570", 1, "split: cannot open '/nope570' for reading: No such file or directory\n");
+    h.expect("split.directory", "split /", 1, "split: /: Is a directory\n");
+    h.expect("split.extra_operand", "split /sp570/in /sp570/x y", 1, "split: extra operand 'y'\nTry 'split --help' for more information.\n");
+    h.expect("split.bad_long", "split --bogus", 1, "split: unrecognized option '--bogus'\nTry 'split --help' for more information.\n");
+    h.expect("split.bad_short", "split -Z", 1, "split: invalid option -- 'Z'\nTry 'split --help' for more information.\n");
+    h.expect("split.zero_bytes", "split -b 0 /sp570/in", 1, "split: invalid number of bytes: '0': Numerical result out of range\n");
+    h.expect("split.zero_lines", "split -l 0 /sp570/in", 1, "split: invalid number of lines: '0': Numerical result out of range\n");
+    h.expect("split.multiple_modes", "split -b 2 -l 1 /sp570/in", 1, "split: cannot split in more than one way\nTry 'split --help' for more information.\n");
+    h.expect("split.empty_separator", "split -t '' /sp570/in", 1, "split: empty record separator\n");
+    h.expect("split.multi_separator", "split -t '--' /sp570/in", 1, "split: multi-character separator '--'\n");
+    h.expect("split.invalid_suffix_len", "split -a abc /sp570/in", 1, "split: invalid suffix length: 'abc'\n");
+    h.expect("split.bytes_overflow", "split -b 999999999999999999999 /sp570/in", 1, "split: invalid number of bytes: '999999999999999999999': Value too large for defined data type\n");
+    h.expect("split.start_too_large", "split -b 2 --numeric-suffixes=95 -a 1 /sp570/in", 1, "split: numerical suffix start value is too large for the suffix length\nTry 'split --help' for more information.\n");
+    h.expect("split.invalid_start", "split --numeric-suffixes=abc /sp570/in", 1, "split: 'abc': invalid start value for numerical suffix\nTry 'split --help' for more information.\n");
+    h.expect("split.help", "split --help | head -1", 0, "Usage: split [OPTION]... [FILE [PREFIX]]\n");
+    h.expect("split.version", "split --version", 0, "split (Novus OS nsh) 1.0\n");
+
     h.sh = Shell::new(0);
 }
 
