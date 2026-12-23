@@ -1249,6 +1249,7 @@ fn main() {
     test_shell_posix_551(&mut h);
     test_shell_posix_552(&mut h);
     test_shell_posix_553(&mut h);
+    test_shell_posix_554(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9846,6 +9847,60 @@ fn test_shell_posix_553(h: &mut Harness) {
     h.expect("sed553.bopt_binary", "printf 'a\\n' | sed --binary p", 0, "a\na\n");
     h.expect("sed553.bopt_bin_abbrev", "printf 'a\\n' | sed --bin p", 0, "a\na\n");
     h.expect("sed553.bopt_binary_arg", "printf 'a\\n' | sed --binary=x p", 1, "sed: option '--binary' doesn't allow an argument\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_554(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("sed554.group_rep_17_17", "printf 'aaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{17\\}/X/'", 0, "X\n");
+    h.expect("sed554.group_rep_32_33", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{32\\}/X/'", 0, "Xa\n");
+    h.expect("sed554.group_rep_64_65", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{64\\}/X/'", 0, "Xa\n");
+    h.expect("sed554.group_rep_100_100", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{100\\}/X/'", 0, "X\n");
+    h.expect("sed554.group_rep_128_128", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{128\\}/X/'", 0, "X\n");
+    h.expect("sed554.group_rep_128_129", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{128\\}/X/'", 0, "Xa\n");
+    h.expect("sed554.group_rep_range", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{17,32\\}/X/'", 0, "X\n");
+    h.expect("sed554.group_rep_range_keep", "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' | sed 's/\\(a\\)\\{17,32\\}/X/'", 0, "Xaaa\n");
+    h.expect("sed554.follow_setup", "mkdir -p /sdg554; printf 'a\\n' > /sdg554/f1; cd /; echo ok", 0, "ok\n");
+    h.expect("sed554.follow_p", "printf 'a\\n' | sed --follow-symlinks p", 0, "a\na\n");
+    h.expect("sed554.follow_abbrev", "printf 'a\\n' | sed --follow p", 0, "a\na\n");
+    h.expect("sed554.follow_n", "printf 'a\\n' | sed -n --follow-symlinks p", 0, "a\n");
+    h.expect("sed554.follow_inplace", "sed --follow-symlinks -i 's/a/Z/' /sdg554/f1; cat /sdg554/f1", 0, "Z\n");
+    h.expect("sed554.follow_argerr", "printf 'a\\n' | sed --follow-symlinks=x p", 1, "sed: option '--follow-symlinks' doesn't allow an argument\n");
+    h.expect("sed554.colon_addr1", "printf 'a\\n' | sed '1:x'", 1, "sed: : doesn't want any addresses\n");
+    h.expect("sed554.colon_addr2", "printf 'a\\n' | sed '1,2:x'", 1, "sed: : doesn't want any addresses\n");
+    h.expect("sed554.colon_neg_addr", "printf 'a\\n' | sed '1!:x'", 1, "sed: : doesn't want any addresses\n");
+    h.expect("sed554.colon_neg_noaddr", "printf 'a\\n' | sed '!:x'", 0, "a\n");
+    h.expect("sed554.colon_neg_space_noaddr", "printf 'a\\n' | sed '! :x'", 0, "a\n");
+    h.expect("sed554.q_range", "printf 'a\\n' | sed '1,2q'", 1, "sed: command only uses one address\n");
+    h.expect("sed554.Q_range", "printf 'a\\n' | sed '1,2Q'", 1, "sed: command only uses one address\n");
+    h.expect("sed554.q_range_neg", "printf 'a\\n' | sed '1,2!q'", 1, "sed: command only uses one address\n");
+    h.expect("sed554.q_neg_addr", "printf '1\\n2\\n' | sed -n '1!q;p'", 0, "1\n");
+    h.expect("sed554.q_noaddr", "printf 'a\\n' | sed -n 'q;p'", 0, "");
+    h.expect("sed554.Q_noaddr", "printf 'a\\n' | sed -n 'Q;p'", 0, "");
+    h.expect("sed554.range_n_01", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1,2n;p'", 0, "2\n3\n4\n5\n");
+    h.expect("sed554.range_n_02", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1,3n;p'", 0, "2\n4\n5\n");
+    h.expect("sed554.range_n_03", "printf '1\\n2\\n3\\n4\\n5\\n' | sed '1,2n;p'", 0, "1\n2\n2\n3\n3\n4\n4\n5\n5\n");
+    h.expect("sed554.range_n_04", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1,2!p;n'", 0, "3\n5\n");
+    h.expect("sed554.range_n_05", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1,~2!p;n'", 0, "5\n");
+    h.expect("sed554.range_n_06", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1,+1!p;n'", 0, "5\n");
+    h.expect("sed554.range_n_07", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2,4p'", 0, "2\n3\n4\n");
+    h.expect("sed554.range_n_08", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2,4!p'", 0, "1\n5\n");
+    h.expect("sed554.range_n_09", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1N;1,2p'", 0, "1\n2\n");
+    h.expect("sed554.range_n_10", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1N;1,3p'", 0, "1\n2\n3\n");
+    h.expect("sed554.range_n_11", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1N;1,1p'", 0, "");
+    h.expect("sed554.range_n_12", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1N;2,4p'", 0, "1\n2\n3\n4\n");
+    h.expect("sed554.range_n_13", "printf 'ab\\ncd\\nef\\n' | sed -n '1N;1,/ab/p'", 0, "ab\ncd\nef\n");
+    h.expect("sed554.range_n_14", "printf 'ab\\ncd\\nef\\n' | sed -n '1N;1,/ba/p'", 0, "ab\ncd\nef\n");
+    h.expect("sed554.range_n_15", "printf 'a\\n\\nb\\nc\\n' | sed -n '1,2!p;n'", 0, "b\n");
+    h.expect("sed554.range_n_16", "printf 'a\\n\\nb\\nc\\n' | sed -n '1,~2!p;n'", 0, "");
+    h.expect("sed554.range_n_17", "printf 'a\\n\\nb\\nc\\n' | sed -n '1,+1!p;n'", 0, "");
+    h.expect("sed554.range_n_18", "printf 'a\\n\\nb\\nc\\n' | sed -n '1,2!G;n'", 0, "");
+    h.expect("sed554.range_n_19", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1~2N;1,2P'", 0, "1\n");
+    h.expect("sed554.range_n_20", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '1N;2p'", 0, "1\n2\n");
+    h.expect("sed554.range_n_21", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2N;2,3p'", 0, "2\n3\n");
+    h.expect("sed554.range_n_22", "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2N;5p'", 0, "5\n");
 
     h.sh = Shell::new(0);
 }

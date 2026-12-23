@@ -1345,8 +1345,10 @@ fn match_group_quant(
     st: &mut MatchState,
     depth: u32,
 ) -> Option<(usize, Caps)> {
-    /* Quantified group: greedy backtracking up to 16 deterministic repeats. */
-    const MAX_REP: usize = 16;
+    /* Quantified group: greedy backtracking up to 128 deterministic repeats.
+       Each recursion level also advances `depth`, and match_chain caps that at
+       256, so 128 leaves headroom for surrounding pattern nodes. */
+    const MAX_REP: usize = 128;
     let limit = if node.max > MAX_REP as u32 { MAX_REP } else { node.max as usize };
     match_group_quant_rec(prog, node, next, line, pos, caps, st, depth, 0, limit)
 }
@@ -2063,6 +2065,10 @@ impl<'a> ParseCtx<'a> {
                         self.fail("label too long");
                         return false;
                     }
+                    if c == b':' && (cmd.a1.kind != A_NONE || cmd.a2.kind != A_NONE) {
+                        self.fail(": doesn't want any addresses");
+                        return false;
+                    }
                     cmd.label_off = start as u16;
                     cmd.label_len = (end - start) as u16;
                 }
@@ -2202,6 +2208,10 @@ impl<'a> ParseCtx<'a> {
                 b'N' => cmd.kind = C_APPEND_NEXT,
                 b'd' => cmd.kind = C_DELETE,
                 b'q' | b'Q' => {
+                    if cmd.a2.kind != A_NONE {
+                        self.fail("command only uses one address");
+                        return false;
+                    }
                     cmd.kind = if c == b'q' { C_QUIT } else { C_QUITS };
                     while self.pos < self.buf.len()
                         && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
@@ -2993,6 +3003,15 @@ fn addr_matches(a: &Addr, line: &[u8], lineno: usize, is_last: bool) -> bool {
     }
 }
 
+fn range_end_matches(c: &SedCmd, line: &[u8], lineno: usize, is_last: bool, end_line: usize) -> bool {
+    match c.a2.kind {
+        A_LINE => lineno >= c.a2.num as usize,
+        A_REL_PLUS | A_REL_TILDE => lineno >= end_line,
+        _ => addr_matches(&c.a2, line, lineno, is_last),
+    }
+}
+
+
 fn emit_line_text(out: &mut dyn Sink, buf: &[u8], with_term: bool, term: u8) {
     if !buf.is_empty() {
         out.write(buf);
@@ -3210,7 +3229,7 @@ pub(super) fn cmd_sed(
                 Some(at) => &raw[..at],
                 None => raw,
             };
-            const LONG_NAMES: [&[u8]; 15] = [
+            const LONG_NAMES: [&[u8]; 16] = [
                 b"expression",
                 b"file",
                 b"in-place",
@@ -3224,6 +3243,7 @@ pub(super) fn cmd_sed(
                 b"sandbox",
                 b"unbuffered",
                 b"binary",
+                b"follow-symlinks",
                 b"help",
                 b"version",
             ];
@@ -3307,6 +3327,8 @@ pub(super) fn cmd_sed(
                 /* output is unbuffered in nsh; accept for compatibility */
             } else if name == b"binary" {
                 /* no text/binary distinction on Novus-OS */
+            } else if name == b"follow-symlinks" {
+                /* nsh VFS has no symlinks; accept as a no-op for GNU compat */
             } else if name == b"line-length" {
                 if i >= cmd.argc {
                     puts(out, "sed: option requires an argument\n");
@@ -4062,6 +4084,7 @@ fn run_script(
 
     /* Runtime per-command range state and pending append list. */
     let mut in_range = [false; MAX_CMDS];
+    let mut range_done = [false; MAX_CMDS];
     let mut range_end_line = [0usize; MAX_CMDS];
     let mut zero_started = [false; MAX_CMDS];
     let mut pending = [0u16; MAX_CMDS];
@@ -4118,7 +4141,10 @@ fn run_script(
             let mut range_end_now = true;
             if parent_active {
                 if has_a2 {
-                    if !in_range[ci] {
+                    let a1_numeric = c.a1.kind == A_LINE && c.a1.num != 0;
+                    if !in_range[ci] && range_done[ci] {
+                        matched = false;
+                    } else if !in_range[ci] {
                         if c.a1.kind == A_LINE && c.a1.num == 0 && !zero_started[ci] {
                             zero_started[ci] = true;
                             matched = true;
@@ -4130,49 +4156,79 @@ fn run_script(
                                 in_range[ci] = true;
                                 range_end_now = false;
                             }
-                        } else if has_a1 && addr_matches(&c.a1, line_bytes, r.lineno, r.is_last) {
-                            matched = true;
-                            let immediate = match c.a2.kind {
-                                A_LINE => r.lineno >= c.a2.num as usize,
-                                A_LAST => r.is_last,
-                                A_STEP => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
-                                A_REL_PLUS => {
-                                    let end = r.lineno.saturating_add(c.a2.num as usize);
-                                    range_end_line[ci] = end;
-                                    r.lineno >= end
-                                }
-                                A_REL_TILDE => {
-                                    let n = c.a2.num as usize;
-                                    let end = if n == 0 {
-                                        r.lineno
-                                    } else {
-                                        r.lineno.saturating_add(n - (r.lineno % n))
-                                    };
-                                    range_end_line[ci] = end;
-                                    r.lineno >= end
-                                }
-                                _ => false,
-                            };
-                            if immediate {
-                                in_range[ci] = false;
-                                range_end_now = true;
-                            } else {
-                                in_range[ci] = true;
-                                range_end_now = false;
-                            }
                         } else {
-                            matched = false;
+                            let start_ok = if a1_numeric {
+                                /* N/n may consume the line carrying the start
+                                   address; GNU still treats the range as
+                                   started on the following current line. */
+                                if c.a2.kind == A_LINE
+                                    && r.lineno > c.a1.num as usize
+                                    && r.lineno > c.a2.num as usize
+                                {
+                                    range_done[ci] = true;
+                                    false
+                                } else {
+                                    r.lineno >= c.a1.num as usize
+                                }
+                            } else if has_a1 {
+                                addr_matches(&c.a1, line_bytes, r.lineno, r.is_last)
+                            } else {
+                                true
+                            };
+                            if has_a1 && start_ok {
+                                matched = true;
+                                let immediate = match c.a2.kind {
+                                    A_LINE => r.lineno >= c.a2.num as usize,
+                                    A_LAST => r.is_last,
+                                    A_STEP => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
+                                    A_REL_PLUS => {
+                                        let end = r.lineno.saturating_add(c.a2.num as usize);
+                                        range_end_line[ci] = end;
+                                        r.lineno >= end
+                                    }
+                                    A_REL_TILDE => {
+                                        let n = c.a2.num as usize;
+                                        let end = if n == 0 {
+                                            r.lineno
+                                        } else {
+                                            r.lineno.saturating_add(n - (r.lineno % n))
+                                        };
+                                        range_end_line[ci] = end;
+                                        r.lineno >= end
+                                    }
+                                    _ => false,
+                                };
+                                if immediate {
+                                    in_range[ci] = false;
+                                    if a1_numeric {
+                                        range_done[ci] = true;
+                                    }
+                                    range_end_now = true;
+                                } else {
+                                    in_range[ci] = true;
+                                    range_end_now = false;
+                                }
+                            } else {
+                                matched = false;
+                            }
+                        }
+                    } else if c.a2.kind == A_LINE && r.lineno > c.a2.num as usize {
+                        /* n/N may have consumed the numeric end line; a
+                           numeric range does not match lines past its end. */
+                        matched = false;
+                        in_range[ci] = false;
+                        if a1_numeric {
+                            range_done[ci] = true;
                         }
                     } else {
                         matched = true;
-                        let end = match c.a2.kind {
-                            A_LINE => r.lineno >= c.a2.num as usize,
-                            A_REL_PLUS | A_REL_TILDE => r.lineno >= range_end_line[ci],
-                            _ => addr_matches(&c.a2, line_bytes, r.lineno, r.is_last),
-                        };
+                        let end = range_end_matches(&c, line_bytes, r.lineno, r.is_last, range_end_line[ci]);
                         range_end_now = end;
                         if end {
                             in_range[ci] = false;
+                            if a1_numeric {
+                                range_done[ci] = true;
+                            }
                         }
                     }
                 } else if has_a1 {
