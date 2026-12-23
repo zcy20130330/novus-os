@@ -369,9 +369,14 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
 /* ---- checksum-list verification ------------------------------------ */
 
 struct Stats {
+    matched: bool,
     mismatch: usize,
     unreadable: usize,
     malformed: usize,
+}
+
+fn is_white(c: u8) -> bool {
+    c == b' ' || c == b'\t'
 }
 
 struct ParsedLine<'a> {
@@ -420,44 +425,84 @@ fn decode_name<'a>(raw: &'a [u8], escaped: bool, dec: &'a mut [u8; 2048]) -> Opt
 fn parse_check_line<'a>(
     line: &'a [u8],
     dec: &'a mut [u8; 2048],
+    bsd_reversed: &mut i8,
 ) -> Option<ParsedLine<'a>> {
-    let (escaped, body) = if line.first() == Some(&b'\\') {
-        (true, &line[1..])
+    let mut i = 0usize;
+    while i < line.len() && is_white(line[i]) {
+        i += 1;
+    }
+    let escaped = if i < line.len() && line[i] == b'\\' {
+        i += 1;
+        true
     } else {
-        (false, line)
+        false
     };
-    /* BSD tag form: "SHA256 (name) = <64 hex>" */
-    if body.len() >= 8 && &body[..7] == b"SHA256 " && body[7] == b'(' {
-        let mut p = body.len();
-        while p > 0 {
-            p -= 1;
-            if body[p] == b')' && p + 4 <= body.len() && &body[p + 1..p + 4] == b" = " {
-                let hex = &body[p + 4..];
-                if hex.len() != 64 {
-                    return None;
+    let body = &line[i..];
+    /* BSD tag form: "SHA256 (name) = <hex>" (space after SHA256 optional). */
+    if body.len() >= 6 && &body[..6] == b"SHA256" {
+        let mut j = 6usize;
+        if j < body.len() && body[j] == b' ' {
+            j += 1;
+        }
+        if j < body.len() && body[j] == b'(' {
+            let name_start = j + 1;
+            let mut p = body.len();
+            let mut close = None;
+            while p > name_start {
+                p -= 1;
+                if body[p] == b')' {
+                    close = Some(p);
+                    break;
                 }
-                let expect = parse_hex64(hex)?;
-                let name = decode_name(&body[8..p], escaped, dec)?;
-                return Some(ParsedLine { name, expect });
             }
+            let p = close?;
+            let name = decode_name(&body[name_start..p], escaped, dec)?;
+            let mut q = p + 1;
+            while q < body.len() && is_white(body[q]) {
+                q += 1;
+            }
+            if q >= body.len() || body[q] != b'=' {
+                return None;
+            }
+            q += 1;
+            while q < body.len() && is_white(body[q]) {
+                q += 1;
+            }
+            let hex = &body[q..];
+            if hex.len() != 64 {
+                return None;
+            }
+            let expect = parse_hex64(hex)?;
+            return Some(ParsedLine { name, expect });
         }
         return None;
     }
-    /* GNU classic form: "<64 hex><space><space|*><name>" */
     if body.len() < 66 {
         return None;
     }
     let expect = parse_hex64(&body[..64])?;
-    if body[64] != b' ' || (body[65] != b' ' && body[65] != b'*') {
+    if !is_white(body[64]) {
         return None;
     }
-    let name = decode_name(&body[66..], escaped, dec)?;
+    let mut q = 65usize;
+    let rem = body.len() - q;
+    if rem == 1 || (body[q] != b' ' && body[q] != b'*') {
+        if *bsd_reversed == 0 {
+            return None;
+        }
+        *bsd_reversed = 1;
+    } else if *bsd_reversed != 1 {
+        *bsd_reversed = 0;
+        q += 1;
+    }
+    let name = decode_name(&body[q..], escaped, dec)?;
     Some(ParsedLine { name, expect })
 }
 
 struct ListCounts {
     parsed: usize,
     malformed: usize,
+    bsd_reversed: i8,
 }
 
 fn list_line(
@@ -472,8 +517,15 @@ fn list_line(
     st: &mut Stats,
     lc: &mut ListCounts,
 ) {
+    if line.first() == Some(&b'#') {
+        return;
+    }
     let mut dec = [0u8; 2048];
-    let parsed = if overflow { None } else { parse_check_line(line, &mut dec) };
+    let parsed = if overflow {
+        None
+    } else {
+        parse_check_line(line, &mut dec, &mut lc.bsd_reversed)
+    };
     let p = match parsed {
         Some(p) => {
             lc.parsed += 1;
@@ -495,14 +547,15 @@ fn list_line(
         Err(HErr::Missing) if o.ignore_missing => {}
         Err(e) => {
             st.unreadable += 1;
+            diag(out, p.name, e);
             if !o.status {
-                diag(out, p.name, e);
                 putb(out, p.name);
                 puts(out, ": FAILED open or read\n");
             }
         }
         Ok(actual) => {
             if actual == p.expect {
+                st.matched = true;
                 if !o.status && !o.quiet {
                     putb(out, p.name);
                     puts(out, ": OK\n");
@@ -592,13 +645,13 @@ fn finish_list(
     }
     st.malformed = lc.malformed;
     if !o.status {
-        if st.mismatch > 0 {
+        if st.malformed > 0 {
             puts(out, "sha256sum: WARNING: ");
-            put_usize(out, st.mismatch);
-            if st.mismatch == 1 {
-                puts(out, " computed checksum did NOT match\n");
+            put_usize(out, st.malformed);
+            if st.malformed == 1 {
+                puts(out, " line is improperly formatted\n");
             } else {
-                puts(out, " computed checksums did NOT match\n");
+                puts(out, " lines are improperly formatted\n");
             }
         }
         if st.unreadable > 0 {
@@ -610,17 +663,25 @@ fn finish_list(
                 puts(out, " listed files could not be read\n");
             }
         }
-        if st.malformed > 0 {
+        if st.mismatch > 0 {
             puts(out, "sha256sum: WARNING: ");
-            put_usize(out, st.malformed);
-            if st.malformed == 1 {
-                puts(out, " line is improperly formatted\n");
+            put_usize(out, st.mismatch);
+            if st.mismatch == 1 {
+                puts(out, " computed checksum did NOT match\n");
             } else {
-                puts(out, " lines are improperly formatted\n");
+                puts(out, " computed checksums did NOT match\n");
             }
         }
+        if o.ignore_missing && !st.matched {
+            puts(out, "sha256sum: ");
+            putb(out, list_name);
+            puts(out, ": no file was verified\n");
+        }
     }
-    st.mismatch == 0 && st.unreadable == 0 && !(o.strict && st.malformed > 0)
+    st.matched
+        && st.mismatch == 0
+        && st.unreadable == 0
+        && (!o.strict || st.malformed == 0)
 }
 
 fn check_list(
@@ -631,20 +692,21 @@ fn check_list(
     out: &mut dyn Sink,
     o: &Opts,
 ) -> bool {
-    let mut st = Stats { mismatch: 0, unreadable: 0, malformed: 0 };
+    let mut st = Stats { matched: false, mismatch: 0, unreadable: 0, malformed: 0 };
     let mut lb = LineBuf::new();
-    let mut lc = ListCounts { parsed: 0, malformed: 0 };
+    let mut lc = ListCounts { parsed: 0, malformed: 0, bsd_reversed: -1 };
     if use_stdin {
+        let dname: &[u8] = b"'standard input'";
         let mut buf = [0u8; fs::IO_MAX];
         loop {
             let n = stdin.read(&mut buf);
             if n == 0 {
                 break;
             }
-            lb.feed(&buf[..n], list_name, o, shell, stdin, out, &mut st, &mut lc);
+            lb.feed(&buf[..n], dname, o, shell, stdin, out, &mut st, &mut lc);
         }
-        lb.finish(list_name, o, shell, stdin, out, &mut st, &mut lc);
-        return finish_list(list_name, true, o, out, &mut st, &lc);
+        lb.finish(dname, o, shell, stdin, out, &mut st, &mut lc);
+        return finish_list(dname, false, o, out, &mut st, &lc);
     }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(list_name, &mut abs);

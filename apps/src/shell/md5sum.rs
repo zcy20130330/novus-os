@@ -491,16 +491,40 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Opt
 
 /* ---- checksum-list verification ------------------------------------ */
 
-struct Stats {
-    matched: usize,
+struct CheckStats {
+    /// True once at least one line parsed and its computed digest matched.
+    matched: bool,
     mismatch: usize,
     unreadable: usize,
     malformed: usize,
+    properly_formatted: bool,
+    /// GNU `split_3` records whether the first well-formed classic line used
+    /// the one-space "BSD reversed" spelling; mixing the two layouts in one
+    /// list is rejected instead of guessing whether a leading space belongs
+    /// to the file name.
+    bsd_reversed: i8,
+}
+
+impl CheckStats {
+    fn new() -> CheckStats {
+        CheckStats {
+            matched: false,
+            mismatch: 0,
+            unreadable: 0,
+            malformed: 0,
+            properly_formatted: false,
+            bsd_reversed: -1,
+        }
+    }
 }
 
 struct ParsedLine<'a> {
     name: &'a [u8],
     expect: [u8; 16],
+}
+
+fn is_white(c: u8) -> bool {
+    c == b' ' || c == b'\t'
 }
 
 /// Decode GNU's `\\` and `\n` name escapes. Returns `None` when the decoded
@@ -544,38 +568,88 @@ fn decode_name<'a>(raw: &'a [u8], escaped: bool, dec: &'a mut [u8; 2048]) -> Opt
 fn parse_check_line<'a>(
     line: &'a [u8],
     dec: &'a mut [u8; 2048],
+    bsd_reversed: &mut i8,
 ) -> Option<ParsedLine<'a>> {
-    let (escaped, body) = if line.first() == Some(&b'\\') {
-        (true, &line[1..])
+    /* GNU skips leading blanks before checking for the escaping backslash or
+     * the digest (`   hash  name` is accepted). */
+    let mut i = 0usize;
+    while i < line.len() && is_white(line[i]) {
+        i += 1;
+    }
+    let escaped = if i < line.len() && line[i] == b'\\' {
+        i += 1;
+        true
     } else {
-        (false, line)
+        false
     };
-    /* BSD tag form: "MD5 (name) = <hex>" */
-    if body.len() >= 5 && &body[..5] == b"MD5 (" {
-        let mut p = body.len();
-        while p > 0 {
-            p -= 1;
-            if body[p] == b')' && p + 4 <= body.len() && &body[p + 1..p + 4] == b" = " {
-                let hex = &body[p + 4..];
-                if hex.len() != 32 {
-                    return None;
+    let body = &line[i..];
+
+    /* BSD tag form: "MD5 (name) = <hex>" (the space after MD5 is optional). */
+    if body.len() >= 3 && &body[..3] == b"MD5" {
+        let mut j = 3usize;
+        if j < body.len() && body[j] == b' ' {
+            j += 1;
+        }
+        if j < body.len() && body[j] == b'(' {
+            let name_start = j + 1;
+            /* Find the last ')' so file names containing ')' still parse. */
+            let mut p = body.len();
+            let mut close = None;
+            while p > name_start {
+                p -= 1;
+                if body[p] == b')' {
+                    close = Some(p);
+                    break;
                 }
-                let expect = parse_hex32(hex)?;
-                let name = decode_name(&body[5..p], escaped, dec)?;
-                return Some(ParsedLine { name, expect });
             }
+            let p = close?;
+            let name = decode_name(&body[name_start..p], escaped, dec)?;
+            let mut q = p + 1;
+            while q < body.len() && is_white(body[q]) {
+                q += 1;
+            }
+            if q >= body.len() || body[q] != b'=' {
+                return None;
+            }
+            q += 1;
+            while q < body.len() && is_white(body[q]) {
+                q += 1;
+            }
+            let hex = &body[q..];
+            if hex.len() != 32 {
+                return None;
+            }
+            let expect = parse_hex32(hex)?;
+            return Some(ParsedLine { name, expect });
         }
         return None;
     }
-    /* GNU classic form: "<32 hex><space><space|*><name>" */
+
+    /* GNU classic form.  After the hex digest exactly one whitespace byte is
+     * the separator.  A following ' ' or '*' is the text/binary indicator and
+     * is consumed unless the first line established the one-space "BSD
+     * reversed" layout; otherwise the name starts immediately after the first
+     * whitespace (so a filename with no leading space works with just one
+     * space after the digest). */
     if body.len() < 34 {
         return None;
     }
     let expect = parse_hex32(&body[..32])?;
-    if body[32] != b' ' || (body[33] != b' ' && body[33] != b'*') {
+    if !is_white(body[32]) {
         return None;
     }
-    let name = decode_name(&body[34..], escaped, dec)?;
+    let mut q = 33usize;
+    let rem = body.len() - q;
+    if rem == 1 || (body[q] != b' ' && body[q] != b'*') {
+        if *bsd_reversed == 0 {
+            return None;
+        }
+        *bsd_reversed = 1;
+    } else if *bsd_reversed != 1 {
+        *bsd_reversed = 0;
+        q += 1;
+    }
+    let name = decode_name(&body[q..], escaped, dec)?;
     Some(ParsedLine { name, expect })
 }
 
@@ -588,10 +662,18 @@ fn list_line(
     shell: &mut Shell,
     stdin: &mut Stdin,
     out: &mut dyn Sink,
-    st: &mut Stats,
+    st: &mut CheckStats,
 ) {
+    /* Comment lines start with '#' in column one and are ignored entirely. */
+    if line.first() == Some(&b'#') {
+        return;
+    }
     let mut dec = [0u8; 2048];
-    let parsed = if overflow { None } else { parse_check_line(line, &mut dec) };
+    let parsed = if overflow {
+        None
+    } else {
+        parse_check_line(line, &mut dec, &mut st.bsd_reversed)
+    };
     let p = match parsed {
         Some(p) => p,
         None => {
@@ -606,19 +688,22 @@ fn list_line(
             return;
         }
     };
+    st.properly_formatted = true;
     match hash_named(shell, p.name, stdin, false) {
         Err(HErr::Missing) if o.ignore_missing => {}
         Err(e) => {
             st.unreadable += 1;
+            /* Even --status still reports why a listed file could not be
+             * opened; it only suppresses the verification summary lines. */
+            diag(out, p.name, e);
             if !o.status {
-                diag(out, p.name, e);
                 putb(out, p.name);
                 puts(out, ": FAILED open or read\n");
             }
         }
         Ok(actual) => {
             if actual == p.expect {
-                st.matched += 1;
+                st.matched = true;
                 if !o.status && !o.quiet {
                     putb(out, p.name);
                     puts(out, ": OK\n");
@@ -647,7 +732,7 @@ impl LineBuf {
     }
 
     fn emit(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
-            out: &mut dyn Sink, st: &mut Stats) {
+            out: &mut dyn Sink, st: &mut CheckStats) {
         self.lineno += 1;
         let mut n = self.len;
         if n > 0 && self.buf[n - 1] == b'\r' {
@@ -660,7 +745,7 @@ impl LineBuf {
     }
 
     fn feed(&mut self, chunk: &[u8], list_name: &[u8], o: &Opts, shell: &mut Shell,
-            stdin: &mut Stdin, out: &mut dyn Sink, st: &mut Stats) {
+            stdin: &mut Stdin, out: &mut dyn Sink, st: &mut CheckStats) {
         let mut i = 0usize;
         while i < chunk.len() {
             let b = chunk[i];
@@ -677,11 +762,65 @@ impl LineBuf {
     }
 
     fn finish(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
-              out: &mut dyn Sink, st: &mut Stats) {
+              out: &mut dyn Sink, st: &mut CheckStats) {
         if self.len != 0 || self.overflow {
             self.emit(list_name, o, shell, stdin, out, st);
         }
     }
+}
+
+fn check_finish(
+    list_name: &[u8],
+    o: &Opts,
+    out: &mut dyn Sink,
+    st: &CheckStats,
+) -> bool {
+    if !st.properly_formatted {
+        /* GNU reports this even under --status/--quiet: the list itself was
+         * unusable, so silence would hide why the checksum run failed. */
+        puts(out, "md5sum: ");
+        putb(out, list_name);
+        puts(out, ": no properly formatted MD5 checksum lines found\n");
+        return false;
+    }
+    if !o.status {
+        if st.malformed > 0 {
+            puts(out, "md5sum: WARNING: ");
+            put_usize(out, st.malformed);
+            if st.malformed == 1 {
+                puts(out, " line is improperly formatted\n");
+            } else {
+                puts(out, " lines are improperly formatted\n");
+            }
+        }
+        if st.unreadable > 0 {
+            puts(out, "md5sum: WARNING: ");
+            put_usize(out, st.unreadable);
+            if st.unreadable == 1 {
+                puts(out, " listed file could not be read\n");
+            } else {
+                puts(out, " listed files could not be read\n");
+            }
+        }
+        if st.mismatch > 0 {
+            puts(out, "md5sum: WARNING: ");
+            put_usize(out, st.mismatch);
+            if st.mismatch == 1 {
+                puts(out, " computed checksum did NOT match\n");
+            } else {
+                puts(out, " computed checksums did NOT match\n");
+            }
+        }
+        if o.ignore_missing && !st.matched {
+            puts(out, "md5sum: ");
+            putb(out, list_name);
+            puts(out, ": no file was verified\n");
+        }
+    }
+    st.matched
+        && st.mismatch == 0
+        && st.unreadable == 0
+        && (!o.strict || st.malformed == 0)
 }
 
 fn check_list(
@@ -691,20 +830,21 @@ fn check_list(
     stdin: &mut Stdin,
     out: &mut dyn Sink,
     o: &Opts,
-    st: &mut Stats,
 ) -> bool {
     let mut lb = LineBuf::new();
+    let mut st = CheckStats::new();
     if use_stdin {
+        let dname: &[u8] = b"'standard input'";
         let mut buf = [0u8; fs::IO_MAX];
         loop {
             let n = stdin.read(&mut buf);
             if n == 0 {
                 break;
             }
-            lb.feed(&buf[..n], list_name, o, shell, stdin, out, st);
+            lb.feed(&buf[..n], dname, o, shell, stdin, out, &mut st);
         }
-        lb.finish(list_name, o, shell, stdin, out, st);
-        return true;
+        lb.finish(dname, o, shell, stdin, out, &mut st);
+        return check_finish(dname, o, out, &st);
     }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(list_name, &mut abs);
@@ -743,13 +883,14 @@ fn check_list(
         if r == 0 {
             break;
         }
-        lb.feed(&buf[..r as usize], list_name, o, shell, stdin, out, st);
-    }
-    if ok {
-        lb.finish(list_name, o, shell, stdin, out, st);
+        lb.feed(&buf[..r as usize], list_name, o, shell, stdin, out, &mut st);
     }
     fs::close(fd);
-    ok
+    if !ok {
+        return false;
+    }
+    lb.finish(list_name, o, shell, stdin, out, &mut st);
+    check_finish(list_name, o, out, &st)
 }
 
 pub(super) fn cmd_md5sum(
@@ -817,10 +958,9 @@ pub(super) fn cmd_md5sum(
         puts(out, "Try 'md5sum --help' for more information.\n");
         return 1;
     }
-    let mut st = Stats { matched: 0, mismatch: 0, unreadable: 0, malformed: 0 };
     let mut list_err = false;
     if nops == 0 {
-        if !check_list(b"-", true, shell, stdin, out, &o, &mut st) {
+        if !check_list(b"-", true, shell, stdin, out, &o) {
             list_err = true;
         }
     } else {
@@ -828,46 +968,11 @@ pub(super) fn cmd_md5sum(
         while k < nops {
             let name = cmd.argv[ops[k]];
             let use_stdin = name == b"-";
-            if !check_list(name, use_stdin, shell, stdin, out, &o, &mut st) {
+            if !check_list(name, use_stdin, shell, stdin, out, &o) {
                 list_err = true;
             }
             k += 1;
         }
     }
-
-    if !o.status {
-        if st.mismatch > 0 {
-            puts(out, "md5sum: WARNING: ");
-            put_usize(out, st.mismatch);
-            if st.mismatch == 1 {
-                puts(out, " computed checksum did NOT match\n");
-            } else {
-                puts(out, " computed checksums did NOT match\n");
-            }
-        }
-        if st.unreadable > 0 {
-            puts(out, "md5sum: WARNING: ");
-            put_usize(out, st.unreadable);
-            if st.unreadable == 1 {
-                puts(out, " listed file could not be read\n");
-            } else {
-                puts(out, " listed files could not be read\n");
-            }
-        }
-        if st.malformed > 0 {
-            puts(out, "md5sum: WARNING: ");
-            put_usize(out, st.malformed);
-            if st.malformed == 1 {
-                puts(out, " line is improperly formatted\n");
-            } else {
-                puts(out, " lines are improperly formatted\n");
-            }
-        }
-    }
-
-    if list_err || st.mismatch > 0 || st.unreadable > 0 || (o.strict && st.malformed > 0) {
-        1
-    } else {
-        0
-    }
+    if list_err { 1 } else { 0 }
 }

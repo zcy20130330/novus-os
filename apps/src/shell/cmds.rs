@@ -5441,6 +5441,40 @@ fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
         if a.len() < 2 || a[0] != b'-' {
             continue;
         }
+        if a.len() > 2 && a[1] == b'-' {
+            /* GNU long spellings: --lines/--words/--bytes/--chars/
+             * --max-line-length.  Previously every one fell into the
+             * single-letter loop and was refused as "invalid option '--'". */
+            let name = &a[2..];
+            let (l, w, m, c, big_l) = if name == b"lines" {
+                (true, false, false, false, false)
+            } else if name == b"words" {
+                (false, true, false, false, false)
+            } else if name == b"bytes" {
+                (false, false, false, true, false)
+            } else if name == b"chars" {
+                (false, false, true, false, false)
+            } else if name == b"max-line-length" {
+                (false, false, false, false, true)
+            } else {
+                puts(out, "wc: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(WC_USAGE);
+                return Err(2);
+            };
+            mask |= 1u64 << k;
+            if !explicit {
+                sel = WcSel { lines: false, words: false, chars: false, bytes: false, max_line: false };
+                explicit = true;
+            }
+            sel.lines |= l;
+            sel.words |= w;
+            sel.chars |= m;
+            sel.bytes |= c;
+            sel.max_line |= big_l;
+            continue;
+        }
         let (mut l, mut w, mut m, mut c, mut big_l) = (false, false, false, false, false);
         for &ch in a[1..].iter() {
             match ch {

@@ -1739,6 +1739,14 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("tree", "tree /dir", "/dir\n  sub\n    x.txt\n  y.md\n");
     h.expect_out("head.tail.pipe", "head -n 2 /c.txt | tail -n 1", "line2\n");
     h.expect_out("wc.pipe", "cat /c.txt | wc -c", "24\n");
+    h.expect_out("wc.long_lines", "wc --lines /c.txt", "4 /c.txt\n");
+    h.expect_out("wc.long_words", "wc --words /c.txt", "4 /c.txt\n");
+    h.expect_out("wc.long_bytes", "wc --bytes /c.txt", "24 /c.txt\n");
+    h.expect_out("wc.long_chars", "wc --chars /c.txt", "24 /c.txt\n");
+    h.expect_out("wc.long_max_line", "wc --max-line-length /c.txt", "5 /c.txt\n");
+    h.expect_out("wc.long_combo", "wc --lines --words /c.txt", "4 4 /c.txt\n");
+    h.expect_out("wc.long_after_file", "wc /c.txt --bytes", "24 /c.txt\n");
+    h.expect("wc.long_bad", "wc --bogus /c.txt", 2, "wc: unrecognized option '--bogus'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
 }
 
 /// Odds and ends the shell promises: globbing, status shortcuts, cd/pwd,
@@ -6256,15 +6264,32 @@ fn test_shell_posix_497(h: &mut Harness) {
     h.expect("md5.check_changed_status", "md5sum -c --status /mlist", 1, "");
     h.expect("md5.check_plural_setup", "printf 'a' > /ma1; printf 'b' > /ma2; md5sum /ma1 /ma2 > /mm2; printf 'x' > /ma1; printf 'y' > /ma2; md5sum -c /mm2", 1, "/ma1: FAILED\n/ma2: FAILED\nmd5sum: WARNING: 2 computed checksums did NOT match\n");
     h.expect("md5.check_gone", "printf 'd41d8cd98f00b204e9800998ecf8427e  /gone497\\n' > /mgone; md5sum -c /mgone", 1, "md5sum: /gone497: no such file\n/gone497: FAILED open or read\nmd5sum: WARNING: 1 listed file could not be read\n");
-    h.expect("md5.check_gone_ignore", "md5sum -c --ignore-missing /mgone", 0, "");
+    h.expect("md5.check_gone_ignore", "md5sum -c --ignore-missing /mgone", 1, "md5sum: /mgone: no file was verified\n");
     h.expect("md5.check_gone_ignore_mix", "printf 'd41d8cd98f00b204e9800998ecf8427e  /gone497\\n0cc175b9c0f1b6a831c399e269772661  /m1\\n' > /mgi; md5sum -c --ignore-missing /mgi", 0, "/m1: OK\n");
 
     /* ---- md5sum -c: malformed lines and warn/strict ----------------- */
-    h.expect("md5.check_malformed", "printf 'not a checksum\\n' > /mbad; md5sum -c /mbad", 0, "md5sum: WARNING: 1 line is improperly formatted\n");
-    h.expect("md5.check_malformed_strict", "md5sum -c --strict /mbad", 1, "md5sum: WARNING: 1 line is improperly formatted\n");
-    h.expect("md5.check_malformed_warn", "md5sum -c --warn /mbad", 0, "md5sum: /mbad: 1: improperly formatted MD5 checksum line\nmd5sum: WARNING: 1 line is improperly formatted\n");
-    h.expect("md5.check_malformed_warn_short", "md5sum -c -w /mbad", 0, "md5sum: /mbad: 1: improperly formatted MD5 checksum line\nmd5sum: WARNING: 1 line is improperly formatted\n");
-    h.expect("md5.check_malformed_status", "md5sum -c --status --strict /mbad", 1, "");
+    h.expect("md5.check_malformed", "printf 'not a checksum\\n' > /mbad; md5sum -c /mbad", 1, "md5sum: /mbad: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_malformed_strict", "md5sum -c --strict /mbad", 1, "md5sum: /mbad: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_malformed_warn", "md5sum -c --warn /mbad", 1, "md5sum: /mbad: 1: improperly formatted MD5 checksum line\nmd5sum: /mbad: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_malformed_warn_short", "md5sum -c -w /mbad", 1, "md5sum: /mbad: 1: improperly formatted MD5 checksum line\nmd5sum: /mbad: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_malformed_status", "md5sum -c --status --strict /mbad", 1, "md5sum: /mbad: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_empty_list", "printf '' > /mempty; md5sum -c /mempty", 1, "md5sum: /mempty: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_comment_only", "printf '# just a comment\\n' > /mconly; md5sum -c /mconly", 1, "md5sum: /mconly: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_comment_skip", "printf '# note\\n900150983cd24fb0d6963f7d28e17f72  /m3\\n' > /mcm; md5sum -c /mcm", 0, "/m3: OK\n");
+    h.expect("md5.check_leading_space", "printf '  900150983cd24fb0d6963f7d28e17f72  /m3\\n' > /mlead; md5sum -c /mlead", 0, "/m3: OK\n");
+    h.expect("md5.check_one_space", "printf '900150983cd24fb0d6963f7d28e17f72 /m3\\n' > /mone; md5sum -c /mone", 0, "/m3: OK\n");
+    h.expect("md5.check_tab_separator", "printf '900150983cd24fb0d6963f7d28e17f72\\t/m3\\n' > /mtab; md5sum -c /mtab", 0, "/m3: OK\n");
+    h.expect("md5.check_tab_indicator", "printf '900150983cd24fb0d6963f7d28e17f72\\t /m3\\n' > /mtabi; md5sum -c /mtabi", 0, "/m3: OK\n");
+    h.expect("md5.check_star_separator", "printf '900150983cd24fb0d6963f7d28e17f72 */m3\\n' > /mstar; md5sum -c /mstar", 0, "/m3: OK\n");
+    h.expect("md5.check_escaped_digest", "printf '\\\\900150983cd24fb0d6963f7d28e17f72  /m3\\n' > /mesc; md5sum -c /mesc", 0, "/m3: OK\n");
+    h.expect("md5.check_bsd_tabs", "printf 'MD5 (/m3)\\t=\\t900150983cd24fb0d6963f7d28e17f72\\n' > /mbsdt; md5sum -c /mbsdt", 0, "/m3: OK\n");
+    h.expect("md5.check_bsd_nospace", "printf 'MD5(/m3) = 900150983cd24fb0d6963f7d28e17f72\\n' > /mbsdn; md5sum -c /mbsdn", 0, "/m3: OK\n");
+    h.expect("md5.check_mixed_layout_reject", "printf '900150983cd24fb0d6963f7d28e17f72 /m3\\n900150983cd24fb0d6963f7d28e17f72  /m3\\n' > /mmixl; md5sum -c /mmixl", 1, "/m3: OK\nmd5sum:  /m3: no such file\n /m3: FAILED open or read\nmd5sum: WARNING: 1 listed file could not be read\n");
+    h.expect("md5.check_stdin_bad_warn", "printf 'bad\\n' | md5sum -c --warn", 1, "md5sum: 'standard input': 1: improperly formatted MD5 checksum line\nmd5sum: 'standard input': no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_multi_list_summary", "printf 'bad1\\n' > /ml1; printf 'bad2\\nbad3\\n' > /ml2; md5sum -c /ml1 /ml2", 1, "md5sum: /ml1: no properly formatted MD5 checksum lines found\nmd5sum: /ml2: no properly formatted MD5 checksum lines found\n");
+    h.expect("md5.check_status_unreadable_diag", "printf 'd41d8cd98f00b204e9800998ecf8427e  /mstatusgone\\n' > /msgone; md5sum -c --status /msgone", 1, "md5sum: /mstatusgone: no such file\n");
+    h.expect("md5.check_ignore_missing_no_verified", "printf 'd41d8cd98f00b204e9800998ecf8427e  /mgone560\\n' > /mgnv; md5sum -c --ignore-missing /mgnv", 1, "md5sum: /mgnv: no file was verified\n");
+    h.expect("md5.check_ignore_missing_status_silent", "md5sum -c --status --ignore-missing /mgnv", 1, "");
     h.expect("md5.check_mixed_lines", "printf '900150983cd24fb0d6963f7d28e17f72  /m3\\nbad1\\nbad2\\n' > /mmix; md5sum -c /mmix", 0, "/m3: OK\nmd5sum: WARNING: 2 lines are improperly formatted\n");
     h.expect("md5.check_mixed_warn", "md5sum -c --warn /mmix", 0, "/m3: OK\nmd5sum: /mmix: 2: improperly formatted MD5 checksum line\nmd5sum: /mmix: 3: improperly formatted MD5 checksum line\nmd5sum: WARNING: 2 lines are improperly formatted\n");
     h.expect("md5.check_list_missing", "md5sum -c /nolist497", 1, "md5sum: /nolist497: no such file\n");
@@ -6526,7 +6551,8 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha.check_changed_status", "sha256sum -c --status /qlist", 1, "");
     h.expect("sha.check_plural_setup", "printf 'a' > /qa1; printf 'b' > /qa2; sha256sum /qa1 /qa2 > /qm2; printf 'x' > /qa1; printf 'y' > /qa2; sha256sum -c /qm2", 1, "/qa1: FAILED\n/qa2: FAILED\nsha256sum: WARNING: 2 computed checksums did NOT match\n");
     h.expect("sha.check_gone", "printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /gone500\\n' > /qgone; sha256sum -c /qgone", 1, "sha256sum: /gone500: no such file\n/gone500: FAILED open or read\nsha256sum: WARNING: 1 listed file could not be read\n");
-    h.expect("sha.check_gone_ignore", "sha256sum -c --ignore-missing /qgone", 0, "");
+    h.expect("sha.check_gone_ignore", "sha256sum -c --ignore-missing /qgone", 1, "sha256sum: /qgone: no file was verified\n");
+    h.expect("sha.check_ignore_missing_status_silent", "sha256sum -c --status --ignore-missing /qgone", 1, "");
     h.expect("sha.check_gone_ignore_mix", "printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /gone500\\nca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  /q1\\n' > /qgi; sha256sum -c --ignore-missing /qgi", 0, "/q1: OK\n");
 
     /* ---- sha256sum -c: malformed lists and warn/strict -------------- */
@@ -6538,9 +6564,21 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("sha.check_empty_list", "printf '' > /qempty; sha256sum -c /qempty", 1, "sha256sum: /qempty: no properly formatted SHA256 checksum lines found\n");
     h.expect("sha.check_empty_stdin", "printf '' | sha256sum -c", 1, "sha256sum: 'standard input': no properly formatted SHA256 checksum lines found\n");
     h.expect("sha.check_bad_stdin", "printf 'not a checksum\\n' | sha256sum -c", 1, "sha256sum: 'standard input': no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_bad_stdin_warn", "printf 'not a checksum\\n' | sha256sum -c --warn", 1, "sha256sum: 'standard input': 1: improperly formatted SHA256 checksum line\nsha256sum: 'standard input': no properly formatted SHA256 checksum lines found\n");
     h.expect("sha.check_mixed_lines", "sha256sum /q1 > /qmix; printf 'bad1\\nbad2\\n' >> /qmix; sha256sum -c /qmix", 0, "/q1: OK\nsha256sum: WARNING: 2 lines are improperly formatted\n");
     h.expect("sha.check_mixed_warn", "sha256sum -c --warn /qmix", 0, "/q1: OK\nsha256sum: /qmix: 2: improperly formatted SHA256 checksum line\nsha256sum: /qmix: 3: improperly formatted SHA256 checksum line\nsha256sum: WARNING: 2 lines are improperly formatted\n");
     h.expect("sha.check_mixed_strict", "sha256sum -c --strict /qmix", 1, "/q1: OK\nsha256sum: WARNING: 2 lines are improperly formatted\n");
+    h.expect("sha.check_comment_skip", "printf 'abc' > /qabc; printf '# note\\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /qabc\\n' > /qcm; sha256sum -c /qcm", 0, "/qabc: OK\n");
+    h.expect("sha.check_comment_only", "printf '# just a comment\\n' > /qc; sha256sum -c /qc", 1, "sha256sum: /qc: no properly formatted SHA256 checksum lines found\n");
+    h.expect("sha.check_leading_space", "printf 'abc' > /qabc; printf '   ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /qabc\\n' > /ql; sha256sum -c /ql", 0, "/qabc: OK\n");
+    h.expect("sha.check_one_space", "printf 'abc' > /qabc; printf 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad /qabc\\n' > /qos; sha256sum -c /qos", 0, "/qabc: OK\n");
+    h.expect("sha.check_tab_separator", "printf 'abc' > /qabc; printf 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\\t/qabc\\n' > /qt; sha256sum -c /qt", 0, "/qabc: OK\n");
+    h.expect("sha.check_star_separator", "printf 'abc' > /qabc; printf 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad */qabc\\n' > /qs; sha256sum -c /qs", 0, "/qabc: OK\n");
+    h.expect("sha.check_escaped_digest", "printf 'abc' > /qabc; printf '\\\\ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /qabc\\n' > /qe; sha256sum -c /qe", 0, "/qabc: OK\n");
+    h.expect("sha.check_bsd_tabs", "printf 'abc' > /qabc; printf 'SHA256 (/qabc)\\t=\\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\\n' > /qbt; sha256sum -c /qbt", 0, "/qabc: OK\n");
+    h.expect("sha.check_bsd_nospace", "printf 'abc' > /qabc; printf 'SHA256(/qabc) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\\n' > /qbn; sha256sum -c /qbn", 0, "/qabc: OK\n");
+    h.expect("sha.check_mixed_layout_reject", "printf 'abc' > /qabc; printf 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad /qabc\\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /qabc\\n' > /qmxl; sha256sum -c /qmxl", 1, "/qabc: OK\nsha256sum:  /qabc: no such file\n /qabc: FAILED open or read\nsha256sum: WARNING: 1 listed file could not be read\n");
+    h.expect("sha.check_status_unreadable_diag", "printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /qstatusgone\\n' > /qsgone; sha256sum -c --status /qsgone", 1, "sha256sum: /qstatusgone: no such file\n");
     h.expect("sha.check_two_bad_lists", "sha256sum -c /qbad /qempty", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\nsha256sum: /qempty: no properly formatted SHA256 checksum lines found\n");
     h.expect("sha.check_bad_and_good_lists", "sha256sum -c /qbad /qlist", 1, "sha256sum: /qbad: no properly formatted SHA256 checksum lines found\n/q3: FAILED\nsha256sum: WARNING: 1 computed checksum did NOT match\n");
     h.expect("sha.check_list_missing", "sha256sum -c /nolist500", 1, "sha256sum: /nolist500: no such file\n");
