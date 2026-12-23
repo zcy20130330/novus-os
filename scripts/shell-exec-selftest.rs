@@ -1245,6 +1245,7 @@ fn main() {
     test_shell_posix_547(&mut h);
     test_shell_posix_548(&mut h);
     test_shell_posix_549(&mut h);
+    test_shell_posix_550(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -9522,6 +9523,73 @@ fn test_shell_posix_549(h: &mut Harness) {
     h.expect("sedref0.amp_equal", "printf 'abc\\n' | sed 's/.*/\\0=&/'", 0, "abc=abc\n");
     h.expect("sedref0.twice_global", "printf 'ab\\n' | sed 's/\\(.\\)/\\0\\0/g'", 0, "aabb\n");
     h.expect("sedref0.escaped_backslash_zero", "printf 'a\\n' | sed 's/a/\\\\0/'", 0, "\\0\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_550(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    h.expect("sed550.bad_ref1_no_group", "printf 'a\\n' | sed 's/a/\\1/'", 1, "sed: invalid reference \\1 on `s' command's RHS\n");
+    h.expect("sed550.bad_ref2_one_group", "printf 'a\\n' | sed 's/\\(a\\)/\\2/'", 1, "sed: invalid reference \\2 on `s' command's RHS\n");
+    h.expect("sed550.bad_ref9_ere", "printf 'a\\n' | sed -E 's/(a)/\\9/'", 1, "sed: invalid reference \\9 on `s' command's RHS\n");
+    h.expect("sed550.bad_ref1_ere", "printf 'a\\n' | sed -E 's/(a)/\\2/'", 1, "sed: invalid reference \\2 on `s' command's RHS\n");
+    h.expect("sed550.ref_group1_ok", "printf 'a\\n' | sed 's/\\(a\\)/\\1/'", 0, "a\n");
+    h.expect("sed550.ref_then_literal_digit", "printf 'a\\n' | sed 's/\\(a\\)/\\10/'", 0, "a0\n");
+    h.expect("sed550.ref_alt_capture", "printf 'b\\n' | sed 's/\\(a\\)\\|b/\\1/'", 0, "\n");
+    h.expect("sed550.ref_escaped_slash1", "printf 'a\\n' | sed 's/a/\\\\1/'", 0, "\\1\n");
+    h.expect("sed550.ref_hex_literal", "printf 'a\\n' | sed 's/a/\\x31/'", 0, "1\n");
+    h.expect("sed550.a_multi_spaces", "printf 'a\\nb\\n' | sed '1a  hi'", 0, "a\nhi\nb\n");
+    h.expect("sed550.a_space_tab", "printf 'a\\nb\\n' | sed '1a \thi'", 0, "a\nhi\nb\n");
+    h.expect("sed550.a_tabs", "printf 'a\\nb\\n' | sed '1a\t\tx'", 0, "a\nx\nb\n");
+    h.expect("sed550.a_escaped_space", "printf 'a\\nb\\n' | sed '1a\\ hi'", 0, "a\n hi\nb\n");
+    h.expect("sed550.a_space_then_escaped_space", "printf 'a\\nb\\n' | sed '1a \\ hi'", 0, "a\n hi\nb\n");
+    h.expect("sed550.a_space_then_escaped_text", "printf 'a\\nb\\n' | sed '1a \\hi'", 0, "a\nhi\nb\n");
+    h.expect("sed550.i_multi_spaces", "printf 'a\\nb\\n' | sed '1i   x'", 0, "x\na\nb\n");
+    h.expect("sed550.c_multi_spaces", "printf 'a\\nb\\n' | sed '1c   x'", 0, "x\nb\n");
+    h.expect("sed550.a_missing_text", "printf 'a\\n' | sed '1a  '", 1, "sed: expected \\ after `a', `c' or `i'\n");
+    h.expect("sed550.i_missing_text", "printf 'a\\n' | sed '1i'", 1, "sed: expected \\ after `a', `c' or `i'\n");
+    h.expect("sed550.c_missing_text", "printf 'a\\n' | sed '1c'", 1, "sed: expected \\ after `a', `c' or `i'\n");
+    h.expect("sed550.y_tail_p_error", "printf 'ab\\n' | sed 'y/ab/xy/p'", 1, "sed: extra characters after command\n");
+    h.expect("sed550.y_tail_space_p_error", "printf 'ab\\n' | sed 'y/ab/xy/ p'", 1, "sed: extra characters after command\n");
+    h.expect("sed550.y_semicolon_p", "printf 'ab\\n' | sed 'y/ab/xy/;p'", 0, "xy\nxy\n");
+    h.expect("sed550.y_space_semicolon_p", "printf 'ab\\n' | sed 'y/ab/xy/ ;p'", 0, "xy\nxy\n");
+    h.expect("sed550.y_in_block", "printf 'ab\\n' | sed '1{y/ab/xy/}'", 0, "xy\n");
+    h.expect("sed550.y_comment", "printf 'ab\\n' | sed 'y/ab/xy/#c'", 0, "xy\n");
+    h.expect("sed550.y_raw_newline_src", "printf 'ab\\n' | sed -e 'y/' -e 'x/'", 1, "sed: unterminated `y' command\n");
+    h.expect("sed550.y_delim_newline", "printf 'ab\\n' | sed -e 'y' -e 'ab'", 1, "sed: unterminated `y' command\n");
+    h.expect("sed550.opt_express_abbrev", "printf 'a\\nb\\na\\n' | sed --express 's/a/X/'", 0, "X\nb\nX\n");
+    h.expect("sed550.opt_expr_eq_abbrev", "printf 'a\\n' | sed --exp='s/a/X/'", 0, "X\n");
+    h.expect("sed550.opt_qu_abbrev", "printf 'a\\nb\\na\\n' | sed --qu 's/a/X/p'", 0, "X\nX\n");
+    h.expect("sed550.opt_sil_abbrev", "printf 'a\\n' | sed --sil -n 's/a/X/p'", 0, "X\n");
+    h.expect("sed550.opt_reg_abbrev", "printf 'a\\nb\\na\\n' | sed --reg 's/(a|b)/X/g'", 0, "X\nX\nX\n");
+    h.expect("sed550.opt_nul_abbrev", "printf 'a\\n' | sed --nul 's/a/X/'", 0, "X\n");
+    h.expect("sed550.opt_zero_terminated", "printf 'a\\000b\\000' | sed --zero-t 's/a/X/'", 0, "X\0b\0");
+    h.expect("sed550.opt_sep_abbrev", "printf 'a\\nb\\na\\n' | sed --sep -n '$='", 0, "3\n");
+    h.expect("sed550.opt_unb_abbrev", "printf 'a\\n' | sed --unb 's/a/X/'", 0, "X\n");
+    h.expect("sed550.opt_line_len_eq", "printf 'a\\n' | sed --line-l=5 -n l", 0, "a$\n");
+    h.expect("sed550.opt_ambiguous", "printf 'a\\n' | sed --s 's/a/X/'", 1, "sed: option '--s' is ambiguous\n");
+    h.expect("sed550.opt_flag_with_arg", "printf 'a\\n' | sed --quiet=1 's/a/b/'", 1, "sed: option '--quiet' doesn't allow an argument\n");
+    h.expect("sed550.opt_help", "sed --help", 0, "usage: sed [-nErz] [-e SCRIPT] [-f FILE] [SCRIPT] [FILE...]\n");
+    h.expect("sed550.opt_version", "sed --version", 0, "sed (Novus OS nsh) 1.0\n");
+    h.expect("sed550.block_s_close", "printf 'abc\\n' | sed '1{s/a/X/}'", 0, "Xbc\n");
+    h.expect("sed550.block_s_two_blocks", "printf 'abc\\n' | sed '/a/{s/a/X/};/b/{s/b/Y/}'", 0, "XYc\n");
+    h.expect("sed550.block_s_g_close", "printf 'aaa\\n' | sed '1{s/a/X/g}'", 0, "XXX\n");
+    h.expect("sed550.block_s_nth_close", "printf 'aaa\\n' | sed '1{s/a/X/2}'", 0, "aXa\n");
+    h.expect("sed550.block_s_gp_close", "printf 'ab\\n' | sed '1{s/a/X/gp}'", 0, "Xb\nXb\n");
+    h.expect("sed550.grp_bt_single_a", "printf 'a\\n' | sed 's/\\(a*\\)\\1/<&>/'", 0, "<>a\n");
+    h.expect("sed550.grp_bt_single_aa", "printf 'aa\\n' | sed 's/\\(a*\\)\\1/<&>/'", 0, "<aa>\n");
+    h.expect("sed550.grp_bt_single_aa_x", "printf 'aa\\n' | sed 's/\\(a*\\)\\1/X/'", 0, "X\n");
+    h.expect("sed550.grp_bt_a_global", "printf 'a\\n' | sed 's/\\(a*\\)\\1/<&>/g'", 0, "<>a<>\n");
+    h.expect("sed550.grp_bt_aba_global", "printf 'aba\\n' | sed 's/\\(a*\\)\\1/X/g'", 0, "XaXbXaX\n");
+    h.expect("sed550.grp_bt_abcabc_global", "printf 'abcabc\\n' | sed 's/\\(a*\\)\\1/X/g'", 0, "XaXbXcXaXbXcX\n");
+    h.expect("sed550.grp_bt_quant_alt_aa", "printf 'aa\\n' | sed 's/\\(a\\|aa\\)*a/<&>/'", 0, "<aa>\n");
+    h.expect("sed550.grp_bt_quant_alt_aaba", "printf 'aaba\\n' | sed 's/\\(a\\|aa\\)*a/<&>/'", 0, "<aa>ba\n");
+    h.expect("sed550.grp_bt_quant_alt_aaaa_g", "printf 'aaaa\\n' | sed 's/\\(a\\|aa\\)*a/<&>/g'", 0, "<aaaa>\n");
+    h.expect("sed550.grp_bt_quant_alt_aa_g", "printf 'aa\\n' | sed 's/\\(a\\|aa\\)*a/<&>/g'", 0, "<aa>\n");
+    h.expect("sed550.grp_bt_anchor_aa", "printf 'aa\\n' | sed 's/^\\(a*\\)\\1$/X/'", 0, "X\n");
+    h.expect("sed550.grp_bt_abc_twice", "printf 'abcabc\\n' | sed 's/\\(abc\\)\\1/X/'", 0, "X\n");
 
     h.sh = Shell::new(0);
 }

@@ -92,6 +92,19 @@ const C_FILENAME: u8 = 32;
 const C_VERSION: u8 = 33;
 const C_LIST: u8 = 34;
 
+static INVALID_RHS_REF: [&str; 10] = [
+    "",
+    "invalid reference \\1 on `s' command's RHS",
+    "invalid reference \\2 on `s' command's RHS",
+    "invalid reference \\3 on `s' command's RHS",
+    "invalid reference \\4 on `s' command's RHS",
+    "invalid reference \\5 on `s' command's RHS",
+    "invalid reference \\6 on `s' command's RHS",
+    "invalid reference \\7 on `s' command's RHS",
+    "invalid reference \\8 on `s' command's RHS",
+    "invalid reference \\9 on `s' command's RHS",
+];
+
 /* address kinds */
 const A_NONE: u8 = 0;
 const A_LINE: u8 = 1;
@@ -994,6 +1007,7 @@ struct MatchState {
     steps: u32,
     ic: bool,
     ml: bool,
+    limit: usize,
 }
 
 fn lit_eq(a: u8, b: u8, ic: bool) -> bool {
@@ -1025,21 +1039,21 @@ fn class_match(prog: &ReProg, cls: u8, b: u8, ic: bool) -> bool {
 fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Caps, st: &MatchState) -> Option<usize> {
     match node.kind {
         K_LIT => {
-            if pos < line.len() && lit_eq(line[pos], node.ch, st.ic) {
+            if pos < st.limit && lit_eq(line[pos], node.ch, st.ic) {
                 Some(pos + 1)
             } else {
                 None
             }
         }
         K_ANY => {
-            if pos < line.len() && !(st.ml && line[pos] == b'\n') {
+            if pos < st.limit && !(st.ml && line[pos] == b'\n') {
                 Some(pos + 1)
             } else {
                 None
             }
         }
         K_CLASS => {
-            if pos < line.len()
+            if pos < st.limit
                 && !(st.ml && node.pad != 0 && line[pos] == b'\n')
                 && class_match(prog, node.cls, line[pos], st.ic)
             {
@@ -1083,21 +1097,21 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Ca
             if pw && !nw { Some(pos) } else { None }
         }
         K_WORD => {
-            if pos < line.len() && is_word(line[pos]) { Some(pos + 1) } else { None }
+            if pos < st.limit && is_word(line[pos]) { Some(pos + 1) } else { None }
         }
         K_NWORD => {
-            if pos < line.len() && !is_word(line[pos]) { Some(pos + 1) } else { None }
+            if pos < st.limit && !is_word(line[pos]) { Some(pos + 1) } else { None }
         }
         K_SPACE => {
-            if pos < line.len() && is_space_byte(line[pos]) { Some(pos + 1) } else { None }
+            if pos < st.limit && is_space_byte(line[pos]) { Some(pos + 1) } else { None }
         }
         K_NSPACE => {
-            if pos < line.len() && !is_space_byte(line[pos]) { Some(pos + 1) } else { None }
+            if pos < st.limit && !is_space_byte(line[pos]) { Some(pos + 1) } else { None }
         }
         K_BACKREF => {
             let (cs, ce) = caps.pair(node.group as usize)?;
             let len = ce - cs;
-            if cs > ce || ce > line.len() || pos + len > line.len() {
+            if cs > ce || ce > line.len() || pos + len > st.limit {
                 return None;
             }
             let mut i = 0usize;
@@ -1155,6 +1169,57 @@ fn match_group_once(
     best
 }
 
+fn match_group_quant_rec(
+    prog: &ReProg,
+    node: &ReNode,
+    next: u16,
+    line: &[u8],
+    pos: usize,
+    caps: Caps,
+    st: &mut MatchState,
+    depth: u32,
+    count: usize,
+    limit: usize,
+) -> Option<(usize, Caps)> {
+    if depth > 256 || st.steps == 0 {
+        return None;
+    }
+    if count < limit {
+        let saved = st.limit;
+        let mut cap = saved;
+        loop {
+            st.limit = cap;
+            let gm = match_group_once(prog, node, line, pos, caps, st, depth + 1);
+            st.limit = saved;
+            let (end, nc) = match gm {
+                Some(v) => v,
+                None => break,
+            };
+            if end == pos {
+                if ((count + 1) as u32) >= node.min {
+                    if let Some(r) = match_chain(prog, next, line, pos, nc, st, depth + 1) {
+                        return Some(r);
+                    }
+                }
+                break;
+            }
+            if let Some(r) =
+                match_group_quant_rec(prog, node, next, line, end, nc, st, depth + 1, count + 1, limit)
+            {
+                return Some(r);
+            }
+            if end <= pos {
+                break;
+            }
+            cap = end - 1;
+        }
+    }
+    if (count as u32) >= node.min {
+        return match_chain(prog, next, line, pos, caps, st, depth + 1);
+    }
+    None
+}
+
 fn match_group_quant(
     prog: &ReProg,
     node: &ReNode,
@@ -1165,47 +1230,10 @@ fn match_group_quant(
     st: &mut MatchState,
     depth: u32,
 ) -> Option<(usize, Caps)> {
-    /* Quantified group: greedily collect up to 16 deterministic repeats. */
+    /* Quantified group: greedy backtracking up to 16 deterministic repeats. */
     const MAX_REP: usize = 16;
-    let mut poses = [0usize; MAX_REP + 1];
-    let mut capl = [Caps::unset(); MAX_REP + 1];
-    poses[0] = pos;
-    capl[0] = caps;
-    let mut count = 0usize;
     let limit = if node.max > MAX_REP as u32 { MAX_REP } else { node.max as usize };
-    while count < limit {
-        let c = capl[count];
-        match match_group_once(prog, node, line, poses[count], c, st, depth) {
-            Some((end, nc)) => {
-                if end == poses[count] {
-                    /* avoid a zero-width infinite loop */
-                    if (count + 1) as u32 >= node.min {
-                        poses[count + 1] = end;
-                        capl[count + 1] = nc;
-                        count += 1;
-                    }
-                    break;
-                }
-                poses[count + 1] = end;
-                capl[count + 1] = nc;
-                count += 1;
-            }
-            None => break,
-        }
-    }
-    let mut c = count;
-    loop {
-        if (c as u32) >= node.min {
-            if let Some(r) = match_chain(prog, next, line, poses[c], capl[c], st, depth + 1) {
-                return Some(r);
-            }
-        }
-        if c == 0 || (c as u32) <= node.min {
-            break;
-        }
-        c -= 1;
-    }
-    None
+    match_group_quant_rec(prog, node, next, line, pos, caps, st, depth, 0, limit)
 }
 
 fn match_chain(
@@ -1228,8 +1256,24 @@ fn match_chain(
     let next = node.next;
     if node.kind == K_GROUP {
         if node.min == 1 && node.max == 1 {
-            let (end, c2) = match_group_once(prog, node, line, pos, caps, st, depth)?;
-            return match_chain(prog, next, line, end, c2, st, depth + 1);
+            let saved_limit = st.limit;
+            let mut try_limit = saved_limit;
+            loop {
+                st.limit = try_limit;
+                let gm = match_group_once(prog, node, line, pos, caps, st, depth);
+                st.limit = saved_limit;
+                let (end, c2) = match gm {
+                    Some(v) => v,
+                    None => return None,
+                };
+                if let Some(r) = match_chain(prog, next, line, end, c2, st, depth + 1) {
+                    return Some(r);
+                }
+                if end <= pos {
+                    return None;
+                }
+                try_limit = end - 1;
+            }
         }
         return match_group_quant(prog, node, next, line, pos, caps, st, depth);
     }
@@ -1253,7 +1297,7 @@ fn match_chain(
             }
             return match_chain(prog, next, line, pos, caps, st, depth + 1);
         }
-        let avail = (line.len().saturating_sub(pos)) / blen;
+        let avail = (st.limit.saturating_sub(pos)) / blen;
         let lim = if node.max >= avail as u32 { avail } else { node.max as usize };
         let mut maxcnt = 0usize;
         while maxcnt < lim {
@@ -1280,9 +1324,12 @@ fn match_chain(
         }
         return None;
     }
+    if pos > st.limit {
+        return None;
+    }
     let mut maxcnt = 0usize;
-    let lim = if node.max >= (line.len() - pos) as u32 {
-        line.len() - pos
+    let lim = if node.max >= (st.limit - pos) as u32 {
+        st.limit - pos
     } else {
         node.max as usize
     };
@@ -1324,7 +1371,7 @@ fn re_search(
     if !prog.valid {
         return None;
     }
-    let mut st = MatchState { steps: 1000000, ic, ml };
+    let mut st = MatchState { steps: 1000000, ic, ml, limit: line.len() };
     let mut s = start;
     while s <= line.len() {
         let mut best: Option<(usize, Caps)> = None;
@@ -1706,13 +1753,20 @@ impl<'a> ParseCtx<'a> {
     }
 
     fn parse_text_arg(&mut self) -> Option<(usize, usize)> {
-        if self.pos < self.buf.len() && self.buf[self.pos] == b'\\' {
+        while self.pos < self.buf.len()
+            && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+        {
+            self.pos += 1;
+        }
+        if self.pos >= self.buf.len() || self.buf[self.pos] == b'\n' {
+            self.fail("expected \\ after `a', `c' or `i'");
+            return None;
+        }
+        if self.buf[self.pos] == b'\\' {
             self.pos += 1;
             if self.pos < self.buf.len() && self.buf[self.pos] == b'\n' {
                 self.pos += 1;
             }
-        } else if self.pos < self.buf.len() && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t') {
-            self.pos += 1;
         }
         let start = self.pos;
         while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
@@ -2089,6 +2143,22 @@ impl<'a> ParseCtx<'a> {
                         None => return false,
                     };
                     cmd.re = re;
+                    let mut ri = 0usize;
+                    while ri < rlen {
+                        if self.buf[roff + ri] == b'\\' && ri + 1 < rlen {
+                            let rc = self.buf[roff + ri + 1];
+                            if rc >= b'1' && rc <= b'9' {
+                                let g = (rc - b'0') as usize;
+                                let ng = unsafe { (*re_ptr(re as usize)).ngroups as usize };
+                                if g > ng {
+                                    return self.fail(INVALID_RHS_REF[g]);
+                                }
+                            }
+                            ri += 2;
+                        } else {
+                            ri += 1;
+                        }
+                    }
                     if roff > u16::MAX as usize || rlen > u16::MAX as usize {
                         self.fail("replacement too long");
                         return false;
@@ -2102,7 +2172,7 @@ impl<'a> ParseCtx<'a> {
                             self.pos += 1;
                             continue;
                         }
-                        if f == b';' || f == b'\n' {
+                        if f == b';' || f == b'\n' || f == b'}' {
                             break;
                         }
                         self.pos += 1;
@@ -2166,6 +2236,10 @@ impl<'a> ParseCtx<'a> {
                         return false;
                     }
                     let delim = self.buf[self.pos];
+                    if delim == b'\\' || delim == b'\n' {
+                        self.fail("unterminated `y' command");
+                        return false;
+                    }
                     self.pos += 1;
                     let s_start = self.pos;
                     let mut src_raw_end = 0usize;
@@ -2175,6 +2249,10 @@ impl<'a> ParseCtx<'a> {
                             src_raw_end = self.pos;
                             self.pos += 1;
                             break;
+                        }
+                        if b == b'\n' {
+                            self.fail("unterminated `y' command");
+                            return false;
                         }
                         if b == b'\\' && self.pos + 1 < self.buf.len() {
                             self.pos += 2;
@@ -2195,6 +2273,10 @@ impl<'a> ParseCtx<'a> {
                             self.pos += 1;
                             break;
                         }
+                        if b == b'\n' {
+                            self.fail("unterminated `y' command");
+                            return false;
+                        }
                         if b == b'\\' && self.pos + 1 < self.buf.len() {
                             self.pos += 2;
                         } else {
@@ -2204,6 +2286,18 @@ impl<'a> ParseCtx<'a> {
                     if dst_raw_end == 0 && self.buf[self.pos - 1] != delim {
                         self.fail("unterminated `y' command");
                         return false;
+                    }
+                    while self.pos < self.buf.len()
+                        && (self.buf[self.pos] == b' ' || self.buf[self.pos] == b'\t')
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos < self.buf.len() {
+                        let d = self.buf[self.pos];
+                        if d != b';' && d != b'\n' && d != b'#' && d != b'}' {
+                            self.fail("extra characters after command");
+                            return false;
+                        }
                     }
                     let mut sb = [0u8; 256];
                     let mut db = [0u8; 256];
@@ -2896,8 +2990,63 @@ pub(super) fn cmd_sed(
                 }
                 k += 1;
             }
+            let name_in = match eq {
+                Some(at) => &raw[..at],
+                None => raw,
+            };
+            const LONG_NAMES: [&[u8]; 14] = [
+                b"expression",
+                b"file",
+                b"in-place",
+                b"line-length",
+                b"quiet",
+                b"silent",
+                b"null-data",
+                b"zero-terminated",
+                b"regexp-extended",
+                b"separate",
+                b"sandbox",
+                b"unbuffered",
+                b"help",
+                b"version",
+            ];
+            let mut canon: Option<&[u8]> = None;
+            let mut ambig = false;
+            if name_in.len() > 0 {
+                let mut oi = 0usize;
+                while oi < LONG_NAMES.len() {
+                    let cand = LONG_NAMES[oi];
+                    if cand == name_in {
+                        canon = Some(cand);
+                        ambig = false;
+                        break;
+                    }
+                    if cand.len() > name_in.len() && &cand[..name_in.len()] == name_in {
+                        if canon.is_some() {
+                            ambig = true;
+                        } else {
+                            canon = Some(cand);
+                        }
+                    }
+                    oi += 1;
+                }
+            }
+            if ambig {
+                puts(out, "sed: option '--");
+                putb(out, name_in);
+                puts(out, "' is ambiguous\n");
+                return 1;
+            }
+            let name = match canon {
+                Some(v) => v,
+                None => {
+                    puts(out, "sed: unrecognized option '--");
+                    putb(out, raw);
+                    puts(out, "'\n");
+                    return 1;
+                }
+            };
             if let Some(at) = eq {
-                let name = &raw[..at];
                 let val = &raw[at + 1..];
                 if name == b"expression" {
                     if nexpr < expr_idx.len() {
@@ -2919,37 +3068,37 @@ pub(super) fn cmd_sed(
                 } else if name == b"line-length" {
                     line_len = parse_line_len(val);
                 } else {
-                    puts(out, "sed: unrecognized option '--");
-                    putb(out, raw);
-                    puts(out, "'\n");
+                    puts(out, "sed: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\n");
                     return 1;
                 }
                 let _ = val;
                 continue;
             }
-            if raw == b"quiet" || raw == b"silent" {
+            if name == b"quiet" || name == b"silent" {
                 no_auto = true;
-            } else if raw == b"regexp-extended" {
+            } else if name == b"regexp-extended" {
                 extended = true;
-            } else if raw == b"null-data" {
+            } else if name == b"null-data" || name == b"zero-terminated" {
                 term = 0;
-            } else if raw == b"separate" {
+            } else if name == b"separate" {
                 separate = true;
-            } else if raw == b"sandbox" {
+            } else if name == b"sandbox" {
                 sandbox = true;
-            } else if raw == b"unbuffered" {
+            } else if name == b"unbuffered" {
                 /* output is unbuffered in nsh; accept for compatibility */
-            } else if raw == b"line-length" {
+            } else if name == b"line-length" {
                 if i >= cmd.argc {
                     puts(out, "sed: option requires an argument\n");
                     return 1;
                 }
                 line_len = parse_line_len(cmd.argv[i]);
                 i += 1;
-            } else if raw == b"in-place" {
+            } else if name == b"in-place" {
                 in_place = true;
                 in_suffix = None;
-            } else if raw == b"expression" || raw == b"file" {
+            } else if name == b"expression" || name == b"file" {
                 if i >= cmd.argc {
                     puts(out, "sed: option requires an argument\n");
                     return 1;
@@ -2957,10 +3106,16 @@ pub(super) fn cmd_sed(
                 if nexpr < expr_idx.len() {
                     expr_idx[nexpr] = i;
                     expr_off[nexpr] = 0;
-                    expr_kind[nexpr] = if raw == b"file" { 1 } else { 0 };
+                    expr_kind[nexpr] = if name == b"file" { 1 } else { 0 };
                     nexpr += 1;
                 }
                 i += 1;
+            } else if name == b"help" {
+                puts(out, "usage: sed [-nErz] [-e SCRIPT] [-f FILE] [SCRIPT] [FILE...]\n");
+                return 0;
+            } else if name == b"version" {
+                puts(out, "sed (Novus OS nsh) 1.0\n");
+                return 0;
             } else {
                 puts(out, "sed: unrecognized option '--");
                 putb(out, raw);
