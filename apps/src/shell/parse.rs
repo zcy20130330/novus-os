@@ -1054,7 +1054,12 @@ fn finish_subst(
         let r = shell.run_subst(inner, &mut cap);
         shell.last_subst = r;
         let mut dlen = cap.len;
-        if dlen > 0 && cap.buf[dlen - 1] == b'\n' {
+        /* POSIX command substitution strips every trailing newline, not just
+         * one: `x=$(printf 'a\n\n')` yields `a`, and a substitution whose
+         * output is only newlines yields the empty string. Stripping a single
+         * one left an extra `\n` on the value and broke multi-line captures
+         * from tools that terminate each line with `\n` plus a final blank. */
+        while dlen > 0 && cap.buf[dlen - 1] == b'\n' {
             dlen -= 1;
         }
         /* A substitution inside quotes feeds literal text; unquoted it is

@@ -5402,6 +5402,51 @@ fn wc_put_padded(out: &mut dyn Sink, v: u64, width: usize) {
     put_dec(out, v);
 }
 
+fn wc_put_octal(out: &mut dyn Sink, b: u8) {
+    out.write(&[b'\\',
+        b'0' + ((b >> 6) & 7),
+        b'0' + ((b >> 3) & 7),
+        b'0' + (b & 7)]);
+}
+
+/// GNU coreutils quotes a file name in `wc` output only when it contains a
+/// newline, using shell-escape quoting: printable runs in single quotes,
+/// control/high bytes in `$'...'` with C escapes or three-digit octal.
+fn wc_print_name(out: &mut dyn Sink, name: &[u8]) {
+    let mut has_nl = false;
+    for &b in name { if b == b'\n' { has_nl = true; break; } }
+    if !has_nl { out.write(name); return; }
+    let mut in_print = true;
+    out.write(b"'");
+    for &b in name {
+        if b >= 0x20 && b <= 0x7e {
+            if !in_print {
+                in_print = true;
+                if b == b'\'' {
+                    /* close $'...', escaped quote, open a single-quoted run */
+                    out.write(b"'\\''");
+                    continue;
+                }
+                out.write(b"''");
+            }
+            if b == b'\'' { out.write(b"'\\''"); } else { out.write(&[b]); }
+        } else {
+            if in_print { out.write(b"'"); in_print = false; out.write(b"$'"); }
+            match b {
+                7 => out.write(b"\\a"),
+                8 => out.write(b"\\b"),
+                9 => out.write(b"\\t"),
+                10 => out.write(b"\\n"),
+                11 => out.write(b"\\v"),
+                12 => out.write(b"\\f"),
+                13 => out.write(b"\\r"),
+                _ => wc_put_octal(out, b),
+            }
+        }
+    }
+    out.write(b"'");
+}
+
 fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]>, width: usize) {
     let mut first = true;
     if sel.lines {
@@ -5437,7 +5482,7 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
     }
     if let Some(n) = name {
         putc(out, b' ');
-        putb(out, n);
+        wc_print_name(out, n);
     }
     putc(out, b'\n');
 }

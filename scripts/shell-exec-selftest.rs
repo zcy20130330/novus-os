@@ -1634,6 +1634,9 @@ fn test_redir_pipe(h: &mut Harness) {
     h.expect_out("esc.pipe", "echo a\\|b", "a|b\n");
     h.expect_out("subst.semi", "echo $(echo a; echo b)", "a\nb\n");
     h.expect_out("subst.inner", "echo $(echo 'x)y')", "x)y\n");
+    h.expect_out("subst.strip_all_nl", "x=$(printf 'a\\n\\n'); printf '<%s>' \"$x\"", "<a>");
+    h.expect_out("subst.strip_only_nl", "x=$(printf '\\n\\n'); printf '<%s>' \"$x\"", "<>");
+    h.expect_out("subst.keep_inner_nl", "x=$(printf 'a\\nb\\n\\n'); printf '<%s>' \"$x\"", "<a\nb>");
 
     // A pipeline bigger than the 4 KiB in-memory window must spill intact.
     let mut big = Vec::new();
@@ -1820,6 +1823,12 @@ fn test_text_tools(h: &mut Harness) {
              "2 3 6 /wca\nwc: when reading file names from stdin, no file name of '-' allowed\n2 3 6 total\n");
     h.expect("wc.f0.stdin_empty_name", "printf '\\0' | wc --files0-from=-", 1,
              "wc: -:1: invalid zero-length file name\n");
+    h.expect("wc.m582.name_newline", "mkdir -p /sp570; f=$(printf 'a\\nb'); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/a'$'\\n''b'\n");
+    h.expect("wc.m582.name_leading_newline", "mkdir -p /sp570; f=$(printf '\\na'); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/'$'\\n''a'\n");
+    h.expect("wc.m582.name_quote_newline", "mkdir -p /sp570; f=$(printf \"a'b\\nc\"); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/a'\\''b'$'\\n''c'\n");
+    h.expect("wc.m582.name_ctrl_newline", "mkdir -p /sp570; f=$(printf 'a\\001b\\nc'); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/a'$'\\001''b'$'\\n''c'\n");
+    h.expect("wc.m582.name_tab_newline", "mkdir -p /sp570; f=$(printf 'a\\tb\\nc'); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/a'$'\\t''b'$'\\n''c'\n");
+    h.expect("wc.m582.files0_newline", "mkdir -p /sp570; f=$(printf 'a\\nb'); printf x > \"/sp570/$f\"; printf '/sp570/%s\\0' \"$f\" > /wlq582; wc -c --files0-from=/wlq582", 0, "1 '/sp570/a'$'\\n''b'\n");
 
     /* ---- head/tail GNU count suffixes and overflow refusal ---- */
     h.expect_out("head.suffix.b", "printf '%02048d' 7 > /hs56; head -c 1b /hs56 | wc -c", "512\n");
