@@ -23,6 +23,7 @@ use super::base64::cmd_base64;
 use super::pathops::{cmd_basename, cmd_dirname};
 use super::rev::cmd_rev;
 use super::cksum::cmd_cksum;
+use super::cmp::cmd_cmp;
 use super::tac::cmd_tac;
 use super::truncate::cmd_truncate;
 use super::split::cmd_split;
@@ -37,6 +38,7 @@ use super::sort::cmd_sort;
 use super::od::cmd_od;
 use super::join::cmd_join;
 use super::sed::{cmd_sed, compile_re, re_capture_at, re_has_groups, ReProg};
+use super::shuf::cmd_shuf;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
@@ -13123,6 +13125,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dirname", cmd_dirname),
     ("rev", cmd_rev),
     ("cksum", cmd_cksum),
+    ("cmp", cmd_cmp),
     ("tac", cmd_tac),
     ("truncate", cmd_truncate),
     ("split", cmd_split),
@@ -13148,6 +13151,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("du", cmd_du),
     ("sleep", cmd_sleep),
     ("expr", cmd_expr),
+    ("shuf", cmd_shuf),
     ("mount", cmd_mount),
     ("umount", cmd_umount),
     ("nuomi", cmd_nuomi),

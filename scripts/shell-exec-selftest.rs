@@ -1413,6 +1413,7 @@ fn main() {
     test_shell_posix_614_sleep_printf(&mut h);
     test_shell_posix_615_ls_more_test_unary(&mut h);
     test_shell_posix_616_expr(&mut h);
+    test_shell_posix_617_cmp_shuf(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12472,6 +12473,93 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
 
 
 
+
+
+
+fn test_shell_posix_617_cmp_shuf(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* cmp: byte/line diff reporting, -s/-l/-b/-n/-i, stdin, skip operands,
+     * EOF diagnostics, error status 2 and identical-operand shortcut. */
+    let setup = "mkdir -p /tmp/c617; echo abc >/tmp/c617/a; echo abd >/tmp/c617/b; printf ab >/tmp/c617/c; printf 'x' >/tmp/c617/e; printf 'ab' >/tmp/c617/d; ";
+    h.expect_out("cmp617.diff", &format!("{}cmp /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "/tmp/c617/a /tmp/c617/b differ: byte 3, line 1\nrc=1\n");
+    h.expect_out("cmp617.eof", &format!("{}cmp /tmp/c617/a /tmp/c617/c; echo rc=$?", setup),
+        "cmp: EOF on /tmp/c617/c after byte 2, in line 1\nrc=1\n");
+    h.expect_out("cmp617.quiet", &format!("{}cmp -s /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "rc=1\n");
+    h.expect_out("cmp617.equal", &format!("{}cmp /tmp/c617/a /tmp/c617/a; echo rc=$?", setup),
+        "rc=0\n");
+    h.expect_out("cmp617.list", &format!("{}cmp -l /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "3 143 144\nrc=1\n");
+    h.expect_out("cmp617.bytes", &format!("{}cmp -b /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "/tmp/c617/a /tmp/c617/b differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp617.list_oct3", &format!("{}printf 'a\\377' >/tmp/c617/l; printf 'b\\007' >/tmp/c617/m; cmp -l /tmp/c617/l /tmp/c617/m; echo rc=$?", setup),
+        "1 141 142\n2 377   7\nrc=1\n");
+    h.expect_out("cmp617.list_bytes", &format!("{}cmp -bl /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "3 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp617.limit_short", &format!("{}cmp -n 2 /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "rc=0\n");
+    h.expect_out("cmp617.limit_zero", &format!("{}cmp -n 0 /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
+        "rc=0\n");
+    h.expect_out("cmp617.stdin", "printf abc | cmp -n 3 /tmp/c617/a -; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp617.stdin_diff", &format!("{}printf x | cmp /tmp/c617/a -; echo rc=$?", setup),
+        "/tmp/c617/a - differ: byte 1, line 1\nrc=1\n");
+    h.expect_out("cmp617.skip", &format!("{}cmp -i 3 /tmp/c617/a /tmp/c617/e; echo rc=$?", setup),
+        "cmp: EOF on /tmp/c617/e which is empty\nrc=1\n");
+    h.expect_out("cmp617.skip_pair", &format!("{}cmp -i 2:1 /tmp/c617/a /tmp/c617/d; echo rc=$?", setup),
+        "/tmp/c617/a /tmp/c617/d differ: byte 1, line 1\nrc=1\n");
+    h.expect_out("cmp617.skip_operand", &format!("{}cmp /tmp/c617/a /tmp/c617/b 2; echo rc=$?", setup),
+        "/tmp/c617/a /tmp/c617/b differ: byte 1, line 1\nrc=1\n");
+    h.expect_out("cmp617.missing_operand", "cmp; echo rc=$?",
+        "cmp: missing operand after 'cmp'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp617.missing_file", "cmp /tmp/c617/nope /tmp/c617/a; echo rc=$?",
+        "cmp: /tmp/c617/nope: No such file or directory\nrc=2\n");
+    h.expect_out("cmp617.bad_option", "cmp --bad /tmp/c617/a /tmp/c617/b; echo rc=$?",
+        "cmp: unrecognized option '--bad'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp617.bad_limit", "cmp -n abc /tmp/c617/a /tmp/c617/b; echo rc=$?",
+        "cmp: invalid --bytes value 'abc'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp617.help", "cmp --help | head -n 1",
+        "Usage: cmp [OPTION]... FILE1 [FILE2 [SKIP1 [SKIP2]]]\n");
+
+    /* shuf: echo/range/file/stdin modes, -n, -z, deterministic random
+     * source, with-replacement count, diagnostics. */
+    let ssetup = "mkdir -p /tmp/s617; printf 'one\\ntwo\\nthree\\n' >/tmp/s617/f; printf 'abcdef' >/tmp/s617/seed; ";
+    h.expect_out("shuf617.echo_perm", "shuf -e a b c | sort | tr '\\n' ' '; echo rc=$?",
+        "a b c rc=0\n");
+    h.expect_out("shuf617.range_perm", "shuf -i 2-4 | sort | tr '\\n' ' '; echo rc=$?",
+        "2 3 4 rc=0\n");
+    h.expect_out("shuf617.head_count", "shuf -n 2 -e a b c | wc -l",
+        "2\n");
+    h.expect_out("shuf617.zero_count", "shuf -n 0 -e a b c | wc -c",
+        "0\n");
+    h.expect_out("shuf617.zero_term", "shuf -z -e a | od -An -tx1 | tr -d ' \\n'",
+        "6100");
+    h.expect_out("shuf617.file_perm", &format!("{}shuf /tmp/s617/f | sort | tr '\\n' ' '; echo rc=$?", ssetup),
+        "one three two rc=0\n");
+    h.expect_out("shuf617.stdin_no_nl", "printf 'x\\ny' | shuf | sort | tr '\\n' ' '; echo rc=$?",
+        "x y rc=0\n");
+    h.expect_out("shuf617.seed_exact", &format!("{}shuf --random-source=/tmp/s617/seed -e a b c d | tr '\\n' ' '", ssetup),
+        "a b d c ");
+    h.expect_out("shuf617.seed_repeatable", &format!("{}shuf --random-source=/tmp/s617/seed -e a b c d >/tmp/s617/o1; shuf --random-source=/tmp/s617/seed -e a b c d >/tmp/s617/o2; cmp /tmp/s617/o1 /tmp/s617/o2; echo rc=$?", ssetup),
+        "rc=0\n");
+    h.expect_out("shuf617.repeat_count", "shuf -r -n 3 -e only | wc -l",
+        "3\n");
+    h.expect_out("shuf617.echo_empty", "shuf -e; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("shuf617.bad_range", "shuf -i 5-2; echo rc=$?",
+        "shuf: invalid input range: '5-2'\nrc=1\n");
+    h.expect_out("shuf617.bad_option", "shuf --bad; echo rc=$?",
+        "shuf: unrecognized option '--bad'\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect_out("shuf617.missing_file", "shuf /tmp/s617/nope; echo rc=$?",
+        "shuf: /tmp/s617/nope: No such file or directory\nrc=1\n");
+    h.expect_out("shuf617.bad_count", "shuf -n abc -e a; echo rc=$?",
+        "shuf: invalid line count: 'abc'\nrc=1\n");
+    h.expect_out("shuf617.help", "shuf --help | head -n 1",
+        "Usage: shuf [OPTION]... [FILE]\n");
+    h.sh = Shell::new(0);
+}
 
 
 fn test_shell_posix_616_expr(h: &mut Harness) {
