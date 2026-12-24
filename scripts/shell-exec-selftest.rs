@@ -1406,6 +1406,7 @@ fn main() {
     test_shell_posix_607_cp_mv_ls(&mut h);
     test_shell_posix_608_target_ln(&mut h);
     test_shell_posix_609_date_find(&mut h);
+    test_shell_posix_610_ls(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12372,5 +12373,59 @@ fn test_shell_posix_609_date_find(h: &mut Harness) {
     h.expect_out("find609.print0_list", &format!("{rel}find d -name '*.md' -print0 | tr '\\0' '\\n'"), "d/b.md\n");
     h.expect_out("find609.file_not_empty", &format!("{rel}find d/a.txt -not -empty"), "d/a.txt\n");
     h.expect_out("find609.file_empty", &format!("{rel}find d/a.txt -empty"), "");
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_610_ls(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("ls610.mk", "mkdir -p /ls610/d/empty /ls610/d/dirA /ls610/files /ls610/tree/sub1 /ls610/tree/sub2 /ls610/tree/keep /ls610/ext", 0);
+    h.expect_rc("ls610.wr", "cd /ls610; echo 12345 > d/big; echo 123 > d/mid; echo 123 > d/mid2; echo 1 > d/small; echo x > d/.hidden; echo 12345 > files/big; echo 123 > files/mid; echo 123 > files/mid2; echo 1 > files/small; echo a > tree/a.txt; echo b > tree/sub1/b.txt; echo c > tree/sub2/c.txt; echo k > tree/keep/k.txt; touch ext/a.c ext/z.c ext/b.h ext/c.txt ext/Makefile ext/.bashrc ext/x.tar.gz ext/d. ext/A.C", 0);
+    let rel = "cd /ls610; ";
+    h.expect_out("ls610.classify", &format!("{rel}ls -1F d"),
+        "big\ndirA/\nempty/\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.classify_long_opt", &format!("{rel}ls -1 --classify d"),
+        "big\ndirA/\nempty/\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.classify_d", &format!("{rel}ls -1dF d d/big"), "d/\nd/big\n");
+    h.expect_out("ls610.classify_long", &format!("{rel}ls -lF d"),
+        "- 6 big\nd 0 dirA/\nd 0 empty/\n- 4 mid\n- 4 mid2\n- 2 small\n");
+    h.expect_out("ls610.sort_size", &format!("{rel}ls -1S files"), "big\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.sort_size_reverse", &format!("{rel}ls -1Sr files"), "small\nmid2\nmid\nbig\n");
+    h.expect_out("ls610.sort_size_long_opt", &format!("{rel}ls -1 --sort=size files"),
+        "big\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.dirs_first", &format!("{rel}ls -1 --group-directories-first d"),
+        "dirA\nempty\nbig\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.dirs_first_reverse", &format!("{rel}ls -1 --group-directories-first -r d"),
+        "empty\ndirA\nsmall\nmid2\nmid\nbig\n");
+    h.expect_out("ls610.hide", &format!("{rel}ls -1 --hide='*i*' d"), "empty\nsmall\n");
+    h.expect_out("ls610.hide_multi", &format!("{rel}ls -1 --hide='b*' --hide='s*' d"),
+        "dirA\nempty\nmid\nmid2\n");
+    h.expect_out("ls610.hide_all", &format!("{rel}ls -1 --hide='*' files"), "");
+    h.expect_out("ls610.ignore", &format!("{rel}ls -1 --ignore='m*' d"),
+        "big\ndirA\nempty\nsmall\n");
+    h.expect_out("ls610.ignore_recursive", &format!("{rel}ls -1 --ignore='sub*' -R tree"),
+        "tree:\na.txt\nkeep\n\ntree/keep:\nk.txt\n");
+    h.expect_out("ls610.hide_explicit_operand", &format!("{rel}ls --hide='big' d/big"), "d/big\n");
+    h.expect_out("ls610.hide_overridden_by_A", &format!("{rel}ls -1A --hide='.*' d"),
+        ".hidden\nbig\ndirA\nempty\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.almost_all", &format!("{rel}ls -1A d"),
+        ".hidden\nbig\ndirA\nempty\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.all_dot_entries", &format!("{rel}ls -1a d"),
+        ".\n..\n.hidden\nbig\ndirA\nempty\nmid\nmid2\nsmall\n");
+    h.expect_out("ls610.ext_sort", &format!("{rel}ls -1X ext"),
+        "Makefile\nd.\nA.C\na.c\nz.c\nx.tar.gz\nb.h\nc.txt\n");
+    h.expect_out("ls610.ext_sort_reverse", &format!("{rel}ls -1Xr ext"),
+        "c.txt\nb.h\nx.tar.gz\nz.c\na.c\nA.C\nd.\nMakefile\n");
+    h.expect_out("ls610.ext_sort_long_opt", &format!("{rel}ls -1 --sort=extension ext"),
+        "Makefile\nd.\nA.C\na.c\nz.c\nx.tar.gz\nb.h\nc.txt\n");
+    h.expect_out("ls610.ext_sort_A", &format!("{rel}ls -1AX ext"),
+        "Makefile\nd.\nA.C\n.bashrc\na.c\nz.c\nx.tar.gz\nb.h\nc.txt\n");
+    h.expect_out("ls610.hide_sep_arg", &format!("{rel}ls -1 --hide 'a*' tree"),
+        "keep\nsub1\nsub2\n");
+    h.expect_out("ls610.ignore_sep_arg", &format!("{rel}ls -1 --ignore 'sub*' -R tree"),
+        "tree:\na.txt\nkeep\n\ntree/keep:\nk.txt\n");
+    h.expect_out("ls610.hide_missing_arg", "ls --hide; echo rc=$?",
+        "ls: option '--hide' requires an argument\nTry 'ls --help' for more information.\nrc=2\n");
     h.sh = Shell::new(0);
 }

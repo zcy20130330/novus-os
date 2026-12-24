@@ -200,22 +200,124 @@ fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
 
 /* ---- builtins ---------------------------------------------------------- */
 
+/* Options shared by the directory lister and the recursive walker. `-F`
+ * classify only has a directory suffix to add because NovusFS exposes no
+ * execute bit or symlinks; `-S` still sorts by `fs::stat` size. */
+#[derive(Clone, Copy)]
+struct LsOpts<'a> {
+    all: bool,
+    almost_all: bool,
+    long: bool,
+    human: bool,
+    one: bool,
+    reverse: bool,
+    classify: bool,
+    dirs_first: bool,
+    sort_size: bool,
+    sort_ext: bool,
+    hide: [&'a [u8]; 16],
+    hide_n: usize,
+    ignore: [&'a [u8]; 16],
+    ignore_n: usize,
+}
+
+impl LsOpts<'_> {
+    fn hidden(&self, name: &[u8]) -> bool {
+        /* GNU ls defines --hide as "do not list implied entries" and -a/-A
+         * overrides it; --ignore still applies to directory reads under -a. */
+        if !self.all && !self.almost_all {
+            for i in 0..self.hide_n {
+                if super::path::glob_match(self.hide[i], name) { return true; }
+            }
+        }
+        for i in 0..self.ignore_n {
+            if super::path::glob_match(self.ignore[i], name) { return true; }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LsItem<'a> {
+    name: &'a [u8],
+    mode: u16,
+    size: u64,
+}
+
+/// Forward listing order, before the effect of `-r`: `--group-directories-first`
+/// puts directories ahead of everything else regardless of `-r`; within a
+/// group `-S` orders largest first with name ties, otherwise by name. `-r`
+/// reverses the within-group order, matching GNU ls (which keeps directories
+/// first when both `-r` and `--group-directories-first` are given).
+fn ls_cmp(a: &LsItem, b: &LsItem, opts: &LsOpts) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    if opts.dirs_first {
+        let ad = a.mode == fs::MODE_DIR;
+        let bd = b.mode == fs::MODE_DIR;
+        if ad != bd {
+            return if ad { Ordering::Less } else { Ordering::Greater };
+        }
+    }
+    let ord = if opts.sort_size {
+        b.size.cmp(&a.size).then_with(|| a.name.cmp(b.name))
+    } else if opts.sort_ext {
+        ls_ext(a.name).cmp(ls_ext(b.name)).then_with(|| a.name.cmp(b.name))
+    } else {
+        a.name.cmp(b.name)
+    };
+    if opts.reverse { ord.reverse() } else { ord }
+}
+
+/// Extension used by `ls -X/--sort=extension`: bytes after the last dot
+/// (a leading dot counts, so `.bashrc` sorts under `bashrc`; names without a
+/// dot or ending in a dot have the empty extension).
+fn ls_ext(name: &[u8]) -> &[u8] {
+    let mut i = name.len();
+    while i > 0 {
+        i -= 1;
+        if name[i] == b'.' {
+            return &name[i + 1..];
+        }
+    }
+    b""
+}
+
+fn ls_item_size(abs: &[u8], name: &[u8], need_size: bool) -> u64 {
+    if !need_size {
+        return 0;
+    }
+    let mut full = [0u8; PATH_MAX];
+    let fl = join_path(abs, name, &mut full);
+    if fl == 0 || fl >= PATH_MAX {
+        return 0;
+    }
+    fs::stat(to_str(&full[..fl])).map(|s| s.size as u64).unwrap_or(0)
+}
+
+fn ls_put_name(out: &mut dyn Sink, name: &[u8], mode: u16, opts: &LsOpts) {
+    putb(out, name);
+    if opts.classify && mode == fs::MODE_DIR {
+        putc(out, b'/');
+    }
+}
+
 /* One directory's entries, printed while walking instead of collected into a
  * fixed 64-slot table: any directory with more than 64 entries used to list
  * silently short, which makes an install see only part of its directory. The
  * descriptor is closed before returning so the recursive walk below starts
  * each level with the whole fd table free. */
-fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
-           human: bool, one: bool, reverse: bool, status: &mut i32) {
+fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &mut i32) {
     /* Entries used to come out in whatever order the directory handed them
      * back (creation order on NovusFS), so `ls` of the same directory showed
      * different orders depending on how files had been written. Pick the
-     * lexicographically next name on every pass instead: one entry per pass,
-     * each pass opens the directory, scans it and closes it again, so no
-     * fixed table caps the directory size and at most one descriptor is open
-     * at a time. Names are at most 57 bytes (fs::DirEntry), 64 holds one. */
-    let mut prev = [0u8; 64];
+     * next entry in the selected order on every pass instead: one entry per
+     * pass, each pass opens the directory, scans it and closes it again, so
+     * no fixed table caps the directory size and at most one descriptor is
+     * open at a time. Names are at most 57 bytes (fs::DirEntry), 64 holds one. */
+    let mut prev_name = [0u8; 64];
     let mut prev_len = 0usize;
+    let mut prev_mode = 0u16;
+    let mut prev_size = 0u64;
     let mut have_prev = false;
     let mut any = false;
     loop {
@@ -232,6 +334,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
         let mut best = [0u8; 64];
         let mut best_len = 0usize;
         let mut best_mode = 0u16;
+        let mut best_size = 0u64;
         let mut found = false;
         while let Some(Some(e)) = fs::readdir(fd) {
             let nm = e.name();
@@ -239,16 +342,36 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             if nb.is_empty() || nb.len() > 64 {
                 continue;
             }
-            if !all && nb[0] == b'.' {
+            if !opts.all {
+                if (nb == b"." || nb == b"..") && opts.almost_all {
+                    continue;
+                }
+                if nb[0] == b'.' && !opts.almost_all {
+                    continue;
+                }
+            }
+            if opts.hidden(nb) {
                 continue;
             }
-            if have_prev && if reverse { nb >= &prev[..prev_len] } else { nb <= &prev[..prev_len] } {
-                continue;
+            let sz = ls_item_size(abs, nb, opts.sort_size);
+            let cand = LsItem { name: nb, mode: e.mode, size: sz };
+            if have_prev {
+                let p = LsItem { name: &prev_name[..prev_len], mode: prev_mode, size: prev_size };
+                if ls_cmp(&cand, &p, opts) != core::cmp::Ordering::Greater {
+                    continue;
+                }
             }
-            if !found || if reverse { nb > &best[..best_len] } else { nb < &best[..best_len] } {
+            let better = if !found {
+                true
+            } else {
+                let b = LsItem { name: &best[..best_len], mode: best_mode, size: best_size };
+                ls_cmp(&cand, &b, opts) == core::cmp::Ordering::Less
+            };
+            if better {
                 best[..nb.len()].copy_from_slice(nb);
                 best_len = nb.len();
                 best_mode = e.mode;
+                best_size = sz;
                 found = true;
             }
         }
@@ -257,7 +380,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             break;
         }
         let nb = &best[..best_len];
-        if long {
+        if opts.long {
             putc(out, if best_mode == fs::MODE_DIR { b'd' } else { b'-' });
             putc(out, b' ');
             let mut full = [0u8; PATH_MAX];
@@ -265,12 +388,12 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             let sz = fs::stat(to_str(&full[..fl]))
                 .map(|s| s.size as u64)
                 .unwrap_or(0);
-            put_size(out, sz, human);
+            put_size(out, sz, opts.human);
             putc(out, b' ');
-            putb(out, nb);
+            ls_put_name(out, nb, best_mode, opts);
             putc(out, b'\n');
-        } else if one {
-            putb(out, nb);
+        } else if opts.one {
+            ls_put_name(out, nb, best_mode, opts);
             putc(out, b'\n');
         } else {
             /* Columns are separated by two spaces and nothing trails the last
@@ -280,14 +403,16 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
                 putc(out, b' ');
                 putc(out, b' ');
             }
-            putb(out, nb);
+            ls_put_name(out, nb, best_mode, opts);
         }
         any = true;
-        prev[..best_len].copy_from_slice(nb);
+        prev_name[..best_len].copy_from_slice(nb);
         prev_len = best_len;
+        prev_mode = best_mode;
+        prev_size = best_size;
         have_prev = true;
     }
-    if any && !long && !one {
+    if any && !opts.long && !opts.one {
         putc(out, b'\n');
     }
 }
@@ -303,8 +428,8 @@ const LS_DEPTH_MAX: usize = 6;
  * would be the only alternative) and recursion reuses the same function one
  * level down. Dot entries are never followed: "." would make the walk stand
  * still and ".." would climb back into the parent it came from. */
-fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
-           long: bool, human: bool, one: bool, reverse: bool, depth: usize, status: &mut i32) {
+fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOpts,
+           depth: usize, status: &mut i32) {
     if depth >= LS_DEPTH_MAX {
         puts(out, "ls: ");
         putb(out, disp);
@@ -312,13 +437,14 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         *status = 1;
         return;
     }
-    /* Visit child directories in sorted order, like ls_list does for names:
-     * each pass opens the directory, picks the smallest child name after the
-     * previous one, closes the directory and then lists and descends. The
-     * parent descriptor is not held open during the descent, so recursion
-     * still uses at most one descriptor per active level. */
-    let mut prev = [0u8; 64];
+    /* Visit child directories in the selected order, like ls_list does for
+     * names: each pass opens the directory, picks the next child directory
+     * after the previous one, closes the directory and then lists and
+     * descends. The parent descriptor is not held open during the descent, so
+     * recursion still uses at most one descriptor per active level. */
+    let mut prev_name = [0u8; 64];
     let mut prev_len = 0usize;
+    let mut prev_size = 0u64;
     let mut have_prev = false;
     loop {
         let fd = match fs::opendir(shown) {
@@ -333,6 +459,7 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         };
         let mut best = [0u8; 64];
         let mut best_len = 0usize;
+        let mut best_size = 0u64;
         let mut found = false;
         loop {
             let e = match fs::readdir(fd) {
@@ -347,12 +474,27 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
             if nb.is_empty() || nb.len() > 64 {
                 continue;
             }
-            if have_prev && if reverse { nb >= &prev[..prev_len] } else { nb <= &prev[..prev_len] } {
+            if opts.hidden(nb) {
                 continue;
             }
-            if !found || if reverse { nb > &best[..best_len] } else { nb < &best[..best_len] } {
+            let sz = ls_item_size(abs, nb, opts.sort_size);
+            let cand = LsItem { name: nb, mode: e.mode, size: sz };
+            if have_prev {
+                let p = LsItem { name: &prev_name[..prev_len], mode: fs::MODE_DIR, size: prev_size };
+                if ls_cmp(&cand, &p, opts) != core::cmp::Ordering::Greater {
+                    continue;
+                }
+            }
+            let better = if !found {
+                true
+            } else {
+                let b = LsItem { name: &best[..best_len], mode: fs::MODE_DIR, size: best_size };
+                ls_cmp(&cand, &b, opts) == core::cmp::Ordering::Less
+            };
+            if better {
                 best[..nb.len()].copy_from_slice(nb);
                 best_len = nb.len();
+                best_size = sz;
                 found = true;
             }
         }
@@ -361,8 +503,9 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
             break;
         }
         let nb = &best[..best_len];
-        prev[..best_len].copy_from_slice(nb);
+        prev_name[..best_len].copy_from_slice(nb);
         prev_len = best_len;
+        prev_size = best_size;
         have_prev = true;
         let mut full = [0u8; PATH_MAX];
         let fl = join_path(abs, nb, &mut full);
@@ -403,42 +546,99 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         putc(out, b'\n');
         putb(out, dpath);
         puts(out, ":\n");
-        ls_list(out, to_str(&full[..fl]), &full[..fl], all, long, human, one, reverse, status);
-        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human, one, reverse,
-                depth + 1, status);
+        ls_list(out, to_str(&full[..fl]), &full[..fl], opts, status);
+        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, opts, depth + 1, status);
     }
 }
 
 fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut long = false;
-    let mut all = false;
-    let mut human = false;
+    let mut opts = LsOpts {
+        all: false, almost_all: false, long: false, human: false, one: false, reverse: false,
+        classify: false, dirs_first: false, sort_size: false, sort_ext: false,
+        hide: [&[]; 16], hide_n: 0, ignore: [&[]; 16], ignore_n: 0,
+    };
     let mut recursive = false;
-    let mut one = false;
-    let mut reverse = false;
     let mut list_dirs = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
     let mut opts_done = false;
+    let mut want_hide = false;
+    let mut want_ignore = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
+        if want_hide || want_ignore {
+            if want_hide && opts.hide_n < 16 {
+                opts.hide[opts.hide_n] = a;
+                opts.hide_n += 1;
+            } else if want_ignore && opts.ignore_n < 16 {
+                opts.ignore[opts.ignore_n] = a;
+                opts.ignore_n += 1;
+            }
+            want_hide = false;
+            want_ignore = false;
+            continue;
+        }
         if !opts_done && a == b"--" {
             opts_done = true;
         } else if !opts_done && a.len() > 1 && a[0] == b'-' {
             if a == b"--all" {
-                all = true;
+                opts.all = true;
+                continue;
+            }
+            if a == b"--almost-all" {
+                opts.almost_all = true;
                 continue;
             }
             if a == b"--human-readable" {
-                human = true;
+                opts.human = true;
+                continue;
+            }
+            if a == b"--reverse" {
+                opts.reverse = true;
+                continue;
+            }
+            if a == b"--classify" {
+                opts.classify = true;
+                continue;
+            }
+            if a == b"--group-directories-first" {
+                opts.dirs_first = true;
+                continue;
+            }
+            if a == b"--hide" {
+                want_hide = true;
+                continue;
+            }
+            if a == b"--ignore" {
+                want_ignore = true;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix(b"--hide=") {
+                if opts.hide_n < 16 {
+                    opts.hide[opts.hide_n] = v;
+                    opts.hide_n += 1;
+                }
+                continue;
+            }
+            if let Some(v) = a.strip_prefix(b"--ignore=") {
+                if opts.ignore_n < 16 {
+                    opts.ignore[opts.ignore_n] = v;
+                    opts.ignore_n += 1;
+                }
+                continue;
+            }
+            if a == b"--sort=size" {
+                opts.sort_size = true;
+                opts.sort_ext = false;
+                continue;
+            }
+            if a == b"--sort=extension" {
+                opts.sort_ext = true;
+                opts.sort_size = false;
                 continue;
             }
             if a == b"--directory" {
                 list_dirs = true;
-                continue;
-            }
-            if a == b"--reverse" {
-                reverse = true;
                 continue;
             }
             if a.starts_with(b"--") {
@@ -449,13 +649,17 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             for &f in &a[1..] {
                 match f {
-                    b'l' => long = true,
-                    b'a' => all = true,
-                    b'h' => human = true,
+                    b'l' => opts.long = true,
+                    b'a' => opts.all = true,
+                    b'A' => opts.almost_all = true,
+                    b'h' => opts.human = true,
                     b'R' => recursive = true,
-                    b'1' => one = true,
-                    b'r' => reverse = true,
+                    b'1' => opts.one = true,
+                    b'r' => opts.reverse = true,
                     b'd' => list_dirs = true,
+                    b'F' => opts.classify = true,
+                    b'S' => { opts.sort_size = true; opts.sort_ext = false; }
+                    b'X' => { opts.sort_ext = true; opts.sort_size = false; }
                     _ => {
                         /* Silently dropping an unknown switch is worse than
                          * refusing it: `ls -R` listed only the top level and
@@ -474,6 +678,14 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             paths[pc] = a;
             pc += 1;
         }
+    }
+    if want_hide || want_ignore {
+        puts(out, if want_hide {
+            "ls: option '--hide' requires an argument\nTry 'ls --help' for more information.\n"
+        } else {
+            "ls: option '--ignore' requires an argument\nTry 'ls --help' for more information.\n"
+        });
+        return 2;
     }
     if pc == 0 {
         paths[0] = b".";
@@ -519,22 +731,27 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         putb(out, paths[pi]);
                         puts(out, ":\n");
                     }
-                    ls_list(out, ap, &abs[..n], all, long, human, one, reverse, &mut status);
+                    ls_list(out, ap, &abs[..n], &opts, &mut status);
                     if recursive {
-                        ls_walk(out, ap, &abs[..n], paths[pi], all, long, human, one, reverse, 0,
-                                &mut status);
+                        ls_walk(out, ap, &abs[..n], paths[pi], &opts, 0, &mut status);
                     }
                 } else {
-                    if long {
+                    if opts.long {
                         putc(out, if st.mode == fs::MODE_DIR { b'd' } else { b'-' });
                         putc(out, b' ');
-                        put_size(out, st.size as u64, human);
+                        put_size(out, st.size as u64, opts.human);
                         putc(out, b' ');
                         putb(out, paths[pi]);
+                        if opts.classify && st.mode == fs::MODE_DIR {
+                            putc(out, b'/');
+                        }
                         putc(out, b'\n');
                         continue;
                     }
                     putb(out, paths[pi]);
+                    if opts.classify && st.mode == fs::MODE_DIR {
+                        putc(out, b'/');
+                    }
                     putc(out, b'\n');
                 }
             }
