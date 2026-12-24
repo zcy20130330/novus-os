@@ -2090,6 +2090,53 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep600.mid.redir", "grep foo < /gb600mid.bin", "grep: (standard input): binary file matches\n");
     h.expect_out("grep600.mid.dash.I.L", "grep -I -L foo - < /gb600mid.bin", "(standard input)\n");
     h.expect_rc("grep600.mid.dash.I.L.rc", "grep -I -L foo - < /gb600mid.bin", 1);
+
+    /* grep long-option unique prefixes / ambiguity diagnostics and -m0
+     * early exit semantics (GNU skips regex compile and file opens). */
+    h.expect_out("grep601.abbrev.recurs", "grep --recurs -l foo /gd599only",
+        "/gd599only/x.txt\n");
+    h.expect_out("grep601.abbrev.colo", "grep --colo=always foo /gd599/a.txt",
+        &format!("{cm}foo{cr}\n"));
+    h.expect_out("grep601.abbrev.col", "grep --col=always foo /gd599/a.txt",
+        &format!("{cm}foo{cr}\n"));
+    h.expect_out("grep601.abbrev.binaryf", "grep --binary-f=text foo /gb598a.txt",
+        "foo\x00bar\nmatch foo line\n");
+    h.expect_out("grep601.abbrev.linenum", "grep --line-num foo /gd599/a.txt", "1:foo\n");
+    h.expect_out("grep601.abbrev.exclude", "grep -d recurse --exclude-d=sub -l foo /gd599",
+        "/gd599/a.txt\n");
+    h.expect_out("grep601.ambig.in", "grep --in foo /gd599/a.txt",
+        "grep: option '--in' is ambiguous; possibilities: '--include' '--initial-tab' '--invert-match'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep601.ambig.in.rc", "grep --in foo /gd599/a.txt", 2);
+    h.expect_out("grep601.ambig.ex", "grep --ex foo /gd599/a.txt",
+        "grep: option '--ex' is ambiguous; possibilities: '--extended-regexp' '--exclude' '--exclude-from' '--exclude-dir'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep601.ambig.with.val", "grep --exclud=foo /gd599/a.txt",
+        "grep: option '--exclud=foo' is ambiguous; possibilities: '--exclude' '--exclude-from' '--exclude-dir'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep601.unknown.eq", "grep --foo=bar foo /gd599/a.txt",
+        "grep: unrecognized option '--foo=bar'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep601.unknown.eq.rc", "grep --foo=bar foo /gd599/a.txt", 2);
+    h.expect_out("grep601.abbrev.eq.noarg", "grep --recurs=1 foo /gd599/a.txt",
+        "grep: option '--recursive' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep601.m0.normal", "grep -m0 foo /gd599/a.txt", "");
+    h.expect_rc("grep601.m0.normal.rc", "grep -m0 foo /gd599/a.txt", 1);
+    h.expect_out("grep601.m0.missing", "grep -m0 foo /gd599/nope", "");
+    h.expect_rc("grep601.m0.missing.rc", "grep -m0 foo /gd599/nope", 1);
+    h.expect_out("grep601.m0.count", "grep -c -m0 foo /gd599/a.txt", "");
+    h.expect_rc("grep601.m0.count.rc", "grep -c -m0 foo /gd599/a.txt", 1);
+    h.expect_out("grep601.m0.long", "grep --max-count=0 foo /gd599/a.txt", "");
+    h.expect_rc("grep601.m0.long.rc", "grep --max-count=0 foo /gd599/a.txt", 1);
+    h.expect_out("grep601.m0.badre", "grep -m0 '[' /gd599/a.txt", "");
+    h.expect_rc("grep601.m0.badre.rc", "grep -m0 '[' /gd599/a.txt", 1);
+    h.expect_out("grep601.m0.l", "grep -l -m0 foo /gd599/a.txt", "");
+    h.expect_rc("grep601.m0.l.rc", "grep -l -m0 foo /gd599/a.txt", 1);
+    h.expect_out("grep601.m0.L", "grep -L -m0 foo /gd599/a.txt", "/gd599/a.txt\n");
+    h.expect_rc("grep601.m0.L.rc", "grep -L -m0 foo /gd599/a.txt", 1);
+    h.expect_out("grep601.m0.L.missing", "grep -L -m0 foo /gd599/nope",
+        "grep: /gd599/nope: cannot open file\n");
+    h.expect_rc("grep601.m0.L.missing.rc", "grep -L -m0 foo /gd599/nope", 2);
+    h.expect_out("grep601.m0.dir.count", "grep -d read -c -m0 foo /gd599", "");
+    h.expect_rc("grep601.m0.dir.count.rc", "grep -d read -c -m0 foo /gd599", 1);
+    h.expect_out("grep601.m0.stdin", "printf 'foo\n' | grep -m0 foo", "");
+    h.expect_rc("grep601.m0.stdin.rc", "printf 'foo\n' | grep -m0 foo", 1);
 }
 
 /// Builtins over the in-memory VFS.

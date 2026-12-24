@@ -66,7 +66,8 @@ impl GrepFlags {
 /// empty pattern with `-v` makes every line match, and an empty `-f FILE`
 /// (no patterns at all) without `-v` matches nothing.
 fn grep_count_suppressed(pats: &[&[u8]], flags: GrepFlags) -> bool {
-    (flags.invert && pats.iter().any(|p| p.is_empty()))
+    flags.max_count == Some(0)
+        || (flags.invert && pats.iter().any(|p| p.is_empty()))
         || (pats.is_empty() && !flags.invert)
 }
 
@@ -1595,6 +1596,21 @@ fn grep_stdin_run(
     return if any { 0 } else { 1 };
 }
 
+/// GNU getopt_long accepts unique prefixes of long options and reports
+/// ambiguous prefixes in declaration order. Keep that order here.
+const GREP_LONG_OPTS: [&[u8]; 47] = [
+    b"after-context", b"basic-regexp", b"before-context", b"binary-files",
+    b"byte-offset", b"binary", b"color", b"colour", b"context", b"count",
+    b"dereference-recursive", b"devices", b"directories", b"extended-regexp",
+    b"exclude", b"exclude-from", b"exclude-dir", b"file", b"files-with-matches",
+    b"files-without-match", b"fixed-strings", b"group-separator", b"help",
+    b"ignore-case", b"include", b"initial-tab", b"invert-match", b"label",
+    b"line-buffered", b"line-number", b"line-regexp", b"max-count",
+    b"no-ignore-case", b"no-filename", b"no-group-separator", b"no-messages",
+    b"null", b"null-data", b"only-matching", b"quiet", b"recursive", b"regexp",
+    b"silent", b"text", b"version", b"with-filename", b"word-regexp",
+];
+
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut flags = GrepFlags::default();
     let mut pats: [&[u8]; GREP_PATS] = [b""; GREP_PATS];
@@ -1642,8 +1658,69 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 }
                 k += 1;
             }
-            let name = match eq_at { Some(k) => &body[..k], None => body };
+            let raw_name = match eq_at { Some(k) => &body[..k], None => body };
             let eq = eq_at.map(|k| &body[k + 1..]);
+            let mut name = raw_name;
+            let mut exact = false;
+            let mut prefix: &[u8] = b"";
+            let mut second: &[u8] = b"";
+            let mut nmatch = 0usize;
+            let mut li = 0usize;
+            while li < GREP_LONG_OPTS.len() {
+                let cand = GREP_LONG_OPTS[li];
+                if cand == raw_name {
+                    name = cand;
+                    exact = true;
+                    break;
+                }
+                if cand.len() > raw_name.len() && cand.starts_with(raw_name) {
+                    if nmatch == 0 {
+                        prefix = cand;
+                    } else if nmatch == 1 {
+                        second = cand;
+                    }
+                    nmatch += 1;
+                }
+                li += 1;
+            }
+            if !exact && nmatch == 0 {
+                out.write(b"grep: unrecognized option '");
+                out.write(a);
+                out.write(b"'\n");
+                out.write(GREP_USAGE);
+                return 2;
+            }
+            if !exact {
+                if nmatch == 1 {
+                    name = prefix;
+                } else {
+                    /* glibc getopt_long accepts a prefix matching multiple
+                     * definitions when they are identical aliases. */
+                    let color_alias = nmatch == 2
+                        && ((prefix == b"color" && second == b"colour")
+                            || (prefix == b"colour" && second == b"color"));
+                    if color_alias {
+                        name = prefix;
+                    } else {
+                        out.write(b"grep: option '");
+                        out.write(a);
+                        out.write(b"' is ambiguous; possibilities:");
+                        let mut ai = 0usize;
+                        while ai < GREP_LONG_OPTS.len() {
+                            let cand = GREP_LONG_OPTS[ai];
+                            if cand.len() > raw_name.len() && cand.starts_with(raw_name) {
+                                out.write(b" '--");
+                                out.write(cand);
+                                out.write(b"'");
+                            }
+                            ai += 1;
+                        }
+                        out.write(b"\n");
+                        out.write(GREP_USAGE);
+                        return 2;
+                    }
+                }
+            }
             let takes_arg = matches!(
                 name,
                 b"regexp" | b"file" | b"max-count" | b"after-context" | b"before-context"
@@ -2108,6 +2185,12 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         nops += 1;
     }
     let files = &operands[first_file..nops];
+
+    /* -m0 selects nothing: GNU exits before compiling the pattern or
+     * opening files, except -L which still lists existing files. */
+    if flags.max_count == Some(0) && !flags.files_without {
+        return 1;
+    }
 
     if flags.pattern_mode != 2 {
         let extended = flags.pattern_mode == 1;
