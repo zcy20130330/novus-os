@@ -48,6 +48,9 @@ struct GrepFlags {
     /// `-T/--initial-tab`: right-align numeric prefix fields to the input
     /// size's digit width and separate the text with a tab.
     initial_tab: bool,
+    /// Binary handling: 0 default binary message, 1 text (-a), 2 without
+    /// match (-I). Ignored under -z (NUL is the record separator).
+    binary_files: u8,
 }
 
 impl GrepFlags {
@@ -192,6 +195,34 @@ fn emit_maybe_color(out: &mut dyn Sink, on: bool, color: &[u8], text: &[u8]) {
 /// Prefix in GNU grep's default GREP_COLORS palette: file name magenta,
 /// line number and byte offset green, separators cyan (each sequence ends
 /// with `ESC[m ESC[K`). Field order is file, line number, byte offset.
+struct BinaryCell(UnsafeCell<u8>);
+unsafe impl Sync for BinaryCell {}
+static GREP_BINARY_MODE: BinaryCell = BinaryCell(UnsafeCell::new(0));
+
+fn grep_binary_reset() {
+    unsafe { *GREP_BINARY_MODE.0.get() = 0; }
+}
+
+fn grep_binary_mode() -> u8 {
+    unsafe { *GREP_BINARY_MODE.0.get() }
+}
+
+fn grep_binary_set(m: u8) {
+    unsafe { *GREP_BINARY_MODE.0.get() = m; }
+}
+
+/// Detect a NUL byte in a freshly read chunk. Returns true when the caller
+/// should abandon the file (-I: binary files are treated as no match).
+fn grep_binary_check(flags: GrepFlags, chunk: &[u8]) -> bool {
+    if flags.null_data || flags.binary_files == 1 {
+        return false;
+    }
+    if grep_binary_mode() == 0 && chunk.contains(&0) {
+        grep_binary_set(if flags.binary_files == 2 { 2 } else { 1 });
+    }
+    grep_binary_mode() == 2
+}
+
 fn emit_grep_prefix(
     label: Option<&[u8]>,
     flags: GrepFlags,
@@ -669,6 +700,20 @@ fn grep_line(
     if let Some(0) = flags.max_count {
         return true;
     }
+    if grep_binary_mode() == 1 {
+        /* Default binary mode matches/counts records (NUL and newline are
+         * both separators) but prints only the final summary line. */
+        let matched = find_any(line, pats, flags, 0).is_some();
+        if !flags.selects(matched) {
+            return false;
+        }
+        *count += 1;
+        *any = true;
+        return match flags.max_count {
+            Some(m) => *count >= m,
+            None => false,
+        };
+    }
     let matched = find_any(line, pats, flags, 0).is_some();
     let selected = flags.selects(matched);
     let ctx_on = !flags.only
@@ -779,8 +824,9 @@ fn grep_bytes(
 ) -> Result<bool, ()> {
     let lp = grep_line_ptr();
     let rec_sep = if flags.null_data { 0 } else { b'\n' };
+    let binary_nul = grep_binary_mode() == 1;
     for &b in data {
-        if b == rec_sep {
+        if b == rec_sep || (binary_nul && b == 0) {
             let line = unsafe { core::slice::from_raw_parts(lp, *len) };
             let stop = grep_line(line, pats, flags, *lineno, *line_off, label, any, count, out);
             *line_off += *len as u64 + 1;
@@ -832,6 +878,7 @@ fn grep_fd(
     out: &mut dyn Sink,
 ) -> Result<(bool, usize), ()> {
     grep_ctx_reset_file();
+    grep_binary_reset();
     let mut buf = [0u8; 4096];
     let mut len = 0usize;
     let mut lineno = 1u64;
@@ -845,6 +892,9 @@ fn grep_fd(
         }
         if n == 0 {
             break;
+        }
+        if grep_binary_check(flags, &buf[..n as usize]) {
+            return Ok((false, 0));
         }
         let stop = grep_bytes(
             &buf[..n as usize], pats, flags, label, &mut len, &mut lineno, &mut line_off,
@@ -866,6 +916,10 @@ fn grep_mem(
     out: &mut dyn Sink,
 ) -> Result<(bool, usize), ()> {
     grep_ctx_reset_file();
+    grep_binary_reset();
+    if grep_binary_check(flags, data) {
+        return Ok((false, 0));
+    }
     let mut len = 0usize;
     let mut lineno = 1u64;
     let mut line_off = 0u64;
@@ -1283,10 +1337,21 @@ fn grep_one_file(
     }
     let outcome = grep_fd(fd, pats, flags, label, out);
     fs::close(fd);
+    let binary_hit = grep_binary_mode() == 1
+        && flags.binary_files == 0
+        && !flags.null_data;
     match outcome {
         Ok((hit, count)) => {
             if hit {
                 run.status = 0;
+            }
+            if binary_hit && hit && !flags.quiet && !flags.count && !flags.names
+                && !flags.files_without && !flags.silent
+            {
+                let name = label.unwrap_or(shown);
+                out.write(b"grep: ");
+                out.write(name);
+                out.write(b": binary file matches\n");
             }
             if !flags.quiet {
                 let color = grep_color_on(flags, out);
@@ -1411,6 +1476,87 @@ fn grep_walk_dir(
     }
 }
 
+fn grep_stdin_run(
+    stdin: &mut Stdin,
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    label: Option<&[u8]>,
+    stdin_label: &[u8],
+    out: &mut dyn Sink,
+) -> i32 {
+    
+    if flags.initial_tab {
+        /* GNU uses the input size when stdin is a regular file and the
+         * full 20-digit u64 width when it is a pipe / unknown size. */
+        let mut w = 20usize;
+        if stdin.is_regular_file() {
+            if let Some(fd) = stdin.fd() {
+                if let Ok(st) = fs::fstat(fd) {
+                    w = digits_u64(st.size);
+                }
+            }
+        }
+        unsafe { *GREP_FIELD_WIDTH.0.get() = w; }
+    }
+    let result = if let Some(fd) = stdin.fd() {
+        grep_fd(fd, pats, flags, label, out)
+    } else {
+        let mut buf = [0u8; SPILL_RAM];
+        let mut len = 0usize;
+        loop {
+            let n = stdin.read(&mut buf[len..]);
+            if n == 0 {
+                break;
+            }
+            len += n;
+            if len == buf.len() {
+                break;
+            }
+        }
+        grep_mem(&buf[..len], pats, flags, label, out)
+    };
+    let binary_stdin = grep_binary_mode() == 1
+        && flags.binary_files == 0
+        && !flags.null_data;
+    let (any, count) = match result {
+        Ok(v) => v,
+        Err(()) => {
+            if !flags.silent {
+                out.write(b"grep: cannot read standard input\n");
+            }
+            return 2;
+        }
+    };
+    if binary_stdin && any && !flags.quiet && !flags.count && !flags.names
+        && !flags.files_without && !flags.silent
+    {
+        out.write(b"grep: ");
+        out.write(stdin_label);
+        out.write(b": binary file matches\n");
+    }
+    if !flags.quiet {
+        let color = grep_color_on(flags, out);
+        if flags.files_without {
+            if count == 0 {
+                emit_listed_name(stdin_label, color, flags.null_after_name, out);
+            }
+        } else if flags.names {
+            if any {
+                emit_listed_name(stdin_label, color, flags.null_after_name, out);
+            }
+        } else if flags.count {
+            if !grep_count_suppressed(pats, flags) {
+                if let Some(l) = label {
+                    emit_count_label(l, color, flags.null_after_name, out);
+                }
+                emit_num(out, count as u64);
+                out.write(b"\n");
+            }
+        }
+    }
+    return if any { 0 } else { 1 };
+}
+
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut flags = GrepFlags::default();
     let mut pats: [&[u8]; GREP_PATS] = [b""; GREP_PATS];
@@ -1480,6 +1626,38 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"null" => flags.null_after_name = true,
                 b"null-data" => flags.null_data = true,
                 b"initial-tab" => flags.initial_tab = true,
+                b"text" => flags.binary_files = 1,
+                b"binary" => {
+                    if eq.is_some() {
+                        out.write(b"grep: option '--binary' doesn't allow an argument\n");
+                        out.write(GREP_USAGE);
+                        return 2;
+                    }
+                }
+                b"binary-files" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--binary-files' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    if val == b"binary" {
+                        flags.binary_files = 0;
+                    } else if val == b"text" {
+                        flags.binary_files = 1;
+                    } else if val == b"without-match" {
+                        flags.binary_files = 2;
+                    } else {
+                        out.write(b"grep: unknown binary-files type\n");
+                        return 2;
+                    }
+                }
                 b"group-separator" => {
                     let val = match eq {
                         Some(v) => v,
@@ -1705,6 +1883,10 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'Z' => flags.null_after_name = true,
                 b'z' => flags.null_data = true,
                 b'T' => flags.initial_tab = true,
+                b'a' => flags.binary_files = 1,
+                b'I' => flags.binary_files = 2,
+                b'U' => {}
+
                 b'n' => flags.number = true,
                 b'c' => flags.count = true,
                 b'v' => flags.invert = true,
@@ -1820,66 +2002,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
 
     if files.is_empty() {
         let label = if flags.with_filename { Some(stdin_label) } else { None };
-        if flags.initial_tab {
-            /* GNU uses the input size when stdin is a regular file and the
-             * full 20-digit u64 width when it is a pipe / unknown size. */
-            let mut w = 20usize;
-            if stdin.is_regular_file() {
-                if let Some(fd) = stdin.fd() {
-                    if let Ok(st) = fs::fstat(fd) {
-                        w = digits_u64(st.size);
-                    }
-                }
-            }
-            unsafe { *GREP_FIELD_WIDTH.0.get() = w; }
-        }
-        let result = if let Some(fd) = stdin.fd() {
-            grep_fd(fd, pats, flags, label, out)
-        } else {
-            let mut buf = [0u8; SPILL_RAM];
-            let mut len = 0usize;
-            loop {
-                let n = stdin.read(&mut buf[len..]);
-                if n == 0 {
-                    break;
-                }
-                len += n;
-                if len == buf.len() {
-                    break;
-                }
-            }
-            grep_mem(&buf[..len], pats, flags, label, out)
-        };
-        let (any, count) = match result {
-            Ok(v) => v,
-            Err(()) => {
-                if !flags.silent {
-                    out.write(b"grep: cannot read standard input\n");
-                }
-                return 2;
-            }
-        };
-        if !flags.quiet {
-            let color = grep_color_on(flags, out);
-            if flags.files_without {
-                if count == 0 {
-                    emit_listed_name(stdin_label, color, flags.null_after_name, out);
-                }
-            } else if flags.names {
-                if any {
-                    emit_listed_name(stdin_label, color, flags.null_after_name, out);
-                }
-            } else if flags.count {
-                if !grep_count_suppressed(pats, flags) {
-                    if let Some(l) = label {
-                        emit_count_label(l, color, flags.null_after_name, out);
-                    }
-                    emit_num(out, count as u64);
-                    out.write(b"\n");
-                }
-            }
-        }
-        return if any { 0 } else { 1 };
+        return grep_stdin_run(stdin, pats, flags, label, stdin_label, out);
     }
 
     let many = files.len() > 1;
@@ -1895,6 +2018,17 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     let excdir_slice = &exclude_dirs[..nexclude_dirs];
     let mut run = GrepRun { status: 1, any_err: false };
     for file in files {
+        if file == b"-" {
+            let label = if show_label { Some(stdin_label) } else { None };
+            let rc = grep_stdin_run(stdin, pats, flags, label, stdin_label, out);
+            if flags.quiet && rc == 0 {
+                return 0;
+            }
+            if run.status != 0 && rc == 0 {
+                run.status = 0;
+            }
+            continue;
+        }
         let mut path = [0; PATH_MAX];
         let n = shell.abs_path(file, &mut path);
         if n == 0 {

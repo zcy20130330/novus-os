@@ -1947,6 +1947,52 @@ fn test_grep(h: &mut Harness) {
                  "                   1:\tfoo\n                   3:\tfoo\n");
     h.expect_out("grep597.T.pipeH", "printf 'foo\n' | grep -T -n --label=MY -H foo",
                  "MY:                   1:\tfoo\n");
+
+    /* grep binary handling: default emits a single summary line while
+     * counting NUL/newline records, -a emits raw text, -I treats binary as
+     * no-match, -z ignores binary detection, and "-" names stdin. */
+    sys::vfs::put_file("/gb598a.txt", b"foo\0bar\nmatch foo line\n");
+    sys::vfs::put_file("/gb598b.txt", b"foo\0bar\n");
+    sys::vfs::put_file("/gb598c.txt", b"foo\0bar\nhello\n");
+    sys::vfs::put_file("/gb598d.txt", b"foo\0bar\nfoo\n");
+    sys::vfs::put_file("/gb598t.txt", b"foo\nhello\n");
+    h.expect_out("grep598.bin.msg", "grep foo /gb598a.txt", "grep: /gb598a.txt: binary file matches\n");
+    h.expect_out("grep598.bin.H", "grep -H foo /gb598a.txt", "grep: /gb598a.txt: binary file matches\n");
+    h.expect_out("grep598.bin.silent", "grep -s foo /gb598a.txt", "");
+    h.expect_rc("grep598.bin.silent.rc", "grep -s foo /gb598a.txt", 0);
+    h.expect_out("grep598.bin.c", "grep -c foo /gb598a.txt", "2\n");
+    h.expect_out("grep598.bin.vc", "grep -c -v foo /gb598a.txt", "1\n");
+    h.expect_out("grep598.bin.vhello", "grep -c -v hello /gb598a.txt", "3\n");
+    h.expect_out("grep598.bin.l", "grep -l foo /gb598a.txt /gb598b.txt /gb598t.txt",
+                 "/gb598a.txt\n/gb598b.txt\n/gb598t.txt\n");
+    h.expect_out("grep598.bin.L", "grep -L foo /gb598a.txt /gb598b.txt /gb598t.txt", "");
+    h.expect_out("grep598.bin.multi", "grep foo /gb598a.txt /gb598t.txt",
+                 "grep: /gb598a.txt: binary file matches\n/gb598t.txt:foo\n");
+    h.expect_out("grep598.a.text", "grep -a -H -n foo /gb598a.txt",
+                 "/gb598a.txt:1:foo\x00bar\n/gb598a.txt:2:match foo line\n");
+    h.expect_out("grep598.a.long", "grep --binary-files=text foo /gb598a.txt", "foo\x00bar\nmatch foo line\n");
+    h.expect_out("grep598.I.none", "grep -I foo /gb598a.txt", "");
+    h.expect_rc("grep598.I.rc", "grep -I foo /gb598a.txt", 1);
+    h.expect_out("grep598.I.c", "grep -I -c foo /gb598a.txt", "0\n");
+    h.expect_out("grep598.I.L", "grep -I -L foo /gb598a.txt /gb598b.txt /gb598t.txt",
+                 "/gb598a.txt\n/gb598b.txt\n");
+    h.expect_out("grep598.I.multi", "grep -I foo /gb598a.txt /gb598t.txt", "/gb598t.txt:foo\n");
+    h.expect_out("grep598.long.without", "grep --binary-files=without-match foo /gb598a.txt", "");
+    h.expect_rc("grep598.long.without.rc", "grep --binary-files=without-match foo /gb598a.txt", 1);
+    h.expect_out("grep598.z.ignoresI", "grep -z -I foo /gb598a.txt", "foo\0bar\nmatch foo line\n\0");
+    h.expect_out("grep598.lastwins", "grep -I -a foo /gb598a.txt", "foo\x00bar\nmatch foo line\n");
+    h.expect_out("grep598.bad.type", "grep --binary-files=foo foo /gb598a.txt", "grep: unknown binary-files type\n");
+    h.expect_rc("grep598.bad.type.rc", "grep --binary-files=foo foo /gb598a.txt", 2);
+    h.expect_out("grep598.bad.noarg", "grep --binary-files", "grep: option '--binary-files' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep598.bad.noarg.rc", "grep --binary-files", 2);
+    h.expect_out("grep598.dash.bin", "grep foo - < /gb598a.txt", "grep: (standard input): binary file matches\n");
+    h.expect_out("grep598.dash.label", "grep --label=MY -H foo - < /gb598a.txt", "grep: MY: binary file matches\n");
+    h.expect_out("grep598.dash.multi", "grep foo - /gb598t.txt < /gb598a.txt",
+                 "grep: (standard input): binary file matches\n/gb598t.txt:foo\n");
+    h.expect_out("grep598.dash.c", "grep -c foo - /gb598t.txt < /gb598a.txt", "(standard input):2\n/gb598t.txt:1\n");
+    h.expect_out("grep598.dash.l", "grep -l foo - /gb598t.txt < /gb598a.txt", "(standard input)\n/gb598t.txt\n");
+    h.expect_out("grep598.dash.I.L", "grep -I -L foo - /gb598t.txt < /gb598a.txt", "(standard input)\n");
+    h.expect_rc("grep598.dash.I.L.rc", "grep -I -L foo - /gb598t.txt < /gb598a.txt", 0);
 }
 
 /// Builtins over the in-memory VFS.
