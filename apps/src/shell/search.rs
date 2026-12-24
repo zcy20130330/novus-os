@@ -37,6 +37,10 @@ struct GrepFlags {
     max_count: Option<usize>,
     /// `--color`: 0 never, 1 always, 2 auto (only when the sink is a tty).
     color: u8,
+    /// `-b`: print the byte offset of each output line (or match with -o).
+    byte_offset: bool,
+    /// `-Z`: terminate printed file names with NUL instead of ':' / newline.
+    null_after_name: bool,
 }
 
 impl GrepFlags {
@@ -97,11 +101,13 @@ fn emit_maybe_color(out: &mut dyn Sink, on: bool, color: &[u8], text: &[u8]) {
 }
 
 /// Prefix in GNU grep's default GREP_COLORS palette: file name magenta,
-/// line number green, separator cyan (each sequence ends with `ESC[m ESC[K`).
+/// line number and byte offset green, separators cyan (each sequence ends
+/// with `ESC[m ESC[K`). Field order is file, line number, byte offset.
 fn emit_grep_prefix(
     label: Option<&[u8]>,
     flags: GrepFlags,
     lineno: u64,
+    byte_off: u64,
     sep: u8,
     color: bool,
     out: &mut dyn Sink,
@@ -109,22 +115,27 @@ fn emit_grep_prefix(
     let sepb = [sep];
     if let Some(l) = label {
         emit_maybe_color(out, color, GREP_C_FILE, l);
-        emit_maybe_color(out, color, GREP_C_SEP, &sepb);
-        if flags.number {
-            if color {
-                out.write(GREP_C_NUM);
-            }
-            emit_num(out, lineno);
-            if color {
-                out.write(GREP_C_RESET);
-            }
+        if flags.null_after_name {
+            out.write(b"\0");
+        } else {
             emit_maybe_color(out, color, GREP_C_SEP, &sepb);
         }
-    } else if flags.number {
+    }
+    if flags.number {
         if color {
             out.write(GREP_C_NUM);
         }
         emit_num(out, lineno);
+        if color {
+            out.write(GREP_C_RESET);
+        }
+        emit_maybe_color(out, color, GREP_C_SEP, &sepb);
+    }
+    if flags.byte_offset {
+        if color {
+            out.write(GREP_C_NUM);
+        }
+        emit_num(out, byte_off);
         if color {
             out.write(GREP_C_RESET);
         }
@@ -173,14 +184,18 @@ fn emit_highlight_line(
     }
 }
 
-fn emit_listed_name(name: &[u8], color: bool, out: &mut dyn Sink) {
+fn emit_listed_name(name: &[u8], color: bool, null_term: bool, out: &mut dyn Sink) {
     emit_maybe_color(out, color, GREP_C_FILE, name);
-    out.write(b"\n");
+    out.write(if null_term { b"\0" } else { b"\n" });
 }
 
-fn emit_count_label(label: &[u8], color: bool, out: &mut dyn Sink) {
+fn emit_count_label(label: &[u8], color: bool, null_term: bool, out: &mut dyn Sink) {
     emit_maybe_color(out, color, GREP_C_FILE, label);
-    emit_maybe_color(out, color, GREP_C_SEP, b":");
+    if null_term {
+        out.write(b"\0");
+    } else {
+        emit_maybe_color(out, color, GREP_C_SEP, b":");
+    }
 }
 
 const GREP_LINE_MAX: usize = 64 * 1024;
@@ -211,6 +226,7 @@ struct CtxEntry {
     off: u32,
     len: u32,
     lineno: u64,
+    byte_off: u64,
 }
 
 struct CtxData {
@@ -228,7 +244,7 @@ impl CtxData {
     const fn blank() -> CtxData {
         CtxData {
             buf: [0u8; GREP_CTX_BUF],
-            entries: [CtxEntry { off: 0, len: 0, lineno: 0 }; GREP_CTX_LINES],
+            entries: [CtxEntry { off: 0, len: 0, lineno: 0, byte_off: 0 }; GREP_CTX_LINES],
             n: 0,
             used: 0,
             after_left: 0,
@@ -270,7 +286,7 @@ fn grep_ctx_reset_file() {
     }
 }
 
-fn ctx_push(line: &[u8], lineno: u64, keep: usize) {
+fn ctx_push(line: &[u8], lineno: u64, byte_off: u64, keep: usize) {
     if line.len() > GREP_CTX_BUF || keep == 0 {
         return;
     }
@@ -288,6 +304,7 @@ fn ctx_push(line: &[u8], lineno: u64, keep: usize) {
                     off: e.off - evict as u32,
                     len: e.len,
                     lineno: e.lineno,
+                    byte_off: e.byte_off,
                 };
                 i += 1;
             }
@@ -309,7 +326,12 @@ fn ctx_push(line: &[u8], lineno: u64, keep: usize) {
             k += 1;
         }
         let idx = (*c).n;
-        (*c).entries[idx] = CtxEntry { off: off as u32, len: line.len() as u32, lineno };
+        (*c).entries[idx] = CtxEntry {
+            off: off as u32,
+            len: line.len() as u32,
+            lineno,
+            byte_off,
+        };
         (*c).n = idx + 1;
         (*c).used = off + line.len();
     }
@@ -318,6 +340,7 @@ fn ctx_push(line: &[u8], lineno: u64, keep: usize) {
 fn ctx_emit(
     line: &[u8],
     lineno: u64,
+    byte_off: u64,
     label: Option<&[u8]>,
     flags: GrepFlags,
     selected: bool,
@@ -336,7 +359,7 @@ fn ctx_emit(
         out.write(b"\n");
     }
     let sep = if selected { b':' } else { b'-' };
-    emit_grep_prefix(label, flags, lineno, sep, color, out);
+    emit_grep_prefix(label, flags, lineno, byte_off, sep, color, out);
     emit_highlight_line(line, pats, flags, color, out);
     out.write(b"\n");
     unsafe {
@@ -362,7 +385,7 @@ fn ctx_flush_before(
                 let bp = (*c).buf.as_ptr();
                 core::slice::from_raw_parts(bp.add(e.off as usize), e.len as usize)
             };
-            ctx_emit(line, e.lineno, label, flags, false, pats, out);
+            ctx_emit(line, e.lineno, e.byte_off, label, flags, false, pats, out);
         }
         i += 1;
     }
@@ -501,10 +524,11 @@ fn emit_span(
     label: Option<&[u8]>,
     flags: GrepFlags,
     lineno: u64,
+    byte_off: u64,
     out: &mut dyn Sink,
 ) {
     let color = grep_color_on(flags, out);
-    emit_grep_prefix(label, flags, lineno, b':', color, out);
+    emit_grep_prefix(label, flags, lineno, byte_off, b':', color, out);
     if color {
         out.write(GREP_C_MATCH);
         out.write(&line[s..e]);
@@ -521,10 +545,11 @@ fn emit_full_line(
     label: Option<&[u8]>,
     flags: GrepFlags,
     lineno: u64,
+    byte_off: u64,
     out: &mut dyn Sink,
 ) {
     let color = grep_color_on(flags, out);
-    emit_grep_prefix(label, flags, lineno, b':', color, out);
+    emit_grep_prefix(label, flags, lineno, byte_off, b':', color, out);
     emit_highlight_line(line, pats, flags, color, out);
     out.write(b"\n");
 }
@@ -536,6 +561,7 @@ fn grep_line(
     pats: &[&[u8]],
     flags: GrepFlags,
     lineno: u64,
+    byte_off: u64,
     label: Option<&[u8]>,
     any: &mut bool,
     count: &mut usize,
@@ -554,7 +580,7 @@ fn grep_line(
         if unsafe { (*c).stop_after_ctx } {
             let left = unsafe { (*c).after_left };
             if left > 0 {
-                ctx_emit(line, lineno, label, flags, false, pats, out);
+                ctx_emit(line, lineno, byte_off, label, flags, false, pats, out);
                 unsafe { (*c).after_left = left - 1; }
                 return left == 1;
             }
@@ -570,9 +596,9 @@ fn grep_line(
             if flags.before > 0 {
                 ctx_flush_before(label, flags, pats, out);
             }
-            ctx_emit(line, lineno, label, flags, true, pats, out);
+            ctx_emit(line, lineno, byte_off, label, flags, true, pats, out);
             if flags.before > 0 {
-                ctx_push(line, lineno, flags.before.min(GREP_CTX_LINES));
+                ctx_push(line, lineno, byte_off, flags.before.min(GREP_CTX_LINES));
             }
             if flags.after > 0 {
                 unsafe {
@@ -584,11 +610,11 @@ fn grep_line(
             return reached;
         }
         if flags.before > 0 {
-            ctx_push(line, lineno, flags.before.min(GREP_CTX_LINES));
+            ctx_push(line, lineno, byte_off, flags.before.min(GREP_CTX_LINES));
         }
         let left = unsafe { (*c).after_left };
         if left > 0 {
-            ctx_emit(line, lineno, label, flags, false, pats, out);
+            ctx_emit(line, lineno, byte_off, label, flags, false, pats, out);
             unsafe { (*c).after_left = left - 1; }
             if left == 1 && unsafe { (*c).stop_after_ctx } {
                 return true;
@@ -615,7 +641,7 @@ fn grep_line(
                 match find_any(line, pats, flags, pos) {
                     Some((s, e)) => {
                         if e > s {
-                            emit_span(line, s, e, label, flags, lineno, out);
+                            emit_span(line, s, e, label, flags, lineno, byte_off + s as u64, out);
                             pos = e;
                         } else {
                             if s >= line.len() {
@@ -630,7 +656,7 @@ fn grep_line(
         }
         return reached;
     }
-    emit_full_line(line, pats, label, flags, lineno, out);
+    emit_full_line(line, pats, label, flags, lineno, byte_off, out);
     reached
 }
 
@@ -643,6 +669,7 @@ fn grep_bytes(
     label: Option<&[u8]>,
     len: &mut usize,
     lineno: &mut u64,
+    line_off: &mut u64,
     any: &mut bool,
     count: &mut usize,
     out: &mut dyn Sink,
@@ -651,7 +678,8 @@ fn grep_bytes(
     for &b in data {
         if b == b'\n' {
             let line = unsafe { core::slice::from_raw_parts(lp, *len) };
-            let stop = grep_line(line, pats, flags, *lineno, label, any, count, out);
+            let stop = grep_line(line, pats, flags, *lineno, *line_off, label, any, count, out);
+            *line_off += *len as u64 + 1;
             *len = 0;
             *lineno += 1;
             if stop {
@@ -675,6 +703,7 @@ fn grep_finish_eof(
     label: Option<&[u8]>,
     len: &mut usize,
     lineno: &mut u64,
+    line_off: u64,
     any: &mut bool,
     count: &mut usize,
     out: &mut dyn Sink,
@@ -682,7 +711,7 @@ fn grep_finish_eof(
     if *len > 0 {
         let lp = grep_line_ptr();
         let line = unsafe { core::slice::from_raw_parts(lp, *len) };
-        let stop = grep_line(line, pats, flags, *lineno, label, any, count, out);
+        let stop = grep_line(line, pats, flags, *lineno, line_off, label, any, count, out);
         *len = 0;
         *lineno += 1;
         stop
@@ -702,6 +731,7 @@ fn grep_fd(
     let mut buf = [0u8; 4096];
     let mut len = 0usize;
     let mut lineno = 1u64;
+    let mut line_off = 0u64;
     let mut any = false;
     let mut count = 0usize;
     loop {
@@ -713,13 +743,14 @@ fn grep_fd(
             break;
         }
         let stop = grep_bytes(
-            &buf[..n as usize], pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out,
+            &buf[..n as usize], pats, flags, label, &mut len, &mut lineno, &mut line_off,
+            &mut any, &mut count, out,
         )?;
         if stop {
             return Ok((any, count));
         }
     }
-    grep_finish_eof(pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out);
+    grep_finish_eof(pats, flags, label, &mut len, &mut lineno, line_off, &mut any, &mut count, out);
     Ok((any, count))
 }
 
@@ -733,11 +764,12 @@ fn grep_mem(
     grep_ctx_reset_file();
     let mut len = 0usize;
     let mut lineno = 1u64;
+    let mut line_off = 0u64;
     let mut any = false;
     let mut count = 0usize;
-    let stop = grep_bytes(data, pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out)?;
+    let stop = grep_bytes(data, pats, flags, label, &mut len, &mut lineno, &mut line_off, &mut any, &mut count, out)?;
     if !stop {
-        grep_finish_eof(pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out);
+        grep_finish_eof(pats, flags, label, &mut len, &mut lineno, line_off, &mut any, &mut count, out);
     }
     Ok((any, count))
 }
@@ -998,16 +1030,16 @@ fn grep_one_file(
                 let color = grep_color_on(flags, out);
                 if flags.files_without {
                     if count == 0 {
-                        emit_listed_name(shown, color, out);
+                        emit_listed_name(shown, color, flags.null_after_name, out);
                     }
                 } else if flags.names {
                     if hit {
-                        emit_listed_name(shown, color, out);
+                        emit_listed_name(shown, color, flags.null_after_name, out);
                     }
                 } else if flags.count {
                     if !grep_count_suppressed(pats, flags) {
                         if let Some(l) = label {
-                            emit_count_label(l, color, out);
+                            emit_count_label(l, color, flags.null_after_name, out);
                         }
                         emit_num(out, count as u64);
                         out.write(b"\n");
@@ -1122,6 +1154,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     let mut pats: [&[u8]; GREP_PATS] = [b""; GREP_PATS];
     let mut npats = 0usize;
     let mut has_pattern_source = false;
+    let mut stdin_label: &[u8] = b"(standard input)";
     grep_pat_reset();
     let mut filter_globs: [&[u8]; 32] = [b""; 32];
     let mut filter_include: [bool; 32] = [false; 32];
@@ -1178,6 +1211,23 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"with-filename" => flags.with_filename = true,
                 b"no-messages" => flags.silent = true,
                 b"recursive" | b"dereference-recursive" => flags.recursive = true,
+                b"byte-offset" => flags.byte_offset = true,
+                b"null" => flags.null_after_name = true,
+                b"label" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--label' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    stdin_label = val;
+                }
                 b"color" | b"colour" => {
                     let when = eq.unwrap_or(b"auto");
                     if when == b"always" || when == b"yes" || when == b"force" {
@@ -1344,6 +1394,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             let f = a[j];
             match f {
                 b'i' => flags.insensitive = true,
+                b'b' => flags.byte_offset = true,
+                b'Z' => flags.null_after_name = true,
                 b'n' => flags.number = true,
                 b'c' => flags.count = true,
                 b'v' => flags.invert = true,
@@ -1458,7 +1510,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     }
 
     if files.is_empty() {
-        let label = if flags.with_filename { Some(b"(standard input)".as_slice()) } else { None };
+        let label = if flags.with_filename { Some(stdin_label) } else { None };
         let result = if let Some(fd) = stdin.fd() {
             grep_fd(fd, pats, flags, label, out)
         } else {
@@ -1489,16 +1541,16 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             let color = grep_color_on(flags, out);
             if flags.files_without {
                 if count == 0 {
-                    emit_listed_name(b"(standard input)", color, out);
+                    emit_listed_name(stdin_label, color, flags.null_after_name, out);
                 }
             } else if flags.names {
                 if any {
-                    emit_listed_name(b"(standard input)", color, out);
+                    emit_listed_name(stdin_label, color, flags.null_after_name, out);
                 }
             } else if flags.count {
                 if !grep_count_suppressed(pats, flags) {
                     if let Some(l) = label {
-                        emit_count_label(l, color, out);
+                        emit_count_label(l, color, flags.null_after_name, out);
                     }
                     emit_num(out, count as u64);
                     out.write(b"\n");

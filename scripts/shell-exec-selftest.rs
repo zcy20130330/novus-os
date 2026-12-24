@@ -1537,7 +1537,7 @@ fn test_grep(h: &mut Harness) {
     h.expect_rc("grep.q.hit", "grep -q beta /g.txt", 0);
     h.expect_rc("grep.q.miss", "grep -q zeta /g.txt", 1);
     h.expect_rc("grep.miss", "grep zeta /g.txt", 1);
-    h.expect_rc("grep.badopt", "grep -Z a /g.txt", 2);
+    h.expect_rc("grep.badopt", "grep -Y a /g.txt", 2);
     h.expect_out("grep.stdin", "cat /g.txt | grep -n a", "1:alpha\n2:beta\n3:gamma\n");
 
     /* -q must look at what it found: answering 0 for every readable file made
@@ -1763,6 +1763,43 @@ fn test_grep(h: &mut Harness) {
                  "/gord/b.log\n/gord/c.md\n");
     h.expect_out("grep593.rules.inc_exc_default", "grep --include='*.md' --exclude='a*' -l beta /gord/a.txt /gord/b.log /gord/c.md",
                  "/gord/c.md\n");
+
+    /* grep -b byte offsets (line start, match start for -o, chunk-crossing
+     * lines), -Z/--null name terminators and --label/--label= for stdin. */
+    sys::vfs::put_file("/gboff.txt", b"abc foo\nxx\nfoo bar foo\nzzz\nfoo\n");
+    h.expect_out("grep594.b", "grep -b foo /gboff.txt", "0:abc foo\n11:foo bar foo\n27:foo\n");
+    h.expect_out("grep594.bnH", "grep -bnH foo /gboff.txt",
+                 "/gboff.txt:1:0:abc foo\n/gboff.txt:3:11:foo bar foo\n/gboff.txt:5:27:foo\n");
+    h.expect_out("grep594.bo", "grep -b -o foo /gboff.txt", "4:foo\n11:foo\n19:foo\n27:foo\n");
+    h.expect_out("grep594.bctx", "grep -b -A1 -n foo /gboff.txt",
+                 "1:0:abc foo\n2-8-xx\n3:11:foo bar foo\n4-23-zzz\n5:27:foo\n");
+    h.expect_out("grep594.bc", "grep -b -c foo /gboff.txt", "3\n");
+    h.expect_out("grep594.color.b", "grep --color=always -b -n -H foo /gboff.txt",
+                 &format!("{cf}/gboff.txt{cr}{cs}:{cr}{cn}1{cr}{cs}:{cr}{cn}0{cr}{cs}:{cr}abc {cm}foo{cr}\n{cf}/gboff.txt{cr}{cs}:{cr}{cn}3{cr}{cs}:{cr}{cn}11{cr}{cs}:{cr}{cm}foo{cr} bar {cm}foo{cr}\n{cf}/gboff.txt{cr}{cs}:{cr}{cn}5{cr}{cs}:{cr}{cn}27{cr}{cs}:{cr}{cm}foo{cr}\n"));
+    let mut boffbig = vec![b'a'; 5000];
+    boffbig.push(b'\n');
+    boffbig.extend_from_slice(b"foo\nbar foo\n");
+    sys::vfs::put_file("/gboffbig.txt", &boffbig);
+    h.expect_out("grep594.bchunk", "grep -bn foo /gboffbig.txt",
+                 "2:5001:foo\n3:5005:bar foo\n");
+    h.expect_out("grep594.Z.l", "grep --null -l foo /gboff.txt /gboffbig.txt",
+                 "/gboff.txt\x00/gboffbig.txt\x00");
+    h.expect_out("grep594.Z.Hn", "grep -Z -Hn foo /gboff.txt",
+                 "/gboff.txt\x001:abc foo\n/gboff.txt\x003:foo bar foo\n/gboff.txt\x005:foo\n");
+    h.expect_out("grep594.Z.ctx", "grep -Z -H -A1 -n foo /gboff.txt",
+                 "/gboff.txt\x001:abc foo\n/gboff.txt\x002-xx\n/gboff.txt\x003:foo bar foo\n/gboff.txt\x004-zzz\n/gboff.txt\x005:foo\n");
+    h.expect_out("grep594.Z.cH", "grep -Z -c -H foo /gboff.txt", "/gboff.txt\x003\n");
+    h.expect_out("grep594.color.Z", "grep --color=always -Z -n -H foo /gboff.txt",
+                 &format!("{cf}/gboff.txt{cr}\x00{cn}1{cr}{cs}:{cr}abc {cm}foo{cr}\n{cf}/gboff.txt{cr}\x00{cn}3{cr}{cs}:{cr}{cm}foo{cr} bar {cm}foo{cr}\n{cf}/gboff.txt{cr}\x00{cn}5{cr}{cs}:{cr}{cm}foo{cr}\n"));
+    h.expect_out("grep594.label.Hn", "grep --label=MY -H -n foo < /gboff.txt",
+                 "MY:1:abc foo\nMY:3:foo bar foo\nMY:5:foo\n");
+    h.expect_out("grep594.label.l", "grep --label=MY -l foo < /gboff.txt", "MY\n");
+    h.expect_out("grep594.label.L", "grep --label=MY -L qqq < /gboff.txt", "MY\n");
+    h.expect_rc("grep594.label.L.rc", "grep --label=MY -L qqq < /gboff.txt", 1);
+    h.expect_out("grep594.label.Zl", "grep -Z --label=MY -l foo < /gboff.txt", "MY\x00");
+    h.expect_out("grep594.label.plain", "grep --label=MY foo < /gboff.txt",
+                 "abc foo\nfoo bar foo\nfoo\n");
+    h.expect_out("grep594.label.none", "grep --label=MY -c -H foo < /gboff.txt", "MY:3\n");
 }
 
 /// Builtins over the in-memory VFS.
