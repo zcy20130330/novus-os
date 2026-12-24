@@ -1370,6 +1370,7 @@ fn main() {
     test_shell_posix_603_cat(&mut h);
     test_shell_posix_604_ls(&mut h);
     test_shell_posix_605_find(&mut h);
+    test_shell_posix_606_stat(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12108,5 +12109,56 @@ fn test_shell_posix_605_find(h: &mut Harness) {
         "d\nd/a\nd/sub\nd/sub/b\nd/x.md\n");
     h.expect_out("find605.abs", "find /f605/d | sort",
         "/f605/d\n/f605/d/a\n/f605/d/sub\n/f605/d/sub/b\n/f605/d/x.md\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_606_stat(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("stat606.mk", "mkdir -p /st606/d", 0);
+    h.expect_rc("stat606.wr", "printf abc > /st606/f; printf '' > /st606/empty", 0);
+    h.expect_out("stat606.name", "stat -c '%n' /st606/f", "/st606/f\n");
+    h.expect_out("stat606.size", "stat -c '%s' /st606/f", "3\n");
+    h.expect_out("stat606.type_file", "stat -c '%F' /st606/f", "regular file\n");
+    h.expect_out("stat606.type_dir", "stat -c '%F' /st606/d", "directory\n");
+    h.expect_out("stat606.type_empty", "stat -c '%F' /st606/empty", "regular empty file\n");
+    h.expect_out("stat606.combo", "stat -c '%n|%s|%F' /st606/f /st606/d /st606/empty",
+        "/st606/f|3|regular file\n/st606/d|0|directory\n/st606/empty|0|regular empty file\n");
+    h.expect_out("stat606.format_long", "stat --format='%s:%n' /st606/f /st606/d",
+        "3:/st606/f\n0:/st606/d\n");
+    h.expect_out("stat606.attached", "stat -c%s /st606/f", "3\n");
+    h.expect_out("stat606.deref", "stat -L -c '%n' /st606/f", "/st606/f\n");
+    h.expect_out("stat606.deref_attached", "stat -Lc%s /st606/f", "3\n");
+    h.expect_out("stat606.quote", "stat -c '%N' /st606/f", "'/st606/f'\n");
+    h.expect_out("stat606.printf_no_nl", "stat --printf='%s' /st606/f", "3");
+    h.expect_out("stat606.printf_nl", "stat --printf='%s\n' /st606/f", "3\n");
+    h.expect_out("stat606.printf_tab", "stat --printf='%n\t%s\n' /st606/f", "/st606/f\t3\n");
+    h.expect_out("stat606.printf_esc", "stat --printf='\\x41\\102\\n' /st606/f", "AB\n");
+    h.expect_out("stat606.width", "stat -c '%5s|%-4s|%05s' /st606/f", "    3|3   |00003\n");
+    h.expect_out("stat606.width_str", "stat -c '%10n|%-10n|%010n' /st606/f",
+        "  /st606/f|/st606/f  |  /st606/f\n");
+    h.expect_out("stat606.width_type", "stat -c '%15F' /st606/f", "   regular file\n");
+    h.expect_out("stat606.percent", "stat -c '%%|%s' /st606/f", "%|3\n");
+    h.expect_out("stat606.trailing_percent", "stat -c '%' /st606/f", "%\n");
+    h.expect_out("stat606.c_no_escape", "stat -c 'a\\tb' /st606/f", "a\\tb\n");
+    h.expect_out("stat606.unknown_directive", "stat -c '%q' /st606/f", "?\n");
+    h.expect_out("stat606.unavailable", "stat -c '%A|%a|%z|%Y' /st606/f", "?|?|?|?\n");
+    h.expect_out("stat606.missing", "stat -c '%s' /st606/nope", "stat: cannot stat '/st606/nope'\n");
+    h.expect_rc("stat606.missing.rc", "stat -c '%s' /st606/nope", 1);
+    h.expect_out("stat606.missing_then_ok", "stat -c '%s' /st606/nope /st606/f",
+        "stat: cannot stat '/st606/nope'\n3\n");
+    h.expect_rc("stat606.missing_then_ok.rc", "stat -c '%s' /st606/nope /st606/f", 1);
+    h.expect_out("stat606.dashdash", "stat -c '%s' -- /st606/f", "3\n");
+    h.expect_out("stat606.c_missing_arg", "stat -c",
+        "stat: option requires an argument -- 'c'\nTry 'stat --help' for more information.\n");
+    h.expect_rc("stat606.c_missing_arg.rc", "stat -c", 1);
+    h.expect_out("stat606.printf_missing_arg", "stat --printf",
+        "stat: option '--printf' requires an argument\nTry 'stat --help' for more information.\n");
+    h.expect_out("stat606.bad_long", "stat --bogus /st606/f",
+        "stat: unrecognized option '--bogus'\nTry 'stat --help' for more information.\n");
+    h.expect_out("stat606.bad_short", "stat -x /st606/f",
+        "stat: invalid option -- 'x'\nTry 'stat --help' for more information.\n");
+    h.expect_out("stat606.help", "stat --help | head -n 1", "Usage: stat [OPTION]... FILE...\n");
+    h.expect_out("stat606.version", "stat --version", "stat (Novus OS nsh) 1.0\n");
     h.sh = Shell::new(0);
 }

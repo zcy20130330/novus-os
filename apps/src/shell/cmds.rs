@@ -4391,14 +4391,321 @@ fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
     0
 }
 
+fn stat_emit_padded(out: &mut dyn Sink, val: &[u8], width: usize, left: bool, zero: bool) {
+    let pad = if width > val.len() { width - val.len() } else { 0 };
+    if left {
+        out.write(val);
+        for _ in 0..pad {
+            putc(out, b' ');
+        }
+    } else {
+        let pc = if zero { b'0' } else { b' ' };
+        for _ in 0..pad {
+            putc(out, pc);
+        }
+        out.write(val);
+    }
+}
+
+fn stat_emit_quoted(out: &mut dyn Sink, val: &[u8], width: usize, left: bool) {
+    let total = val.len() + 2;
+    let pad = if width > total { width - total } else { 0 };
+    if !left {
+        for _ in 0..pad {
+            putc(out, b' ');
+        }
+    }
+    putc(out, b'\'');
+    out.write(val);
+    putc(out, b'\'');
+    if left {
+        for _ in 0..pad {
+            putc(out, b' ');
+        }
+    }
+}
+
+fn stat_emit_format(out: &mut dyn Sink, fmt: &[u8], printf_mode: bool, name: &[u8], st: &fs::Stat) {
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let b = fmt[i];
+        if printf_mode && b == b'\\' {
+            i += 1;
+            if i >= fmt.len() {
+                putc(out, b'\\');
+                break;
+            }
+            match fmt[i] {
+                b'a' => putc(out, 0x07),
+                b'b' => putc(out, 0x08),
+                b'e' => putc(out, 0x1b),
+                b'f' => putc(out, 0x0c),
+                b'n' => putc(out, b'\n'),
+                b'r' => putc(out, b'\r'),
+                b't' => putc(out, b'\t'),
+                b'v' => putc(out, 0x0b),
+                b'\\' => putc(out, b'\\'),
+                b'"' => putc(out, b'"'),
+                b'x' => {
+                    let mut v = 0u32;
+                    let mut n = 0usize;
+                    while i + 1 < fmt.len() && n < 2 {
+                        let c = fmt[i + 1];
+                        let d = if c.is_ascii_digit() {
+                            Some((c - b'0') as u32)
+                        } else if (b'a'..=b'f').contains(&c) {
+                            Some((c - b'a' + 10) as u32)
+                        } else if (b'A'..=b'F').contains(&c) {
+                            Some((c - b'A' + 10) as u32)
+                        } else {
+                            None
+                        };
+                        match d {
+                            Some(x) => {
+                                v = v * 16 + x;
+                                i += 1;
+                                n += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if n == 0 {
+                        putc(out, b'x');
+                    } else {
+                        putc(out, v as u8);
+                    }
+                }
+                c if (b'0'..=b'7').contains(&c) => {
+                    let mut v = 0u32;
+                    let mut n = 0usize;
+                    while n < 3 && i < fmt.len() && (b'0'..=b'7').contains(&fmt[i]) {
+                        v = v * 8 + (fmt[i] - b'0') as u32;
+                        i += 1;
+                        n += 1;
+                    }
+                    i -= 1;
+                    putc(out, v as u8);
+                }
+                other => {
+                    putc(out, b'\\');
+                    putc(out, other);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b != b'%' {
+            putc(out, b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            putc(out, b'%');
+            break;
+        }
+        let mut left = false;
+        let mut zero = false;
+        let mut width = 0usize;
+        loop {
+            if i >= fmt.len() {
+                break;
+            }
+            let c = fmt[i];
+            if c == b'-' && !left {
+                left = true;
+                i += 1;
+            } else if c == b'0' && width == 0 && !left {
+                zero = true;
+                i += 1;
+            } else if c == b'+' || c == b' ' || c == b'#' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            width = width * 10 + (fmt[i] - b'0') as usize;
+            i += 1;
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i >= fmt.len() {
+            putc(out, b'%');
+            break;
+        }
+        let d = fmt[i];
+        i += 1;
+        match d {
+            b'%' => putc(out, b'%'),
+            b'n' => stat_emit_padded(out, name, width, left, false),
+            b'N' => stat_emit_quoted(out, name, width, left),
+            b's' => {
+                let mut buf = [0u8; 24];
+                let mut len = 0usize;
+                let mut v = st.size as u64;
+                loop {
+                    buf[len] = b'0' + (v % 10) as u8;
+                    len += 1;
+                    v /= 10;
+                    if v == 0 || len == buf.len() {
+                        break;
+                    }
+                }
+                let mut rev = [0u8; 24];
+                let mut q = 0usize;
+                while len > 0 {
+                    len -= 1;
+                    rev[q] = buf[len];
+                    q += 1;
+                }
+                stat_emit_padded(out, &rev[..q], width, left, zero);
+            }
+            b'F' => {
+                let t: &[u8] = if st.mode == fs::MODE_DIR {
+                    b"directory"
+                } else if st.size == 0 {
+                    b"regular empty file"
+                } else {
+                    b"regular file"
+                };
+                stat_emit_padded(out, t, width, left, false);
+            }
+            /* Directives whose underlying metadata is not tracked by
+             * NovusFS (permission bits, owners, links, timestamps, blocks)
+             * follow GNU's unknown-directive output: a single '?'. */
+            _ => putc(out, b'?'),
+        }
+    }
+}
+
 fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc < 2 {
+    let mut fmt: Option<&[u8]> = None;
+    let mut printf_mode = false;
+    let mut operands: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
+    let mut nops = 0usize;
+    let mut end_opts = false;
+    let mut want_help = false;
+    let mut want_version = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if end_opts || a.len() < 2 || a[0] != b'-' || a == b"-" {
+            if nops < MAX_ARGS {
+                operands[nops] = a;
+                nops += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if a == b"--" {
+            end_opts = true;
+            k += 1;
+            continue;
+        }
+        if a[1] == b'-' {
+            if a == b"--dereference" {
+                k += 1;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix(b"--format=") {
+                fmt = Some(v);
+                printf_mode = false;
+                k += 1;
+                continue;
+            }
+            if a == b"--format" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "stat: option '--format' requires an argument\nTry 'stat --help' for more information.\n");
+                    return 1;
+                }
+                k += 1;
+                fmt = Some(cmd.argv[k]);
+                printf_mode = false;
+                k += 1;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix(b"--printf=") {
+                fmt = Some(v);
+                printf_mode = true;
+                k += 1;
+                continue;
+            }
+            if a == b"--printf" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "stat: option '--printf' requires an argument\nTry 'stat --help' for more information.\n");
+                    return 1;
+                }
+                k += 1;
+                fmt = Some(cmd.argv[k]);
+                printf_mode = true;
+                k += 1;
+                continue;
+            }
+            if a == b"--help" {
+                want_help = true;
+                k += 1;
+                continue;
+            }
+            if a == b"--version" {
+                want_version = true;
+                k += 1;
+                continue;
+            }
+            puts(out, "stat: unrecognized option '");
+            out.write(a);
+            puts(out, "'\nTry 'stat --help' for more information.\n");
+            return 1;
+        }
+        let mut j = 1usize;
+        while j < a.len() {
+            let f = a[j];
+            match f {
+                b'L' => j += 1,
+                b'c' => {
+                    let val: &[u8] = if j + 1 < a.len() {
+                        &a[j + 1..]
+                    } else {
+                        if k + 1 >= cmd.argc {
+                            puts(out, "stat: option requires an argument -- 'c'\nTry 'stat --help' for more information.\n");
+                            return 1;
+                        }
+                        k += 1;
+                        cmd.argv[k]
+                    };
+                    fmt = Some(val);
+                    printf_mode = false;
+                    j = a.len();
+                }
+                bad => {
+                    puts(out, "stat: invalid option -- '");
+                    putc(out, bad);
+                    puts(out, "'\nTry 'stat --help' for more information.\n");
+                    return 1;
+                }
+            }
+        }
+        k += 1;
+    }
+    if want_help {
+        puts(out, "Usage: stat [OPTION]... FILE...\nDisplay file or file system status.\n\n  -L, --dereference     follow links (no symlinks in NovusFS)\n  -c, --format=FORMAT   use the specified FORMAT instead of the default\n      --printf=FORMAT   like --format, but interpret backslash escapes and do not output a trailing newline\n      --help            display this help and exit\n      --version         output version information and exit\n");
+        return 0;
+    }
+    if want_version {
+        puts(out, "stat (Novus OS nsh) 1.0\n");
+        return 0;
+    }
+    if nops == 0 {
         puts(out, "stat: missing operand\n");
         return 1;
     }
     let mut status = 0;
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
+    for oi in 0..nops {
+        let a = operands[oi];
         if a.is_empty() {
             puts(out, "stat: cannot stat ''\n");
             status = 1;
@@ -4409,15 +4716,22 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
         let ap = to_str(&abs[..n]);
         match fs::stat(ap) {
             Some(st) => {
-                puts(out, "  File: ");
-                putb(out, a);
-                putc(out, b'\n');
-                puts(out, "  Size: ");
-                put_dec(out, st.size as u64);
-                putc(out, b'\n');
-                puts(out, "  Type: ");
-                puts(out, if st.mode == fs::MODE_DIR { "directory" } else { "regular file" });
-                putc(out, b'\n');
+                if let Some(f) = fmt {
+                    stat_emit_format(out, f, printf_mode, a, &st);
+                    if !printf_mode {
+                        putc(out, b'\n');
+                    }
+                } else {
+                    puts(out, "  File: ");
+                    putb(out, a);
+                    putc(out, b'\n');
+                    puts(out, "  Size: ");
+                    put_dec(out, st.size as u64);
+                    putc(out, b'\n');
+                    puts(out, "  Type: ");
+                    putb(out, if st.mode == fs::MODE_DIR { b"directory" } else { b"regular file" });
+                    putc(out, b'\n');
+                }
             }
             None => {
                 puts(out, "stat: cannot stat '");
