@@ -5676,13 +5676,13 @@ fn test_shell_posix_488(h: &mut Harness) {
     h.expect("cut.empty_line", "printf '\\n' | cut -c1", 0, "\n");
     h.expect("cut.missing", "cut -d: -f1 /nope_cut", 1, "cut: /nope_cut: no such file\n");
     h.expect("cut.dir", "cut -d: -f1 /", 1, "cut: /: is a directory\n");
-    h.expect("cut.opt_err", "cut -q /cutf", 2,
-             "cut: invalid option -- 'q'\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
+    h.expect("cut.opt_err", "cut -q /cutf", 1,
+             "cut: invalid option -- 'q'\nTry 'cut --help' for more information.\n");
     h.expect("cut.no_list", "cut -d: /cutf", 1,
-             "cut: you must specify a list of bytes, characters, or fields\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
-    h.expect("cut.decreasing", "cut -d: -f1,3-2 /cutf", 1, "cut: invalid decreasing range\n");
-    h.expect("cut.zero", "cut -f0 /cutf", 1, "cut: fields are numbered from 1\n");
-    h.expect("cut.bad_delim", "cut -d:: -f1 /cutf", 1, "cut: the delimiter must be a single character\n");
+             "cut: you must specify a list of bytes, characters, or fields\nTry 'cut --help' for more information.\n");
+    h.expect("cut.decreasing", "cut -d: -f1,3-2 /cutf", 1, "cut: invalid decreasing range\nTry 'cut --help' for more information.\n");
+    h.expect("cut.zero", "cut -f0 /cutf", 1, "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
+    h.expect("cut.bad_delim", "cut -d:: -f1 /cutf", 1, "cut: the delimiter must be a single character\nTry 'cut --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -5729,14 +5729,35 @@ fn test_shell_posix_489(h: &mut Harness) {
     h.expect("cut489.long_bytes", "printf 'abcde\\n' | cut --bytes=1,3 --output-delimiter=X", 0, "aXc\n");
     h.expect("cut489.long_chars", "printf 'abcd\\n' | cut --characters=2-3", 0, "bc\n");
     h.expect("cut489.obsolete_n", "printf 'abc\\n' | cut -b1 -n", 0, "a\n");
-    h.expect("cut489.long_bad", "cut --bogus /cutz", 2,
-             "cut: unrecognized option '--bogus'\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
-    h.expect("cut489.long_missing", "cut --output-delimiter", 2,
-             "cut: option '--output-delimiter' requires an argument\nusage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n");
-    h.expect("cut489.long_dup", "printf 'a:b\\n' | cut --fields=1 -f2", 1,
-             "cut: only one type of list may be specified\n");
-    h.expect("cut489.long_bad_delim", "printf 'a:b\\n' | cut --delimiter=:: --fields=1", 1,
-             "cut: the delimiter must be a single character\n");
+    h.expect("cut489.long_bad", "cut --bogus /cutz", 1,
+             "cut: unrecognized option '--bogus'\nTry 'cut --help' for more information.\n");
+    h.expect("cut489.long_missing", "cut --output-delimiter", 1,
+             "cut: option '--output-delimiter' requires an argument\nTry 'cut --help' for more information.\n");
+    h.expect("cut489.long_dup", "printf 'a:b\n' | cut --fields=1 -f2", 1,
+             "cut: only one type of list may be specified\nTry 'cut --help' for more information.\n");
+    h.expect("cut489.long_bad_delim", "printf 'a:b\n' | cut --delimiter=:: --fields=1", 1,
+             "cut: the delimiter must be a single character\nTry 'cut --help' for more information.\n");
+    /* 574: NUL delimiter/output-delimiter semantics and long-option support. */
+    h.expect("cut574.nul_delim", "printf 'a\0b\0c\n' | cut -d '' -f2", 0, "b\n");
+    h.expect("cut574.nul_delim_long", "printf 'a\0b\n' | cut --delimiter= -f2", 0, "b\n");
+    h.expect("cut574.empty_outdelim_bytes", "printf 'abcdef\n' | cut -b1,3 --output-delimiter=", 0, "a\0c\n");
+    h.expect("cut574.empty_outdelim_len", "printf 'abcdef\n' | cut -b1,3 --output-delimiter= | wc -c", 0, "4\n");
+    h.expect("cut574.long_prefixes", "printf 'a:b:c:d\n' | cut --fie=1,3 --del=: --out=%", 0, "a%c\n");
+    h.expect("cut574.long_only_prefix", "printf 'abc\na:b\n' | cut -s -d: -f2 --onl", 0, "b\n");
+    h.expect("cut574.long_complement_prefix", "printf 'a:b:c\n' | cut -d: -f2 --comp", 0, "a:c\n");
+    h.expect("cut574.long_zero_prefix", "printf 'ab\0cd\0' | cut --zer -b1", 0, "a\0c\0");
+    h.expect("cut574.help", "cut --help | head -n 1", 0, "Usage: cut OPTION... [FILE]...\n");
+    h.expect("cut574.help_prefix", "cut --hel | head -n 1", 0, "Usage: cut OPTION... [FILE]...\n");
+    h.expect("cut574.version", "cut --version", 0, "cut (Novus OS nsh) 1.0\n");
+    h.expect("cut574.ambiguous", "cut --c", 1, "cut: option '--c' is ambiguous; possibilities: '--characters' '--complement'\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.bool_arg", "cut --comp=1 -f1", 1, "cut: option '--complement' doesn't allow an argument\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.suppress_msg", "cut -b1 -s", 1, "cut: suppressing non-delimited lines makes sense\n\tonly when operating on fields\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.invalid_range_msg", "cut -f1-2-3", 1, "cut: invalid field range\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.invalid_value_field", "cut -f abc", 1, "cut: invalid field value 'abc'\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.invalid_value_byte", "cut -b abc", 1, "cut: invalid byte/character position 'abc'\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.invalid_byte_range", "cut -b1-2-3", 1, "cut: invalid byte or character range\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.empty_endpoint", "cut -f -", 1, "cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.\n");
+    h.expect("cut574.decreasing_range", "cut -f 3-2", 1, "cut: invalid decreasing range\nTry 'cut --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -6499,13 +6520,30 @@ fn test_shell_posix_496(h: &mut Harness) {
     h.expect("nl.p_style_no_newline", "printf 'alpha\nbeta' | nl -b 'p^a'", 0, "     1\talpha\n       beta\n");
     h.expect("nl.p_style_bre", "printf 'x1\nx22\ny3\n' | nl -b 'p^[a-z][0-9]\\{2\\}$'", 0, "       x1\n     1\tx22\n       y3\n");
     h.expect("nl.bad_format", "nl -n xx /n1", 1, "nl: invalid line numbering format: 'xx'\n");
-    h.expect("nl.width_zero", "nl -w 0 /n1", 1, "nl: invalid line number field width: '0'\n");
-    h.expect("nl.join_zero", "nl -l 0 /n1", 1, "nl: invalid line number of blank lines: '0'\n");
-    h.expect("nl.bad_short", "nl -x", 2, "nl: invalid option -- 'x'\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
-    h.expect("nl.missing_b", "nl -b", 2, "nl: option requires an argument -- 'b'\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
-    h.expect("nl.bad_long", "nl --bogus", 2, "nl: unrecognized option '--bogus'\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
-    h.expect("nl.long_missing", "nl --number-width", 2, "nl: option '--number-width' requires an argument\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
-    h.expect("nl.bool_arg", "nl --no-renumber=1", 2, "nl: option '--no-renumber' doesn't allow an argument\nusage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n");
+    h.expect("nl.width_zero", "nl -w 0 /n1", 1, "nl: invalid line number field width: '0': Numerical result out of range\n");
+    h.expect("nl.join_zero", "nl -l 0 /n1", 1, "nl: invalid line number of blank lines: '0': Numerical result out of range\n");
+    h.expect("nl.bad_short", "nl -x", 1, "nl: invalid option -- 'x'\nTry 'nl --help' for more information.\n");
+    h.expect("nl.missing_b", "nl -b", 1, "nl: option requires an argument -- 'b'\nTry 'nl --help' for more information.\n");
+    h.expect("nl.bad_long", "nl --bogus", 1, "nl: unrecognized option '--bogus'\nTry 'nl --help' for more information.\n");
+    h.expect("nl.long_missing", "nl --number-width", 1, "nl: option '--number-width' requires an argument\nTry 'nl --help' for more information.\n");
+    h.expect("nl.bool_arg", "nl --no-renumber=1", 1, "nl: option '--no-renumber' doesn't allow an argument\nTry 'nl --help' for more information.\n");
+    h.expect("nl573.increment_zero", "nl -i 0 /n1", 1, "nl: invalid line number increment: '0': Numerical result out of range\n");
+    h.expect("nl573.bad_start", "nl -v abc /n1", 1, "nl: invalid starting line number: 'abc'\n");
+    h.expect("nl573.bad_inc_text", "nl -i abc /n1", 1, "nl: invalid line number increment: 'abc'\n");
+    h.expect("nl573.bad_width_text", "nl -w abc /n1", 1, "nl: invalid line number field width: 'abc'\n");
+    h.expect("nl573.delim_empty_disables", "printf 'a\n\\:\nb\n' | nl -d ''", 0, "     1\ta\n     2\t\\:\n     3\tb\n");
+    h.expect("nl573.delim_one_disables", "printf 'a\n::\nb\n' | nl -d ':'", 0, "     1\ta\n     2\t::\n     3\tb\n");
+    h.expect("nl573.delim_three", "printf 'a\nabc\nb\n' | nl -d abc", 0, "     1\ta\n\n       b\n");
+    h.expect("nl573.delim_two_full", "printf 'a\nabab\nb\n' | nl -d ab", 0, "     1\ta\n\n     1\tb\n");
+    h.expect("nl573.long_prefixes", "nl --body=a --number-for=rz --number-wi=2 --starting-l=5 --line-inc=2 /n1", 0, "05\talpha\n07\tbeta\n09\tgamma\n");
+    h.expect("nl573.long_help_prefix", "nl --hel | head -n 1", 0, "Usage: nl [OPTION]... [FILE]...\n");
+    h.expect("nl573.long_version_prefix", "nl --ver", 0, "nl (Novus OS nsh) 1.0\n");
+    h.expect("nl573.long_v_version", "nl --v", 0, "nl (Novus OS nsh) 1.0\n");
+    h.expect("nl573.ambig_h", "nl --h", 1, "nl: option '--h' is ambiguous; possibilities: '--header-numbering' '--help'\nTry 'nl --help' for more information.\n");
+    h.expect("nl573.ambig_n", "nl --n", 1, "nl: option '--n' is ambiguous; possibilities: '--no-renumber' '--number-separator' '--number-width' '--number-format'\nTry 'nl --help' for more information.\n");
+    h.expect("nl573.help_named_arg", "nl --help=1", 1, "nl: option '--help' doesn't allow an argument\nTry 'nl --help' for more information.\n");
+    h.expect("nl573.canonical_missing", "nl --b", 1, "nl: option '--body-numbering' requires an argument\nTry 'nl --help' for more information.\n");
+    h.expect("nl573.long_bool", "nl --no-renumber=1", 1, "nl: option '--no-renumber' doesn't allow an argument\nTry 'nl --help' for more information.\n");
     h.expect("nl.long_all", "nl --body-numbering=a --number-separator=':' --number-width=2 --line-increment=2 --starting-line-number=2 --number-format=rz /n1", 0, "02:alpha\n04:beta\n06:gamma\n");
 
     h.sh = Shell::new(0);
@@ -6611,8 +6649,6 @@ fn test_shell_posix_499(h: &mut Harness) {
     h.sh = Shell::new(0);
     sys::vfs::reset();
 
-    const EXP_USAGE: &str = "usage: expand [-i] [-t LIST] [FILE...]\n";
-    const UNEXP_USAGE: &str = "usage: unexpand [-a] [--first-only] [-t LIST] [FILE...]\n";
 
     /* ---- expand: default stops, explicit lists and repeat forms ---- */
     h.expect("expand.basic", "printf 'a\\tb\\n' | expand", 0, "a       b\n");
@@ -6669,16 +6705,16 @@ fn test_shell_posix_499(h: &mut Harness) {
     h.expect("expand.dir", "expand /", 1, "expand: /: is a directory\n");
 
     /* ---- expand: option and tab-list errors ------------------------- */
-    h.expect("expand.bad_short", "expand -q", 2,
-             &format!("expand: invalid option -- 'q'\n{}", EXP_USAGE));
-    h.expect("expand.bad_long", "expand --bogus", 2,
-             &format!("expand: unrecognized option '--bogus'\n{}", EXP_USAGE));
-    h.expect("expand.bool_arg", "expand --initial=1", 2,
-             &format!("expand: option '--initial' doesn't allow an argument\n{}", EXP_USAGE));
-    h.expect("expand.missing_t", "expand -t", 2,
-             &format!("expand: option requires an argument -- 't'\n{}", EXP_USAGE));
-    h.expect("expand.missing_long", "expand --tabs", 2,
-             &format!("expand: option '--tabs' requires an argument\n{}", EXP_USAGE));
+    h.expect("expand.bad_short", "expand -q", 1,
+             "expand: invalid option -- 'q'\nTry 'expand --help' for more information.\n");
+    h.expect("expand.bad_long", "expand --bogus", 1,
+             "expand: unrecognized option '--bogus'\nTry 'expand --help' for more information.\n");
+    h.expect("expand.bool_arg", "expand --initial=1", 1,
+             "expand: option '--initial' doesn't allow an argument\nTry 'expand --help' for more information.\n");
+    h.expect("expand.missing_t", "expand -t", 1,
+             "expand: option requires an argument -- 't'\nTry 'expand --help' for more information.\n");
+    h.expect("expand.missing_long", "expand --tabs", 1,
+             "expand: option '--tabs' requires an argument\nTry 'expand --help' for more information.\n");
     h.expect("expand.tab_zero", "expand -t0", 1, "expand: tab size cannot be 0\n");
     h.expect("expand.tab_ascending", "expand -t 8,4", 1,
              "expand: tab sizes must be ascending\n");
@@ -6686,7 +6722,7 @@ fn test_shell_posix_499(h: &mut Harness) {
              "expand: tab sizes must be ascending\n");
     h.expect("expand.tab_invalid", "expand -t x", 1,
              "expand: tab size contains invalid character(s): 'x'\n");
-    h.expect("expand.tab_bad_slash", "expand -t /0", 1, "expand: tab size cannot be 0\n");
+    h.expect("expand.tab_bad_slash", "printf 'a\tb\n' | expand -t /0", 0, "a       b\n");
 
     /* ---- unexpand: leading blanks, -a and tab-stop lists ------------ */
     h.expect("unexp.leading", "printf '        a\\n' | unexpand", 0, "\ta\n");
@@ -6758,23 +6794,55 @@ fn test_shell_posix_499(h: &mut Harness) {
     h.expect("unexp.missing_then_valid", "unexpand /nope499 /un2", 1,
              "unexpand: /nope499: no such file\na   b\n");
     h.expect("unexp.dir", "unexpand /", 1, "unexpand: /: is a directory\n");
-    h.expect("unexp.bad_short", "unexpand -q", 2,
-             &format!("unexpand: invalid option -- 'q'\n{}", UNEXP_USAGE));
-    h.expect("unexp.bad_long", "unexpand --bogus", 2,
-             &format!("unexpand: unrecognized option '--bogus'\n{}", UNEXP_USAGE));
-    h.expect("unexp.bool_arg", "unexpand --all=1", 2,
-             &format!("unexpand: option '--all' doesn't allow an argument\n{}", UNEXP_USAGE));
-    h.expect("unexp.first_bool_arg", "unexpand --first-only=1", 2,
-             &format!("unexpand: option '--first-only' doesn't allow an argument\n{}", UNEXP_USAGE));
-    h.expect("unexp.missing_t", "unexpand -t", 2,
-             &format!("unexpand: option requires an argument -- 't'\n{}", UNEXP_USAGE));
-    h.expect("unexp.missing_long", "unexpand --tabs", 2,
-             &format!("unexpand: option '--tabs' requires an argument\n{}", UNEXP_USAGE));
+    h.expect("unexp.bad_short", "unexpand -q", 1,
+             "unexpand: invalid option -- 'q'\nTry 'unexpand --help' for more information.\n");
+    h.expect("unexp.bad_long", "unexpand --bogus", 1,
+             "unexpand: unrecognized option '--bogus'\nTry 'unexpand --help' for more information.\n");
+    h.expect("unexp.bool_arg", "unexpand --all=1", 1,
+             "unexpand: option '--all' doesn't allow an argument\nTry 'unexpand --help' for more information.\n");
+    h.expect("unexp.first_bool_arg", "unexpand --first-only=1", 1,
+             "unexpand: option '--first-only' doesn't allow an argument\nTry 'unexpand --help' for more information.\n");
+    h.expect("unexp.missing_t", "unexpand -t", 1,
+             "unexpand: option requires an argument -- 't'\nTry 'unexpand --help' for more information.\n");
+    h.expect("unexp.missing_long", "unexpand --tabs", 1,
+             "unexpand: option '--tabs' requires an argument\nTry 'unexpand --help' for more information.\n");
     h.expect("unexp.tab_zero", "unexpand -t0", 1, "unexpand: tab size cannot be 0\n");
     h.expect("unexp.tab_ascending", "unexpand -t 8,4", 1,
              "unexpand: tab sizes must be ascending\n");
     h.expect("unexp.tab_invalid", "unexpand -t x", 1,
              "unexpand: tab size contains invalid character(s): 'x'\n");
+    /* Repeated -t options accumulate globally instead of replacing. */
+    h.expect("expand573.multi_t_1_4", "printf 'a\tb\tc\td\n' | expand -t 1 -t 4", 0, "a   b c d\n");
+    h.expect("expand573.multi_t_2_4", "printf 'a\tb\tc\td\n' | expand -t 2 -t 4", 0, "a b c d\n");
+    h.expect("expand573.multi_t_three", "printf 'a\tb\tc\td\n' | expand -t 1 -t 4 -t 8", 0, "a   b   c d\n");
+    h.expect("expand573.multi_t_inc", "expand -t 8 -t 4", 1, "expand: tab sizes must be ascending\n");
+    h.expect("expand573.multi_t_dup_slash", "expand -t /4 -t /8", 1, "expand: '/' specifier only allowed with the last value\n");
+    h.expect("expand573.multi_t_dup_plus", "expand -t +2 -t +4", 1, "expand: '+' specifier only allowed with the last value\n");
+    h.expect("expand573.multi_t_excl", "expand -t /4 -t +2", 1, "expand: '/' specifier is mutually exclusive with '+'\n");
+    h.expect("expand573.long_prefix_tab", "printf 'ab\tc\n' | expand --tab=4", 0, "ab  c\n");
+    h.expect("expand573.long_prefix_tab_sep", "printf 'ab\tc\n' | expand --tab 4", 0, "ab  c\n");
+    h.expect("expand573.long_prefix_init", "printf 'a\tb\n' | expand --init -t4", 0, "a\tb\n");
+    h.expect("expand573.help", "expand --help | head -n 1", 0, "Usage: expand [OPTION]... [FILE]...\n");
+    h.expect("expand573.help_prefix", "expand --he | head -n 1", 0, "Usage: expand [OPTION]... [FILE]...\n");
+    h.expect("expand573.version", "expand --ver", 0, "expand (Novus OS nsh) 1.0\n");
+    h.expect("unexp573.multi_t", "printf 'a\tb\tc\td\n' | unexpand -a -t 1 -t 4", 0, "a\tb\tc\td\n");
+    h.expect("unexp573.multi_t_2_6_10", "printf 'a\tb\tc\td\n' | unexpand -a -t 2 -t 6 -t 10", 0, "a\tb\tc\td\n");
+    h.expect("unexp573.multi_t_inc", "unexpand -t 8 -t 4", 1, "unexpand: tab sizes must be ascending\n");
+    h.expect("unexp573.long_prefix_all", "printf 'a        b\n' | unexpand --al", 0, "a\t b\n");
+    h.expect("unexp573.long_prefix_first", "printf '        a        b\n' | unexpand --fir -t4", 0, "\t\ta        b\n");
+    h.expect("unexp573.long_prefix_tab", "printf '        a\n' | unexpand --ta=4", 0, "\t\ta\n");
+    h.expect("unexp573.help", "unexpand --help | head -n 1", 0, "Usage: unexpand [OPTION]... [FILE]...\n");
+    h.expect("unexp573.version", "unexpand --version", 0, "unexpand (Novus OS nsh) 1.0\n");
+    /* 574: GNU parse_tab_stops repeat-specifier trailing/priority rules. */
+    h.expect("expand574.repeat_slash_trailing", "expand -t /4,2", 1, "expand: '/' specifier only allowed with the last value\n");
+    h.expect("expand574.repeat_plus_trailing", "expand -t 10,+8,3", 1, "expand: '+' specifier only allowed with the last value\n");
+    h.expect("expand574.repeat_then_mutual", "expand -t /4,+2", 1, "expand: '/' specifier is mutually exclusive with '+'\n");
+    h.expect("expand574.priority_dup_before_order", "expand -t 8,16,5 -t /2,16", 1, "expand: '/' specifier only allowed with the last value\n");
+    h.expect("expand574.zero_repeat_slash_ok", "printf 'a\tb\n' | expand -t /0", 0, "a       b\n");
+    h.expect("expand574.zero_repeat_plus_ok", "printf 'a\tb\n' | expand -t +0", 0, "a       b\n");
+    h.expect("expand574.repeat_then_explicit_ok", "printf 'a\tb\tc\td\n' | expand -t /4 -t 2", 0, "a b c   d\n");
+    h.expect("unexp574.repeat_slash_trailing", "unexpand -t /4,2", 1, "unexpand: '/' specifier only allowed with the last value\n");
+    h.expect("unexp574.repeat_plus_trailing", "unexpand -t +2,4", 1, "unexpand: '+' specifier only allowed with the last value\n");
 
     h.sh = Shell::new(0);
 }

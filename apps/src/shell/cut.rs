@@ -11,8 +11,39 @@
 use super::{to_str, Cmd, Sink, Stdin, Shell, PATH_MAX};
 use crate::fs;
 
-const CUT_USAGE: &[u8] =
-    b"usage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [file...]\n";
+const CUT_TRY: &[u8] = b"Try 'cut --help' for more information.\n";
+const CUT_HELP: &[u8] = b"Usage: cut OPTION... [FILE]...\nPrint selected parts of lines from each FILE to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --bytes=LIST          select only these bytes\n  -c, --characters=LIST     select only these characters\n  -d, --delimiter=DELIM     use DELIM instead of TAB for field delimiter\n  -f, --fields=LIST         select only these fields\n  -s, --only-delimited      do not print lines not containing delimiters\n      --complement          complement the set of selected bytes, characters or fields\n      --output-delimiter=STRING  use STRING as the output delimiter\n  -z, --zero-terminated     line delimiter is NUL, not newline\n      --help                display this help and exit\n      --version             output version information and exit\n";
+
+/* GNU long option table order (used for ambiguous-prefix diagnostics). */
+const CUT_LONG: &[(&[u8], u8)] = &[
+    (b"bytes", b'b'),
+    (b"characters", b'c'),
+    (b"fields", b'f'),
+    (b"delimiter", b'd'),
+    (b"only-delimited", b's'),
+    (b"output-delimiter", b'o'),
+    (b"complement", b'm'),
+    (b"zero-terminated", b'z'),
+    (b"help", b'h'),
+    (b"version", b'v'),
+];
+
+fn cut_long_resolve(name: &[u8]) -> Result<&'static [u8], i32> {
+    let mut found: Option<&'static [u8]> = None;
+    let mut count = 0usize;
+    for &(n, _) in CUT_LONG {
+        if n.starts_with(name) && !name.is_empty() {
+            count += 1;
+            if found.is_none() {
+                found = Some(n);
+            }
+        }
+    }
+    if count == 1 {
+        return Ok(found.unwrap());
+    }
+    Err(count as i32)
+}
 const MAX_RANGES: usize = 32;
 const MAX_POS: u64 = 1 << 62;
 
@@ -68,14 +99,23 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
 }
 
+enum ListErr<'a> {
+    PosOne,
+    EmptyEndpoint(&'a [u8]),
+    Decreasing,
+    TooMany,
+    BadRange,
+    BadValue(&'a [u8]),
+}
+
 /// Parse a comma-separated 1-based position list (`1`, `2-4`, `5-`, `-3`),
 /// sort and merge overlapping/adjacent ranges so output follows input order
 /// and never duplicates a selected byte or field.
-fn parse_list(arg: &[u8], o: &mut CutOpts<'_>) -> Result<(), &'static [u8]> {
+fn parse_list<'a>(arg: &'a [u8], o: &mut CutOpts<'_>) -> Result<(), ListErr<'a>> {
     let mut n = 0usize;
     let mut i = 0usize;
     if arg.is_empty() {
-        return Err(b"invalid range");
+        return Err(ListErr::PosOne);
     }
     loop {
         let start_i = i;
@@ -83,14 +123,17 @@ fn parse_list(arg: &[u8], o: &mut CutOpts<'_>) -> Result<(), &'static [u8]> {
             i += 1;
         }
         let item = &arg[start_i..i];
-        if item.is_empty() || n >= MAX_RANGES {
-            return Err(if n >= MAX_RANGES { b"too many ranges" } else { b"invalid range" });
+        if n >= MAX_RANGES {
+            return Err(ListErr::TooMany);
+        }
+        if item.is_empty() {
+            return Err(ListErr::PosOne);
         }
         let mut dash = None;
         for (k, &b) in item.iter().enumerate() {
             if b == b'-' {
                 if dash.is_some() {
-                    return Err(b"invalid range");
+                    return Err(ListErr::BadRange);
                 }
                 dash = Some(k);
             }
@@ -104,12 +147,12 @@ fn parse_list(arg: &[u8], o: &mut CutOpts<'_>) -> Result<(), &'static [u8]> {
                 let left = &item[..d];
                 let right = &item[d + 1..];
                 if left.is_empty() && right.is_empty() {
-                    return Err(b"invalid range with no endpoint");
+                    return Err(ListErr::EmptyEndpoint(item));
                 }
                 let start = if left.is_empty() { 1 } else { parse_num(left)? };
                 let end = if right.is_empty() { MAX_POS } else { parse_num(right)? };
                 if start > end {
-                    return Err(b"invalid decreasing range");
+                    return Err(ListErr::Decreasing);
                 }
                 (start, end)
             }
@@ -121,7 +164,7 @@ fn parse_list(arg: &[u8], o: &mut CutOpts<'_>) -> Result<(), &'static [u8]> {
         }
         i += 1;
         if i == arg.len() {
-            return Err(b"invalid range");
+            return Err(ListErr::PosOne);
         }
     }
     /* Insertion sort by start, then coalesce overlapping/adjacent spans. */
@@ -153,52 +196,61 @@ fn parse_list(arg: &[u8], o: &mut CutOpts<'_>) -> Result<(), &'static [u8]> {
     Ok(())
 }
 
-fn parse_num(s: &[u8]) -> Result<u64, &'static [u8]> {
+fn parse_num<'a>(s: &'a [u8]) -> Result<u64, ListErr<'a>> {
     if s.is_empty() {
-        return Err(b"invalid range");
+        return Err(ListErr::BadValue(s));
     }
     let mut v: u64 = 0;
     for &b in s.iter() {
         if !b.is_ascii_digit() {
-            return Err(b"invalid range");
+            return Err(ListErr::BadValue(s));
         }
         v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
         if v > MAX_POS {
-            return Err(b"invalid range");
+            return Err(ListErr::BadValue(s));
         }
     }
     if v == 0 {
-        return Err(b"positions are numbered from 1");
+        return Err(ListErr::PosOne);
     }
     Ok(v)
 }
 
-fn range_name(o: &CutOpts<'_>) -> &'static [u8] {
-    if o.mode == b'f' {
-        b"field range"
-    } else if o.mode == b'b' {
-        b"byte range"
-    } else {
-        b"character range"
-    }
-}
-
-fn report_range_error(out: &mut dyn Sink, o: &CutOpts<'_>, e: &[u8]) -> i32 {
+fn report_range_error(out: &mut dyn Sink, o: &CutOpts<'_>, e: ListErr<'_>) -> i32 {
     puts(out, "cut: ");
-    if e == b"positions are numbered from 1" {
-        if o.mode == b'f' {
-            puts(out, "fields are numbered from 1\n");
-        } else {
-            puts(out, "byte/character positions are numbered from 1\n");
+    match e {
+        ListErr::PosOne => {
+            if o.mode == b'f' {
+                puts(out, "fields are numbered from 1\n");
+            } else {
+                puts(out, "byte/character positions are numbered from 1\n");
+            }
         }
-    } else if e == b"invalid decreasing range" {
-        puts(out, "invalid decreasing range\n");
-    } else if e == b"too many ranges" {
-        puts(out, "too many ranges\n");
-    } else {
-        putb(out, e);
-        puts(out, "\n");
+        ListErr::EmptyEndpoint(tok) => {
+            puts(out, "invalid range with no endpoint: ");
+            putb(out, tok);
+            puts(out, "\n");
+        }
+        ListErr::Decreasing => puts(out, "invalid decreasing range\n"),
+        ListErr::TooMany => puts(out, "too many ranges\n"),
+        ListErr::BadRange => {
+            if o.mode == b'f' {
+                puts(out, "invalid field range\n");
+            } else {
+                puts(out, "invalid byte or character range\n");
+            }
+        }
+        ListErr::BadValue(tok) => {
+            if o.mode == b'f' {
+                puts(out, "invalid field value '");
+            } else {
+                puts(out, "invalid byte/character position '");
+            }
+            putb(out, tok);
+            puts(out, "'\n");
+        }
     }
+    out.write(CUT_TRY);
     1
 }
 
@@ -476,22 +528,47 @@ pub(super) fn cmd_cut(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            let noarg = name == b"complement"
-                || name == b"only-delimited"
-                || name == b"zero-terminated";
-            let arg = name == b"fields"
-                || name == b"bytes"
-                || name == b"characters"
-                || name == b"delimiter"
-                || name == b"output-delimiter";
-            if (!noarg && !arg) || (noarg && eq.is_some()) {
-                puts(out, "cut: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(CUT_USAGE);
-                return 2;
+            let canonical = match cut_long_resolve(name) {
+                Ok(c) => c,
+                Err(0) => {
+                    puts(out, "cut: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(CUT_TRY);
+                    return 1;
+                }
+                Err(_) => {
+                    puts(out, "cut: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities:");
+                    for &(n, _) in CUT_LONG {
+                        if n.starts_with(name) {
+                            puts(out, " '--");
+                            putb(out, n);
+                            puts(out, "'");
+                        }
+                    }
+                    puts(out, "\n");
+                    out.write(CUT_TRY);
+                    return 1;
+                }
+            };
+            let mut opt = 0u8;
+            let mut needs_arg = false;
+            for &(n, ch) in CUT_LONG {
+                if n == canonical {
+                    opt = ch;
+                    needs_arg = matches!(ch, b'b' | b'c' | b'f' | b'd' | b'o');
+                }
             }
-            let val: &[u8] = if arg {
+            if !needs_arg && eq.is_some() {
+                puts(out, "cut: option '--");
+                putb(out, canonical);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(CUT_TRY);
+                return 1;
+            }
+            let val: &[u8] = if needs_arg {
                 if let Some(v) = eq {
                     v
                 } else if i + 1 < cmd.argc {
@@ -502,44 +579,50 @@ pub(super) fn cmd_cut(
                     cmd.argv[i]
                 } else {
                     puts(out, "cut: option '--");
-                    putb(out, name);
+                    putb(out, canonical);
                     puts(out, "' requires an argument\n");
-                    out.write(CUT_USAGE);
-                    return 2;
+                    out.write(CUT_TRY);
+                    return 1;
                 }
             } else {
                 b""
             };
-            if name == b"complement" {
-                o.complement = true;
-            } else if name == b"only-delimited" {
-                o.suppress = true;
-            } else if name == b"zero-terminated" {
-                o.term = 0;
-            } else if name == b"output-delimiter" {
-                o.out_delim = Some(val);
-            } else if name == b"delimiter" {
-                if val.len() != 1 {
-                    puts(out, "cut: the delimiter must be a single character\n");
-                    return 1;
+            match opt {
+                b'h' => {
+                    out.write(CUT_HELP);
+                    return 0;
                 }
-                o.delim = val[0];
-                o.delim_set = true;
-            } else {
-                let ch = if name == b"fields" {
-                    b'f'
-                } else if name == b"bytes" {
-                    b'b'
-                } else {
-                    b'c'
-                };
-                if o.mode != 0 {
-                    puts(out, "cut: only one type of list may be specified\n");
-                    return 1;
+                b'v' => {
+                    puts(out, "cut (Novus OS nsh) 1.0\n");
+                    return 0;
                 }
-                o.mode = ch;
-                if let Err(e) = parse_list(val, &mut o) {
-                    return report_range_error(out, &o, e);
+                b'm' => o.complement = true,
+                b's' => o.suppress = true,
+                b'z' => o.term = 0,
+                b'o' => {
+                    /* GNU treats --output-delimiter='' as a single NUL. */
+                    o.out_delim = Some(if val.is_empty() { b"\0" } else { val });
+                }
+                b'd' => {
+                    if val.len() > 1 {
+                        puts(out, "cut: the delimiter must be a single character\n");
+                        out.write(CUT_TRY);
+                        return 1;
+                    }
+                    /* GNU treats -d '' as the NUL byte. */
+                    o.delim = if val.is_empty() { 0 } else { val[0] };
+                    o.delim_set = true;
+                }
+                _ => {
+                    if o.mode != 0 {
+                        puts(out, "cut: only one type of list may be specified\n");
+                        out.write(CUT_TRY);
+                        return 1;
+                    }
+                    o.mode = opt;
+                    if let Err(e) = parse_list(val, &mut o) {
+                        return report_range_error(out, &o, e);
+                    }
                 }
             }
             mask |= 1u64 << opt_i;
@@ -583,19 +666,21 @@ pub(super) fn cmd_cut(
                         puts(out, "cut: option requires an argument -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(CUT_USAGE);
-                        return 2;
+                        out.write(CUT_TRY);
+                        return 1;
                     }
                     if ch == b'd' {
-                        if val.len() != 1 {
+                        if val.len() > 1 {
                             puts(out, "cut: the delimiter must be a single character\n");
+                            out.write(CUT_TRY);
                             return 1;
                         }
-                        o.delim = val[0];
+                        o.delim = if val.is_empty() { 0 } else { val[0] };
                         o.delim_set = true;
                     } else {
                         if o.mode != 0 {
                             puts(out, "cut: only one type of list may be specified\n");
+                            out.write(CUT_TRY);
                             return 1;
                         }
                         o.mode = ch;
@@ -609,8 +694,8 @@ pub(super) fn cmd_cut(
                     puts(out, "cut: invalid option -- '");
                     out.write(&[ch]);
                     puts(out, "'\n");
-                    out.write(CUT_USAGE);
-                    return 2;
+                    out.write(CUT_TRY);
+                    return 1;
                 }
             }
         }
@@ -623,15 +708,17 @@ pub(super) fn cmd_cut(
 
     if o.mode == 0 {
         puts(out, "cut: you must specify a list of bytes, characters, or fields\n");
-        out.write(CUT_USAGE);
+        out.write(CUT_TRY);
         return 1;
     }
     if o.delim_set && o.mode != b'f' {
         puts(out, "cut: an input delimiter may be specified only when operating on fields\n");
+        out.write(CUT_TRY);
         return 1;
     }
     if o.suppress && o.mode != b'f' {
-        puts(out, "cut: suppressing non-delimited lines makes sense only when operating on fields\n");
+        puts(out, "cut: suppressing non-delimited lines makes sense\n\tonly when operating on fields\n");
+        out.write(CUT_TRY);
         return 1;
     }
 

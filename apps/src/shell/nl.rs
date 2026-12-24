@@ -41,7 +41,27 @@ fn line_ptr() -> *mut u8 {
     NL.line.get() as *mut u8
 }
 
-const NL_USAGE: &[u8] = b"usage: nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-i N] [-l N] [-n FORMAT] [-p] [-s STRING] [-v N] [-w N] [FILE]...\n";
+const NL_TRY: &[u8] = b"Try 'nl --help' for more information.\n";
+const NL_HELP: &[u8] = b"Usage: nl [OPTION]... [FILE]...\nWrite each FILE to standard output, with line numbers added.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --body-numbering=STYLE       use STYLE for numbering body lines\n  -d, --section-delimiter=CC       use CC for separating logical pages\n  -f, --footer-numbering=STYLE     use STYLE for numbering footer lines\n  -h, --header-numbering=STYLE     use STYLE for numbering header lines\n  -i, --line-increment=NUMBER      line number increment at each line\n  -l, --join-blank-lines=NUMBER    group of NUMBER empty lines counted as one\n  -n, --number-format=FORMAT       insert line numbers according to FORMAT\n  -p, --no-renumber                do not reset line numbers for each section\n  -s, --number-separator=STRING    add STRING after (possible) line number\n  -v, --starting-line-number=NUMBER  first line number for each section\n  -w, --number-width=NUMBER        use NUMBER columns for line numbers\n      --help                       display this help and exit\n      --version                    output version information and exit\n";
+
+/* GNU nl long option table order (used for ambiguous-prefix diagnostics). */
+const NL_LONG: &[(&[u8], u8, bool)] = &[
+    (b"header-numbering", b'h', true),
+    (b"body-numbering", b'b', true),
+    (b"footer-numbering", b'f', true),
+    (b"starting-line-number", b'v', true),
+    (b"line-increment", b'i', true),
+    (b"no-renumber", b'p', false),
+    (b"join-blank-lines", b'l', true),
+    (b"number-separator", b's', true),
+    (b"number-width", b'w', true),
+    (b"number-format", b'n', true),
+    (b"section-delimiter", b'd', true),
+    (b"help", b'?', false),
+    (b"version", b'V', false),
+];
+
+const MAX_SECTION_DELIM: usize = 64;
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -62,7 +82,7 @@ struct Opts {
     body: u8,
     header: u8,
     footer: u8,
-    delim: [u8; 2],
+    delim: [u8; MAX_SECTION_DELIM],
     dlen: usize,
     inc: i64,
     join: usize,
@@ -83,7 +103,7 @@ impl Opts {
             body: b't',
             header: b'n',
             footer: b'n',
-            delim: [b'\\', b':'],
+            delim: [0u8; MAX_SECTION_DELIM],
             dlen: 2,
             inc: 1,
             join: 1,
@@ -97,6 +117,8 @@ impl Opts {
             plen: [0; 3],
             pat_always: [false; 3],
         };
+        o.delim[0] = b'\\';
+        o.delim[1] = b':';
         o.sep[0] = b'\t';
         o
     }
@@ -197,16 +219,37 @@ fn set_fmt(o: &mut Opts, v: &[u8], out: &mut dyn Sink) -> bool {
     true
 }
 
+fn num_field_name(which: u8) -> &'static str {
+    match which {
+        b'i' => "invalid line number increment",
+        b'v' => "invalid starting line number",
+        b'l' => "invalid line number of blank lines",
+        _ => "invalid line number field width",
+    }
+}
+
 fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
-    let n = match parse_i64(v) {
-        Some(n) => n,
-        None => {
-            puts(out, "nl: invalid number: '");
-            putb(out, v);
-            puts(out, "'\n");
-            return false;
+    let parsed = parse_i64(v);
+    if parsed.is_none() {
+        puts(out, "nl: ");
+        puts(out, num_field_name(which));
+        puts(out, ": '");
+        putb(out, v);
+        puts(out, "'");
+        /* Syntactically valid digits that overflow get GNU's range suffix;
+           non-numeric text does not. */
+        let mut k = 0usize;
+        if k < v.len() && (v[k] == b'-' || v[k] == b'+') {
+            k += 1;
         }
-    };
+        let digits = k < v.len() && v[k..].iter().all(|c| c.is_ascii_digit());
+        if digits {
+            puts(out, ": Numerical result out of range");
+        }
+        puts(out, "\n");
+        return false;
+    }
+    let n = parsed.unwrap();
     match which {
         b'i' => {
             if n <= 0 {
@@ -222,16 +265,16 @@ fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
             if n <= 0 {
                 puts(out, "nl: invalid line number of blank lines: '");
                 putb(out, v);
-                puts(out, "'\n");
+                puts(out, "': Numerical result out of range\n");
                 return false;
             }
             o.join = n as usize;
         }
         _ => {
-            if n <= 0 || n > 4096 {
+            if n <= 0 {
                 puts(out, "nl: invalid line number field width: '");
                 putb(out, v);
-                puts(out, "'\n");
+                puts(out, "': Numerical result out of range\n");
                 return false;
             }
             o.width = n as usize;
@@ -247,14 +290,17 @@ fn set_sep(o: &mut Opts, v: &[u8]) {
 }
 
 fn set_delim(o: &mut Opts, v: &[u8]) {
-    if v.is_empty() {
-        o.delim = [b'\\', b':'];
-    } else if v.len() == 1 {
-        o.delim = [v[0], b':'];
-    } else {
-        o.delim = [v[0], v[1]];
+    /* GNU check_section compares at least two bytes against section_del
+       before recognizing a delimiter; an empty or one-byte value therefore
+       disables section delimiters entirely. Longer values are repeated
+       3/2/1 times as header/body/footer delimiters. */
+    if v.len() < 2 {
+        o.dlen = 0;
+        return;
     }
-    o.dlen = 2;
+    let n = v.len().min(MAX_SECTION_DELIM);
+    o.delim[..n].copy_from_slice(&v[..n]);
+    o.dlen = n;
 }
 
 fn emit_spaces(out: &mut dyn Sink, n: usize) {
@@ -325,7 +371,7 @@ struct Counter {
 
 struct LineState {
     /* Probe of the current line while its classification is pending. */
-    probe: [u8; 6],
+    probe: [u8; 3 * MAX_SECTION_DELIM],
     plen: usize,
     /* True once the line prefix has been written and bytes stream through. */
     emitting: bool,
@@ -334,7 +380,7 @@ struct LineState {
 
 impl LineState {
     fn new() -> LineState {
-        LineState { probe: [0u8; 6], plen: 0, emitting: false, in_line: false }
+        LineState { probe: [0u8; 3 * MAX_SECTION_DELIM], plen: 0, emitting: false, in_line: false }
     }
 
     fn reset(&mut self) {
@@ -351,13 +397,16 @@ fn reset_line(o: &Opts, c: &mut Counter) {
     c.blank_run = 0;
 }
 
-fn is_delim(probe: &[u8], d: &[u8; 2], copies: usize) -> bool {
-    let need = 2 * copies;
+fn is_delim(probe: &[u8], d: &[u8], dlen: usize, copies: usize) -> bool {
+    if dlen < 2 {
+        return false;
+    }
+    let need = dlen * copies;
     if probe.len() != need {
         return false;
     }
     for (k, &b) in probe.iter().enumerate() {
-        if b != d[k % 2] {
+        if b != d[k % dlen] {
             return false;
         }
     }
@@ -371,12 +420,12 @@ fn is_delim(probe: &[u8], d: &[u8; 2], copies: usize) -> bool {
 fn emit_content(o: &Opts, c: &mut Counter, content: &[u8], complete: bool,
                 add_nl: bool, out: &mut dyn Sink) -> bool {
     let mut delim_kind: Option<u8> = None;
-    if complete {
-        if is_delim(content, &o.delim, 3) {
+    if complete && o.dlen >= 2 {
+        if is_delim(content, &o.delim[..o.dlen], o.dlen, 3) {
             delim_kind = Some(1);
-        } else if is_delim(content, &o.delim, 2) {
+        } else if is_delim(content, &o.delim[..o.dlen], o.dlen, 2) {
             delim_kind = Some(0);
-        } else if is_delim(content, &o.delim, 1) {
+        } else if is_delim(content, &o.delim[..o.dlen], o.dlen, 1) {
             delim_kind = Some(2);
         }
     }
@@ -457,7 +506,8 @@ fn feed_pending_byte(o: &Opts, c: &mut Counter, st: &mut LineState, b: u8,
         return;
     }
     st.in_line = true;
-    if st.plen < 3 * o.dlen {
+    let limit = if o.dlen < 2 { 1 } else { 3 * o.dlen };
+    if st.plen < limit {
         st.probe[st.plen] = b;
         st.plen += 1;
     } else {
@@ -645,52 +695,64 @@ pub(super) fn cmd_nl(
                 None => body,
             };
             let eq = eq_at.map(|k| &body[k + 1..]);
-            let (which, needs_val): (u8, bool) = if name == b"body-numbering" {
-                (b'b', true)
-            } else if name == b"header-numbering" {
-                (b'h', true)
-            } else if name == b"footer-numbering" {
-                (b'f', true)
-            } else if name == b"section-delimiter" {
-                (b'd', true)
-            } else if name == b"line-increment" {
-                (b'i', true)
-            } else if name == b"join-blank-lines" {
-                (b'l', true)
-            } else if name == b"number-format" {
-                (b'n', true)
-            } else if name == b"number-separator" {
-                (b's', true)
-            } else if name == b"starting-line-number" {
-                (b'v', true)
-            } else if name == b"number-width" {
-                (b'w', true)
-            } else if name == b"no-renumber" {
-                if eq.is_some() {
-                    puts(out, "nl: option '--no-renumber' doesn't allow an argument\n");
-                    out.write(NL_USAGE);
-                    return 2;
+            let mut found: Option<(&[u8], u8, bool)> = None;
+            let mut count = 0usize;
+            for &(n, ch, needs) in NL_LONG {
+                if !name.is_empty() && n.starts_with(name) {
+                    count += 1;
+                    if found.is_none() {
+                        found = Some((n, ch, needs));
+                    }
                 }
-                o.no_renumber = true;
-                i += 1;
-                continue;
-            } else {
-                puts(out, "nl: unrecognized option '--");
-                putb(out, body);
+            }
+            if count == 0 {
+                puts(out, "nl: unrecognized option '");
+                putb(out, a);
                 puts(out, "'\n");
-                out.write(NL_USAGE);
-                return 2;
-            };
+                out.write(NL_TRY);
+                return 1;
+            }
+            if count > 1 {
+                puts(out, "nl: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(n, _, _) in NL_LONG {
+                    if n.starts_with(name) {
+                        puts(out, " '--");
+                        putb(out, n);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
+                out.write(NL_TRY);
+                return 1;
+            }
+            let (canonical, which, needs_val) = found.unwrap();
+            if !needs_val && eq.is_some() {
+                puts(out, "nl: option '--");
+                putb(out, canonical);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(NL_TRY);
+                return 1;
+            }
+            if which == b'?' {
+                out.write(NL_HELP);
+                return 0;
+            }
+            if which == b'V' {
+                puts(out, "nl (Novus OS nsh) 1.0\n");
+                return 0;
+            }
             if needs_val {
                 let val: &[u8] = match eq {
                     Some(v) => v,
                     None => {
                         if i + 1 >= cmd.argc {
                             puts(out, "nl: option '--");
-                            putb(out, name);
+                            putb(out, canonical);
                             puts(out, "' requires an argument\n");
-                            out.write(NL_USAGE);
-                            return 2;
+                            out.write(NL_TRY);
+                            return 1;
                         }
                         i += 1;
                         cmd.argv[i]
@@ -699,6 +761,8 @@ pub(super) fn cmd_nl(
                 if !apply_opt(&mut o, which, val, out) {
                     return 1;
                 }
+            } else {
+                o.no_renumber = true;
             }
             i += 1;
             continue;
@@ -720,8 +784,8 @@ pub(super) fn cmd_nl(
                                 puts(out, "nl: option requires an argument -- '");
                                 out.write(&[ch]);
                                 puts(out, "'\n");
-                                out.write(NL_USAGE);
-                                return 2;
+                                out.write(NL_TRY);
+                                return 1;
                             }
                             i += 1;
                             cmd.argv[i]
@@ -735,8 +799,8 @@ pub(super) fn cmd_nl(
                         puts(out, "nl: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(NL_USAGE);
-                        return 2;
+                        out.write(NL_TRY);
+                        return 1;
                     }
                 }
             }

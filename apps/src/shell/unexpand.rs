@@ -9,10 +9,18 @@
 //! last explicit stop are left as spaces.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
-use super::expand::{emit_spaces, tab_error, TabStops};
+use super::expand::{append_tabs_arg, emit_spaces, tab_error, TabStops};
 use crate::fs;
 
-const UNEXPAND_USAGE: &[u8] = b"usage: unexpand [-a] [--first-only] [-t LIST] [FILE...]\n";
+const UNEXPAND_TRY: &[u8] = b"Try 'unexpand --help' for more information.\n";
+const UNEXPAND_HELP: &[u8] = b"Usage: unexpand [OPTION]... [FILE]...\nConvert spaces in each FILE to tabs, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -a, --all          convert all whitespace, not just initial\n      --first-only   convert only leading sequences of blanks (overrides -a)\n  -t, --tabs=N       have tabs N characters apart instead of 8\n      --help         display this help and exit\n      --version      output version information and exit\n";
+const UNEXPAND_LONG: &[(&[u8], u8, bool)] = &[
+    (b"tabs", b't', true),
+    (b"all", b'a', false),
+    (b"first-only", b'f', false),
+    (b"help", b'?', false),
+    (b"version", b'V', false),
+];
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -228,21 +236,62 @@ pub(super) fn cmd_unexpand(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            if name == b"all" || name == b"first-only" {
-                if eq.is_some() {
-                    puts(out, "unexpand: option '--");
-                    putb(out, name);
-                    puts(out, "' doesn't allow an argument\n");
-                    out.write(UNEXPAND_USAGE);
-                    return 2;
+            let mut found: Option<(&[u8], u8, bool)> = None;
+            let mut count = 0usize;
+            for &(n, ch, needs) in UNEXPAND_LONG {
+                if !name.is_empty() && n.starts_with(name) {
+                    count += 1;
+                    if found.is_none() {
+                        found = Some((n, ch, needs));
+                    }
                 }
-                if name == b"first-only" {
-                    first_only = true;
-                    all_blanks = false;
-                } else if !first_only {
+            }
+            if count == 0 {
+                puts(out, "unexpand: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(UNEXPAND_TRY);
+                return 1;
+            }
+            if count > 1 {
+                puts(out, "unexpand: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(n, _, _) in UNEXPAND_LONG {
+                    if n.starts_with(name) {
+                        puts(out, " '--");
+                        putb(out, n);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
+                out.write(UNEXPAND_TRY);
+                return 1;
+            }
+            let (canonical, which, needs_val) = found.unwrap();
+            if !needs_val && eq.is_some() {
+                puts(out, "unexpand: option '--");
+                putb(out, canonical);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(UNEXPAND_TRY);
+                return 1;
+            }
+            if which == b'?' {
+                out.write(UNEXPAND_HELP);
+                return 0;
+            }
+            if which == b'V' {
+                puts(out, "unexpand (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if which == b'f' {
+                first_only = true;
+                all_blanks = false;
+            } else if which == b'a' {
+                if !first_only {
                     all_blanks = true;
                 }
-            } else if name == b"tabs" {
+            } else {
                 let val: &[u8];
                 if let Some(v) = eq {
                     val = v;
@@ -251,25 +300,15 @@ pub(super) fn cmd_unexpand(
                     val = cmd.argv[i];
                 } else {
                     puts(out, "unexpand: option '--tabs' requires an argument\n");
-                    out.write(UNEXPAND_USAGE);
-                    return 2;
+                    out.write(UNEXPAND_TRY);
+                    return 1;
                 }
-                match TabStops::parse(val) {
-                    Ok(t) => tabs = t,
-                    Err(e) => {
-                        tab_error(out, "unexpand", e, val);
-                        return 1;
-                    }
+                if !append_tabs_arg(out, "unexpand", &mut tabs, val) {
+                    return 1;
                 }
                 if !first_only {
                     all_blanks = true;
                 }
-            } else {
-                puts(out, "unexpand: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(UNEXPAND_USAGE);
-                return 2;
             }
             i += 1;
             continue;
@@ -294,15 +333,11 @@ pub(super) fn cmd_unexpand(
                             val = cmd.argv[i];
                         } else {
                             puts(out, "unexpand: option requires an argument -- 't'\n");
-                            out.write(UNEXPAND_USAGE);
-                            return 2;
+                            out.write(UNEXPAND_TRY);
+                            return 1;
                         }
-                        match TabStops::parse(val) {
-                            Ok(t) => tabs = t,
-                            Err(e) => {
-                                tab_error(out, "unexpand", e, val);
-                                return 1;
-                            }
+                        if !append_tabs_arg(out, "unexpand", &mut tabs, val) {
+                            return 1;
                         }
                         if !first_only {
                             all_blanks = true;
@@ -313,8 +348,8 @@ pub(super) fn cmd_unexpand(
                         puts(out, "unexpand: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(UNEXPAND_USAGE);
-                        return 2;
+                        out.write(UNEXPAND_TRY);
+                        return 1;
                     }
                 }
             }
@@ -330,6 +365,10 @@ pub(super) fn cmd_unexpand(
         i += 1;
     }
 
+    if let Err(e) = tabs.validate() {
+        tab_error(out, "unexpand", e, b"");
+        return 1;
+    }
     let mut u = Unexpander::new(tabs, all_blanks);
     if nfiles == 0 {
         let rc = unexpand_stdin(stdin, &mut u, out);

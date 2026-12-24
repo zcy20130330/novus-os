@@ -11,7 +11,14 @@
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
 
-const EXPAND_USAGE: &[u8] = b"usage: expand [-i] [-t LIST] [FILE...]\n";
+const EXPAND_TRY: &[u8] = b"Try 'expand --help' for more information.\n";
+const EXPAND_HELP: &[u8] = b"Usage: expand [OPTION]... [FILE]...\nConvert tabs in each FILE to spaces, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -i, --initial    do not convert tabs after non blanks\n  -t, --tabs=N     have tabs N characters apart, not 8\n      --help       display this help and exit\n      --version    output version information and exit\n";
+const EXPAND_LONG: &[(&[u8], u8, bool)] = &[
+    (b"tabs", b't', true),
+    (b"initial", b'i', false),
+    (b"help", b'?', false),
+    (b"version", b'V', false),
+];
 pub(super) const MAX_TABS: usize = 64;
 const MAX_TAB_STOP: u64 = 65536;
 
@@ -22,48 +29,72 @@ pub(super) enum TabError {
     TooMany,
     TooLarge,
     Invalid,
+    DuplicateExtend,
+    DuplicateIncrement,
+    MutuallyExclusive,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct TabStops {
     stops: [u64; MAX_TABS],
     n: usize,
-    rep_start: u64,
-    rep_step: u64,
+    /* `/N`: repeat every N columns after the explicit stops run out. */
+    extend_size: u64,
+    /* `+N`: repeat every N columns starting at the last explicit stop. */
+    increment_size: u64,
 }
 
 impl TabStops {
     pub(super) fn default8() -> Self {
-        TabStops { stops: [0; MAX_TABS], n: 0, rep_start: 8, rep_step: 8 }
+        TabStops { stops: [0; MAX_TABS], n: 0, extend_size: 0, increment_size: 0 }
+    }
+
+    /* GNU finalize_tab_stops: a lone explicit value (or a lone /N or +N
+       with no explicit stops) means a uniform tab size; multiple explicit
+       values form a finite stop list. */
+    fn uniform_size(&self) -> u64 {
+        if self.n == 1 && self.extend_size == 0 && self.increment_size == 0 {
+            self.stops[0]
+        } else if self.n == 0 {
+            if self.extend_size != 0 {
+                self.extend_size
+            } else if self.increment_size != 0 {
+                self.increment_size
+            } else {
+                8
+            }
+        } else {
+            0
+        }
+    }
+
+    fn next_column(&self, col: u64) -> Option<u64> {
+        let uniform = self.uniform_size();
+        if uniform != 0 {
+            return Some(col.saturating_add(uniform - col % uniform));
+        }
+        let mut i = 0usize;
+        while i < self.n {
+            if self.stops[i] > col {
+                return Some(self.stops[i]);
+            }
+            i += 1;
+        }
+        if self.extend_size != 0 {
+            let step = self.extend_size;
+            return Some(col.saturating_add(step - col % step));
+        }
+        if self.increment_size != 0 && self.n > 0 {
+            let step = self.increment_size;
+            let last = self.stops[self.n - 1];
+            return Some(col.saturating_add(step - (col.saturating_sub(last)) % step));
+        }
+        None
     }
 
     /// First tab stop strictly greater than `col`, if there is one.
     pub(super) fn next_after(&self, col: u64) -> Option<u64> {
-        let mut best: Option<u64> = None;
-        let mut i = 0usize;
-        while i < self.n {
-            let s = self.stops[i];
-            if s > col {
-                best = Some(s);
-                break;
-            }
-            i += 1;
-        }
-        if self.rep_step > 0 {
-            let cand = if col < self.rep_start {
-                self.rep_start
-            } else {
-                let k = (col - self.rep_start) / self.rep_step + 1;
-                self.rep_start.saturating_add(k.saturating_mul(self.rep_step))
-            };
-            if cand > col {
-                match best {
-                    Some(b) if b < cand => {}
-                    _ => best = Some(cand),
-                }
-            }
-        }
-        best
+        self.next_column(col)
     }
 
     /// Like `next_after`, but also reports GNU's `last_tab` flag when the
@@ -71,32 +102,20 @@ impl TabStops {
     /// continuation.  `unexpand` turns conversion off for the rest of the
     /// line in that case.
     pub(super) fn next_with_last(&self, col: u64) -> (u64, bool) {
-        let mut i = 0usize;
-        while i < self.n {
-            if self.stops[i] > col {
-                return (self.stops[i], false);
-            }
-            i += 1;
+        match self.next_column(col) {
+            Some(v) => (v, false),
+            None => (col.saturating_add(1), true),
         }
-        if self.rep_step > 0 {
-            let cand = if col < self.rep_start {
-                self.rep_start
-            } else {
-                let k = (col - self.rep_start) / self.rep_step + 1;
-                self.rep_start.saturating_add(k.saturating_mul(self.rep_step))
-            };
-            return (cand, false);
-        }
-        (col.saturating_add(1), true)
     }
 
-    /// Parse a `--tabs` list. Empty lists mean the default eight-column
-    /// stops, matching GNU expand/unexpand.
-    pub(super) fn parse(list: &[u8]) -> Result<Self, TabError> {
-        let mut out = TabStops { stops: [0; MAX_TABS], n: 0, rep_start: 0, rep_step: 0 };
-        let mut saw_stop = false;
-        let mut saw_repeat = false;
-        let mut last = 0u64;
+    /// Append one `--tabs` / `-t` list to the accumulated tab-stop state,
+    /// matching GNU's global accumulation across repeated options. Zero and
+    /// ascending checks are deferred to `validate` (GNU finalize_tab_stops);
+    /// a `/N` or `+N` specifier must be the final token of its own list and
+    /// may only be committed once globally.
+    pub(super) fn parse_into(&mut self, list: &[u8]) -> Result<(), TabError> {
+        let mut extend_flag = false;
+        let mut increment_flag = false;
         let mut i = 0usize;
         while i < list.len() {
             while i < list.len() && (list[i] == b',' || list[i] == b' ' || list[i] == b'\t') {
@@ -131,50 +150,60 @@ impl TabStops {
                 }
                 k += 1;
             }
+            if prefix == b'/' {
+                extend_flag = true;
+                increment_flag = false;
+            } else if prefix == b'+' {
+                increment_flag = true;
+                extend_flag = false;
+            }
+            /* GNU parse_tab_stops leaves the /+ flag set across commas. */
+            if extend_flag {
+                if self.extend_size != 0 {
+                    return Err(TabError::DuplicateExtend);
+                }
+                self.extend_size = v;
+            } else if increment_flag {
+                if self.increment_size != 0 {
+                    return Err(TabError::DuplicateIncrement);
+                }
+                self.increment_size = v;
+            } else {
+                if self.n >= MAX_TABS {
+                    return Err(TabError::TooMany);
+                }
+                self.stops[self.n] = v;
+                self.n += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// GNU validate_tab_stops: nonzero and strictly ascending explicit stops,
+    /// then mutual exclusivity of `/` and `+`.
+    pub(super) fn validate(&self) -> Result<(), TabError> {
+        let mut prev = 0u64;
+        for k in 0..self.n {
+            let v = self.stops[k];
             if v == 0 {
                 return Err(TabError::Zero);
             }
-            if prefix == 0 {
-                if saw_repeat {
-                    return Err(TabError::Invalid);
-                }
-                if out.n >= MAX_TABS {
-                    return Err(TabError::TooMany);
-                }
-                if saw_stop && v <= last {
-                    return Err(TabError::Ascending);
-                }
-                out.stops[out.n] = v;
-                out.n += 1;
-                saw_stop = true;
-                last = v;
-            } else {
-                if saw_repeat {
-                    return Err(TabError::Invalid);
-                }
-                saw_repeat = true;
-                out.rep_step = v;
-                if prefix == b'/' {
-                    if saw_stop {
-                        out.rep_start = (last / v + 1) * v;
-                    } else {
-                        out.rep_start = v;
-                    }
-                } else if saw_stop {
-                    out.rep_start = last + v;
-                } else {
-                    out.rep_start = v;
-                }
+            if k > 0 && v <= prev {
+                return Err(TabError::Ascending);
             }
+            prev = v;
         }
-        if !saw_stop && !saw_repeat {
-            return Ok(TabStops::default8());
+        if self.extend_size != 0 && self.increment_size != 0 {
+            return Err(TabError::MutuallyExclusive);
         }
-        if saw_stop && !saw_repeat && out.n == 1 {
-            /* A single size means every N columns. */
-            out.rep_start = last;
-            out.rep_step = last;
-        }
+        Ok(())
+    }
+
+    /// Parse one standalone `--tabs` list (single-option compatibility).
+    pub(super) fn parse(list: &[u8]) -> Result<Self, TabError> {
+        let mut out = TabStops::default8();
+        out.parse_into(list)?;
+        out.validate()?;
         Ok(out)
     }
 }
@@ -296,19 +325,32 @@ pub(super) fn tab_error(out: &mut dyn Sink, prog: &str, kind: TabError, raw: &[u
             putb(out, raw);
             puts(out, "'\n");
         }
+        TabError::DuplicateExtend => {
+            puts(out, prog);
+            puts(out, ": '/' specifier only allowed with the last value\n");
+        }
+        TabError::DuplicateIncrement => {
+            puts(out, prog);
+            puts(out, ": '+' specifier only allowed with the last value\n");
+        }
+        TabError::MutuallyExclusive => {
+            puts(out, prog);
+            puts(out, ": '/' specifier is mutually exclusive with '+'\n");
+        }
     }
 }
 
-fn parse_tabs_arg(
+pub(super) fn append_tabs_arg(
     out: &mut dyn Sink,
     prog: &str,
+    tabs: &mut TabStops,
     raw: &[u8],
-) -> Option<TabStops> {
-    match TabStops::parse(raw) {
-        Ok(t) => Some(t),
+) -> bool {
+    match tabs.parse_into(raw) {
+        Ok(()) => true,
         Err(e) => {
             tab_error(out, prog, e, raw);
-            None
+            false
         }
     }
 }
@@ -351,14 +393,57 @@ pub(super) fn cmd_expand(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            if name == b"initial" {
-                if eq.is_some() {
-                    puts(out, "expand: option '--initial' doesn't allow an argument\n");
-                    out.write(EXPAND_USAGE);
-                    return 2;
+            let mut found: Option<(&[u8], u8, bool)> = None;
+            let mut count = 0usize;
+            for &(n, ch, needs) in EXPAND_LONG {
+                if !name.is_empty() && n.starts_with(name) {
+                    count += 1;
+                    if found.is_none() {
+                        found = Some((n, ch, needs));
+                    }
                 }
+            }
+            if count == 0 {
+                puts(out, "expand: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(EXPAND_TRY);
+                return 1;
+            }
+            if count > 1 {
+                puts(out, "expand: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(n, _, _) in EXPAND_LONG {
+                    if n.starts_with(name) {
+                        puts(out, " '--");
+                        putb(out, n);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
+                out.write(EXPAND_TRY);
+                return 1;
+            }
+            let (canonical, which, needs_val) = found.unwrap();
+            if !needs_val && eq.is_some() {
+                puts(out, "expand: option '--");
+                putb(out, canonical);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(EXPAND_TRY);
+                return 1;
+            }
+            if which == b'?' {
+                out.write(EXPAND_HELP);
+                return 0;
+            }
+            if which == b'V' {
+                puts(out, "expand (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if which == b'i' {
                 initial_only = true;
-            } else if name == b"tabs" {
+            } else {
                 let val: &[u8];
                 if let Some(v) = eq {
                     val = v;
@@ -367,19 +452,12 @@ pub(super) fn cmd_expand(
                     val = cmd.argv[i];
                 } else {
                     puts(out, "expand: option '--tabs' requires an argument\n");
-                    out.write(EXPAND_USAGE);
-                    return 2;
+                    out.write(EXPAND_TRY);
+                    return 1;
                 }
-                match parse_tabs_arg(out, "expand", val) {
-                    Some(t) => tabs = t,
-                    None => return 1,
+                if !append_tabs_arg(out, "expand", &mut tabs, val) {
+                    return 1;
                 }
-            } else {
-                puts(out, "expand: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(EXPAND_USAGE);
-                return 2;
             }
             i += 1;
             continue;
@@ -402,12 +480,11 @@ pub(super) fn cmd_expand(
                             val = cmd.argv[i];
                         } else {
                             puts(out, "expand: option requires an argument -- 't'\n");
-                            out.write(EXPAND_USAGE);
-                            return 2;
+                            out.write(EXPAND_TRY);
+                            return 1;
                         }
-                        match parse_tabs_arg(out, "expand", val) {
-                            Some(t) => tabs = t,
-                            None => return 1,
+                        if !append_tabs_arg(out, "expand", &mut tabs, val) {
+                            return 1;
                         }
                         j = a.len();
                     }
@@ -415,8 +492,8 @@ pub(super) fn cmd_expand(
                         puts(out, "expand: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(EXPAND_USAGE);
-                        return 2;
+                        out.write(EXPAND_TRY);
+                        return 1;
                     }
                 }
             }
@@ -432,6 +509,10 @@ pub(super) fn cmd_expand(
         i += 1;
     }
 
+    if let Err(e) = tabs.validate() {
+        tab_error(out, "expand", e, b"");
+        return 1;
+    }
     let mut exp = Expander {
         tabs,
         initial_only,
