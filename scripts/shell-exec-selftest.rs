@@ -1368,6 +1368,7 @@ fn main() {
     test_shell_posix_559(&mut h);
     test_shell_posix_571(&mut h);
     test_shell_posix_603_cat(&mut h);
+    test_shell_posix_604_ls(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12045,5 +12046,33 @@ fn test_shell_posix_603_cat(h: &mut Harness) {
     h.expect_out("cat603.help", "cat --help | head -n 1", "Usage: cat [OPTION]... [FILE]...\n");
     h.expect_out("cat603.help_prefix", "cat --h | head -n 1", "Usage: cat [OPTION]... [FILE]...\n");
     h.expect_out("cat603.version", "cat --version", "cat (Novus OS nsh) 1.0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_604_ls(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("ls604.mk", "mkdir -p /ls604/a /ls604/b", 0);
+    h.expect_rc("ls604.wr", "echo x > /ls604/x; echo y > /ls604/a/y", 0);
+    h.expect_out("ls604.one", "ls -1 /ls604", "a\nb\nx\n");
+    h.expect_out("ls604.one_a", "ls -1a /ls604", ".\n..\na\nb\nx\n");
+    h.expect_out("ls604.one_sub", "ls -1 /ls604/a", "y\n");
+    h.expect_out("ls604.dir_opt", "ls -d /ls604", "/ls604\n");
+    h.expect_out("ls604.dir_multi", "ls -d /ls604/a /ls604/b", "/ls604/a\n/ls604/b\n");
+    h.expect_out("ls604.dir_file", "ls -d /ls604/x", "/ls604/x\n");
+    h.expect_out("ls604.dir_long", "ls -ld /ls604", "d 0 /ls604\n");
+    h.expect_out("ls604.dir_long_sub", "ls -ld /ls604/a", "d 0 /ls604/a\n");
+    h.expect_out("ls604.one_dir_mixed", "ls -1 -d /ls604 /ls604/x", "/ls604\n/ls604/x\n");
+    h.expect_out("ls604.dir_long_opt", "ls --directory /ls604", "/ls604\n");
+    h.expect_out("ls604.dir_trailing_slash", "ls -1d /ls604/", "/ls604/\n");
+    h.expect_out("ls604.dir_stops_recursion", "ls -dR /ls604", "/ls604\n");
+    h.expect_out("ls604.one_recursive", "ls -1R /ls604",
+        "/ls604:\na\nb\nx\n\n/ls604/a:\ny\n\n/ls604/b:\n");
+    h.expect_out("ls604.one_long", "ls -1l /ls604", "d 0 a\nd 0 b\n- 2 x\n");
+    h.expect_out("ls604.one_dashdash", "ls -1 -- /ls604", "a\nb\nx\n");
+    h.expect_out("ls604.dir_missing", "ls -d /ls604/nope", "ls: /ls604/nope: no such file or directory\n");
+    h.expect_rc("ls604.dir_missing.rc", "ls -d /ls604/nope", 1);
+    h.expect_out("ls604.bad_opt", "ls -1Z /ls604", "ls: invalid option -- 'Z'\n");
+    h.expect_rc("ls604.bad_opt.rc", "ls -1Z /ls604", 1);
     h.sh = Shell::new(0);
 }

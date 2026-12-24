@@ -206,7 +206,7 @@ fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
  * descriptor is closed before returning so the recursive walk below starts
  * each level with the whole fd table free. */
 fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
-           human: bool, status: &mut i32) {
+           human: bool, one: bool, status: &mut i32) {
     /* Entries used to come out in whatever order the directory handed them
      * back (creation order on NovusFS), so `ls` of the same directory showed
      * different orders depending on how files had been written. Pick the
@@ -269,6 +269,9 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             putc(out, b' ');
             putb(out, nb);
             putc(out, b'\n');
+        } else if one {
+            putb(out, nb);
+            putc(out, b'\n');
         } else {
             /* Columns are separated by two spaces and nothing trails the last
              * name, as GNU ls does. Every entry used to carry a trailing space
@@ -284,7 +287,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
         prev_len = best_len;
         have_prev = true;
     }
-    if any && !long {
+    if any && !long && !one {
         putc(out, b'\n');
     }
 }
@@ -301,7 +304,7 @@ const LS_DEPTH_MAX: usize = 6;
  * level down. Dot entries are never followed: "." would make the walk stand
  * still and ".." would climb back into the parent it came from. */
 fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
-           long: bool, human: bool, depth: usize, status: &mut i32) {
+           long: bool, human: bool, one: bool, depth: usize, status: &mut i32) {
     if depth >= LS_DEPTH_MAX {
         puts(out, "ls: ");
         putb(out, disp);
@@ -400,8 +403,8 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         putc(out, b'\n');
         putb(out, dpath);
         puts(out, ":\n");
-        ls_list(out, to_str(&full[..fl]), &full[..fl], all, long, human, status);
-        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human,
+        ls_list(out, to_str(&full[..fl]), &full[..fl], all, long, human, one, status);
+        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human, one,
                 depth + 1, status);
     }
 }
@@ -411,6 +414,8 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut all = false;
     let mut human = false;
     let mut recursive = false;
+    let mut one = false;
+    let mut list_dirs = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
     let mut opts_done = false;
@@ -427,6 +432,10 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 human = true;
                 continue;
             }
+            if a == b"--directory" {
+                list_dirs = true;
+                continue;
+            }
             if a.starts_with(b"--") {
                 puts(out, "ls: unrecognized option '");
                 putb(out, a);
@@ -439,6 +448,8 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'a' => all = true,
                     b'h' => human = true,
                     b'R' => recursive = true,
+                    b'1' => one = true,
+                    b'd' => list_dirs = true,
                     _ => {
                         /* Silently dropping an unknown switch is worse than
                          * refusing it: `ls -R` listed only the top level and
@@ -494,7 +505,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
             }
             Some(st) => {
-                if st.mode == fs::MODE_DIR {
+                if st.mode == fs::MODE_DIR && !list_dirs {
                     /* -R needs a header per directory, and so does any run
                      * with more than one operand: without it the second
                      * tree's entries look like the first one's. */
@@ -502,23 +513,23 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         putb(out, paths[pi]);
                         puts(out, ":\n");
                     }
-                    ls_list(out, ap, &abs[..n], all, long, human, &mut status);
+                    ls_list(out, ap, &abs[..n], all, long, human, one, &mut status);
                     if recursive {
-                        ls_walk(out, ap, &abs[..n], paths[pi], all, long, human, 0,
+                        ls_walk(out, ap, &abs[..n], paths[pi], all, long, human, one, 0,
                                 &mut status);
                     }
                 } else {
                     if long {
-                        putc(out, b'-');
+                        putc(out, if st.mode == fs::MODE_DIR { b'd' } else { b'-' });
                         putc(out, b' ');
-                        put_size(out, st.size, human);
+                        put_size(out, st.size as u64, human);
                         putc(out, b' ');
                         putb(out, paths[pi]);
                         putc(out, b'\n');
-                    } else {
-                        putb(out, paths[pi]);
-                        putc(out, b'\n');
+                        continue;
                     }
+                    putb(out, paths[pi]);
+                    putc(out, b'\n');
                 }
             }
         }
