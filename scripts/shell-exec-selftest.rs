@@ -1405,6 +1405,7 @@ fn main() {
     test_shell_posix_606_stat(&mut h);
     test_shell_posix_607_cp_mv_ls(&mut h);
     test_shell_posix_608_target_ln(&mut h);
+    test_shell_posix_609_date_find(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12299,5 +12300,77 @@ fn test_shell_posix_608_target_ln(h: &mut Harness) {
         "ln: failed to create hard link './l1': File exists\nrc=1\n");
     h.expect("ln608.shared_write", "cd /t608; echo before > shared; ln shared sh2; echo after > sh2; cat shared", 0, "after\n");
     h.expect("ln608.shared_append", "cd /t608; echo more >> shared; cat sh2", 0, "after\nmore\n");
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_609_date_find(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* date: GNU FORMAT directives, UTC/epoch/ISO input, and the shortcut
+     * output modes. The host shim fixes localtime at 2026-12-21 21:30:05
+     * UTC+08:00, so every expectation below is deterministic. */
+    h.expect_out("date609.default", "date", "2026-12-21 21:30:05 UTC+08:00\n");
+    h.expect_out("date609.epoch_now", "date +%s", "1797859805\n");
+    h.expect_out("date609.utc_s", "date -u +%s", "1797859805\n");
+    h.expect_out("date609.utc_epoch_fmt", "date -u -d @0 +'%F_%T_%a_%V_%G_%U_%W_%j_%q_%z_%:z_%Z'",
+        "1970-01-01_00:00:00_Thu_01_1970_00_00_001_1_+0000_+00:00_UTC\n");
+    h.expect_out("date609.local_epoch", "date -d @0 +'%F_%T_%z_%s'",
+        "1970-01-01_08:00:00_+0800_0\n");
+    h.expect_out("date609.names", "date -u -d @1700000000 +'%F_%T_%A_%B_%q_%z'",
+        "2023-11-14_22:13:20_Tuesday_November_4_+0000\n");
+    h.expect_out("date609.neg_epoch", "date -u -d @-1 +'%F_%T_%s_%a'",
+        "1969-12-31_23:59:59_-1_Wed\n");
+    h.expect_out("date609.leap", "date -u -d 2020-02-29 +'%F_%A_%j'",
+        "2020-02-29_Saturday_060\n");
+    h.expect_out("date609.flags", "date -u -d @0 +'%-d_%-m_%_d_%C_%y'",
+        "1_1_ 1_19_70\n");
+    h.expect_out("date609.iso", "date -u -d @0 --iso-8601=seconds", "1970-01-01T00:00:00+00:00\n");
+    h.expect_out("date609.iso_min", "date -u -d @0 -Iminutes", "1970-01-01T00:00+00:00\n");
+    h.expect_out("date609.rfc3339", "date -u -d @1700000000 --rfc-3339=ns",
+        "2023-11-14 22:13:20.000000000+00:00\n");
+    h.expect_out("date609.rfc_email", "date -u -d @1700000000 -R",
+        "Tue, 14 Nov 2023 22:13:20 +0000\n");
+    h.expect_out("date609.invalid", "date -u -d 2020-02-30 +%Y; echo rc=$?",
+        "date: invalid date '2020-02-30'\nrc=1\n");
+    h.expect_out("date609.bad_opt", "date -Q; echo rc=$?",
+        "date: invalid option -- 'Q'\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("date609.extra", "date -u -d @0 +%Y %m; echo rc=$?",
+        "date: extra operand '%m'\nTry 'date --help' for more information.\nrc=1\n");
+    /* find: -mindepth, -path/-ipath, -empty, -print0 and -not/! predicates. */
+    h.expect_rc("find609.mk", "mkdir -p /f609/d/sub/deep /f609/d/emptydir", 0);
+    h.expect_rc("find609.wr", "echo hi > /f609/d/a.txt; echo x > /f609/d/b.md; echo z > /f609/d/sub/c.txt; : > /f609/d/zero.txt; : > /f609/d/sub/deep/e.log", 0);
+    let rel = "cd /f609; ";
+    h.expect_out("find609.mindepth1", &format!("{rel}find d -mindepth 1 | sort"),
+        "d/a.txt\nd/b.md\nd/emptydir\nd/sub\nd/sub/c.txt\nd/sub/deep\nd/sub/deep/e.log\nd/zero.txt\n");
+    h.expect_out("find609.mindepth2", &format!("{rel}find d -mindepth 2 | sort"),
+        "d/sub/c.txt\nd/sub/deep\nd/sub/deep/e.log\n");
+    h.expect_out("find609.minmax", &format!("{rel}find d -maxdepth 2 -mindepth 1 | sort"),
+        "d/a.txt\nd/b.md\nd/emptydir\nd/sub\nd/sub/c.txt\nd/sub/deep\nd/zero.txt\n");
+    h.expect_out("find609.path_glob", &format!("{rel}find d -path '*/sub*' | sort"),
+        "d/sub\nd/sub/c.txt\nd/sub/deep\nd/sub/deep/e.log\n");
+    h.expect_out("find609.path_exact", &format!("{rel}find d -path 'd/sub/*' | sort"),
+        "d/sub/c.txt\nd/sub/deep\nd/sub/deep/e.log\n");
+    h.expect_out("find609.ipath", &format!("{rel}find d -ipath '*sUb*' | sort"),
+        "d/sub\nd/sub/c.txt\nd/sub/deep\nd/sub/deep/e.log\n");
+    h.expect_out("find609.empty", &format!("{rel}find d -empty | sort"),
+        "d/emptydir\nd/sub/deep/e.log\nd/zero.txt\n");
+    h.expect_out("find609.empty_f", &format!("{rel}find d -empty -type f | sort"),
+        "d/sub/deep/e.log\nd/zero.txt\n");
+    h.expect_out("find609.empty_d", &format!("{rel}find d -empty -type d | sort"), "d/emptydir\n");
+    h.expect_out("find609.not_empty", &format!("{rel}find d -not -empty | sort"),
+        "d\nd/a.txt\nd/b.md\nd/sub\nd/sub/c.txt\nd/sub/deep\n");
+    h.expect_out("find609.not_name", &format!("{rel}find d -not -name '*.txt' | sort"),
+        "d\nd/b.md\nd/emptydir\nd/sub\nd/sub/deep\nd/sub/deep/e.log\n");
+    h.expect_out("find609.name_not_path", &format!("{rel}find d -name '*.txt' -not -path '*sub*' | sort"),
+        "d/a.txt\nd/zero.txt\n");
+    h.expect_out("find609.not_type", &format!("{rel}find d -not -type d | sort"),
+        "d/a.txt\nd/b.md\nd/sub/c.txt\nd/sub/deep/e.log\nd/zero.txt\n");
+    h.expect_out("find609.bang", &format!("{rel}find d ! -type f -mindepth 1 | sort"),
+        "d/emptydir\nd/sub\nd/sub/deep\n");
+    h.expect_out("find609.print0", &format!("{rel}find d -type f -print0 | wc -c"), "55\n");
+    h.expect_out("find609.print0_list", &format!("{rel}find d -name '*.md' -print0 | tr '\\0' '\\n'"), "d/b.md\n");
+    h.expect_out("find609.file_not_empty", &format!("{rel}find d/a.txt -not -empty"), "d/a.txt\n");
+    h.expect_out("find609.file_empty", &format!("{rel}find d/a.txt -empty"), "");
     h.sh = Shell::new(0);
 }

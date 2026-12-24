@@ -2327,36 +2327,78 @@ fn name_matches(name: &[u8], pattern: &[u8], insensitive: bool) -> bool {
     super::path::glob_match_ci(pattern, name, insensitive)
 }
 
-fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], insensitive: bool, out: &mut dyn Sink) {
-    if name_matches(name, pattern, insensitive) {
-        out.write(path);
-        out.write(b"\n");
+struct FindOpts<'a> {
+    pattern: Option<&'a [u8]>,
+    insensitive: bool,
+    name_invert: bool,
+    path_pattern: Option<&'a [u8]>,
+    path_insensitive: bool,
+    path_invert: bool,
+    kind: Option<u16>,
+    kind_invert: bool,
+    empty: bool,
+    empty_invert: bool,
+    mindepth: Option<usize>,
+    maxdepth: Option<usize>,
+    print0: bool,
+}
+
+/// True when `abs` names an empty file or a directory with no entries other
+/// than `.` and `..`. `find -empty` uses this for both kinds of node.
+fn find_is_empty(abs: &[u8], mode: u16) -> bool {
+    if mode != fs::MODE_DIR {
+        return fs::stat(to_str(abs)).map_or(false, |st| st.size == 0);
+    }
+    let mut index = 0usize;
+    loop {
+        match dir_entry_at(to_str(abs), index) {
+            DirPick::Entry(entry) => {
+                let n = &entry.name[..entry.name_len];
+                if !n.is_empty() && n != b"." && n != b".." {
+                    return false;
+                }
+                index += 1;
+            }
+            DirPick::End => return true,
+            _ => return false,
+        }
     }
 }
 
-/* What `find` prints, gathered once so the walker does not have to re-derive
- * it at every level: the name pattern and its case sensitivity, an optional
- * `-type` filter, and an optional `-maxdepth`. */
-struct FindOpts<'a> {
-    pattern: &'a [u8],
-    insensitive: bool,
-    kind: Option<u16>,
-    maxdepth: Option<usize>,
-}
-
 impl FindOpts<'_> {
-    fn emit(&self, path: &[u8], name: &[u8], mode: u16, depth: usize, out: &mut dyn Sink) {
+    fn emit(&self, abs: &[u8], disp: &[u8], name: &[u8], mode: u16, depth: usize, out: &mut dyn Sink) {
         if let Some(max) = self.maxdepth {
             if depth > max {
                 return;
             }
         }
-        if let Some(kind) = self.kind {
-            if kind != mode {
+        if let Some(min) = self.mindepth {
+            if depth < min {
                 return;
             }
         }
-        emit_path(path, name, self.pattern, self.insensitive, out);
+        if let Some(kind) = self.kind {
+            if (kind == mode) == self.kind_invert {
+                return;
+            }
+        }
+        if let Some(pat) = self.pattern {
+            if name_matches(name, pat, self.insensitive) == self.name_invert {
+                return;
+            }
+        }
+        if let Some(pat) = self.path_pattern {
+            if name_matches(disp, pat, self.path_insensitive) == self.path_invert {
+                return;
+            }
+        }
+        if self.empty {
+            if find_is_empty(abs, mode) == self.empty_invert {
+                return;
+            }
+        }
+        out.write(disp);
+        out.write(if self.print0 { b"\0" } else { b"\n" });
     }
 
     /// Whether the walk may still descend below `depth`.
@@ -2392,7 +2434,7 @@ fn find_dir(
     depth: usize,
     out: &mut dyn Sink,
 ) -> bool {
-    opts.emit(disp, name, fs::MODE_DIR, depth, out);
+    opts.emit(path, disp, name, fs::MODE_DIR, depth, out);
     if !opts.descends(depth) {
         return true;
     }
@@ -2448,7 +2490,7 @@ fn find_dir(
         if entry.mode == fs::MODE_DIR {
             ok &= find_dir(&child[..end], &cdisp[..dend], name, opts, depth + 1, out);
         } else {
-            opts.emit(&cdisp[..dend], name, entry.mode, depth + 1, out);
+            opts.emit(&child[..end], &cdisp[..dend], name, entry.mode, depth + 1, out);
         }
     }
     ok
@@ -2487,15 +2529,27 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      *   find <directory>                 (everything under it)
      *
      * Plus the predicates that turn the walk into an enumeration: `-type f|d`,
-     * `-maxdepth N` and a `--` that lets a path begin with a dash. Predicates
-     * are recognised literally; anything else is a usage error so a typo
-     * cannot quietly search for a pattern that means nothing. */
-    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-type f|d] [-maxdepth N]\n";
+     * `-name`/`-iname`, `-path`/`-ipath`, `-maxdepth N`, `-mindepth N`,
+     * `-empty`, `-print`, `-print0` and `-not`/`!` in front of a predicate.
+     * Predicates and the starting path may appear in any order, `--` ends the
+     * predicates, and an unknown predicate is an error instead of a pattern
+     * that matches nothing. */
+    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-maxdepth N] [-mindepth N] [-empty] [-print0] [{!|-not} PREDICATE]\n";
     let mut start: Option<&[u8]> = None;
-    let mut pattern: &[u8] = b"*";
+    let mut pattern: Option<&[u8]> = None;
     let mut insensitive = false;
+    let mut name_invert = false;
+    let mut path_pattern: Option<&[u8]> = None;
+    let mut path_insensitive = false;
+    let mut path_invert = false;
     let mut kind: Option<u16> = None;
+    let mut kind_invert = false;
+    let mut empty = false;
+    let mut empty_invert = false;
+    let mut mindepth: Option<usize> = None;
     let mut maxdepth: Option<usize> = None;
+    let mut print0 = false;
+    let mut negate = false;
     let mut k = 1usize;
     let mut operands_only = false;
     while k < cmd.argc {
@@ -2503,6 +2557,10 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
         k += 1;
         if !operands_only && a == b"--" {
             operands_only = true;
+            continue;
+        }
+        if !operands_only && (a == b"-not" || a == b"!") {
+            negate = !negate;
             continue;
         }
         if !operands_only && a.len() > 1 && a[0] == b'-' {
@@ -2515,8 +2573,21 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
                         out.write(USAGE);
                         return 2;
                     };
-                    pattern = v;
+                    pattern = Some(v);
                     insensitive = a == b"-iname";
+                    name_invert = negate;
+                }
+                b"-path" | b"-ipath" => {
+                    let Some(v) = take_arg(cmd, &mut k) else {
+                        out.write(b"find: missing argument to '");
+                        out.write(a);
+                        out.write(b"'\n");
+                        out.write(USAGE);
+                        return 2;
+                    };
+                    path_pattern = Some(v);
+                    path_insensitive = a == b"-ipath";
+                    path_invert = negate;
                 }
                 b"-type" => {
                     let Some(v) = take_arg(cmd, &mut k) else {
@@ -2535,6 +2606,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
                             return 2;
                         }
                     };
+                    kind_invert = negate;
                 }
                 b"-maxdepth" => {
                     let Some(v) = take_arg(cmd, &mut k) else {
@@ -2553,9 +2625,32 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
                         }
                     };
                 }
+                b"-mindepth" => {
+                    let Some(v) = take_arg(cmd, &mut k) else {
+                        out.write(b"find: missing argument to '-mindepth'\n");
+                        out.write(USAGE);
+                        return 2;
+                    };
+                    mindepth = match parse_depth(v) {
+                        Some(n) => Some(n),
+                        None => {
+                            out.write(b"find: invalid argument to -mindepth: '");
+                            out.write(v);
+                            out.write(b"'\n");
+                            out.write(USAGE);
+                            return 2;
+                        }
+                    };
+                }
+                b"-empty" => {
+                    empty = true;
+                    empty_invert = negate;
+                }
                 /* `-print` is the default action of GNU find; accepting it keeps
-                 * the common `find . -type f -print` from failing. */
+                 * the common `find . -type f -print` from failing. `-print0`
+                 * switches the terminator to NUL for xargs -0 pipelines. */
                 b"-print" => {}
+                b"-print0" => print0 = true,
                 _ => {
                     out.write(b"find: unknown predicate '");
                     out.write(a);
@@ -2564,6 +2659,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
                     return 2;
                 }
             }
+            negate = false;
             continue;
         }
         if start.is_some() {
@@ -2588,14 +2684,20 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
         return 2;
     };
     let name = if path == b"/" { path } else { path.rsplit(|&b| b == b'/').next().unwrap_or(path) };
-    let opts = FindOpts { pattern, insensitive, kind, maxdepth };
+    let opts = FindOpts {
+        pattern, insensitive, name_invert,
+        path_pattern, path_insensitive, path_invert,
+        kind, kind_invert,
+        empty, empty_invert,
+        mindepth, maxdepth, print0,
+    };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers
      * whether that one name matches. The walker only knows how to open
      * directories, so a regular file used to come back as "cannot open" with
      * status 1, which reads as a broken file system rather than a filter that
      * did not match. */
     if st.mode != fs::MODE_DIR {
-        opts.emit(start, name, st.mode, 0, out);
+        opts.emit(path, start, name, st.mode, 0, out);
         return 0;
     }
     if find_dir(path, start, name, &opts, 0, out) { 0 } else { 1 }

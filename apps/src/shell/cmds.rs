@@ -5237,24 +5237,526 @@ fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
     0
 }
 
-fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let Some(now) = crate::sys::localtime() else {
+#[derive(Clone, Copy)]
+struct DateValue {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    weekday: u32, /* Sunday = 0 */
+    yday0: u32,
+    epoch: i64,
+}
+
+fn date_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn date_month_days(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if date_is_leap(y) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/* Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+ * civil calendar algorithm). Avoids libc timegm/mktime in the freestanding
+ * shell and handles negative epochs (before 1970) with floor division. */
+fn date_days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn date_civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn date_from_epoch(epoch: i64, offset_secs: i64) -> DateValue {
+    let local = epoch + offset_secs;
+    let days = local.div_euclid(86400);
+    let rem = local.rem_euclid(86400) as u32;
+    let (y, m, d) = date_civil_from_days(days);
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    let yday0 = (days - date_days_from_civil(y, 1, 1)) as u32;
+    DateValue {
+        year: y, month: m, day: d,
+        hour: rem / 3600, minute: (rem % 3600) / 60, second: rem % 60,
+        weekday, yday0, epoch,
+    }
+}
+
+fn date_parse_i64(s: &[u8]) -> Option<i64> {
+    if s.is_empty() { return None; }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'+' || s[0] == b'-' {
+        neg = s[0] == b'-';
+        i = 1;
+    }
+    if i >= s.len() { return None; }
+    let mut v: i64 = 0;
+    while i < s.len() {
+        let c = s[i];
+        if !c.is_ascii_digit() { return None; }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as i64)?;
+        i += 1;
+    }
+    Some(if neg { -v } else { v })
+}
+
+fn date_parse_uint(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 6 { return None; }
+    let mut v = 0u32;
+    for &c in s {
+        if !c.is_ascii_digit() { return None; }
+        v = v * 10 + (c - b'0') as u32;
+    }
+    Some(v)
+}
+
+/// Parse the small GNU date input subset the shell can honour without a
+/// timezone database or relative-date parser: `@EPOCH`, `now`, `today`,
+/// `yesterday`, `tomorrow`, `next day`, `last day`, `YYYY-MM-DD` with an
+/// optional `[ T]HH:MM:SS`. ISO input is local wall time (UTC under -u).
+fn date_parse_arg(s: &[u8], utc: bool, offset_secs: i64, now_epoch: i64) -> Option<i64> {
+    if s == b"now" || s == b"today" { return Some(now_epoch); }
+    if s == b"yesterday" || s == b"last day" { return Some(now_epoch - 86400); }
+    if s == b"tomorrow" || s == b"next day" { return Some(now_epoch + 86400); }
+    if !s.is_empty() && s[0] == b'@' {
+        return date_parse_i64(&s[1..]);
+    }
+    /* Date part: one or more digits, '-', digits, '-', digits. */
+    let mut i = 0usize;
+    while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+    if i == 0 || i >= s.len() || s[i] != b'-' { return None; }
+    let y = date_parse_i64(&s[..i])?;
+    i += 1;
+    let ms = i;
+    while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+    if i == ms || i >= s.len() || s[i] != b'-' { return None; }
+    let m = date_parse_uint(&s[ms..i])?;
+    i += 1;
+    let ds = i;
+    while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+    if i == ds { return None; }
+    let d = date_parse_uint(&s[ds..i])?;
+    if !(1..=12).contains(&m) || d == 0 || d > date_month_days(y, m) { return None; }
+    let mut h = 0u32;
+    let mut mi = 0u32;
+    let mut se = 0u32;
+    if i < s.len() {
+        if s[i] != b' ' && s[i] != b'T' { return None; }
+        i += 1;
+        let hs = i;
+        while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+        if i == hs || i >= s.len() || s[i] != b':' { return None; }
+        h = date_parse_uint(&s[hs..i])?;
+        i += 1;
+        let mis = i;
+        while i < s.len() && s[i].is_ascii_digit() { i += 1; }
+        if i == mis || i >= s.len() || s[i] != b':' { return None; }
+        mi = date_parse_uint(&s[mis..i])?;
+        i += 1;
+        se = date_parse_uint(&s[i..])?;
+        if h > 23 || mi > 59 || se > 59 { return None; }
+    }
+    let local = date_days_from_civil(y, m, d) * 86400
+        + (h * 3600 + mi * 60 + se) as i64;
+    Some(if utc { local } else { local - offset_secs })
+}
+
+const DATE_MON_ABBR: [&[u8]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun",
+    b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+const DATE_MON_FULL: [&[u8]; 12] = [b"January", b"February", b"March", b"April", b"May", b"June",
+    b"July", b"August", b"September", b"October", b"November", b"December"];
+const DATE_DAY_ABBR: [&[u8]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+const DATE_DAY_FULL: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
+
+fn date_put_num(out: &mut dyn Sink, v: u64, width: usize, pad: u8) {
+    let mut buf = [0u8; 24];
+    let mut n = 0usize;
+    let mut x = v;
+    loop {
+        buf[n] = b'0' + (x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if x == 0 { break; }
+    }
+    let digits = n;
+    while n < width {
+        putc(out, pad);
+        n += 1;
+    }
+    let mut j = digits;
+    while j > 0 {
+        j -= 1;
+        putc(out, buf[j]);
+    }
+}
+
+/// Format one date with strftime-style directives. `pad` defaults to `0`;
+/// `-` removes padding, `_` pads with spaces. The composite directives expand
+/// to a fixed C-locale string and recurse once.
+fn date_format(out: &mut dyn Sink, fmt: &[u8], dt: &DateValue, off: i64, zone: &[u8]) {
+    let mut i = 0usize;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            putc(out, fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            putc(out, b'%');
+            break;
+        }
+        let mut pad = b'0';
+        let mut nopad = false;
+        let mut colon = false;
+        if fmt[i] == b'-' { nopad = true; i += 1; }
+        else if fmt[i] == b'_' { pad = b' '; i += 1; }
+        else if fmt[i] == b'0' { i += 1; }
+        if i < fmt.len() && fmt[i] == b':' { colon = true; i += 1; }
+        if i >= fmt.len() { break; }
+        let spec = fmt[i];
+        i += 1;
+        let mut pw = 2usize;
+        if nopad { pw = 1; }
+        match spec {
+            b'%' => putc(out, b'%'),
+            b'n' => putc(out, b'\n'),
+            b't' => putc(out, b'\t'),
+            b'a' => out.write(DATE_DAY_ABBR[dt.weekday as usize]),
+            b'A' => out.write(DATE_DAY_FULL[dt.weekday as usize]),
+            b'b' | b'h' => out.write(DATE_MON_ABBR[(dt.month - 1) as usize]),
+            b'B' => out.write(DATE_MON_FULL[(dt.month - 1) as usize]),
+            b'c' => date_format(out, b"%a %b %e %H:%M:%S %Y", dt, off, zone),
+            b'C' => date_put_num(out, (dt.year / 100) as u64, pw, pad),
+            b'd' => date_put_num(out, dt.day as u64, pw, pad),
+            b'D' | b'x' => date_format(out, b"%m/%d/%y", dt, off, zone),
+            b'e' => date_put_num(out, dt.day as u64, if nopad { 1 } else { 2 }, if nopad { b' ' } else { b' ' }),
+            b'F' => date_format(out, b"%Y-%m-%d", dt, off, zone),
+            b'g' => {
+                let wd_mon = ((dt.weekday + 6) % 7) as i64;
+                let th = date_days_from_civil(dt.year, dt.month, dt.day) - wd_mon + 3;
+                let (iy, _, _) = date_civil_from_days(th);
+                date_put_num(out, iy.rem_euclid(100) as u64, pw, pad);
+            }
+            b'G' => {
+                let wd_mon = ((dt.weekday + 6) % 7) as i64;
+                let th = date_days_from_civil(dt.year, dt.month, dt.day) - wd_mon + 3;
+                let (iy, _, _) = date_civil_from_days(th);
+                date_put_num(out, iy as u64, if nopad { 1 } else { 4 }, pad);
+            }
+            b'H' => date_put_num(out, dt.hour as u64, pw, pad),
+            b'I' => {
+                let h = dt.hour % 12;
+                date_put_num(out, if h == 0 { 12 } else { h } as u64, pw, pad);
+            }
+            b'j' => date_put_num(out, dt.yday0 as u64 + 1, if nopad { 1 } else { 3 }, pad),
+            b'k' => date_put_num(out, dt.hour as u64, if nopad { 1 } else { 2 }, b' '),
+            b'l' => {
+                let h = dt.hour % 12;
+                date_put_num(out, if h == 0 { 12 } else { h } as u64, if nopad { 1 } else { 2 }, b' ');
+            }
+            b'm' => date_put_num(out, dt.month as u64, pw, pad),
+            b'M' => date_put_num(out, dt.minute as u64, pw, pad),
+            b'N' => out.write(b"000000000"),
+            b'p' => out.write(if dt.hour < 12 { b"AM" } else { b"PM" }),
+            b'P' => out.write(if dt.hour < 12 { b"am" } else { b"pm" }),
+            b'q' => date_put_num(out, ((dt.month - 1) / 3 + 1) as u64, 1, b'0'),
+            b'r' => date_format(out, b"%I:%M:%S %p", dt, off, zone),
+            b'R' => date_format(out, b"%H:%M", dt, off, zone),
+            b's' => {
+                if dt.epoch < 0 {
+                    putc(out, b'-');
+                    put_dec(out, dt.epoch.unsigned_abs() as u64);
+                } else {
+                    put_dec(out, dt.epoch as u64);
+                }
+            }
+            b'S' => date_put_num(out, dt.second as u64, pw, pad),
+            b'T' | b'X' => date_format(out, b"%H:%M:%S", dt, off, zone),
+            b'u' => date_put_num(out, if dt.weekday == 0 { 7 } else { dt.weekday } as u64, 1, b'0'),
+            b'U' => {
+                let w = (dt.yday0 as i64 + 7 - dt.weekday as i64) / 7;
+                date_put_num(out, w as u64, pw, pad);
+            }
+            b'V' => {
+                let wd_mon = ((dt.weekday + 6) % 7) as i64;
+                let th = date_days_from_civil(dt.year, dt.month, dt.day) - wd_mon + 3;
+                let (iy, _, _) = date_civil_from_days(th);
+                let w = (th - date_days_from_civil(iy, 1, 1)) / 7 + 1;
+                date_put_num(out, w as u64, pw, pad);
+            }
+            b'w' => date_put_num(out, dt.weekday as u64, 1, b'0'),
+            b'W' => {
+                let wd_mon = ((dt.weekday + 6) % 7) as i64;
+                let w = (dt.yday0 as i64 + 7 - wd_mon) / 7;
+                date_put_num(out, w as u64, pw, pad);
+            }
+            b'y' => date_put_num(out, dt.year.rem_euclid(100) as u64, pw, pad),
+            b'Y' => date_put_num(out, dt.year.max(0) as u64, if nopad { 1 } else { 4 }, pad),
+            b'z' | b'Z' => {
+                if spec == b'Z' {
+                    out.write(zone);
+                } else {
+                    putc(out, if off >= 0 { b'+' } else { b'-' });
+                    let a = off.abs();
+                    date_put_num(out, (a / 3600) as u64, 2, b'0');
+                    if colon { putc(out, b':'); }
+                    date_put_num(out, ((a % 3600) / 60) as u64, 2, b'0');
+                }
+            }
+            _ => {
+                putc(out, b'%');
+                putc(out, spec);
+            }
+        }
+    }
+}
+
+fn date_iso_format(name: &[u8]) -> Option<&'static [u8]> {
+    match name {
+        b"" | b"date" => Some(b"%F"),
+        b"hours" => Some(b"%FT%H%:z"),
+        b"minutes" => Some(b"%FT%H:%M%:z"),
+        b"seconds" => Some(b"%FT%T%:z"),
+        b"ns" => Some(b"%FT%T,%N%:z"),
+        _ => None,
+    }
+}
+
+fn cmd_date(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut utc = false;
+    let mut date_arg: Option<&[u8]> = None;
+    let mut fmt: Option<&[u8]> = None;
+    let mut shortcut: Option<&'static [u8]> = None;
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--utc" || a == b"--universal" {
+                utc = true;
+            } else if a == b"--help" {
+                puts(out, "Usage: date [OPTION]... [+FORMAT]\n");
+                return 0;
+            } else if a == b"--version" {
+                puts(out, "date (Novus OS nsh) 1.0\n");
+                return 0;
+            } else if a == b"--rfc-email" {
+                shortcut = Some(b"%a, %d %b %Y %H:%M:%S %z");
+            } else if a.starts_with(b"--date=") {
+                date_arg = Some(&a[b"--date=".len()..]);
+            } else if a == b"--date" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "date: option '--date' requires an argument\nTry 'date --help' for more information.\n");
+                    return 1;
+                }
+                k += 1;
+                date_arg = Some(cmd.argv[k]);
+            } else if a == b"--iso-8601" || a.starts_with(b"--iso-8601=") {
+                let name: &[u8] = if a.len() > b"--iso-8601".len() { &a[b"--iso-8601=".len()..] } else { b"" };
+                match date_iso_format(name) {
+                    Some(f) => shortcut = Some(f),
+                    None => {
+                        puts(out, "date: invalid argument '");
+                        putb(out, name);
+                        puts(out, "' for '--iso-8601'\n");
+                        return 1;
+                    }
+                }
+            } else if a.starts_with(b"--rfc-3339=") {
+                let name = &a[b"--rfc-3339=".len()..];
+                shortcut = match name {
+                    b"date" => Some(b"%F"),
+                    b"seconds" => Some(b"%F %T%:z"),
+                    b"ns" => Some(b"%F %T.%N%:z"),
+                    _ => {
+                        puts(out, "date: invalid argument '");
+                        putb(out, name);
+                        puts(out, "' for '--rfc-3339'\n");
+                        return 1;
+                    }
+                };
+            } else if a.starts_with(b"--") {
+                puts(out, "date: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\nTry 'date --help' for more information.\n");
+                return 1;
+            } else {
+                let mut ci = 1usize;
+                while ci < a.len() {
+                    let f = a[ci];
+                    ci += 1;
+                    match f {
+                        b'u' => utc = true,
+                        b'R' => shortcut = Some(b"%a, %d %b %Y %H:%M:%S %z"),
+                        b'd' => {
+                            let val: &[u8];
+                            if ci < a.len() {
+                                val = &a[ci..];
+                                ci = a.len();
+                            } else if k + 1 < cmd.argc {
+                                k += 1;
+                                val = cmd.argv[k];
+                            } else {
+                                puts(out, "date: option requires an argument -- 'd'\nTry 'date --help' for more information.\n");
+                                return 1;
+                            }
+                            date_arg = Some(val);
+                        }
+                        b'I' => {
+                            let name: &[u8] = if ci < a.len() { &a[ci..] } else { b"" };
+                            ci = a.len();
+                            match date_iso_format(name) {
+                                Some(f) => shortcut = Some(f),
+                                None => {
+                                    puts(out, "date: invalid argument '");
+                                    putb(out, name);
+                                    puts(out, "' for '--iso-8601'\n");
+                                    return 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            puts(out, "date: invalid option -- '");
+                            putc(out, f);
+                            puts(out, "'\nTry 'date --help' for more information.\n");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        /* An operand is the +FORMAT string; anything else is an error like
+         * GNU date's "extra operand" so a mistyped + is not silently ignored. */
+        if a.first() != Some(&b'+') {
+            if fmt.is_some() {
+                puts(out, "date: extra operand '");
+                putb(out, a);
+                puts(out, "'\nTry 'date --help' for more information.\n");
+                return 1;
+            } else if date_arg.is_none() {
+                date_arg = Some(a);
+            } else {
+                puts(out, "date: invalid date '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+        } else if fmt.is_some() {
+            puts(out, "date: extra operand '");
+            putb(out, a);
+            puts(out, "\nTry 'date --help' for more information.\n");
+            return 1;
+        } else {
+            fmt = Some(&a[1..]);
+        }
+        k += 1;
+    }
+    let offset_opt = crate::sys::tz_hours();
+    let offset_secs = offset_opt.unwrap_or(0) * 3600;
+    let now_local = crate::sys::localtime();
+    let now_epoch = match now_local.as_ref() {
+        Some(t) => date_days_from_civil(t.year as i64, t.month as u32, t.day as u32) * 86400
+            + (t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64) - offset_secs,
+        None => 0,
+    };
+    let epoch = if let Some(arg) = date_arg {
+        match date_parse_arg(arg, utc, offset_secs, now_epoch) {
+            Some(e) => e,
+            None => {
+                puts(out, "date: invalid date '");
+                putb(out, arg);
+                puts(out, "'\n");
+                return 1;
+            }
+        }
+    } else if now_local.is_some() {
+        now_epoch
+    } else {
         puts(out, "date: RTC unavailable\n");
         return 1;
     };
-    put_dec(out, now.year as u64);
-    for (separator, value) in [
-        (b'-', now.month), (b'-', now.day), (b' ', now.hour),
-        (b':', now.minute), (b':', now.second),
-    ] {
-        putc(out, separator);
-        if value < 10 {
-            putc(out, b'0');
+    let shown_off = if utc { 0 } else { offset_secs };
+    let dt = date_from_epoch(epoch, shown_off);
+    let zone: &[u8] = if utc {
+        b"UTC"
+    } else {
+        match offset_opt {
+            Some(_) => b"",
+            None => b"zone unavailable",
         }
-        put_dec(out, value as u64);
+    };
+    let effective = fmt.or(shortcut);
+    if let Some(f) = effective {
+        if utc {
+            date_format(out, f, &dt, 0, zone);
+        } else if zone.is_empty() {
+            /* Local zone string is rendered from the same hours helper the
+             * default date line uses, so +08:00 stays "UTC+08:00". */
+            let mut zbuf = [0u8; 16];
+            let mut zn = 0usize;
+            let hours = offset_opt.unwrap_or(0);
+            let sign = if hours < 0 { b'-' } else { b'+' };
+            zbuf[zn] = b'U'; zn += 1; zbuf[zn] = b'T'; zn += 1; zbuf[zn] = b'C'; zn += 1;
+            zbuf[zn] = sign; zn += 1;
+            let ah = hours.unsigned_abs();
+            zbuf[zn] = b'0' + (ah / 10) as u8; zn += 1;
+            zbuf[zn] = b'0' + (ah % 10) as u8; zn += 1;
+            zbuf[zn] = b':'; zn += 1; zbuf[zn] = b'0'; zn += 1; zbuf[zn] = b'0'; zn += 1;
+            date_format(out, f, &dt, shown_off, to_str(&zbuf[..zn]).as_bytes());
+        } else {
+            date_format(out, f, &dt, shown_off, zone);
+        }
+        putc(out, b'\n');
+        return 0;
     }
-    putc(out, b' ');
-    put_clock_zone(out);
+    if !utc {
+        /* Preserve the long-standing nsh default line byte-for-byte. */
+        let Some(now) = now_local.as_ref() else { return 1; };
+        put_dec(out, now.year as u64);
+        for (separator, value) in [
+            (b'-', now.month), (b'-', now.day), (b' ', now.hour),
+            (b':', now.minute), (b':', now.second),
+        ] {
+            putc(out, separator);
+            if value < 10 { putc(out, b'0'); }
+            put_dec(out, value as u64);
+        }
+        putc(out, b' ');
+        put_clock_zone(out);
+        putc(out, b'\n');
+        return 0;
+    }
+    date_format(out, b"%Y-%m-%d %H:%M:%S UTC", &dt, 0, b"UTC");
     putc(out, b'\n');
     0
 }
