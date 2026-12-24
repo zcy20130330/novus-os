@@ -7332,6 +7332,15 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("split.verbose_stream", "cd /sp570; rm -f x*; split -b 2 --verbose in", 0, "creating file 'xaa'\ncreating file 'xab'\ncreating file 'xac'\n");
     h.expect("split.separator_comma", "cd /sp570; rm -f x*; split -l 2 -t , csv; cksum xaa xab", 0, "1861206610 4 xaa\n3208806635 3 xab\n");
     h.expect("split.separator_nul", "cd /sp570; rm -f x*; printf 'a\\0b\\0c' | split -l 1 -t '\\0'; cksum xaa xab xac", 0, "3130775862 2 xaa\n3102878911 2 xab\n3895519217 1 xac\n");
+    h.expect("split.m580_line_bytes_basic", "cd /sp570; rm -f x*; printf 'ab\\ncd\\nef\\n' | split -C 5; cksum xaa xab xac", 0, "1897832518 3 xaa\n3386336141 3 xab\n176774751 3 xac\n");
+    h.expect("split.m580_line_bytes_exact", "cd /sp570; rm -f x*; printf 'ab\\ncd\\nef\\n' | split -C 6; cksum xaa xab; test -e xac; echo $?", 0, "2425168822 6 xaa\n176774751 3 xab\n1\n");
+    h.expect("split.m580_line_bytes_longline", "cd /sp570; rm -f x*; printf 'abcdefgh\\nxy\\n' | split -C 4; cksum xaa xab xac", 0, "1278160200 4 xaa\n3625988649 4 xab\n2132758144 4 xac\n");
+    h.expect("split.m580_line_bytes_eof_partial", "cd /sp570; rm -f x*; printf 'ab\\ncd' | split -C 5; cksum xaa xab; test -e xac; echo $?", 0, "1897832518 3 xaa\n2649488379 2 xab\n1\n");
+    h.expect("split.m580_line_bytes_sep", "cd /sp570; rm -f x*; printf 'ab:cd:ef:' | split -C 5 -t :; cksum xaa xab xac", 0, "1105988979 3 xaa\n4180004536 3 xab\n981201770 3 xac\n");
+    h.expect("split.m580_line_bytes_longopt", "cd /sp570; rm -f x*; printf 'ab\\ncd\\nef\\n' | split --line-bytes=5; cksum xaa xab xac", 0, "1897832518 3 xaa\n3386336141 3 xab\n176774751 3 xac\n");
+    h.expect("split.m580_line_bytes_verbose", "cd /sp570; rm -f x*; printf 'ab\\ncd\\nef\\n' | split -C 5 --verbose", 0, "creating file 'xaa'\ncreating file 'xab'\ncreating file 'xac'\n");
+    h.expect("split.m580_line_bytes_zero", "split -C 0 /sp570/in", 1, "split: invalid number of bytes: '0': Numerical result out of range\n");
+    h.expect("split.m580_line_bytes_overflow", "split --line-bytes=999999999999999999999 /sp570/in", 1, "split: invalid number of bytes: '999999999999999999999': Value too large for defined data type\n");
     h.expect("split.long_bytes", "cd /sp570; rm -f x*; split --bytes=2 in; cksum xaa xab xac", 0, "2072780115 2 xaa\n2649488379 2 xab\n969576166 2 xac\n");
     h.expect("split.long_lines", "cd /sp570; rm -f x*; split --lines=2 lines; cksum xaa xab xac", 0, "2174511615 4 xaa\n391466487 4 xab\n233199703 1 xac\n");
     h.expect("split.long_prefix", "cd /sp570; rm -f p*; split --suf=1 --bytes=2 in p; cksum pa pb pc", 0, "2072780115 2 pa\n2649488379 2 pb\n969576166 2 pc\n");

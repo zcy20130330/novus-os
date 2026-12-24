@@ -1,6 +1,6 @@
 //! `split`: split a file into fixed-size pieces.
 //!
-//! Implements `-l/--lines`, `-b/--bytes`, `-a/--suffix-length`,
+//! Implements `-l/--lines`, `-b/--bytes`, `-C/--line-bytes`, `-a/--suffix-length`,
 //! `-d`/`--numeric-suffixes[=FROM]`, `-x`/`--hex-suffixes[=FROM]`,
 //! `--additional-suffix`, `-t/--separator` (single byte or `\0`),
 //! `--verbose`, `-u`/`-e` compatibility flags, legacy `-NUM` line counts,
@@ -10,7 +10,7 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
 const SPLIT_HELP: &str =
-    "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...;\ndefault size is 1000 lines, and default PREFIX is 'x'.\n\n  -a, --suffix-length=N   generate suffixes of length N (default 2)\n      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n  -b, --bytes=SIZE        put SIZE bytes per output file\n  -d                      use numeric suffixes starting at 0, not alphabetic\n      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n  -x                      use hex suffixes starting at 0, not alphabetic\n      --hex-suffixes[=FROM]  same as -x, but allow setting the start value\n  -l, --lines=NUMBER      put NUMBER lines/records per output file\n  -t, --separator=SEP     use SEP instead of newline\n      --verbose           print a diagnostic before each output file\n      --help     display this help and exit\n      --version  output version information and exit\n";
+    "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...;\ndefault size is 1000 lines, and default PREFIX is 'x'.\n\n  -a, --suffix-length=N   generate suffixes of length N (default 2)\n      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n  -b, --bytes=SIZE        put SIZE bytes per output file\n  -C, --line-bytes=SIZE   put at most SIZE bytes of lines per output file\n  -d                      use numeric suffixes starting at 0, not alphabetic\n      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n  -x                      use hex suffixes starting at 0, not alphabetic\n      --hex-suffixes[=FROM]  same as -x, but allow setting the start value\n  -l, --lines=NUMBER      put NUMBER lines/records per output file\n  -t, --separator=SEP     use SEP instead of newline\n      --verbose           print a diagnostic before each output file\n      --help     display this help and exit\n      --version  output version information and exit\n";
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
@@ -120,7 +120,7 @@ fn parse_size(s: &[u8]) -> Option<u64> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Lines(u64), Bytes(u64) }
+enum Mode { Lines(u64), Bytes(u64), LineBytes(u64) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum SufKind { Alpha, Numeric, Hex }
@@ -133,6 +133,7 @@ struct OutSet<'a> {
     index: u64,
     fd: Option<u64>,
     verbose: bool,
+    rdwr: bool,
 }
 
 impl<'a> OutSet<'a> {
@@ -171,13 +172,12 @@ impl<'a> OutSet<'a> {
         Some(buf)
     }
 
-    fn open_next(&mut self, shell: &Shell, out: &mut dyn Sink) -> bool {
-        self.close();
+    fn open_fresh(&mut self, shell: &Shell, out: &mut dyn Sink) -> Option<u64> {
         let suf = match self.suffix_ok(self.index) {
             Some(s) => s,
             None => {
                 puts(out, "split: output file suffixes exhausted\n");
-                return false;
+                return None;
             }
         };
         let mut full = [0u8; PATH_MAX];
@@ -185,7 +185,7 @@ impl<'a> OutSet<'a> {
         for part in [self.prefix, &suf[..self.width], self.additional] {
             if len + part.len() >= PATH_MAX {
                 puts(out, "split: file name too long\n");
-                return false;
+                return None;
             }
             full[len..len + part.len()].copy_from_slice(part);
             len += part.len();
@@ -196,7 +196,7 @@ impl<'a> OutSet<'a> {
             puts(out, "split: cannot open '");
             putb(out, &full[..len]);
             puts(out, "' for writing: No such file or directory\n");
-            return false;
+            return None;
         }
         let ap = to_str(&abs[..an]);
         if self.verbose {
@@ -204,11 +204,12 @@ impl<'a> OutSet<'a> {
             putb(out, &full[..len]);
             puts(out, "'\n");
         }
-        match fs::openat(fs::AT_FDCWD, ap, fs::O_WRONLY | fs::O_CREAT | fs::O_TRUNC) {
+        let mut flags = fs::O_CREAT | fs::O_TRUNC;
+        flags |= if self.rdwr { fs::O_RDWR } else { fs::O_WRONLY };
+        match fs::openat(fs::AT_FDCWD, ap, flags) {
             Ok(fd) => {
-                self.fd = Some(fd);
                 self.index += 1;
-                true
+                Some(fd)
             }
             Err(code) => {
                 puts(out, "split: cannot open '");
@@ -222,9 +223,60 @@ impl<'a> OutSet<'a> {
                     _ => "Invalid argument",
                 });
                 puts(out, "\n");
-                false
+                None
             }
         }
+    }
+
+    fn open_next(&mut self, shell: &Shell, out: &mut dyn Sink) -> bool {
+        self.close();
+        match self.open_fresh(shell, out) {
+            Some(fd) => {
+                self.fd = Some(fd);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /* `-C`: the current file reached the byte limit in the middle of a
+     * record. Keep the complete records ending at the last separator in the
+     * current file, move the trailing partial record to a fresh file, and
+     * truncate the old file back to the separator. */
+    fn move_tail(
+        &mut self,
+        shell: &Shell,
+        sep_end: u64,
+        file_len: u64,
+        out: &mut dyn Sink,
+    ) -> bool {
+        let old = match self.fd { Some(f) => f, None => return false };
+        let newfd = match self.open_fresh(shell, out) { Some(f) => f, None => return false };
+        let mut ok = true;
+        if fs::lseek(old, sep_end as i64, fs::SEEK_SET) != sep_end as i64 {
+            ok = false;
+        }
+        let mut left = file_len - sep_end;
+        let mut buf = [0u8; fs::IO_MAX];
+        while ok && left > 0 {
+            let want = core::cmp::min(left, buf.len() as u64) as usize;
+            let r = fs::read(old, &mut buf[..want]);
+            if r <= 0 { ok = false; break; }
+            let got = core::cmp::min(r as usize, want);
+            if !fs::write_all(newfd, &buf[..got]) { ok = false; break; }
+            left -= got as u64;
+        }
+        if ok && fs::ftruncate(old, sep_end) != 0 { ok = false; }
+        if !ok {
+            puts(out, "split: write error\n");
+            fs::close(newfd);
+            fs::close(old);
+            self.fd = None;
+            return false;
+        }
+        fs::close(old);
+        self.fd = Some(newfd);
+        true
     }
 
     fn write(&mut self, shell: &Shell, data: &[u8], out: &mut dyn Sink) -> bool {
@@ -305,6 +357,63 @@ fn run_lines(src: &mut Src, per_file: u64, sep: u8, set: &mut OutSet, shell: &Sh
         }
     }
     let _ = wrote_any;
+    set.close();
+    true
+}
+
+/// Split by lines, allowing at most `limit` bytes per output file. Like GNU
+/// `-C`, a file prefers to end after a separator: when the limit is reached
+/// (including exactly at EOF) the bytes after the last separator move to the
+/// next file; a record without any separator is cut at the limit.
+fn run_line_bytes(
+    src: &mut Src,
+    limit: u64,
+    sep: u8,
+    set: &mut OutSet,
+    shell: &Shell,
+    out: &mut dyn Sink,
+) -> bool {
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut file_len: u64 = 0;
+    let mut sep_end: u64 = 0;
+    loop {
+        let n = src.read(&mut buf);
+        if n < 0 { puts(out, "split: read error\n"); return false; }
+        if n == 0 { break; }
+        let mut off = 0usize;
+        while off < n as usize {
+            if file_len == limit {
+                if sep_end > 0 && sep_end < limit {
+                    if !set.move_tail(shell, sep_end, limit, out) { return false; }
+                    file_len = limit - sep_end;
+                    sep_end = 0;
+                } else {
+                    set.close();
+                    file_len = 0;
+                    sep_end = 0;
+                }
+            }
+            let room = (limit - file_len) as usize;
+            let take = core::cmp::min(room, n as usize - off);
+            let slice = &buf[off..off + take];
+            if !set.write(shell, slice, out) { return false; }
+            let mut k = slice.len();
+            while k > 0 {
+                k -= 1;
+                if slice[k] == sep {
+                    sep_end = file_len + k as u64 + 1;
+                    break;
+                }
+            }
+            file_len += take as u64;
+            off += take;
+        }
+    }
+    /* A buffer that hit the limit exactly at EOF is still split at its last
+     * separator when it also ends in a partial record (GNU `split -C`). */
+    if file_len == limit && sep_end > 0 && sep_end < limit {
+        if !set.move_tail(shell, sep_end, limit, out) { return false; }
+    }
     set.close();
     true
 }
@@ -411,17 +520,14 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                     }
                     b"additional-suffix" => additional = val,
                     b"bytes" | b"line-bytes" => {
-                        if name == b"line-bytes" {
-                            puts(out, "split: --line-bytes is not supported\n");
-                            return 1;
-                        }
                         let Some(v) = parse_size(val) else {
                             bad_num(out, "invalid number of bytes", val, size_overflow(val)); return 1;
                         };
                         if v == 0 {
                             puts(out, "split: invalid number of bytes: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
                         }
-                        if !set_mode(Mode::Bytes(v), &mut mode, out) { return 1; }
+                        let m = if name == b"line-bytes" { Mode::LineBytes(v) } else { Mode::Bytes(v) };
+                        if !set_mode(m, &mut mode, out) { return 1; }
                     }
                     b"lines" => {
                         let Some(v) = parse_u64(val) else {
@@ -534,7 +640,15 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                                     puts(out, "split: multi-character separator '"); putb(out, val); puts(out, "'\n"); return 1;
                                 } else { sep = val[0]; }
                             }
-                            b'C' => { puts(out, "split: -C/--line-bytes is not supported\n"); return 1; }
+                            b'C' => {
+                                let Some(v) = parse_size(val) else {
+                                    bad_num(out, "invalid number of bytes", val, size_overflow(val)); return 1;
+                                };
+                                if v == 0 {
+                                    puts(out, "split: invalid number of bytes: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
+                                }
+                                if !set_mode(Mode::LineBytes(v), &mut mode, out) { return 1; }
+                            }
                             b'n' => { puts(out, "split: -n/--number is not supported\n"); return 1; }
                             _ => { bad_short(out, ch); return 1; }
                         }
@@ -558,7 +672,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     }
     // Validate start value fits suffix width (GNU checks before reading input).
     {
-        let dummy = OutSet { prefix: b"", additional: b"", width, kind, index: start, fd: None, verbose };
+        let dummy = OutSet { prefix: b"", additional: b"", width, kind, index: start, fd: None, verbose, rdwr: false };
         if dummy.suffix_ok(start).is_none() {
             puts(out, "split: numerical suffix start value is too large for the suffix length\n");
             try_help(out);
@@ -603,7 +717,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
         }
     }
 
-    let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose };
+    let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose, rdwr: matches!(mode, Mode::LineBytes(_)) };
     let ok;
     {
         let mut src = match file_fd {
@@ -613,6 +727,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
         ok = match mode {
             Mode::Bytes(n) => run_bytes(&mut src, n, &mut set, shell, out),
             Mode::Lines(n) => run_lines(&mut src, n, sep, &mut set, shell, out),
+            Mode::LineBytes(n) => run_line_bytes(&mut src, n, sep, &mut set, shell, out),
         };
     }
     set.close();
