@@ -7447,6 +7447,22 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("split.bytes_overflow", "split -b 999999999999999999999 /sp570/in", 1, "split: invalid number of bytes: '999999999999999999999': Value too large for defined data type\n");
     h.expect("split.start_too_large", "split -b 2 --numeric-suffixes=95 -a 1 /sp570/in", 1, "split: numerical suffix start value is too large for the suffix length\nTry 'split --help' for more information.\n");
     h.expect("split.invalid_start", "split --numeric-suffixes=abc /sp570/in", 1, "split: 'abc': invalid start value for numerical suffix\nTry 'split --help' for more information.\n");
+    h.expect("split.filter_upper", "cd /sp570; rm -f x*; split --filter='tr a-z A-Z' -b 2 in; echo rc=$?; test -e xaa; echo $?", 0, "ABCDEFrc=0\n1\n");
+    h.expect("split.filter_env_file", "cd /sp570; split --filter='echo $FILE; cat' -b 2 in; echo rc=$?", 0, "xaa\nabxab\ncdxac\nefrc=0\n");
+    h.expect("split.filter_writes_file", "cd /sp570; rm -f f-* x*; split --filter='cat > f-$FILE; echo $FILE' -b 2 in; cat f-xaa f-xab f-xac; test -e xaa; echo $?", 0, "xaa\nxab\nxac\nabcdef1\n");
+    h.expect("split.filter_exit", "split --filter='exit 3' -b 2 /sp570/in", 3, "split: with FILE=xaa, exit 3 from command: exit 3\n");
+    h.expect("split.filter_stop_after_fail", "split --filter='cat; exit 2' -b 2 /sp570/in", 2, "absplit: with FILE=xaa, exit 2 from command: cat; exit 2\n");
+    h.expect("split.filter_verbose", "split --filter='cat' --verbose -b 2 /sp570/in", 0, "abcdefexecuting with FILE=xaa\nexecuting with FILE=xab\nexecuting with FILE=xac\n");
+    h.expect("split.filter_line_bytes_tail", "cd /sp570; printf 'abcd\\nefgh\\nij' > c585; split --filter='echo A:$FILE; cat' -C 5 c585", 0, "A:xaa\nabcd\nA:xab\nefgh\nA:xac\nij");
+    h.expect("split.filter_number", "split --filter='cat; echo :$FILE' -n 2 /sp570/in", 0, "abc:xaa\ndef:xab\n");
+    h.expect("split.filter_kth_reject", "split --filter='cat' -n 2/2 /sp570/in", 1, "split: --filter does not process a chunk extracted to stdout\nTry 'split --help' for more information.\n");
+    h.expect("split.filter_round_robin", "cd /sp570; printf 'a\\nb\\nc\\nd\\ne\\n' > r585; split --filter='echo F:$FILE; cat' -n r/3 -e r585", 0, "F:xaa\na\nd\nF:xab\nb\ne\nF:xac\nc\n");
+    h.expect("split.filter_round_robin_elide_empty", "cd /sp570; printf 'a\\n' > r585; split --filter='echo F:$FILE; cat' -n r/3 -e r585; echo rc=$?", 0, "F:xaa\na\nrc=0\n");
+    h.expect("split.filter_line_number", "split --filter='cat; echo :$FILE' -n l/2 /sp570/in", 0, "abcdef:xaa\n:xab\n");
+    h.expect("split.filter_empty_no_run", "cd /sp570; printf '' > empty585; rm -f ran585; split --filter='touch ran585; cat' -l 1 empty585; echo rc=$?; test -e ran585; echo $?", 0, "rc=0\n1\n");
+    h.expect("split.filter_subshell_state", "cd /sp570; rm -f d*; split --filter='cd /; FILE=bad; echo $PWD-$FILE' -b 3 in d; echo after:$PWD F=$FILE", 0, "/-bad\n/-bad\nafter:/sp570 F=\n");
+    h.expect("split.filter_pipe", "split --filter='cat | wc -c' -b 2 /sp570/in", 0, "2\n2\n2\n");
+    h.expect("split.filter_missing_arg", "split --filter", 1, "split: option '--filter' requires an argument\nTry 'split --help' for more information.\n");
     h.expect("split.help", "split --help | head -1", 0, "Usage: split [OPTION]... [FILE [PREFIX]]\n");
     h.expect("split.version", "split --version", 0, "split (Novus OS nsh) 1.0\n");
 

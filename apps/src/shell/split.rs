@@ -8,12 +8,33 @@
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static FILTER_SCRATCH_SEQ: AtomicU32 = AtomicU32::new(1);
 
 const SPLIT_HELP: &str =
     "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...;\ndefault size is 1000 lines, and default PREFIX is 'x'.\n\n  -a, --suffix-length=N   generate suffixes of length N (default 2)\n      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n  -b, --bytes=SIZE        put SIZE bytes per output file\n  -C, --line-bytes=SIZE   put at most SIZE bytes of lines per output file\n  -d                      use numeric suffixes starting at 0, not alphabetic\n      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n  -x                      use hex suffixes starting at 0, not alphabetic\n      --hex-suffixes[=FROM]  same as -x, but allow setting the start value\n  -l, --lines=NUMBER      put NUMBER lines/records per output file\n  -t, --separator=SEP     use SEP instead of newline\n      --verbose           print a diagnostic before each output file\n      --help     display this help and exit\n      --version  output version information and exit\n\nCHUNKS may be:\n  N       split into N files based on size of input\n  K/N     output Kth of N to stdout\n  l/N     split into N files without splitting lines/records\n  l/K/N   output Kth of N to stdout without splitting lines/records\n  r/N     like 'l' but use round robin distribution\n  r/K/N   likewise but only output Kth of N to stdout\n";
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
+
+fn put_i32(out: &mut dyn Sink, v: i32) {
+    if v == 0 { out.write(b"0"); return; }
+    let neg = v < 0;
+    let mut u = if neg { (v as i64).unsigned_abs() } else { v as u64 };
+    let mut buf = [0u8; 24];
+    let mut n = 0usize;
+    while u > 0 {
+        buf[n] = b'0' + (u % 10) as u8;
+        n += 1;
+        u /= 10;
+    }
+    if neg { out.write(b"-"); }
+    while n > 0 {
+        n -= 1;
+        out.write(&buf[n..n + 1]);
+    }
+}
 
 fn try_help(out: &mut dyn Sink) {
     puts(out, "Try 'split --help' for more information.\n");
@@ -215,11 +236,133 @@ struct OutSet<'a> {
     fd: Option<u64>,
     verbose: bool,
     rdwr: bool,
+    filter: Option<&'a [u8]>,
+    name_buf: [u8; PATH_MAX],
+    name_len: usize,
+    scratch_buf: [u8; 32],
+    scratch_len: usize,
+    verbose_log: Option<u64>,
+    verbose_path: [u8; 32],
+    verbose_plen: usize,
+    fail_rc: i32,
 }
 
 impl<'a> OutSet<'a> {
-    fn close(&mut self) {
-        if let Some(fd) = self.fd.take() { fs::close(fd); }
+    fn alloc_scratch(&mut self) {
+        let seq = FILTER_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+        let mut d = [0u8; 10];
+        let mut dn = 0usize;
+        let mut v = seq;
+        while v > 0 { d[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+        let mut n = 0usize;
+        self.scratch_buf[..5].copy_from_slice(b"/.spf");
+        n += 5;
+        while dn > 0 {
+            dn -= 1;
+            self.scratch_buf[n] = d[dn];
+            n += 1;
+        }
+        self.scratch_len = n;
+    }
+
+    fn append_verbose(&mut self, out: &mut dyn Sink, name: &[u8]) {
+        if !self.verbose { return; }
+        if self.verbose_log.is_none() {
+            let seq = FILTER_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+            let mut d = [0u8; 10];
+            let mut dn = 0usize;
+            let mut v = seq;
+            while v > 0 { d[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+            let mut n = 0usize;
+            self.verbose_path[..5].copy_from_slice(b"/.spv");
+            n += 5;
+            while dn > 0 {
+                dn -= 1;
+                self.verbose_path[n] = d[dn];
+                n += 1;
+            }
+            self.verbose_plen = n;
+            let mut sp = [0u8; 32];
+            sp[..n].copy_from_slice(&self.verbose_path[..n]);
+            let path = to_str(&sp[..n]);
+            if let Ok(fd) = fs::openat(fs::AT_FDCWD, path, fs::O_CREAT | fs::O_TRUNC | fs::O_RDWR) {
+                self.verbose_log = Some(fd);
+            }
+        }
+        if let Some(fd) = self.verbose_log {
+            fs::write_all(fd, b"executing with FILE=");
+            fs::write_all(fd, name);
+            fs::write_all(fd, b"\n");
+        } else {
+            puts(out, "executing with FILE=");
+            putb(out, name);
+            puts(out, "\n");
+        }
+    }
+
+    fn flush_verbose_log(&mut self, out: &mut dyn Sink) {
+        let Some(fd) = self.verbose_log.take() else { return; };
+        let _ = fs::lseek(fd, 0, fs::SEEK_SET);
+        let mut buf = [0u8; 256];
+        loop {
+            let n = fs::read(fd, &mut buf);
+            if n <= 0 { break; }
+            out.write(&buf[..n as usize]);
+        }
+        fs::close(fd);
+        let plen = self.verbose_plen;
+        let mut sp = [0u8; 32];
+        sp[..plen].copy_from_slice(&self.verbose_path[..plen]);
+        let _ = fs::unlink(to_str(&sp[..plen]));
+    }
+
+    fn run_one_filter(
+        &mut self,
+        shell: &mut Shell,
+        out: &mut dyn Sink,
+        cmd: &[u8],
+        name: &[u8],
+        spath: &[u8],
+    ) -> bool {
+        let path = to_str(spath);
+        let rfd = match fs::open(path, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "split: cannot open temporary file for filter\n");
+                if self.fail_rc == 0 { self.fail_rc = 1; }
+                return false;
+            }
+        };
+        let mut st = Stdin::from_fd(rfd);
+        let rc = shell.run_filter_command(cmd, name, out, &mut st);
+        fs::close(rfd);
+        let _ = fs::unlink(path);
+        self.append_verbose(out, name);
+        if rc != 0 {
+            if self.fail_rc == 0 { self.fail_rc = rc; }
+            puts(out, "split: with FILE=");
+            putb(out, name);
+            puts(out, ", exit ");
+            put_i32(out, rc);
+            puts(out, " from command: ");
+            putb(out, cmd);
+            puts(out, "\n");
+            return false;
+        }
+        true
+    }
+
+    fn close(&mut self, shell: &mut Shell, out: &mut dyn Sink) -> bool {
+        let Some(fd) = self.fd.take() else { return true; };
+        fs::close(fd);
+        let Some(cmd) = self.filter else { return true; };
+        let nlen = self.name_len;
+        let slen = self.scratch_len;
+        let mut name = [0u8; PATH_MAX];
+        name[..nlen].copy_from_slice(&self.name_buf[..nlen]);
+        let mut sp = [0u8; 32];
+        sp[..slen].copy_from_slice(&self.scratch_buf[..slen]);
+        self.run_one_filter(shell, out, cmd, &name[..nlen], &sp[..slen])
     }
 
     fn suffix_ok(&self, value: u64) -> Option<[u8; 64]> {
@@ -254,8 +397,8 @@ impl<'a> OutSet<'a> {
     }
 
     fn open_at(
-        &self,
-        shell: &Shell,
+        &mut self,
+        shell: &mut Shell,
         out: &mut dyn Sink,
         index: u64,
         append: bool,
@@ -277,6 +420,27 @@ impl<'a> OutSet<'a> {
             }
             full[len..len + part.len()].copy_from_slice(part);
             len += part.len();
+        }
+        if self.filter.is_some() {
+            if append {
+                puts(out, "split: --filter cannot append to an existing chunk\n");
+                return None;
+            }
+            self.name_buf[..len].copy_from_slice(&full[..len]);
+            self.name_len = len;
+            self.alloc_scratch();
+            let slen = self.scratch_len;
+            let mut sp = [0u8; 32];
+            sp[..slen].copy_from_slice(&self.scratch_buf[..slen]);
+            let spath = to_str(&sp[..slen]);
+            let flags = fs::O_CREAT | fs::O_TRUNC | fs::O_RDWR;
+            return match fs::openat(fs::AT_FDCWD, spath, flags) {
+                Ok(fd) => Some(fd),
+                Err(_) => {
+                    puts(out, "split: cannot create temporary file for filter\n");
+                    None
+                }
+            };
         }
         let mut abs = [0u8; PATH_MAX];
         let an = shell.abs_path(&full[..len], &mut abs);
@@ -314,7 +478,7 @@ impl<'a> OutSet<'a> {
         }
     }
 
-    fn open_fresh(&mut self, shell: &Shell, out: &mut dyn Sink) -> Option<u64> {
+    fn open_fresh(&mut self, shell: &mut Shell, out: &mut dyn Sink) -> Option<u64> {
         match self.open_at(shell, out, self.index, false, true) {
             Some(fd) => {
                 self.index += 1;
@@ -324,8 +488,8 @@ impl<'a> OutSet<'a> {
         }
     }
 
-    fn open_next(&mut self, shell: &Shell, out: &mut dyn Sink) -> bool {
-        self.close();
+    fn open_next(&mut self, shell: &mut Shell, out: &mut dyn Sink) -> bool {
+        if !self.close(shell, out) { return false; }
         match self.open_fresh(shell, out) {
             Some(fd) => {
                 self.fd = Some(fd);
@@ -341,12 +505,22 @@ impl<'a> OutSet<'a> {
      * truncate the old file back to the separator. */
     fn move_tail(
         &mut self,
-        shell: &Shell,
+        shell: &mut Shell,
         sep_end: u64,
         file_len: u64,
         out: &mut dyn Sink,
     ) -> bool {
         let old = match self.fd { Some(f) => f, None => return false };
+        let mut old_name = [0u8; PATH_MAX];
+        let mut old_nlen = 0usize;
+        let mut old_sp = [0u8; 32];
+        let mut old_slen = 0usize;
+        if self.filter.is_some() {
+            old_nlen = self.name_len;
+            old_name[..old_nlen].copy_from_slice(&self.name_buf[..old_nlen]);
+            old_slen = self.scratch_len;
+            old_sp[..old_slen].copy_from_slice(&self.scratch_buf[..old_slen]);
+        }
         let newfd = match self.open_fresh(shell, out) { Some(f) => f, None => return false };
         let mut ok = true;
         if fs::lseek(old, sep_end as i64, fs::SEEK_SET) != sep_end as i64 {
@@ -371,11 +545,18 @@ impl<'a> OutSet<'a> {
             return false;
         }
         fs::close(old);
+        if let Some(cmd) = self.filter {
+            if !self.run_one_filter(shell, out, cmd, &old_name[..old_nlen], &old_sp[..old_slen]) {
+                fs::close(newfd);
+                self.fd = None;
+                return false;
+            }
+        }
         self.fd = Some(newfd);
         true
     }
 
-    fn write(&mut self, shell: &Shell, data: &[u8], out: &mut dyn Sink) -> bool {
+    fn write(&mut self, shell: &mut Shell, data: &[u8], out: &mut dyn Sink) -> bool {
         if self.fd.is_none() && !self.open_next(shell, out) { return false; }
         let fd = self.fd.unwrap();
         if !fs::write_all(fd, data) {
@@ -399,7 +580,7 @@ impl<'a> Src<'a> {
 }
 
 /// Split by bytes, streaming through `fs::IO_MAX` blocks.
-fn run_bytes(src: &mut Src, limit: u64, set: &mut OutSet, shell: &Shell, out: &mut dyn Sink) -> bool {
+fn run_bytes(src: &mut Src, limit: u64, set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink) -> bool {
     let mut buf = [0u8; fs::IO_MAX];
     let mut used: u64 = 0;
     loop {
@@ -409,7 +590,7 @@ fn run_bytes(src: &mut Src, limit: u64, set: &mut OutSet, shell: &Shell, out: &m
         let mut off = 0usize;
         while off < n as usize {
             if used == limit {
-                set.close();
+                if !set.close(shell, out) { return false; }
                 used = 0;
             }
             let room = (limit - used) as usize;
@@ -419,12 +600,12 @@ fn run_bytes(src: &mut Src, limit: u64, set: &mut OutSet, shell: &Shell, out: &m
             used += take as u64;
         }
     }
-    set.close();
+    if !set.close(shell, out) { return false; }
     true
 }
 
 /// Split by records ending in `sep`.
-fn run_lines(src: &mut Src, per_file: u64, sep: u8, set: &mut OutSet, shell: &Shell, out: &mut dyn Sink) -> bool {
+fn run_lines(src: &mut Src, per_file: u64, sep: u8, set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink) -> bool {
     let mut buf = [0u8; fs::IO_MAX];
     let mut count: u64 = 0;
     let mut wrote_any = false;
@@ -441,7 +622,7 @@ fn run_lines(src: &mut Src, per_file: u64, sep: u8, set: &mut OutSet, shell: &Sh
                 start = i + 1;
                 count += 1;
                 if count == per_file {
-                    set.close();
+                    if !set.close(shell, out) { return false; }
                     count = 0;
                 }
             }
@@ -453,7 +634,7 @@ fn run_lines(src: &mut Src, per_file: u64, sep: u8, set: &mut OutSet, shell: &Sh
         }
     }
     let _ = wrote_any;
-    set.close();
+    if !set.close(shell, out) { return false; }
     true
 }
 
@@ -466,7 +647,7 @@ fn run_line_bytes(
     limit: u64,
     sep: u8,
     set: &mut OutSet,
-    shell: &Shell,
+    shell: &mut Shell,
     out: &mut dyn Sink,
 ) -> bool {
     let mut buf = [0u8; fs::IO_MAX];
@@ -484,7 +665,7 @@ fn run_line_bytes(
                     file_len = limit - sep_end;
                     sep_end = 0;
                 } else {
-                    set.close();
+                    if !set.close(shell, out) { return false; }
                     file_len = 0;
                     sep_end = 0;
                 }
@@ -510,12 +691,12 @@ fn run_line_bytes(
     if file_len == limit && sep_end > 0 && sep_end < limit {
         if !set.move_tail(shell, sep_end, limit, out) { return false; }
     }
-    set.close();
+    if !set.close(shell, out) { return false; }
     true
 }
 
 /// Copy exactly `left` bytes from `src` to the current output file.
-fn copy_exact(src: &mut Src, set: &mut OutSet, shell: &Shell, out: &mut dyn Sink, mut left: u64) -> bool {
+fn copy_exact(src: &mut Src, set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink, mut left: u64) -> bool {
     let mut buf = [0u8; fs::IO_MAX];
     while left > 0 {
         let want = core::cmp::min(left, buf.len() as u64) as usize;
@@ -558,7 +739,7 @@ fn copy_to_out(src: &mut Src, mut left: u64, out: &mut dyn Sink) -> bool {
 
 fn number_bytes_files(
     src: &mut Src, size: u64, n: u64, chunk: u64, elide: bool,
-    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink,
+    set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink,
 ) -> bool {
     let mut written: u64 = 0;
     let mut c: u64 = 0;
@@ -567,8 +748,8 @@ fn number_bytes_files(
         let take = if c + 1 == n { rem } else { core::cmp::min(chunk, rem) };
         if elide && take == 0 { c += 1; continue; }
         if !set.open_next(shell, out) { return false; }
-        if !copy_exact(src, set, shell, out, take) { set.close(); return false; }
-        set.close();
+        if !copy_exact(src, set, shell, out, take) { if !set.close(shell, out) { return false; } return false; }
+        if !set.close(shell, out) { return false; }
         written = written.saturating_add(take);
         c += 1;
     }
@@ -588,18 +769,18 @@ fn number_bytes_stdout(
 /// Close the current `-n l/N` chunk file; when `elide` is false an empty
 /// chunk still produces its output file.
 fn finish_line_chunk(
-    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink, elide: bool,
+    set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink, elide: bool,
 ) -> bool {
     if set.fd.is_none() && !elide {
         if !set.open_next(shell, out) { return false; }
     }
-    set.close();
+    if !set.close(shell, out) { return false; }
     true
 }
 
 fn number_lines_files(
     src: &mut Src, size: u64, n: u64, chunk: u64, sep: u8, elide: bool,
-    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink,
+    set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink,
 ) -> bool {
     let _ = size;
     let mut cur: u64 = 1;
@@ -636,7 +817,7 @@ fn number_lines_files(
     while cur <= n {
         if !elide {
             if !set.open_next(shell, out) { return false; }
-            set.close();
+            if !set.close(shell, out) { return false; }
         }
         cur += 1;
     }
@@ -677,13 +858,13 @@ fn number_lines_stdout(
 
 fn number_round_robin_files(
     src: &mut Src, n: u64, sep: u8, elide: bool, base_index: u64,
-    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink,
+    set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink,
 ) -> bool {
     if !elide {
         let mut c: u64 = 0;
         while c < n {
             if !set.open_next(shell, out) { return false; }
-            set.close();
+            if !set.close(shell, out) { return false; }
             c += 1;
         }
     }
@@ -733,6 +914,85 @@ fn number_round_robin_files(
     true
 }
 
+/// `--filter` with `-n r/N`: round-robin needs to revisit earlier slots
+/// while input streams by, so spill input to one scratch and replay it once
+/// per output chunk. Memory stays constant and stdin pipes are supported.
+fn number_round_robin_files_filter(
+    src: &mut Src, n: u64, sep: u8, elide: bool,
+    set: &mut OutSet, shell: &mut Shell, out: &mut dyn Sink,
+) -> bool {
+    let seq = FILTER_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+    let mut d = [0u8; 10];
+    let mut dn = 0usize;
+    let mut v = seq;
+    while v > 0 { d[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+    let mut sp = [0u8; 32];
+    sp[..5].copy_from_slice(b"/.spr");
+    let mut sn = 5usize;
+    while dn > 0 { dn -= 1; sp[sn] = d[dn]; sn += 1; }
+    let spath = to_str(&sp[..sn]);
+    let sfd = match fs::openat(fs::AT_FDCWD, spath, fs::O_CREAT | fs::O_TRUNC | fs::O_RDWR) {
+        Ok(fd) => fd,
+        Err(_) => {
+            puts(out, "split: cannot create temporary file for filter\n");
+            return false;
+        }
+    };
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut total_records: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut last: u8 = 0;
+    let mut ok = true;
+    loop {
+        let nr = src.read(&mut buf);
+        if nr < 0 {
+            puts(out, "split: read error\n");
+            ok = false;
+            break;
+        }
+        if nr == 0 { break; }
+        let bytes = &buf[..nr as usize];
+        total_bytes += nr as u64;
+        last = bytes[bytes.len() - 1];
+        for &b in bytes {
+            if b == sep { total_records += 1; }
+        }
+        if !fs::write_all(sfd, bytes) { puts(out, "split: write error\n"); ok = false; break; }
+    }
+    if ok && total_bytes > 0 && last != sep { total_records += 1; }
+    let mut c: u64 = 0;
+    while ok && c < n {
+        if elide && c >= total_records { break; }
+        if !set.open_next(shell, out) { ok = false; break; }
+        if fs::lseek(sfd, 0, fs::SEEK_SET) < 0 { ok = false; break; }
+        let mut rec: u64 = 0;
+        'slot: loop {
+            let nr = fs::read(sfd, &mut buf);
+            if nr < 0 { puts(out, "split: read error\n"); ok = false; break; }
+            if nr == 0 { break; }
+            let bytes = &buf[..nr as usize];
+            let mut start = 0usize;
+            while start < bytes.len() {
+                let mut e = start;
+                while e < bytes.len() && bytes[e] != sep { e += 1; }
+                let ended = e < bytes.len();
+                let seg_end = if ended { e + 1 } else { e };
+                if rec % n == c && !set.write(shell, &bytes[start..seg_end], out) {
+                    ok = false;
+                    break 'slot;
+                }
+                if ended { rec += 1; }
+                start = seg_end;
+            }
+        }
+        if ok && !set.close(shell, out) { ok = false; break; }
+        c += 1;
+    }
+    fs::close(sfd);
+    let _ = fs::unlink(spath);
+    ok
+}
+
 fn number_round_robin_stdout(
     src: &mut Src, k: u64, n: u64, sep: u8, out: &mut dyn Sink,
 ) -> bool {
@@ -773,6 +1033,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     let mut additional: &[u8] = b"";
     let mut verbose = false;
     let mut elide = false;
+    let mut filter: Option<&[u8]> = None;
     let mut operands = [0usize; MAX_ARGS];
     let mut nops = 0usize;
     let mut i = 1usize;
@@ -801,10 +1062,11 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
             if key.is_empty() {
                 puts(out, "split: unrecognized option '--'\n"); try_help(out); return 1;
             }
-            let candidates: [&[u8]; 12] = [
+            let candidates: [&[u8]; 13] = [
                 b"suffix-length", b"additional-suffix", b"bytes", b"line-bytes",
                 b"lines", b"number", b"separator", b"numeric-suffixes",
                 b"hex-suffixes", b"elide-empty-files", b"unbuffered", b"verbose",
+                b"filter",
             ];
             let mut hit: Option<&[u8]> = None;
             let mut ambiguous = false;
@@ -835,11 +1097,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                 else { puts(out, "split (Novus OS nsh) 1.0\n"); }
                 return 0;
             }
-            if name == b"filter" {
-                puts(out, "split: --filter is not supported\n");
-                return 1;
-            }
-            let needs_arg = matches!(name, b"suffix-length" | b"additional-suffix" | b"bytes" | b"line-bytes" | b"lines" | b"number" | b"separator");
+            let needs_arg = matches!(name, b"suffix-length" | b"additional-suffix" | b"bytes" | b"line-bytes" | b"lines" | b"number" | b"separator" | b"filter");
             let optional_arg = matches!(name, b"numeric-suffixes" | b"hex-suffixes");
             if needs_arg {
                 let val: &[u8] = if let Some(q) = eq { &body[q + 1..] }
@@ -859,6 +1117,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                         width = if v == 0 { 2 } else { v as usize };
                     }
                     b"additional-suffix" => additional = val,
+                    b"filter" => filter = Some(val),
                     b"bytes" | b"line-bytes" => {
                         let Some(v) = parse_size(val) else {
                             bad_num(out, "invalid number of bytes", val, size_overflow(val)); return 1;
@@ -1017,7 +1276,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     }
     // Validate start value fits suffix width (GNU checks before reading input).
     {
-        let dummy = OutSet { prefix: b"", additional: b"", width, kind, index: start, fd: None, verbose, rdwr: false };
+        let dummy = OutSet { prefix: b"", additional: b"", width, kind, index: start, fd: None, verbose, rdwr: false, filter: None, name_buf: [0u8; PATH_MAX], name_len: 0, scratch_buf: [0u8; 32], scratch_len: 0, verbose_log: None, verbose_path: [0u8; 32], verbose_plen: 0, fail_rc: 0 };
         if dummy.suffix_ok(start).is_none() {
             puts(out, "split: numerical suffix start value is too large for the suffix length\n");
             try_help(out);
@@ -1025,6 +1284,15 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
         }
     }
     let mode = mode.unwrap_or(Mode::Lines(1000));
+    if filter.is_some() {
+        if let Mode::Number(spec) = mode {
+            if spec.kth.is_some() {
+                puts(out, "split: --filter does not process a chunk extracted to stdout\n");
+                try_help(out);
+                return 1;
+            }
+        }
+    }
     let file_idx = if nops >= 1 { Some(operands[0]) } else { None };
     let prefix: &[u8] = if nops >= 2 { cmd.argv[operands[1]] } else { b"x" };
 
@@ -1067,7 +1335,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
         }
     }
 
-    let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose, rdwr: matches!(mode, Mode::LineBytes(_)) };
+    let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose, rdwr: matches!(mode, Mode::LineBytes(_)) || filter.is_some(), filter, name_buf: [0u8; PATH_MAX], name_len: 0, scratch_buf: [0u8; 32], scratch_len: 0, verbose_log: None, verbose_path: [0u8; 32], verbose_plen: 0, fail_rc: 0 };
     let mut byte_size: Option<u64> = None;
     if let Mode::Number(spec) = mode {
         if spec.kind != NKind::RoundRobin {
@@ -1116,14 +1384,19 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                     },
                     NKind::RoundRobin => match spec.kth {
                         Some(k) => number_round_robin_stdout(&mut src, k, spec.chunks, sep, out),
-                        None => number_round_robin_files(&mut src, spec.chunks, sep, elide, start, &mut set, shell, out),
+                        None => if filter.is_some() {
+                            number_round_robin_files_filter(&mut src, spec.chunks, sep, elide, &mut set, shell, out)
+                        } else {
+                            number_round_robin_files(&mut src, spec.chunks, sep, elide, start, &mut set, shell, out)
+                        },
                     },
                 }
             }
         };
     }
-    set.close();
+    let closed = set.close(shell, out);
+    set.flush_verbose_log(out);
     if let Some(fd) = file_fd { fs::close(fd); }
-    if !ok { rc = 1; }
+    if !ok || !closed { rc = if set.fail_rc != 0 { set.fail_rc } else { 1 }; }
     rc
 }

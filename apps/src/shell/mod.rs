@@ -1392,6 +1392,61 @@ impl Shell {
         r
     }
 
+    /// Run a `split --filter=COMMAND` shell fragment in a subshell-like
+    /// environment: `FILE` names the chunk, stdin is the chunk's scratch
+    /// file, and variable/cwd/positional/option changes do not leak back
+    /// into the parent shell. Filter exit status becomes the return value.
+    pub fn run_filter_command(
+        &mut self,
+        line: &[u8],
+        file: &[u8],
+        out: &mut dyn Sink,
+        stdin: &mut Stdin,
+    ) -> i32 {
+        if self.sdepth >= 3 {
+            return -1;
+        }
+        self.sdepth += 1;
+        let saved_vars = self.vars;
+        let saved_vcount = self.vcount;
+        let saved_aliases = self.aliases;
+        let saved_acount = self.acount;
+        let saved_cwd = self.cwd;
+        let saved_cwd_len = self.cwd_len;
+        let saved_pos = self.pos;
+        let saved_pos_len = self.pos_len;
+        let saved_pcount = self.pcount;
+        let outer_exit = self.exit_code.take();
+        let saved_e = self.opt_e;
+        let saved_x = self.opt_x;
+        let saved_pf = self.opt_pipefail;
+        let saved_u = self.opt_u;
+        self.opt_e = false;
+        self.set_var(b"FILE", file);
+        self.trace_depth += 1;
+        let mut r = self.run_line_inherit(line, out, stdin);
+        if let Some(c) = self.exit_code.take() {
+            r = c;
+        }
+        self.exit_code = outer_exit;
+        self.vars = saved_vars;
+        self.vcount = saved_vcount;
+        self.aliases = saved_aliases;
+        self.acount = saved_acount;
+        self.cwd = saved_cwd;
+        self.cwd_len = saved_cwd_len;
+        self.pos = saved_pos;
+        self.pos_len = saved_pos_len;
+        self.pcount = saved_pcount;
+        self.opt_e = saved_e;
+        self.opt_x = saved_x;
+        self.opt_pipefail = saved_pf;
+        self.opt_u = saved_u;
+        self.trace_depth -= 1;
+        self.sdepth -= 1;
+        r
+    }
+
     /// Run one `;`-/`&&`/`||`-separated statement, which may be a pipeline of
     /// `|`-separated commands. `inh` supplies the input of the first stage
     /// when the caller already has one (alias expansion inside a pipeline).
