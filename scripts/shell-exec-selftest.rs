@@ -1621,6 +1621,38 @@ fn test_grep(h: &mut Harness) {
     h.expect_rc("grep590.r.q.hit", "grep -r -q beta /grtree", 0);
     h.expect_rc("grep590.r.q.miss", "grep -r -q zeta /grtree", 1);
     h.expect_rc("grep590.r.missing.rc", "grep -r beta /grtree/missing", 2);
+
+    /* grep -A/-B/-C context lines, group separators (including explicit 0),
+     * prefixes for context vs matching lines, -m trailing context, -o ignore. */
+    sys::vfs::put_file("/gctx.txt", b"l1\nl2\nfoo\nl4\nl5\nl6\nbar\nl8\nl9\nl10\n");
+    h.expect_out("grep591.a2", "grep -A2 foo /gctx.txt", "foo\nl4\nl5\n");
+    h.expect_out("grep591.b2", "grep -B2 foo /gctx.txt", "l1\nl2\nfoo\n");
+    h.expect_out("grep591.c1", "grep -C1 foo /gctx.txt", "l2\nfoo\nl4\n");
+    h.expect_out("grep591.nc1", "grep -n -C1 foo /gctx.txt", "2-l2\n3:foo\n4-l4\n");
+    h.expect_out("grep591.Hnc1", "grep -H -n -C1 foo /gctx.txt", "/gctx.txt-2-l2\n/gctx.txt:3:foo\n/gctx.txt-4-l4\n");
+    h.expect_out("grep591.a_space", "grep -A 2 foo /gctx.txt", "foo\nl4\nl5\n");
+    h.expect_out("grep591.long_after", "grep --after-context=1 foo /gctx.txt", "foo\nl4\n");
+    h.expect_out("grep591.long_before", "grep --before-context=1 foo /gctx.txt", "l2\nfoo\n");
+    h.expect_out("grep591.long_ctx", "grep --context=1 foo /gctx.txt", "l2\nfoo\nl4\n");
+    h.expect_out("grep591.num_ctx", "grep -2 foo /gctx.txt", "l1\nl2\nfoo\nl4\nl5\n");
+    h.expect_out("grep591.opt_after_operand", "grep foo /gctx.txt -A1", "foo\nl4\n");
+    h.expect("grep591.invalid_len", "grep -A x foo /gctx.txt", 2,
+             "grep: x: invalid context length argument\n");
+    sys::vfs::put_file("/gctx2.txt", b"x\nfoo\ny\nz\nq\nfoo\nw\n");
+    h.expect_out("grep591.groups", "grep -C1 foo /gctx2.txt", "x\nfoo\ny\n--\nq\nfoo\nw\n");
+    sys::vfs::put_file("/gctxsep.txt", b"foo\nx\nfoo\nfoo\ny\nfoo\n");
+    h.expect_out("grep591.zero_sep", "grep -A0 foo /gctxsep.txt", "foo\n--\nfoo\nfoo\n--\nfoo\n");
+    h.expect_out("grep591.zero_sep_b", "grep -B0 foo /gctxsep.txt", "foo\n--\nfoo\nfoo\n--\nfoo\n");
+    sys::vfs::put_file("/gctxm.txt", b"foo\nfoo2\nfoo3\nx\n");
+    h.expect_out("grep591.max_trailing", "grep -A2 -m1 foo /gctxm.txt", "foo\nfoo2\nfoo3\n");
+    h.expect_out("grep591.max_trailing_n", "grep -A2 -m1 -n foo /gctxm.txt", "1:foo\n2-foo2\n3-foo3\n");
+    h.expect_out("grep591.only_ignores_ctx", "grep -o -C1 foo /gctx.txt", "foo\n");
+    sys::vfs::put_file("/gctxnonl.txt", b"foo\nbar");
+    h.expect_out("grep591.no_final_nl", "grep -A1 foo /gctxnonl.txt", "foo\nbar\n");
+    /* -w with an empty pattern matches positions bordered by non-word bytes. */
+    sys::vfs::put_file("/gctxwe.txt", b"a\n\nfoo\nbar baz\n123\n!\n");
+    h.expect_out("grep591.word_empty", "grep -w '' /gctxwe.txt", "\n!\n");
+    h.expect_out("grep591.word_empty_n", "grep -w -n '' /gctxwe.txt", "2:\n6:!\n");
 }
 
 /// Builtins over the in-memory VFS.

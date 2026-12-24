@@ -31,6 +31,9 @@ struct GrepFlags {
     files_without: bool,
     silent: bool,
     recursive: bool,
+    before: usize,
+    after: usize,
+    context_set: bool,
     max_count: Option<usize>,
 }
 
@@ -79,6 +82,178 @@ fn grep_line_ptr() -> *mut u8 {
     GREP.line.get() as *mut u8
 }
 
+const GREP_CTX_BUF: usize = 64 * 1024;
+const GREP_CTX_LINES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct CtxEntry {
+    off: u32,
+    len: u32,
+    lineno: u64,
+}
+
+struct CtxData {
+    buf: [u8; GREP_CTX_BUF],
+    entries: [CtxEntry; GREP_CTX_LINES],
+    n: usize,
+    used: usize,
+    after_left: usize,
+    stop_after_ctx: bool,
+    last_printed: u64,
+    printed_any: bool,
+}
+
+impl CtxData {
+    const fn blank() -> CtxData {
+        CtxData {
+            buf: [0u8; GREP_CTX_BUF],
+            entries: [CtxEntry { off: 0, len: 0, lineno: 0 }; GREP_CTX_LINES],
+            n: 0,
+            used: 0,
+            after_left: 0,
+            stop_after_ctx: false,
+            last_printed: 0,
+            printed_any: false,
+        }
+    }
+}
+
+struct CtxCell(UnsafeCell<CtxData>);
+unsafe impl Sync for CtxCell {}
+static GREP_CTX: CtxCell = CtxCell(UnsafeCell::new(CtxData::blank()));
+
+fn ctx_ptr() -> *mut CtxData {
+    GREP_CTX.0.get()
+}
+
+fn grep_ctx_reset_run() {
+    let c = ctx_ptr();
+    unsafe {
+        (*c).n = 0;
+        (*c).used = 0;
+        (*c).after_left = 0;
+        (*c).stop_after_ctx = false;
+        (*c).last_printed = 0;
+        (*c).printed_any = false;
+    }
+}
+
+fn grep_ctx_reset_file() {
+    let c = ctx_ptr();
+    unsafe {
+        (*c).n = 0;
+        (*c).used = 0;
+        (*c).after_left = 0;
+        (*c).stop_after_ctx = false;
+        (*c).last_printed = 0;
+    }
+}
+
+fn ctx_push(line: &[u8], lineno: u64, keep: usize) {
+    if line.len() > GREP_CTX_BUF || keep == 0 {
+        return;
+    }
+    let c = ctx_ptr();
+    unsafe {
+        while (*c).n > 0
+            && ((*c).n >= keep || (*c).used + line.len() > GREP_CTX_BUF)
+        {
+            let evict = (*c).entries[0].len as usize;
+            let entry_ptr = (*c).entries.as_mut_ptr();
+            let mut i = 1usize;
+            while i < (*c).n {
+                let e = *entry_ptr.add(i);
+                *entry_ptr.add(i - 1) = CtxEntry {
+                    off: e.off - evict as u32,
+                    len: e.len,
+                    lineno: e.lineno,
+                };
+                i += 1;
+            }
+            (*c).n -= 1;
+            let buf_ptr = (*c).buf.as_mut_ptr();
+            let used = (*c).used;
+            let mut k = 0usize;
+            while k + evict < used {
+                *buf_ptr.add(k) = *buf_ptr.add(k + evict);
+                k += 1;
+            }
+            (*c).used = used - evict;
+        }
+        let off = (*c).used;
+        let buf_ptr = (*c).buf.as_mut_ptr();
+        let mut k = 0usize;
+        while k < line.len() {
+            *buf_ptr.add(off + k) = line[k];
+            k += 1;
+        }
+        let idx = (*c).n;
+        (*c).entries[idx] = CtxEntry { off: off as u32, len: line.len() as u32, lineno };
+        (*c).n = idx + 1;
+        (*c).used = off + line.len();
+    }
+}
+
+fn ctx_emit(
+    line: &[u8],
+    lineno: u64,
+    label: Option<&[u8]>,
+    flags: GrepFlags,
+    selected: bool,
+    out: &mut dyn Sink,
+) {
+    let c = ctx_ptr();
+    let last = unsafe { (*c).last_printed };
+    if lineno <= last {
+        return;
+    }
+    let printed = unsafe { (*c).printed_any };
+    if (last == 0 && printed) || (last != 0 && lineno > last + 1) {
+        out.write(b"--\n");
+    }
+    if let Some(l) = label {
+        out.write(l);
+        if flags.number {
+            out.write(if selected { b":" } else { b"-" });
+            emit_num(out, lineno);
+            out.write(if selected { b":" } else { b"-" });
+        } else {
+            out.write(if selected { b":" } else { b"-" });
+        }
+    } else if flags.number {
+        emit_num(out, lineno);
+        out.write(if selected { b":" } else { b"-" });
+    }
+    out.write(line);
+    out.write(b"\n");
+    unsafe {
+        (*c).last_printed = lineno;
+        (*c).printed_any = true;
+    }
+}
+
+fn ctx_flush_before(
+    label: Option<&[u8]>,
+    flags: GrepFlags,
+    out: &mut dyn Sink,
+) {
+    let c = ctx_ptr();
+    let n = unsafe { (*c).n };
+    let mut i = 0usize;
+    while i < n {
+        let e = unsafe { (*c).entries[i] };
+        let last = unsafe { (*c).last_printed };
+        if e.lineno > last {
+            let line = unsafe {
+                let bp = (*c).buf.as_ptr();
+                core::slice::from_raw_parts(bp.add(e.off as usize), e.len as usize)
+            };
+            ctx_emit(line, e.lineno, label, flags, false, out);
+        }
+        i += 1;
+    }
+}
+
 fn word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -105,6 +280,13 @@ fn find_lit(line: &[u8], needle: &[u8], from: usize, flags: GrepFlags) -> Option
             return if line.is_empty() { Some((0, 0)) } else { None };
         }
         if flags.word {
+            let mut p = from;
+            while p <= line.len() {
+                if boundary_ok(line, p, p) {
+                    return Some((p, p));
+                }
+                p += 1;
+            }
             return None;
         }
         let at = from.min(line.len());
@@ -235,7 +417,58 @@ fn grep_line(
         return true;
     }
     let matched = find_any(line, pats, flags, 0).is_some();
-    if !flags.selects(matched) {
+    let selected = flags.selects(matched);
+    let ctx_on = !flags.only
+        && flags.context_set
+        && !(flags.quiet || flags.count || flags.names || flags.files_without);
+    if ctx_on {
+        let c = ctx_ptr();
+        if unsafe { (*c).stop_after_ctx } {
+            let left = unsafe { (*c).after_left };
+            if left > 0 {
+                ctx_emit(line, lineno, label, flags, false, out);
+                unsafe { (*c).after_left = left - 1; }
+                return left == 1;
+            }
+            return true;
+        }
+        if selected {
+            *count += 1;
+            *any = true;
+            let reached = match flags.max_count {
+                Some(m) => *count >= m,
+                None => false,
+            };
+            if flags.before > 0 {
+                ctx_flush_before(label, flags, out);
+            }
+            ctx_emit(line, lineno, label, flags, true, out);
+            if flags.before > 0 {
+                ctx_push(line, lineno, flags.before.min(GREP_CTX_LINES));
+            }
+            if flags.after > 0 {
+                unsafe {
+                    (*c).after_left = flags.after;
+                    (*c).stop_after_ctx = reached;
+                }
+                return false;
+            }
+            return reached;
+        }
+        if flags.before > 0 {
+            ctx_push(line, lineno, flags.before.min(GREP_CTX_LINES));
+        }
+        let left = unsafe { (*c).after_left };
+        if left > 0 {
+            ctx_emit(line, lineno, label, flags, false, out);
+            unsafe { (*c).after_left = left - 1; }
+            if left == 1 && unsafe { (*c).stop_after_ctx } {
+                return true;
+            }
+        }
+        return false;
+    }
+    if !selected {
         return false;
     }
     *count += 1;
@@ -337,6 +570,7 @@ fn grep_fd(
     label: Option<&[u8]>,
     out: &mut dyn Sink,
 ) -> Result<(bool, usize), ()> {
+    grep_ctx_reset_file();
     let mut buf = [0u8; 4096];
     let mut len = 0usize;
     let mut lineno = 1u64;
@@ -368,6 +602,7 @@ fn grep_mem(
     label: Option<&[u8]>,
     out: &mut dyn Sink,
 ) -> Result<(bool, usize), ()> {
+    grep_ctx_reset_file();
     let mut len = 0usize;
     let mut lineno = 1u64;
     let mut any = false;
@@ -393,6 +628,18 @@ fn parse_grep_usize(v: &[u8]) -> Option<usize> {
         n = n.checked_mul(10)?.checked_add((c - b'0') as usize)?;
     }
     Some(n)
+}
+
+fn grep_ctx_num(val: &[u8], out: &mut dyn Sink) -> Option<usize> {
+    match parse_grep_usize(val) {
+        Some(n) => Some(n),
+        None => {
+            out.write(b"grep: ");
+            out.write(val);
+            out.write(b": invalid context length argument\n");
+            None
+        }
+    }
 }
 
 struct GrepRun {
@@ -597,6 +844,32 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"with-filename" => flags.with_filename = true,
                 b"no-messages" => flags.silent = true,
                 b"recursive" | b"dereference-recursive" => flags.recursive = true,
+                b"after-context" | b"before-context" | b"context" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--");
+                                out.write(name);
+                                out.write(b"' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    let Some(n) = grep_ctx_num(val, out) else { return 2; };
+                    flags.context_set = true;
+                    if name == b"after-context" {
+                        flags.after = n;
+                    } else if name == b"before-context" {
+                        flags.before = n;
+                    } else {
+                        flags.before = n;
+                        flags.after = n;
+                    }
+                }
                 b"regexp" => {
                     let val = match eq {
                         Some(v) => v,
@@ -649,6 +922,25 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             index += 1;
             continue;
         }
+        if a[1].is_ascii_digit() {
+            let mut all_digits = true;
+            let mut d = 1usize;
+            while d < a.len() {
+                if !a[d].is_ascii_digit() {
+                    all_digits = false;
+                    break;
+                }
+                d += 1;
+            }
+            if all_digits {
+                let Some(n) = grep_ctx_num(&a[1..], out) else { return 2; };
+                flags.before = n;
+                flags.after = n;
+                flags.context_set = true;
+                index += 1;
+                continue;
+            }
+        }
         let mut j = 1usize;
         while j < a.len() {
             let f = a[j];
@@ -670,7 +962,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'L' => flags.files_without = true,
                 b's' => flags.silent = true,
                 b'r' | b'R' => flags.recursive = true,
-                b'e' | b'm' => {
+                b'e' | b'm' | b'A' | b'B' | b'C' => {
                     let val: &[u8] = if j + 1 < a.len() {
                         &a[j + 1..]
                     } else {
@@ -691,13 +983,24 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         }
                         pats[npats] = val;
                         npats += 1;
-                    } else {
+                    } else if f == b'm' {
                         match parse_grep_usize(val) {
                             Some(n) => flags.max_count = Some(n),
                             None => {
                                 out.write(b"grep: invalid max count\n");
                                 return 2;
                             }
+                        }
+                    } else {
+                        let Some(n) = grep_ctx_num(val, out) else { return 2; };
+                        flags.context_set = true;
+                        if f == b'A' {
+                            flags.after = n;
+                        } else if f == b'B' {
+                            flags.before = n;
+                        } else {
+                            flags.before = n;
+                            flags.after = n;
                         }
                     }
                     break;
@@ -726,6 +1029,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         first_file = 1;
     }
     let pats = &pats[..npats];
+    grep_ctx_reset_run();
     let implicit_dot = flags.recursive && first_file == nops;
     if implicit_dot {
         if nops >= MAX_ARGS {
