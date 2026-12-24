@@ -216,6 +216,10 @@ struct LsOpts<'a> {
     dirs_first: bool,
     sort_size: bool,
     sort_ext: bool,
+    sort_none: bool,
+    comma: bool,
+    quote_c: bool,
+    color: u8,
     hide: [&'a [u8]; 16],
     hide_n: usize,
     ignore: [&'a [u8]; 16],
@@ -259,7 +263,9 @@ fn ls_cmp(a: &LsItem, b: &LsItem, opts: &LsOpts) -> core::cmp::Ordering {
             return if ad { Ordering::Less } else { Ordering::Greater };
         }
     }
-    let ord = if opts.sort_size {
+    let ord = if opts.sort_none {
+        a.name.cmp(b.name)
+    } else if opts.sort_size {
         b.size.cmp(&a.size).then_with(|| a.name.cmp(b.name))
     } else if opts.sort_ext {
         ls_ext(a.name).cmp(ls_ext(b.name)).then_with(|| a.name.cmp(b.name))
@@ -350,7 +356,31 @@ fn ls_visibility_ok(nb: &[u8], opts: &LsOpts) -> bool {
 }
 
 fn ls_put_name(out: &mut dyn Sink, name: &[u8], mode: u16, opts: &LsOpts) {
-    putb(out, name);
+    let colored = opts.color == 2 && mode == fs::MODE_DIR;
+    if colored {
+        puts(out, "\x1b[34m");
+    }
+    if opts.quote_c {
+        putc(out, b'"');
+        for &c in name {
+            match c {
+                b'"' | b'\\' => { putc(out, b'\\'); putc(out, c); }
+                0x20..=0x7e => putc(out, c),
+                _ => {
+                    putc(out, b'\\');
+                    putc(out, b'0' + ((c >> 6) & 7));
+                    putc(out, b'0' + ((c >> 3) & 7));
+                    putc(out, b'0' + (c & 7));
+                }
+            }
+        }
+        putc(out, b'"');
+    } else {
+        putb(out, name);
+    }
+    if colored {
+        puts(out, "\x1b[0m");
+    }
     if opts.classify && mode == fs::MODE_DIR {
         putc(out, b'/');
     }
@@ -373,6 +403,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
     let mut prev_len = 0usize;
     let mut prev_mode = 0u16;
     let mut prev_size = 0u64;
+    let mut prev_ord = 0usize;
     let mut have_prev = false;
     let mut any = false;
     let mut ino_width = 1usize;
@@ -405,6 +436,8 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
         let mut best_mode = 0u16;
         let mut best_size = 0u64;
         let mut best_ino = 0u64;
+        let mut best_ord = 0usize;
+        let mut seen = 0usize;
         let mut found = false;
         while let Some(Some(e)) = fs::readdir(fd) {
             let nm = e.name();
@@ -412,7 +445,22 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
             if !ls_visibility_ok(nb, opts) {
                 continue;
             }
+            let ord = seen;
+            seen += 1;
             let sz = ls_item_size(abs, nb, opts.sort_size);
+            if opts.sort_none {
+                if have_prev && ord <= prev_ord {
+                    continue;
+                }
+                best[..nb.len()].copy_from_slice(nb);
+                best_len = nb.len();
+                best_mode = e.mode;
+                best_size = sz;
+                best_ino = e.ino as u64;
+                best_ord = ord;
+                found = true;
+                break;
+            }
             let cand = LsItem { name: nb, mode: e.mode, size: sz };
             if have_prev {
                 let p = LsItem { name: &prev_name[..prev_len], mode: prev_mode, size: prev_size };
@@ -468,8 +516,13 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
              * name, as GNU ls does. Every entry used to carry a trailing space
              * (`a b \n`), and an empty directory printed a lone blank line. */
             if any {
+                if opts.comma {
+                    putc(out, b',');
+                }
                 putc(out, b' ');
-                putc(out, b' ');
+                if !opts.comma {
+                    putc(out, b' ');
+                }
             }
             if opts.inode {
                 ls_put_ino(out, best_ino, ino_width);
@@ -482,6 +535,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
         prev_len = best_len;
         prev_mode = best_mode;
         prev_size = best_size;
+        prev_ord = best_ord;
         have_prev = true;
     }
     if any && !opts.long && !opts.one {
@@ -517,6 +571,7 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOp
     let mut prev_name = [0u8; 64];
     let mut prev_len = 0usize;
     let mut prev_size = 0u64;
+    let mut prev_ord = 0usize;
     let mut have_prev = false;
     loop {
         let fd = match fs::opendir(shown) {
@@ -532,6 +587,8 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOp
         let mut best = [0u8; 64];
         let mut best_len = 0usize;
         let mut best_size = 0u64;
+        let mut best_ord = 0usize;
+        let mut seen = 0usize;
         let mut found = false;
         loop {
             let e = match fs::readdir(fd) {
@@ -549,7 +606,20 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOp
             if opts.hidden(nb) {
                 continue;
             }
+            let ord = seen;
+            seen += 1;
             let sz = ls_item_size(abs, nb, opts.sort_size);
+            if opts.sort_none {
+                if have_prev && ord <= prev_ord {
+                    continue;
+                }
+                best[..nb.len()].copy_from_slice(nb);
+                best_len = nb.len();
+                best_size = sz;
+                best_ord = ord;
+                found = true;
+                break;
+            }
             let cand = LsItem { name: nb, mode: e.mode, size: sz };
             if have_prev {
                 let p = LsItem { name: &prev_name[..prev_len], mode: fs::MODE_DIR, size: prev_size };
@@ -578,6 +648,7 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOp
         prev_name[..best_len].copy_from_slice(nb);
         prev_len = best_len;
         prev_size = best_size;
+        prev_ord = best_ord;
         have_prev = true;
         let mut full = [0u8; PATH_MAX];
         let fl = join_path(abs, nb, &mut full);
@@ -627,6 +698,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut opts = LsOpts {
         all: false, almost_all: false, long: false, human: false, one: false, reverse: false,
         classify: false, inode: false, dirs_first: false, sort_size: false, sort_ext: false,
+        sort_none: false, comma: false, quote_c: false, color: 0,
         hide: [&[]; 16], hide_n: 0, ignore: [&[]; 16], ignore_n: 0,
     };
     let mut recursive = false;
@@ -706,11 +778,46 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             if a == b"--sort=size" {
                 opts.sort_size = true;
                 opts.sort_ext = false;
+                opts.sort_none = false;
                 continue;
             }
             if a == b"--sort=extension" {
                 opts.sort_ext = true;
                 opts.sort_size = false;
+                opts.sort_none = false;
+                continue;
+            }
+            if a == b"--sort=none" {
+                opts.sort_none = true;
+                opts.sort_size = false;
+                opts.sort_ext = false;
+                continue;
+            }
+            if a == b"--color" || a.starts_with(b"--color=") {
+                let when = if a == b"--color" { &b"always"[..] } else { &a[8..] };
+                if when == b"never" || when == b"auto" {
+                    opts.color = 0;
+                } else if when == b"always" {
+                    opts.color = 2;
+                } else {
+                    puts(out, "ls: invalid argument '");
+                    putb(out, when);
+                    puts(out, "' for '--color'\n");
+                    return 1;
+                }
+                continue;
+            }
+            if let Some(v) = a.strip_prefix(b"--quoting-style=") {
+                if v == b"literal" {
+                    opts.quote_c = false;
+                } else if v == b"c" {
+                    opts.quote_c = true;
+                } else {
+                    puts(out, "ls: invalid argument '");
+                    putb(out, v);
+                    puts(out, "' for '--quoting-style'\n");
+                    return 1;
+                }
                 continue;
             }
             if a == b"--directory" {
@@ -735,8 +842,12 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'd' => list_dirs = true,
                     b'F' => opts.classify = true,
                     b'i' => opts.inode = true,
-                    b'S' => { opts.sort_size = true; opts.sort_ext = false; }
-                    b'X' => { opts.sort_ext = true; opts.sort_size = false; }
+                    b'S' => { opts.sort_size = true; opts.sort_ext = false; opts.sort_none = false; }
+                    b'X' => { opts.sort_ext = true; opts.sort_size = false; opts.sort_none = false; }
+                    b'U' => { opts.sort_none = true; opts.sort_size = false; opts.sort_ext = false; }
+                    b'm' => opts.comma = true,
+                    b'Q' => opts.quote_c = true,
+                    b'N' => opts.quote_c = false,
                     _ => {
                         /* Silently dropping an unknown switch is worse than
                          * refusing it: `ls -R` listed only the top level and
@@ -823,10 +934,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         putc(out, b' ');
                         put_size(out, st.size as u64, opts.human);
                         putc(out, b' ');
-                        putb(out, paths[pi]);
-                        if opts.classify && st.mode == fs::MODE_DIR {
-                            putc(out, b'/');
-                        }
+                        ls_put_name(out, paths[pi], st.mode, &opts);
                         putc(out, b'\n');
                         continue;
                     }
@@ -834,10 +942,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         ls_put_ino(out, exp_ino, 1);
                         putc(out, b' ');
                     }
-                    putb(out, paths[pi]);
-                    if opts.classify && st.mode == fs::MODE_DIR {
-                        putc(out, b'/');
-                    }
+                    ls_put_name(out, paths[pi], st.mode, &opts);
                     putc(out, b'\n');
                 }
             }
@@ -11722,15 +11827,17 @@ fn shell_opt_set(shell: &mut Shell, name: &[u8], on: bool) -> bool {
 /// Unary operators `test` understands. nsh has no permission bits, symlinks
 /// or timestamps of its own (`fs::Stat` carries only size + MODE_FILE/DIR),
 /// so only the questions that map onto real state are accepted here; `-r`,
-/// `-w`, `-x`, `-L`, `-b`, `-c`, `-p`, `-S`... fall through to
-/// "unary operator expected" instead of inventing an answer.
+/// `-w`, `-x` are answered from session access, while `-L`/`-h` (symlink) and
+/// `-b`/`-c`/`-p`/`-S` (device/fifo/socket) are accepted and always false
+/// because NovusFS has none of those object types (instead of failing with
+/// "unary operator expected" and turning a test into a syntax error).
 /// `-o NAME` asks whether a `set -o` option is on (bash's `[ -o errexit ]`,
 /// unknown names are just false); `-v NAME` tests whether a variable is set
 /// (an empty value still counts) and accepts `$1`-style positional indexes
 /// (`0` is always set, a `+` sign and leading zeroes are accepted).
 fn test_is_unary(op: &[u8]) -> bool {
     matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o" | b"-v"
-        | b"-r" | b"-w" | b"-x")
+        | b"-r" | b"-w" | b"-x" | b"-L" | b"-h" | b"-b" | b"-c" | b"-p" | b"-S")
 }
 
 /// Binary operators (`=`/`==`/`!=`/`<`/`>` are byte-wise string compares;
@@ -11804,6 +11911,9 @@ fn test_var_is_set(shell: &Shell, arg: &[u8]) -> bool {
 }
 
 fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
+    if matches!(op, b"-L" | b"-h" | b"-b" | b"-c" | b"-p" | b"-S") {
+        return false;
+    }
     match op {
         b"-n" => !arg.is_empty(),
         b"-z" => arg.is_empty(),

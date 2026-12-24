@@ -1411,6 +1411,7 @@ fn main() {
     test_shell_posix_612_coreutils_find_size(&mut h);
     test_shell_posix_613_ls_inode_find_exec(&mut h);
     test_shell_posix_614_sleep_printf(&mut h);
+    test_shell_posix_615_ls_more_test_unary(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12468,6 +12469,44 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
 }
 
 
+
+
+
+fn test_shell_posix_615_ls_more_test_unary(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("ls615.setup",
+        "mkdir -p /u615/zdir /u615/adir; touch /u615/b /u615/a '/u615/sp ace'; printf x > /u615/f", 0);
+    /* ls -U/--sort=none keeps directory order; -m comma separator; -Q and
+     * --quoting-style=c quote names; --color accepts never/auto/always. */
+    h.expect_out("ls615.U", "ls -U1 /u615 | tr '\\n' ' '", "zdir adir b a sp ace f ");
+    h.expect_out("ls615.U_long", "ls --sort=none -1 /u615 | tr '\\n' ' '", "zdir adir b a sp ace f ");
+    h.expect_out("ls615.m", "ls -m /u615", "a, adir, b, f, sp ace, zdir\n");
+    h.expect_out("ls615.mQ", "ls -mQ /u615", "\"a\", \"adir\", \"b\", \"f\", \"sp ace\", \"zdir\"\n");
+    h.expect_out("ls615.Q_one", "ls -1Q /u615",
+        "\"a\"\n\"adir\"\n\"b\"\n\"f\"\n\"sp ace\"\n\"zdir\"\n");
+    h.expect_out("ls615.Q_explicit", "ls -1Q /u615/a", "\"/u615/a\"\n");
+    h.expect_out("ls615.Q_c", "ls --quoting-style=c -1 /u615/a", "\"/u615/a\"\n");
+    h.expect_out("ls615.Q_literal", "ls --quoting-style=literal -1 /u615/a", "/u615/a\n");
+    h.expect_out("ls615.Q_then_N", "ls -1QN /u615/a", "/u615/a\n");
+    h.expect_out("ls615.color_never", "ls --color=never -1 /u615/a", "/u615/a\n");
+    h.expect_out("ls615.color_auto", "ls --color=auto -1 /u615/a", "/u615/a\n");
+    h.expect_out("ls615.color_always", "cd /u615; ls --color=always -Fd zdir | od -An -tx1",
+        " 1b 5b 33 34 6d 7a 64 69 72 1b 5b 30 6d 2f 0a\n");
+    h.expect_out("ls615.color_bad", "ls --color=bad; echo rc=$?",
+        "ls: invalid argument 'bad' for '--color'\nrc=1\n");
+    h.expect_out("ls615.quote_bad", "ls --quoting-style=bad; echo rc=$?",
+        "ls: invalid argument 'bad' for '--quoting-style'\nrc=1\n");
+    /* test unary file-type operators: VFS has no symlinks/devices/fifos/
+     * sockets, so these are accepted and truthfully false instead of a syntax
+     * error, for existing and missing paths alike. */
+    h.expect_out("test615.L", "test -L /u615/a; echo rc=$?; test -h /u615/no; echo rc=$?", "rc=1\nrc=1\n");
+    h.expect_out("test615.special", "test -b /u615/a; echo rc=$?; test -c /u615/a; echo rc=$?; test -p /u615/a; echo rc=$?; test -S /u615/a; echo rc=$?",
+        "rc=1\nrc=1\nrc=1\nrc=1\n");
+    h.expect_out("test615.bracket", "[ -L /u615/a ] || echo no-link", "no-link\n");
+    h.expect_out("test615.existing", "test -f /u615/a; echo f=$?; test -d /u615; echo d=$?", "f=0\nd=0\n");
+    h.sh = Shell::new(0);
+}
 
 
 fn test_shell_posix_614_sleep_printf(h: &mut Harness) {
