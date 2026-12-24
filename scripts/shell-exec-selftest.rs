@@ -1572,6 +1572,35 @@ fn test_grep(h: &mut Harness) {
     sys::vfs::put_file("/empty.txt", b"");
     h.expect_out("grep.empty.file", "grep a /empty.txt", "");
     h.expect_rc("grep.empty.file.rc", "grep a /empty.txt", 1);
+
+    /* GNU-compatible grep modes: BRE/ERE/fixed patterns, whole word/line,
+     * only-matching, repeated -e, long options, -h/-H, -L, -m and option
+     * permutation after operands. */
+    h.expect_out("grep589.ere", "grep -E 'alpha|gamma' /g.txt", "alpha\ngamma\n");
+    h.expect_out("grep589.bre.group", "grep 'alpha\\|gamma' /g.txt", "alpha\ngamma\n");
+    sys::vfs::put_file("/gpat.txt", b"a.b\naxb\n");
+    h.expect_out("grep589.fixed", "grep -F 'a.b' /gpat.txt", "a.b\n");
+    h.expect_out("grep589.regex.dot", "grep 'a.b' /gpat.txt", "a.b\naxb\n");
+    sys::vfs::put_file("/gw.txt", b"foo\nfoobar\nfoo bar\nbar-foo\n");
+    h.expect_out("grep589.word", "grep -w foo /gw.txt", "foo\nfoo bar\nbar-foo\n");
+    h.expect_out("grep589.line", "grep -x alpha /g.txt", "alpha\n");
+    h.expect_out("grep589.only", "grep -o a /g.txt", "a\na\na\na\na\n");
+    h.expect_out("grep589.only.n", "grep -no a /g.txt", "1:a\n1:a\n2:a\n3:a\n3:a\n");
+    h.expect_out("grep589.multi.e", "grep -e alpha -e gamma /g.txt", "alpha\ngamma\n");
+    h.expect_out("grep589.long", "grep --extended-regexp --line-number 'alpha|gamma' /g.txt", "1:alpha\n3:gamma\n");
+    h.expect_out("grep589.long.eq", "grep --regexp=beta /g.txt", "beta\n");
+    h.expect_out("grep589.h", "grep -h beta /g.txt /g2.txt", "beta\nbeta two\n");
+    h.expect_out("grep589.H", "grep -H beta /g.txt", "/g.txt:beta\n");
+    h.expect_out("grep589.L.none", "grep -L zeta /g.txt /g2.txt", "/g.txt\n/g2.txt\n");
+    h.expect_rc("grep589.L.none.rc", "grep -L zeta /g.txt /g2.txt", 1);
+    h.expect_out("grep589.L.hit", "grep -L beta /g.txt /g2.txt", "");
+    h.expect_rc("grep589.L.hit.rc", "grep -L beta /g.txt /g2.txt", 0);
+    h.expect_out("grep589.max1", "grep -m1 a /g.txt", "alpha\n");
+    h.expect_out("grep589.permute", "grep beta /g.txt -n", "2:beta\n");
+    h.expect_out("grep589.permute.long", "grep beta /g.txt --count", "1\n");
+    h.expect_out("grep589.inv.empty.count", "grep -v -c '' /g.txt", "");
+    h.expect_rc("grep589.inv.empty.count.rc", "grep -v -c '' /g.txt", 1);
+    h.expect_rc("grep589.bad.regex", "grep -E '(' /g.txt", 2);
 }
 
 /// Builtins over the in-memory VFS.

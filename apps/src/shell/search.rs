@@ -1,28 +1,12 @@
 //! Read-only text and path search builtins.
-use super::{to_str, Cmd, Shell, Sink, Stdin, PATH_MAX, SPILL_RAM, WORD_MAX};
+use super::{to_str, Cmd, Shell, Sink, Stdin, MAX_ARGS, PATH_MAX, SPILL_RAM};
 use super::cmds::{dir_entry_at, DirPick};
+use super::sed::{compile_re, re_match_at, ReProg};
 use crate::fs;
+use core::cell::UnsafeCell;
 
 fn fold(byte: u8, insensitive: bool) -> u8 {
     if insensitive { byte.to_ascii_lowercase() } else { byte }
-}
-
-fn emit_line(fd: u64, start: i64, end: i64, out: &mut dyn Sink) -> Result<(), ()> {
-    if fs::lseek(fd, start, fs::SEEK_SET) != start {
-        return Err(());
-    }
-    let mut left = end - start;
-    let mut buf = [0; 1024];
-    while left > 0 {
-        let cap = left.min(buf.len() as i64) as usize;
-        let n = fs::read(fd, &mut buf[..cap]);
-        if n <= 0 {
-            return Err(());
-        }
-        out.write(&buf[..n as usize]);
-        left -= n;
-    }
-    Ok(())
 }
 
 /// Options `grep` understands. One struct so the file walk, the in-memory
@@ -33,23 +17,29 @@ struct GrepFlags {
     number: bool,
     count: bool,
     invert: bool,
-    /// `-q`: decide, print nothing. Scripts branch on `grep -q x f && ...`,
-    /// and without it the only way to ask "is it there" was to grep the
-    /// output again.
+    /// `-q`: decide, print nothing.
     quiet: bool,
     /// `-l`: print the names of the files that matched instead of the lines.
     names: bool,
+    /// Pattern syntax: 0 = BRE (default), 1 = ERE (`-E`), 2 = fixed (`-F`).
+    pattern_mode: u8,
+    word: bool,
+    whole_line: bool,
+    only: bool,
+    no_filename: bool,
+    with_filename: bool,
+    files_without: bool,
+    silent: bool,
+    max_count: Option<usize>,
 }
 
 impl GrepFlags {
-    /// `-v` inverts the decision; everything else is unchanged.
     fn selects(&self, contains_needle: bool) -> bool {
         contains_needle != self.invert
     }
 }
 
-/// Decimal output without allocating - the shell has no allocator and every
-/// other builtin writes digits by hand as well.
+/// Decimal output without allocating.
 fn emit_num(out: &mut dyn Sink, mut v: u64) {
     let mut d = [0u8; 20];
     let mut n = 0;
@@ -68,241 +58,450 @@ fn emit_num(out: &mut dyn Sink, mut v: u64) {
     }
 }
 
-/// Print one matched line, prefixed with `label` when the caller is searching
-/// more than one file (the usual `name:line` shape) and with `lineno` under
-/// `-n`.
-fn emit_match(
-    fd: u64,
-    start: i64,
-    end: i64,
+const GREP_LINE_MAX: usize = 64 * 1024;
+const GREP_PATS: usize = 8;
+
+struct GrepStore {
+    re: UnsafeCell<[ReProg; GREP_PATS]>,
+    line: UnsafeCell<[u8; GREP_LINE_MAX]>,
+}
+unsafe impl Sync for GrepStore {}
+static GREP: GrepStore = GrepStore {
+    re: UnsafeCell::new([ReProg::blank(false); GREP_PATS]),
+    line: UnsafeCell::new([0u8; GREP_LINE_MAX]),
+};
+
+fn grep_re_ptr(i: usize) -> *mut ReProg {
+    unsafe { (GREP.re.get() as *mut ReProg).add(i) }
+}
+fn grep_line_ptr() -> *mut u8 {
+    GREP.line.get() as *mut u8
+}
+
+fn word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn boundary_ok(line: &[u8], s: usize, e: usize) -> bool {
+    (s == 0 || !word_byte(line[s - 1])) && (e >= line.len() || !word_byte(line[e]))
+}
+
+fn lit_eq(line: &[u8], needle: &[u8], insensitive: bool) -> bool {
+    if line.len() != needle.len() {
+        return false;
+    }
+    for i in 0..needle.len() {
+        if fold(line[i], insensitive) != fold(needle[i], insensitive) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_lit(line: &[u8], needle: &[u8], from: usize, flags: GrepFlags) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        if flags.whole_line {
+            return if line.is_empty() { Some((0, 0)) } else { None };
+        }
+        if flags.word {
+            return None;
+        }
+        let at = from.min(line.len());
+        return Some((at, at));
+    }
+    if flags.whole_line {
+        if from != 0 || line.len() != needle.len() {
+            return None;
+        }
+        if lit_eq(line, needle, flags.insensitive) {
+            return Some((0, line.len()));
+        }
+        return None;
+    }
+    if from > line.len() || needle.len() > line.len() - from {
+        return None;
+    }
+    let last = line.len() - needle.len();
+    let mut s = from;
+    while s <= last {
+        let mut ok = true;
+        for i in 0..needle.len() {
+            if fold(line[s + i], flags.insensitive) != fold(needle[i], flags.insensitive) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let e = s + needle.len();
+            if !flags.word || boundary_ok(line, s, e) {
+                return Some((s, e));
+            }
+        }
+        s += 1;
+    }
+    None
+}
+
+fn find_re(idx: usize, line: &[u8], pat: &[u8], from: usize, flags: GrepFlags) -> Option<(usize, usize)> {
+    if pat.is_empty() {
+        return find_lit(line, pat, from, flags);
+    }
+    let prog = unsafe { &*grep_re_ptr(idx) };
+    if flags.whole_line {
+        if from != 0 {
+            return None;
+        }
+        if let Some(e) = re_match_at(prog, line, 0, flags.insensitive, false, false) {
+            if e == line.len() {
+                return Some((0, line.len()));
+            }
+        }
+        return None;
+    }
+    if from > line.len() {
+        return None;
+    }
+    let mut s = from;
+    while s <= line.len() {
+        if let Some(e) = re_match_at(prog, line, s, flags.insensitive, false, false) {
+            if !flags.word || boundary_ok(line, s, e) {
+                return Some((s, e));
+            }
+        }
+        s += 1;
+    }
+    None
+}
+
+/// Leftmost (then longest) match of any pattern at or after `from`.
+fn find_any(line: &[u8], pats: &[&[u8]], flags: GrepFlags, from: usize) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < pats.len() {
+        let m = if flags.pattern_mode == 2 {
+            find_lit(line, pats[i], from, flags)
+        } else {
+            find_re(i, line, pats[i], from, flags)
+        };
+        if let Some((s, e)) = m {
+            let better = match best {
+                None => true,
+                Some((bs, be)) => s < bs || (s == bs && e > be),
+            };
+            if better {
+                best = Some((s, e));
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn emit_span(
+    line: &[u8],
+    s: usize,
+    e: usize,
     label: Option<&[u8]>,
-    lineno: Option<u64>,
+    flags: GrepFlags,
+    lineno: u64,
     out: &mut dyn Sink,
-) -> Result<(), ()> {
+) {
     if let Some(l) = label {
         out.write(l);
         out.write(b":");
     }
-    if let Some(n) = lineno {
-        emit_num(out, n);
+    if flags.number {
+        emit_num(out, lineno);
         out.write(b":");
     }
-    emit_line(fd, start, end, out)?;
+    out.write(&line[s..e]);
     out.write(b"\n");
-    Ok(())
 }
 
-/// Record one selected line: bump the counters and echo the line unless `-c`
-/// asked for numbers only. Returns true when the line was actually written,
-/// because only that path moves the read cursor (it seeks back to re-read the
-/// line) and the caller has to restore it.
+/// Process one complete line. Returns true when `-m` reached its cap.
 #[allow(clippy::too_many_arguments)]
-fn take_line(
-    fd: u64,
-    start: i64,
-    end: i64,
-    label: Option<&[u8]>,
+fn grep_line(
+    line: &[u8],
+    pats: &[&[u8]],
     flags: GrepFlags,
     lineno: u64,
+    label: Option<&[u8]>,
+    any: &mut bool,
+    count: &mut usize,
+    out: &mut dyn Sink,
+) -> bool {
+    if let Some(0) = flags.max_count {
+        return true;
+    }
+    let matched = find_any(line, pats, flags, 0).is_some();
+    if !flags.selects(matched) {
+        return false;
+    }
+    *count += 1;
+    *any = true;
+    let reached = match flags.max_count {
+        Some(m) => *count >= m,
+        None => false,
+    };
+    if flags.quiet || flags.count || flags.names || flags.files_without {
+        return reached;
+    }
+    if flags.only {
+        if !flags.invert {
+            let mut pos = 0usize;
+            while pos <= line.len() {
+                match find_any(line, pats, flags, pos) {
+                    Some((s, e)) => {
+                        if e > s {
+                            emit_span(line, s, e, label, flags, lineno, out);
+                            pos = e;
+                        } else {
+                            if s >= line.len() {
+                                break;
+                            }
+                            pos = s + 1;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        return reached;
+    }
+    emit_span(line, 0, line.len(), label, flags, lineno, out);
+    reached
+}
+
+/// Feed a chunk of bytes through the shared line buffer.
+#[allow(clippy::too_many_arguments)]
+fn grep_bytes(
+    data: &[u8],
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    label: Option<&[u8]>,
+    len: &mut usize,
+    lineno: &mut u64,
     any: &mut bool,
     count: &mut usize,
     out: &mut dyn Sink,
 ) -> Result<bool, ()> {
-    *count += 1;
-    *any = true;
-    if flags.quiet || flags.names || flags.count {
-        return Ok(false);
+    let lp = grep_line_ptr();
+    for &b in data {
+        if b == b'\n' {
+            let line = unsafe { core::slice::from_raw_parts(lp, *len) };
+            let stop = grep_line(line, pats, flags, *lineno, label, any, count, out);
+            *len = 0;
+            *lineno += 1;
+            if stop {
+                return Ok(true);
+            }
+        } else {
+            if *len >= GREP_LINE_MAX {
+                return Err(());
+            }
+            unsafe { *lp.add(*len) = b; }
+            *len += 1;
+        }
     }
-    let num = if flags.number { Some(lineno) } else { None };
-    emit_match(fd, start, end, label, num, out)?;
-    Ok(true)
+    Ok(false)
 }
 
-fn grep_file(
-    fd: u64,
-    label: Option<&[u8]>,
-    needle: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn grep_finish_eof(
+    pats: &[&[u8]],
     flags: GrepFlags,
+    label: Option<&[u8]>,
+    len: &mut usize,
+    lineno: &mut u64,
+    any: &mut bool,
+    count: &mut usize,
+    out: &mut dyn Sink,
+) -> bool {
+    if *len > 0 {
+        let lp = grep_line_ptr();
+        let line = unsafe { core::slice::from_raw_parts(lp, *len) };
+        let stop = grep_line(line, pats, flags, *lineno, label, any, count, out);
+        *len = 0;
+        *lineno += 1;
+        stop
+    } else {
+        false
+    }
+}
+
+fn grep_fd(
+    fd: u64,
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    label: Option<&[u8]>,
     out: &mut dyn Sink,
 ) -> Result<(bool, usize), ()> {
-    let insensitive = flags.insensitive;
-    let mut pattern = [0; WORD_MAX];
-    if needle.len() > pattern.len() {
-        return Err(());
-    }
-    for (dst, &byte) in pattern.iter_mut().zip(needle) {
-        *dst = fold(byte, insensitive);
-    }
-    let pattern = &pattern[..needle.len()];
-
-    // Prefix lengths preserve matches across reads without retaining the line.
-    let mut prefix = [0; WORD_MAX];
-    let mut matched = 0;
-    for i in 1..pattern.len() {
-        while matched > 0 && pattern[matched] != pattern[i] {
-            matched = prefix[matched - 1];
-        }
-        if pattern[matched] == pattern[i] {
-            matched += 1;
-        }
-        prefix[i] = matched;
-    }
-
-    let mut buf = [0; 4096];
-    let mut start = 0i64;
-    let mut pos = 0i64;
+    let mut buf = [0u8; 4096];
+    let mut len = 0usize;
+    let mut lineno = 1u64;
     let mut any = false;
     let mut count = 0usize;
-    let mut lineno = 1u64;
-    let mut hit = pattern.is_empty();
-    matched = 0;
     loop {
         let n = fs::read(fd, &mut buf);
         if n < 0 {
             return Err(());
         }
         if n == 0 {
-            if pos > start && flags.selects(hit) {
-                take_line(fd, start, pos, label, flags, lineno, &mut any, &mut count, out)?;
-            }
+            break;
+        }
+        let stop = grep_bytes(
+            &buf[..n as usize], pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out,
+        )?;
+        if stop {
             return Ok((any, count));
         }
-        let resume = pos + n;
-        let mut reread = false;
-        for &byte in &buf[..n as usize] {
-            pos += 1;
-            if byte == b'\n' {
-                if flags.selects(hit) {
-                    /* `pos` already points past the newline, but emit_line
-                     * copies exactly `end - start` bytes and emit_match adds
-                     * the one newline itself. Passing `pos` therefore printed
-                     * every matched line's newline twice, leaving a blank line
-                     * between matches (`grep beta f` -> "beta\n\n"). */
-                    reread |= take_line(
-                        fd, start, pos - 1, label, flags, lineno, &mut any, &mut count, out,
-                    )?;
-                }
-                lineno += 1;
-                start = pos;
-                matched = 0;
-                hit = pattern.is_empty();
-            } else if !hit {
-                let byte = fold(byte, insensitive);
-                while matched > 0 && pattern[matched] != byte {
-                    matched = prefix[matched - 1];
-                }
-                if pattern[matched] == byte {
-                    matched += 1;
-                    hit = matched == pattern.len();
-                }
-            }
-        }
-        if reread && fs::lseek(fd, resume, fs::SEEK_SET) != resume {
-            return Err(());
-        }
     }
+    grep_finish_eof(pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out);
+    Ok((any, count))
 }
 
-/// `needle` occurs in `line`?
-fn contains(line: &[u8], needle: &[u8], insensitive: bool) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > line.len() {
-        return false;
-    }
-    for start in 0..=line.len() - needle.len() {
-        let mut hit = true;
-        for (i, &n) in needle.iter().enumerate() {
-            if fold(line[start + i], insensitive) != fold(n, insensitive) {
-                hit = false;
-                break;
-            }
-        }
-        if hit {
-            return true;
-        }
-    }
-    false
-}
-
-/// `grep` over input that only exists in memory.
-///
-/// A pipeline that fits in RAM leaves [`Stdin`] with no descriptor, so the
-/// seek-back trick `grep_file` uses to re-read a matched line is unavailable.
-/// Here the whole line is already in the buffer: wait until its newline, decide
-/// once, and print it from the remembered start. Lines are bounded by the
-/// buffer itself, and a producer that had to cut its output reports that on
-/// its own, so nothing is silently shortened here either.
-fn grep_mem(data: &[u8], needle: &[u8], flags: GrepFlags, out: &mut dyn Sink) -> (bool, usize) {
+fn grep_mem(
+    data: &[u8],
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    label: Option<&[u8]>,
+    out: &mut dyn Sink,
+) -> Result<(bool, usize), ()> {
+    let mut len = 0usize;
+    let mut lineno = 1u64;
     let mut any = false;
     let mut count = 0usize;
-    let mut lineno = 1u64;
-    let mut start = 0usize;
-    for (i, &byte) in data.iter().enumerate() {
-        if byte == b'\n' {
-            mem_line(&data[start..i], needle, flags, lineno, &mut any, &mut count, out);
-            lineno += 1;
-            start = i + 1;
+    let stop = grep_bytes(data, pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out)?;
+    if !stop {
+        grep_finish_eof(pats, flags, label, &mut len, &mut lineno, &mut any, &mut count, out);
+    }
+    Ok((any, count))
+}
+
+const GREP_USAGE: &[u8] = b"usage: grep [OPTION]... PATTERN [FILE]...\n";
+
+fn parse_grep_usize(v: &[u8]) -> Option<usize> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut n = 0usize;
+    for &c in v {
+        if !c.is_ascii_digit() {
+            return None;
         }
+        n = n.checked_mul(10)?.checked_add((c - b'0') as usize)?;
     }
-    if start < data.len() {
-        mem_line(&data[start..], needle, flags, lineno, &mut any, &mut count, out);
-    }
-    (any, count)
+    Some(n)
 }
-
-/// One already-buffered line, under the same `-c`/`-n`/`-v` rules the file
-/// walk uses.
-fn mem_line(
-    text: &[u8],
-    needle: &[u8],
-    flags: GrepFlags,
-    lineno: u64,
-    any: &mut bool,
-    count: &mut usize,
-    out: &mut dyn Sink,
-) {
-    if !flags.selects(contains(text, needle, flags.insensitive)) {
-        return;
-    }
-    *count += 1;
-    *any = true;
-    if flags.quiet || flags.names || flags.count {
-        return;
-    }
-    if flags.number {
-        emit_num(out, lineno);
-        out.write(b":");
-    }
-    out.write(text);
-    out.write(b"\n");
-}
-
-const GREP_USAGE: &[u8] = b"usage: grep [-i] [-n] [-c] [-v] [-q] [-l] <text> [file...]\n";
 
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* Options come first, and every one of them has to be understood.
-     *
-     * This parser used to look at `argv[1]` for `-i` and nothing else, so any
-     * other option fell through and was taken as the *pattern*: `grep -n beta
-     * f1.txt` searched the two characters "-n" for a file called "beta" and
-     * reported `grep: beta: cannot open file`, which blames the wrong operand
-     * and silently answers a question nobody asked. `-c` and `-v` failed the
-     * same way. Recognise the switches, combine them (`-in`), honour `--`,
-     * and reject what is left instead of reinterpreting it. */
     let mut flags = GrepFlags::default();
-    let mut index = 1;
+    let mut pats: [&[u8]; GREP_PATS] = [b""; GREP_PATS];
+    let mut npats = 0usize;
+    let mut index = 1usize;
+    let mut operands: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut nops = 0usize;
+    let mut operands_only = false;
     while index < cmd.argc {
         let a = cmd.argv[index];
-        if a == b"--" {
+        if operands_only || a.len() < 2 || a[0] != b'-' {
+            if nops < MAX_ARGS {
+                operands[nops] = a;
+                nops += 1;
+            }
             index += 1;
-            break;
+            continue;
         }
-        if a.len() < 2 || a[0] != b'-' {
-            break;
+        if a == b"--" {
+            operands_only = true;
+            index += 1;
+            continue;
         }
-        for &f in &a[1..] {
+        if a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut k = 0;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name = match eq_at { Some(k) => &body[..k], None => body };
+            let eq = eq_at.map(|k| &body[k + 1..]);
+            match name {
+                b"ignore-case" => flags.insensitive = true,
+                b"invert-match" => flags.invert = true,
+                b"count" => flags.count = true,
+                b"line-number" => flags.number = true,
+                b"quiet" | b"silent" => flags.quiet = true,
+                b"files-with-matches" => flags.names = true,
+                b"files-without-match" => flags.files_without = true,
+                b"fixed-strings" => flags.pattern_mode = 2,
+                b"extended-regexp" => flags.pattern_mode = 1,
+                b"basic-regexp" => flags.pattern_mode = 0,
+                b"word-regexp" => flags.word = true,
+                b"line-regexp" => flags.whole_line = true,
+                b"only-matching" => flags.only = true,
+                b"no-filename" => flags.no_filename = true,
+                b"with-filename" => flags.with_filename = true,
+                b"no-messages" => flags.silent = true,
+                b"regexp" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--regexp' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    if npats >= GREP_PATS {
+                        out.write(b"grep: too many patterns\n");
+                        return 2;
+                    }
+                    pats[npats] = val;
+                    npats += 1;
+                }
+                b"max-count" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--max-count' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    match parse_grep_usize(val) {
+                        Some(n) => flags.max_count = Some(n),
+                        None => {
+                            out.write(b"grep: invalid max count\n");
+                            return 2;
+                        }
+                    }
+                }
+                _ => {
+                    out.write(b"grep: unrecognized option '");
+                    out.write(a);
+                    out.write(b"'\n");
+                    out.write(GREP_USAGE);
+                    return 2;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        let mut j = 1usize;
+        while j < a.len() {
+            let f = a[j];
             match f {
                 b'i' => flags.insensitive = true,
                 b'n' => flags.number = true,
@@ -310,6 +509,48 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'v' => flags.invert = true,
                 b'q' => flags.quiet = true,
                 b'l' => flags.names = true,
+                b'E' => flags.pattern_mode = 1,
+                b'F' => flags.pattern_mode = 2,
+                b'G' => flags.pattern_mode = 0,
+                b'w' => flags.word = true,
+                b'x' => flags.whole_line = true,
+                b'o' => flags.only = true,
+                b'h' => flags.no_filename = true,
+                b'H' => flags.with_filename = true,
+                b'L' => flags.files_without = true,
+                b's' => flags.silent = true,
+                b'e' | b'm' => {
+                    let val: &[u8] = if j + 1 < a.len() {
+                        &a[j + 1..]
+                    } else {
+                        if index + 1 >= cmd.argc {
+                            out.write(b"grep: option requires an argument -- '");
+                            out.write(&[f]);
+                            out.write(b"'\n");
+                            out.write(GREP_USAGE);
+                            return 2;
+                        }
+                        index += 1;
+                        cmd.argv[index]
+                    };
+                    if f == b'e' {
+                        if npats >= GREP_PATS {
+                            out.write(b"grep: too many patterns\n");
+                            return 2;
+                        }
+                        pats[npats] = val;
+                        npats += 1;
+                    } else {
+                        match parse_grep_usize(val) {
+                            Some(n) => flags.max_count = Some(n),
+                            None => {
+                                out.write(b"grep: invalid max count\n");
+                                return 2;
+                            }
+                        }
+                    }
+                    break;
+                }
                 _ => {
                     out.write(b"grep: invalid option -- '");
                     out.write(&[f]);
@@ -318,30 +559,40 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     return 2;
                 }
             }
+            j += 1;
         }
         index += 1;
     }
-    /* `grep <text>` reads standard input, which is what every pipeline
-     * expects: `cat log | grep SCHED` used to answer "usage: grep ..." and
-     * exit 2, so the only way to search a command's output was to write it to
-     * a file first. Files are optional and may be several; with more than one
-     * the matched line is prefixed with its file name, as elsewhere. */
-    if cmd.argc <= index {
-        out.write(GREP_USAGE);
-        return 2;
+
+    let mut first_file = 0usize;
+    if npats == 0 {
+        if nops == 0 {
+            out.write(GREP_USAGE);
+            return 2;
+        }
+        pats[0] = operands[0];
+        npats = 1;
+        first_file = 1;
     }
-    let needle = cmd.argv[index];
-    let files = &cmd.argv[index + 1..cmd.argc];
+    let pats = &pats[..npats];
+    let files = &operands[first_file..nops];
+
+    if flags.pattern_mode != 2 {
+        let extended = flags.pattern_mode == 1;
+        let mut i = 0usize;
+        while i < npats {
+            if !pats[i].is_empty() && compile_re(pats[i], extended, false, grep_re_ptr(i)).is_err() {
+                out.write(b"grep: Invalid regular expression\n");
+                return 2;
+            }
+            i += 1;
+        }
+    }
 
     if files.is_empty() {
-        let (any, count) = if let Some(fd) = stdin.fd() {
-            match grep_file(fd, None, needle, flags, out) {
-                Ok(result) => result,
-                Err(()) => {
-                    out.write(b"grep: cannot read standard input\n");
-                    return 2;
-                }
-            }
+        let label = if flags.with_filename { Some(b"(standard input)".as_slice()) } else { None };
+        let result = if let Some(fd) = stdin.fd() {
+            grep_fd(fd, pats, flags, label, out)
         } else {
             let mut buf = [0u8; SPILL_RAM];
             let mut len = 0usize;
@@ -355,49 +606,65 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     break;
                 }
             }
-            grep_mem(&buf[..len], needle, flags, out)
+            grep_mem(&buf[..len], pats, flags, label, out)
         };
-        /* A pipeline has no name, but `-l` still has to answer something, and
-         * `(standard input)` is what grep prints for this case everywhere. */
+        let (any, count) = match result {
+            Ok(v) => v,
+            Err(()) => {
+                if !flags.silent {
+                    out.write(b"grep: cannot read standard input\n");
+                }
+                return 2;
+            }
+        };
         if !flags.quiet {
-            if flags.names {
+            if flags.files_without {
+                if count == 0 {
+                    out.write(b"(standard input)\n");
+                }
+            } else if flags.names {
                 if any {
                     out.write(b"(standard input)\n");
                 }
             } else if flags.count {
-                emit_num(out, count as u64);
-                out.write(b"\n");
+                if !(flags.invert && pats.iter().any(|p| p.is_empty())) {
+                    if let Some(l) = label {
+                        out.write(l);
+                        out.write(b":");
+                    }
+                    emit_num(out, count as u64);
+                    out.write(b"\n");
+                }
             }
         }
         return if any { 0 } else { 1 };
     }
 
     let many = files.len() > 1;
+    let show_label = if flags.with_filename {
+        true
+    } else if flags.no_filename {
+        false
+    } else {
+        many
+    };
     let mut status = 1;
     let mut any_err = false;
     for file in files {
         let mut path = [0; PATH_MAX];
         let n = shell.abs_path(file, &mut path);
-        let fd = if n == 0 {
-            None
-        } else {
-            fs::open(to_str(&path[..n]), false)
-        };
+        let fd = if n == 0 { None } else { fs::open(to_str(&path[..n]), false) };
         let Some(fd) = fd else {
-            /* Name the file that failed: the old message said only "cannot
-             * open file", so with two operands there was no way to tell which
-             * one was missing. */
-            out.write(b"grep: ");
-            out.write(file);
-            out.write(b": cannot open file\n");
+            if !flags.silent {
+                out.write(b"grep: ");
+                out.write(file);
+                out.write(b": cannot open file\n");
+            }
             any_err = true;
             continue;
         };
-        /* `-l` speaks about files, so it needs the name even for a single
-         * operand, where lines are printed without a prefix. Lines themselves
-         * are suppressed under `-l`, so passing the label is harmless. */
-        let label = if many || flags.names { Some(*file) } else { None };
-        let outcome = grep_file(fd, label, needle, flags, out);
+        let label = if show_label { Some(*file) } else { None };
+        let outcome = grep_fd(fd, pats, flags, label, out);
         fs::close(fd);
         match outcome {
             Ok((hit, count)) => {
@@ -405,34 +672,37 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     status = 0;
                 }
                 if !flags.quiet {
-                    if flags.names {
+                    if flags.files_without {
+                        if count == 0 {
+                            out.write(file);
+                            out.write(b"\n");
+                        }
+                    } else if flags.names {
                         if hit {
                             out.write(file);
                             out.write(b"\n");
                         }
                     } else if flags.count {
-                        if let Some(l) = label {
-                            out.write(l);
-                            out.write(b":");
+                        if !(flags.invert && pats.iter().any(|p| p.is_empty())) {
+                            if let Some(l) = label {
+                                out.write(l);
+                                out.write(b":");
+                            }
+                            emit_num(out, count as u64);
+                            out.write(b"\n");
                         }
-                        emit_num(out, count as u64);
-                        out.write(b"\n");
                     }
                 }
-                /* `grep -q` only has to answer yes or no, so a hit ends the
-                 * search: the rest of the files are not opened, which is also
-                 * what makes `grep -q x huge.log` cheap to ask. The early
-                 * return used to run on every file regardless of `hit`, so a
-                 * pattern that matched nothing still exited 0 after the first
-                 * file and every `grep -q x f && ...` branch fired. */
                 if flags.quiet && hit {
                     return 0;
                 }
             }
             Err(()) => {
-                out.write(b"grep: ");
-                out.write(file);
-                out.write(b": cannot read file\n");
+                if !flags.silent {
+                    out.write(b"grep: ");
+                    out.write(file);
+                    out.write(b": cannot read file\n");
+                }
                 any_err = true;
             }
         }
