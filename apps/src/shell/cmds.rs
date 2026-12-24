@@ -7564,6 +7564,13 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
 
 fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let target = if cmd.argc > 1 { cmd.argv[1] } else { b"." };
+    if target.is_empty() {
+        /* Keep the empty operand out of abs_path so it fails as a path
+         * error instead of walking the current directory. */
+        let mut status = 0;
+        tree_walk(shell, "", target, 0, out, &mut status);
+        return status;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(target, &mut abs);
     let ap = to_str(&abs[..n]);
@@ -8605,13 +8612,23 @@ fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
         b"-o" => shell_opt_get(shell, arg).unwrap_or(false),
         b"-v" => test_var_is_set(shell, arg),
         b"-e" | b"-a" | b"-f" | b"-d" | b"-s" => {
+            /* An empty pathname never names a file; abs_path("") would
+             * otherwise fold it to the current directory and make
+             * `test -d ""` falsely succeed. */
+            if arg.is_empty() {
+                return false;
+            }
             let mut abs = [0u8; PATH_MAX];
             let n = shell.abs_path(arg, &mut abs);
             match fs::stat(to_str(&abs[..n])) {
                 Some(st) => match op {
                     b"-f" => st.mode == fs::MODE_FILE,
                     b"-d" => st.mode == fs::MODE_DIR,
-                    b"-s" => st.size > 0,
+                    /* Directories report st_size 0 through SYS_STAT but
+                     * are non-empty entries in GNU/POSIX test; match that
+                     * behaviour instead of claiming every directory is
+                     * empty. */
+                    b"-s" => st.size > 0 || st.mode == fs::MODE_DIR,
                     _ => true,
                 },
                 None => false,

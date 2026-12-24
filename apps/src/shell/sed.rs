@@ -1132,6 +1132,7 @@ struct MatchState {
     steps: u32,
     ic: bool,
     ml: bool,
+    class_nl: bool,
     limit: usize,
 }
 
@@ -1177,7 +1178,7 @@ fn simple_match(prog: &ReProg, node: &ReNode, line: &[u8], pos: usize, caps: &Ca
         }
         K_CLASS => {
             if pos < st.limit
-                && !(st.ml && node.pad != 0 && line[pos] == b'\n')
+                && !(node.pad != 0 && !st.class_nl && line[pos] == b'\n')
                 && class_match(prog, node.cls, line[pos], st.ic, node.pad != 0)
             {
                 Some(pos + 1)
@@ -1505,7 +1506,7 @@ fn re_search(
     if !prog.valid {
         return None;
     }
-    let mut st = MatchState { steps: 1000000, ic, ml, limit: line.len() };
+    let mut st = MatchState { steps: 1000000, ic, ml, class_nl: !ml, limit: line.len() };
     let mut s = start;
     while s <= line.len() {
         let mut best: Option<(usize, Caps)> = None;
@@ -1543,6 +1544,41 @@ fn re_search(
 /* Shared BRE matcher for other shell builtins (`nl pBRE`). */
 pub(super) fn re_is_match(prog: &ReProg, line: &[u8]) -> bool {
     re_search(prog, line, 0, false, false).is_some()
+}
+
+/* Match anchored at one exact offset; used by `tac -r` which scans
+ * backwards for the rightmost match start (GNU tac semantics). */
+pub(super) fn re_match_at(
+    prog: &ReProg,
+    line: &[u8],
+    s: usize,
+    ic: bool,
+    ml: bool,
+    class_nl: bool,
+) -> Option<usize> {
+    if !prog.valid || s > line.len() {
+        return None;
+    }
+    let mut st = MatchState { steps: 1000000, ic, ml, class_nl, limit: line.len() };
+    let mut best: Option<usize> = None;
+    let mut ai = prog.top_start as usize;
+    let aend = ai + prog.top_len as usize;
+    while ai < aend && ai < prog.n_alts as usize {
+        let first = prog.alt_first[ai];
+        let caps = Caps::unset();
+        let r = if first == NONE16 {
+            Some((s, caps))
+        } else {
+            match_chain(prog, first, line, s, caps, &mut st, 0)
+        };
+        if let Some((end, _)) = r {
+            if best.map_or(true, |be| end > be) {
+                best = Some(end);
+            }
+        }
+        ai += 1;
+    }
+    best
 }
 
 /* ---- script model ------------------------------------------------------ */

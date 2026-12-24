@@ -1654,6 +1654,12 @@ fn test_redir_pipe(h: &mut Harness) {
     h.expect("emptypath.touch", "touch ''; echo rc=$?", 0, "touch: cannot touch ''\nrc=1\n");
     h.expect("emptypath.mkdir", "mkdir ''; echo rc=$?", 0, "mkdir: cannot create directory: \nrc=1\n");
     h.expect("emptypath.ln", "ln '' /ep583b; echo rc=$?", 0, "ln: error\nrc=1\n");
+    h.expect("emptypath.tree", "cd /; tree ''; echo rc=$?", 0, "\ntree: : cannot stat\nrc=1\n");
+    h.expect("emptypath.test_d", "cd /; test -d ''; echo rc=$?", 0, "rc=1\n");
+    h.expect("emptypath.test_e", "cd /; test -e ''; echo rc=$?", 0, "rc=1\n");
+    h.expect("emptypath.test_s", "cd /; test -s ''; echo rc=$?", 0, "rc=1\n");
+    h.expect("emptypath.test_a", "cd /; test -a ''; echo rc=$?", 0, "rc=1\n");
+    h.expect("test.dir_nonempty_size", "mkdir -p /tdir584; test -s /tdir584; echo rc=$?; test -s /nope584; echo rc=$?", 0, "rc=0\nrc=1\n");
 
     // A pipeline bigger than the 4 KiB in-memory window must spill intact.
     let mut big = Vec::new();
@@ -7268,7 +7274,32 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("tac.missing_arg", "tac --separator", 1, "tac: option '--separator' requires an argument\nTry 'tac --help' for more information.\n");
     h.expect("tac.help", "tac --help | head -1", 0, "Usage: tac [OPTION]... [FILE]...\n");
     h.expect("tac.version", "tac --version", 0, "tac (Novus OS nsh) 1.0\n");
-    h.expect("tac.regex_unsupported", "printf 'a1b2' | tac -r -s '[0-9]'", 1, "tac: regular expression separators (-r) are not supported\n");
+    h.expect("tac.regex_nl", "printf 'a\\nb\\nc\\n' | tac -r", 0, "c\nb\na\n");
+    h.expect("tac.regex_nl_no_final", "printf 'a\\nb\\nc' | tac -r", 0, "cb\na\n");
+    h.expect("tac.regex_digits", "printf 'a1b22c333d\\n' | tac -r -s '[0-9]+'", 0, "d\n33c32b2a1");
+    h.expect("tac.regex_digits_before", "printf 'a1b22c333d\\n' | tac -rb -s '[0-9]+'", 0, "3d\n332c21ba");
+    h.expect("tac.regex_single_digit", "printf 'a1b2' | tac -r -s '[0-9]'", 0, "b2a1");
+    h.expect("tac.regex_class", "printf 'a,b.c' | tac -r -s '[,.]'", 0, "cb.a,");
+    h.expect("tac.regex_multi", "printf 'aXXbXXc' | tac -r -s 'XX'", 0, "cbXXaXX");
+    h.expect("tac.regex_multi_before", "printf 'aXXbXXc' | tac -rb -s 'XX'", 0, "XXcXXba");
+    h.expect("tac.regex_plus", "printf 'aXbXXc' | tac -r -s 'X+'", 0, "cXbXaX");
+    h.expect("tac.regex_plus_before", "printf 'aXbXXc' | tac -rb -s 'X+'", 0, "XcXXba");
+    h.expect("tac.regex_caret", "printf '1a2b' | tac -r -s '^'", 0, "1a2b");
+    h.expect("tac.regex_dollar", "printf '1a2b' | tac -r -s '$'", 0, "1a2b");
+    h.expect("tac.regex_dot_star", "printf '1a2b' | tac -r -s '.*'", 0, "b2a1");
+    h.expect("tac.regex_star_zero", "printf 'abc' | tac -r -s 'x*'", 0, "cba");
+    h.expect("tac.regex_star_zero_before", "printf 'abc' | tac -rb -s 'x*'", 0, "cba");
+    h.expect("tac.regex_alt", "printf '1a2b' | tac -r -s '1\\|2'", 0, "ba21");
+    h.expect("tac.regex_escaped_plus", "printf 'a11b' | tac -r -s '1\\+'", 0, "a11b");
+    h.expect("tac.regex_mixed", "printf 'a1b2c' | tac -r -s '[0-9]'", 0, "cb2a1");
+    h.expect("tac.regex_neg_class_newline", "printf 'x\\ny' | tac -rb -s '[^a]'", 0, "y\nx");
+    h.expect("tac.regex_dot_no_newline", "printf 'x a\\nb y' | tac -r -s 'a.b'", 0, "x a\nb y");
+    h.expect("tac.regex_empty", "printf 'abc' | tac -r -s ''", 1, "tac: separator cannot be empty\n");
+    h.expect("tac.regex_invalid", "printf 'abc' | tac -r -s '['", 1, "tac: Invalid regular expression\n");
+    h.expect("tac.regex_file", "printf 'a1b22c' > /tr584; tac -r -s '[0-9]' /tr584", 0, "c2b2a1");
+    h.expect("tac.regex_file_before", "tac -rb -s '[0-9]' /tr584", 0, "2c21ba");
+    h.expect("tac.regex_multi_file", "printf 'x,y' > /tr584b; tac -r -s ',' /tr584b /tr584", 0, "yx,a1b22c");
+    h.expect("tac.regex_help_version", "tac --help | grep -c regex", 0, "1\n");
     /* 577: a separator at offset zero belongs to a leading empty record and
      * must not be dropped by the file/pread path (default mode). */
     h.expect("tac577.setup", "printf '\\na\\n' > /tlead; printf '\\n\\n' > /tlead2; printf '\\na' > /tlead3; printf ',a,' > /tsep; printf '::a::' > /tsep2", 0, "");

@@ -6,6 +6,7 @@
 //! backwards with `pread` so arbitrary sizes work without a heap; stdin is
 //! collected in a fixed 256 KiB buffer.
 
+use super::sed::{compile_re, re_match_at, ReProg};
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 use core::cell::UnsafeCell;
@@ -14,6 +15,160 @@ const TAC_BUF_SIZE: usize = 256 * 1024;
 struct TacBuf(UnsafeCell<[u8; TAC_BUF_SIZE]>);
 unsafe impl Sync for TacBuf {}
 static TAC_BUF: TacBuf = TacBuf(UnsafeCell::new([0u8; TAC_BUF_SIZE]));
+
+struct TacRe(UnsafeCell<ReProg>);
+unsafe impl Sync for TacRe {}
+static TAC_RE: TacRe = TacRe(UnsafeCell::new(ReProg::blank(false)));
+
+/* GNU tac uses GNU/Emacs regex syntax: unescaped `+`, `?` are
+ * quantifiers, `\|` / `\(` / `\)` are alternation/groups, `\+` / `\?`
+ * are literals, and `.` never matches newline.  Translate that into the
+ * GNU-BRE dialect `sed::compile_re` understands. */
+fn tac_re_translate(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    fn push(dst: &mut [u8], n: &mut usize, bytes: &[u8]) -> Option<()> {
+        if *n + bytes.len() > dst.len() { return None; }
+        dst[*n..*n + bytes.len()].copy_from_slice(bytes);
+        *n += bytes.len();
+        Some(())
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'[' {
+            push(dst, &mut n, b"[")?;
+            i += 1;
+            if i < src.len() && (src[i] == b'^' || src[i] == b']') {
+                push(dst, &mut n, &src[i..i + 1])?;
+                i += 1;
+            }
+            while i < src.len() {
+                /* GNU tac's Emacs regex syntax has no POSIX named classes
+                 * (`[[:digit:]]` is the literal class `[[:digit:]` followed
+                 * by `]`).  Escape `[` inside the class so sed's parser
+                 * keeps the same meaning. */
+                if src[i] == b'[' {
+                    push(dst, &mut n, b"\\[")?;
+                    i += 1;
+                    continue;
+                }
+                if src[i] == b'\\' && i + 1 < src.len() {
+                    push(dst, &mut n, &src[i..i + 2])?;
+                    i += 2;
+                    continue;
+                }
+                let c = src[i];
+                push(dst, &mut n, &src[i..i + 1])?;
+                i += 1;
+                if c == b']' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= src.len() {
+                push(dst, &mut n, b"\\")?;
+                i += 1;
+                continue;
+            }
+            let c = src[i + 1];
+            match c {
+                b'+' => push(dst, &mut n, b"[+]")?,
+                b'?' => push(dst, &mut n, b"[?]")?,
+                b'*' => push(dst, &mut n, b"[*]")?,
+                b'{' => push(dst, &mut n, b"[{]")?,
+                b'}' => push(dst, &mut n, b"[}]")?,
+                b'|' | b'(' | b')' => push(dst, &mut n, &src[i..i + 2])?,
+                _ => push(dst, &mut n, &src[i..i + 2])?,
+            }
+            i += 2;
+            continue;
+        }
+        match b {
+            b'+' => push(dst, &mut n, b"\\+")?,
+            b'?' => push(dst, &mut n, b"\\?")?,
+            _ => push(dst, &mut n, &src[i..i + 1])?,
+        }
+        i += 1;
+    }
+    Some(n)
+}
+
+/* Rightmost match start < max_start_excl whose end is <= end_limit. */
+fn find_prev_re(
+    data: &[u8],
+    prog: &ReProg,
+    end_limit: usize,
+    max_start_excl: usize,
+) -> Option<(usize, usize)> {
+    let limit = core::cmp::min(end_limit, data.len());
+    let slice = &data[..limit];
+    let hi = core::cmp::min(max_start_excl, limit + 1);
+    let mut s = hi;
+    while s > 0 {
+        s -= 1;
+        if let Some(e) = re_match_at(prog, slice, s, false, true, true) {
+            if e <= limit {
+                return Some((s, e));
+            }
+        }
+    }
+    None
+}
+
+fn tac_regex_mem(data: &[u8], before: bool, out: &mut dyn Sink) {
+    if data.is_empty() {
+        return;
+    }
+    let prog = unsafe { &*TAC_RE.0.get() };
+    let len = data.len();
+    let mut end_limit = len;
+    let mut max_start = len + 1;
+    if before {
+        let mut region_start: Option<usize> = None;
+        while let Some((s, _e)) = find_prev_re(data, prog, end_limit, max_start) {
+            match region_start {
+                None => out.write(&data[s..len]),
+                Some(rs) => out.write(&data[s..rs]),
+            }
+            region_start = Some(s);
+            end_limit = s;
+            max_start = s;
+            if s == 0 {
+                break;
+            }
+        }
+        match region_start {
+            Some(rs) => out.write(&data[0..rs]),
+            None => out.write(data),
+        }
+    } else {
+        let mut region_end = len;
+        let mut first = true;
+        let mut any = false;
+        while let Some((s, e)) = find_prev_re(data, prog, end_limit, max_start) {
+            any = true;
+            if first {
+                out.write(&data[e..len]);
+                first = false;
+            } else {
+                out.write(&data[e..region_end]);
+            }
+            region_end = e;
+            end_limit = s;
+            max_start = s;
+            if s == 0 {
+                break;
+            }
+        }
+        if any {
+            out.write(&data[0..region_end]);
+        } else {
+            out.write(data);
+        }
+    }
+}
 
 const TAC_HELP: &str =
     "Usage: tac [OPTION]... [FILE]...\nWrite each FILE to standard output, last line first.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --before             attach the separator before instead of after\n  -r, --regex              interpret the separator as a regular expression\n  -s, --separator=STRING   use STRING as the separator instead of newline\n      --help     display this help and exit\n      --version  output version information and exit\n";
@@ -197,7 +352,7 @@ fn diag(out: &mut dyn Sink, msg: &str, name: &[u8], tail: &str) {
     puts(out, "\n");
 }
 
-fn tac_stdin(stdin: &mut Stdin, sep: &[u8], before: bool, out: &mut dyn Sink) -> bool {
+fn tac_stdin(stdin: &mut Stdin, sep: &[u8], before: bool, regex: bool, out: &mut dyn Sink) -> bool {
     let buf = unsafe { &mut *TAC_BUF.0.get() };
     let mut len = 0usize;
     loop {
@@ -214,11 +369,15 @@ fn tac_stdin(stdin: &mut Stdin, sep: &[u8], before: bool, out: &mut dyn Sink) ->
         if n == 0 { break; }
         len += n;
     }
-    tac_mem(&buf[..len], sep, before, out);
+    if regex {
+        tac_regex_mem(&buf[..len], before, out);
+    } else {
+        tac_mem(&buf[..len], sep, before, out);
+    }
     true
 }
 
-fn tac_file(shell: &Shell, name: &[u8], sep: &[u8], before: bool, out: &mut dyn Sink) -> bool {
+fn tac_file(shell: &Shell, name: &[u8], sep: &[u8], before: bool, regex: bool, out: &mut dyn Sink) -> bool {
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(name, &mut abs);
     if n == 0 {
@@ -246,6 +405,45 @@ fn tac_file(shell: &Shell, name: &[u8], sep: &[u8], before: bool, out: &mut dyn 
             return false;
         }
     };
+    if regex {
+        if st.size as usize > TAC_BUF_SIZE {
+            fs::close(fd);
+            puts(out, "tac: ");
+            putb(out, name);
+            puts(out, ": file too large for regex separators (limit 262144 bytes)\n");
+            return false;
+        }
+        let buf = unsafe { &mut *TAC_BUF.0.get() };
+        let mut len = 0usize;
+        let mut ok = true;
+        loop {
+            if len == buf.len() {
+                let mut one = [0u8; 1];
+                if fs::read(fd, &mut one) > 0 {
+                    puts(out, "tac: ");
+                    putb(out, name);
+                    puts(out, ": file too large for regex separators (limit 262144 bytes)\n");
+                    ok = false;
+                }
+                break;
+            }
+            let n = fs::read(fd, &mut buf[len..]);
+            if n < 0 {
+                ok = false;
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            len += n as usize;
+        }
+        fs::close(fd);
+        if !ok {
+            return false;
+        }
+        tac_regex_mem(&buf[..len], before, out);
+        return true;
+    }
     let ok = tac_fd(fd, st.size as usize, sep, before, out);
     fs::close(fd);
     if !ok {
@@ -365,22 +563,39 @@ pub(super) fn cmd_tac(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut
         i += 1;
     }
     if regex {
-        puts(out, "tac: regular expression separators (-r) are not supported\n");
-        return 1;
-    }
-    if sep.len() >= fs::IO_MAX {
+        if sep.is_empty() {
+            puts(out, "tac: separator cannot be empty\n");
+            return 1;
+        }
+        let mut bre = [0u8; 512];
+        let Some(blen) = tac_re_translate(sep, &mut bre) else {
+            puts(out, "tac: regular expression too long\n");
+            return 1;
+        };
+        let dst = unsafe { &mut *TAC_RE.0.get() };
+        if let Err(msg) = compile_re(&bre[..blen], false, false, dst) {
+            puts(out, "tac: ");
+            let b = msg.as_bytes();
+            if !b.is_empty() {
+                out.write(&[b[0].to_ascii_uppercase()]);
+                out.write(&b[1..]);
+            }
+            puts(out, "\n");
+            return 1;
+        }
+    } else if sep.len() >= fs::IO_MAX {
         puts(out, "tac: separator too long (limit 4095 bytes)\n");
         return 1;
     }
     if nops == 0 {
-        return if tac_stdin(stdin, sep, before, out) { 0 } else { 1 };
+        return if tac_stdin(stdin, sep, before, regex, out) { 0 } else { 1 };
     }
     let mut rc = 0;
     for k in 0..nops {
         let name = cmd.argv[ops[k]];
         if name == b"-" {
-            if !tac_stdin(stdin, sep, before, out) { rc = 1; }
-        } else if !tac_file(shell, name, sep, before, out) {
+            if !tac_stdin(stdin, sep, before, regex, out) { rc = 1; }
+        } else if !tac_file(shell, name, sep, before, regex, out) {
             rc = 1;
         }
     }
