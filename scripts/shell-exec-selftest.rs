@@ -1371,6 +1371,7 @@ fn main() {
     test_shell_posix_604_ls(&mut h);
     test_shell_posix_605_find(&mut h);
     test_shell_posix_606_stat(&mut h);
+    test_shell_posix_607_cp_mv_ls(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12160,5 +12161,50 @@ fn test_shell_posix_606_stat(h: &mut Harness) {
         "stat: invalid option -- 'x'\nTry 'stat --help' for more information.\n");
     h.expect_out("stat606.help", "stat --help | head -n 1", "Usage: stat [OPTION]... FILE...\n");
     h.expect_out("stat606.version", "stat --version", "stat (Novus OS nsh) 1.0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_607_cp_mv_ls(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("cp607.setup", "rm -rf /t607; mkdir -p /t607/d /t607/s/sub", 0);
+    h.expect_rc("cp607.write", "cd /t607; echo a > a; echo b > b; echo old > old; echo x > x; echo sf > s/f; echo sg > s/sub/g", 0);
+    h.expect("cp607.n_existing", "cd /t607; cp -n a b; echo rc=$?; cat b", 0, "rc=0\nb\n");
+    h.expect("cp607.n_new", "cd /t607; cp -n a c; echo rc=$?; cat c", 0, "rc=0\na\n");
+    h.expect("cp607.nv_existing", "cd /t607; cp -nv a b; echo rc=$?; cat b", 0, "rc=0\nb\n");
+    h.expect("cp607.v_new", "cd /t607; cp -v a c2; echo rc=$?; cat c2", 0, "'a' -> 'c2'\nrc=0\na\n");
+    h.expect("cp607.long_n", "cd /t607; cp --no-clobber a old; echo rc=$?; cat old", 0, "rc=0\nold\n");
+    h.expect("cp607.long_v", "cd /t607; cp --verbose a c3; echo rc=$?; cat c3", 0, "'a' -> 'c3'\nrc=0\na\n");
+    h.expect("cp607.n_same", "cd /t607; cp -n a a; echo rc=$?; cat a", 0, "rc=0\na\n");
+    h.expect("cp607.nv_same", "cd /t607; cp -nv a a; echo rc=$?; cat a", 0, "rc=0\na\n");
+    h.expect("cp607.nv_into_dir", "cd /t607; cp -nv a d; echo rc=$?; cat d/a", 0, "'a' -> 'd/a'\nrc=0\na\n");
+    h.expect("cp607.nv_skip_dir", "cd /t607; cp -nv a d; echo rc=$?; cat d/a", 0, "rc=0\na\n");
+    h.expect("cp607.rv_new", "cd /t607; cp -rv s e | sort; echo rc=$?; cat e/f; cat e/sub/g", 0,
+        "'s' -> 'e'\n's/f' -> 'e/f'\n's/sub' -> 'e/sub'\n's/sub/g' -> 'e/sub/g'\nrc=0\nsf\nsg\n");
+    h.expect("cp607.rv_into_dir", "cd /t607; cp -rv s e | sort; echo rc=$?; cat e/s/f; cat e/s/sub/g", 0,
+        "'s' -> 'e/s'\n's/f' -> 'e/s/f'\n's/sub' -> 'e/s/sub'\n's/sub/g' -> 'e/s/sub/g'\nrc=0\nsf\nsg\n");
+    h.expect("cp607.rn_skip", "cd /t607; echo changed > s/f; cp -rnv s e; echo rc=$?; cat e/s/f", 0, "rc=0\nsf\n");
+    h.expect("cp607.r_non_dir", "cd /t607; rm -rf plain; echo q > plain; cp -r s plain; echo rc=$?", 0,
+        "cp: cannot overwrite non-directory 'plain' with directory 's'\nrc=1\n");
+    h.expect("mv607.n_existing", "cd /t607; mv -n x old; echo rc=$?; cat old; cat x", 0, "rc=0\nold\nx\n");
+    h.expect("mv607.n_new", "cd /t607; mv -n x y; echo rc=$?; cat y", 0, "rc=0\nx\n");
+    h.expect("mv607.nv_new", "cd /t607; mv -nv y z; echo rc=$?; cat z", 0, "renamed 'y' -> 'z'\nrc=0\nx\n");
+    h.expect("mv607.n_same", "cd /t607; mv -n z z; echo rc=$?; cat z", 0, "rc=0\nx\n");
+    h.expect("mv607.v_into_dir", "cd /t607; mv -v z d; echo rc=$?; cat d/z", 0, "renamed 'z' -> 'd/z'\nrc=0\nx\n");
+    h.expect("mv607.nv_skip_dir", "cd /t607; mv -nv a d; echo rc=$?; cat d/a", 0, "rc=0\na\n");
+    h.expect("mv607.n_missing_existing", "cd /t607; mv -n missing old; echo rc=$?", 0,
+        "mv: cannot stat 'missing': No such file or directory\nrc=1\n");
+    h.expect("mv607.missing_new", "cd /t607; mv missing newone; echo rc=$?", 0,
+        "mv: cannot stat 'missing': No such file or directory\nrc=1\n");
+    h.expect("mv607.long_n", "cd /t607; mv --no-clobber a old; echo rc=$?; cat old", 0, "rc=0\nold\n");
+    h.expect("mv607.long_v", "cd /t607; mv --verbose a target; echo rc=$?; cat target", 0,
+        "renamed 'a' -> 'target'\nrc=0\na\n");
+    h.expect_rc("ls607.setup", "mkdir -p /t607/lr/b/x /t607/lr/a /t607/lr/c", 0);
+    h.expect_rc("ls607.write", "cd /t607/lr; echo z > a/z; echo q > b/q; echo k > b/x/k; echo e > e", 0);
+    h.expect("ls607.r", "cd /t607/lr; ls -1r", 0, "e\nc\nb\na\n");
+    h.expect("ls607.long_reverse", "cd /t607/lr; ls --reverse -1", 0, "e\nc\nb\na\n");
+    h.expect("ls607.Rr", "cd /t607/lr; ls -1Rr", 0,
+        ".:\ne\nc\nb\na\n\n./c:\n\n./b:\nx\nq\n\n./b/x:\nk\n\n./a:\nz\n");
+    h.expect("ls607.ra", "cd /t607/lr; ls -1ar", 0, "e\nc\nb\na\n..\n.\n");
     h.sh = Shell::new(0);
 }

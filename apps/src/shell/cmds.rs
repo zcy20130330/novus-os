@@ -206,7 +206,7 @@ fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
  * descriptor is closed before returning so the recursive walk below starts
  * each level with the whole fd table free. */
 fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
-           human: bool, one: bool, status: &mut i32) {
+           human: bool, one: bool, reverse: bool, status: &mut i32) {
     /* Entries used to come out in whatever order the directory handed them
      * back (creation order on NovusFS), so `ls` of the same directory showed
      * different orders depending on how files had been written. Pick the
@@ -242,10 +242,10 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
             if !all && nb[0] == b'.' {
                 continue;
             }
-            if have_prev && nb <= &prev[..prev_len] {
+            if have_prev && if reverse { nb >= &prev[..prev_len] } else { nb <= &prev[..prev_len] } {
                 continue;
             }
-            if !found || nb < &best[..best_len] {
+            if !found || if reverse { nb > &best[..best_len] } else { nb < &best[..best_len] } {
                 best[..nb.len()].copy_from_slice(nb);
                 best_len = nb.len();
                 best_mode = e.mode;
@@ -304,7 +304,7 @@ const LS_DEPTH_MAX: usize = 6;
  * level down. Dot entries are never followed: "." would make the walk stand
  * still and ".." would climb back into the parent it came from. */
 fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
-           long: bool, human: bool, one: bool, depth: usize, status: &mut i32) {
+           long: bool, human: bool, one: bool, reverse: bool, depth: usize, status: &mut i32) {
     if depth >= LS_DEPTH_MAX {
         puts(out, "ls: ");
         putb(out, disp);
@@ -347,10 +347,10 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
             if nb.is_empty() || nb.len() > 64 {
                 continue;
             }
-            if have_prev && nb <= &prev[..prev_len] {
+            if have_prev && if reverse { nb >= &prev[..prev_len] } else { nb <= &prev[..prev_len] } {
                 continue;
             }
-            if !found || nb < &best[..best_len] {
+            if !found || if reverse { nb > &best[..best_len] } else { nb < &best[..best_len] } {
                 best[..nb.len()].copy_from_slice(nb);
                 best_len = nb.len();
                 found = true;
@@ -403,8 +403,8 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
         putc(out, b'\n');
         putb(out, dpath);
         puts(out, ":\n");
-        ls_list(out, to_str(&full[..fl]), &full[..fl], all, long, human, one, status);
-        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human, one,
+        ls_list(out, to_str(&full[..fl]), &full[..fl], all, long, human, one, reverse, status);
+        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human, one, reverse,
                 depth + 1, status);
     }
 }
@@ -415,6 +415,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut human = false;
     let mut recursive = false;
     let mut one = false;
+    let mut reverse = false;
     let mut list_dirs = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
@@ -436,6 +437,10 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 list_dirs = true;
                 continue;
             }
+            if a == b"--reverse" {
+                reverse = true;
+                continue;
+            }
             if a.starts_with(b"--") {
                 puts(out, "ls: unrecognized option '");
                 putb(out, a);
@@ -449,6 +454,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'h' => human = true,
                     b'R' => recursive = true,
                     b'1' => one = true,
+                    b'r' => reverse = true,
                     b'd' => list_dirs = true,
                     _ => {
                         /* Silently dropping an unknown switch is worse than
@@ -513,9 +519,9 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         putb(out, paths[pi]);
                         puts(out, ":\n");
                     }
-                    ls_list(out, ap, &abs[..n], all, long, human, one, &mut status);
+                    ls_list(out, ap, &abs[..n], all, long, human, one, reverse, &mut status);
                     if recursive {
-                        ls_walk(out, ap, &abs[..n], paths[pi], all, long, human, one, 0,
+                        ls_walk(out, ap, &abs[..n], paths[pi], all, long, human, one, reverse, 0,
                                 &mut status);
                     }
                 } else {
@@ -3845,17 +3851,15 @@ fn path_within(child: &str, parent: &str) -> bool {
 /* `prog` is the command that owns the message: `cp` copies, and `mv` reuses
  * the same walk when a move has to be emulated (cross-mount, or a back end
  * without rename), so a failure there must not be reported as `cp:`. */
-fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
-    if src == dst {
-        puts(out, prog);
-        puts(out, ": '");
-        putb(out, src.as_bytes());
-        puts(out, "' and '");
-        putb(out, dst.as_bytes());
-        puts(out, "' are the same file\n");
-        *status = 1;
-        return;
-    }
+#[derive(Clone, Copy, Default)]
+struct CopyOpts {
+    noclobber: bool,
+    verbose: bool,
+}
+
+fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str,
+             src_disp: &[u8], dst_disp: &[u8], opts: CopyOpts,
+             out: &mut dyn Sink, status: &mut i32) {
     let fd = match fs::open(src, false) {
         Some(f) => f,
         None => {
@@ -3867,6 +3871,26 @@ fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sin
             return;
         }
     };
+    /* GNU cp checks that the source exists even under -n (`cp -n missing
+     * existing` reports the missing source), but an existing destination is
+     * then left untouched and reported as success. The source descriptor is
+     * already open, so close it before returning. Checking -n before the
+     * same-file test also matches `cp -n a a` (success, not an error). */
+    if opts.noclobber && fs::stat(dst).is_some() {
+        fs::close(fd);
+        return;
+    }
+    if src == dst {
+        fs::close(fd);
+        puts(out, prog);
+        puts(out, ": '");
+        putb(out, src.as_bytes());
+        puts(out, "' and '");
+        putb(out, dst.as_bytes());
+        puts(out, "' are the same file\n");
+        *status = 1;
+        return;
+    }
     /* Stream the file through a fixed buffer. This used to read once into a
      * single 4 KiB buffer and write that: `cp` copied the first block of any
      * larger file and reported success, which is silent data loss on a
@@ -3924,25 +3948,56 @@ fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sin
         putb(out, dst.as_bytes());
         putc(out, b'\n');
         let _ = fs::unlink(dst);
+    } else if opts.verbose {
+        putc(out, b'\'');
+        putb(out, src_disp);
+        puts(out, "' -> '");
+        putb(out, dst_disp);
+        puts(out, "'\n");
     }
 }
 
-fn copy_recursive(prog: &str, shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
+fn copy_recursive(prog: &str, shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], opts: CopyOpts, out: &mut dyn Sink, status: &mut i32) {
     match fs::stat(src_ap) {
         None => {
             dir_error(out, prog, src_path, "cannot stat source");
             *status = 1;
         }
         Some(st) if st.mode == fs::MODE_DIR => {
-            if !fs::stat(dst_ap).is_none() {
-                // ok, already exists
-            } else if !fs::mkdir(dst_ap) {
-                puts(out, prog);
-                puts(out, ": cannot create directory: ");
-                putb(out, dst_path);
-                putc(out, b'\n');
-                *status = 1;
-                return;
+            match fs::stat(dst_ap) {
+                Some(dst_st) => {
+                    /* A directory source cannot be merged into a plain file;
+                     * descending would join child names onto that file and
+                     * fail with confusing errors after pretending the
+                     * destination was acceptable. */
+                    if dst_st.mode != fs::MODE_DIR {
+                        puts(out, prog);
+                        puts(out, ": cannot overwrite non-directory '");
+                        putb(out, dst_path);
+                        puts(out, "' with directory '");
+                        putb(out, src_path);
+                        puts(out, "'\n");
+                        *status = 1;
+                        return;
+                    }
+                }
+                None => {
+                    if !fs::mkdir(dst_ap) {
+                        puts(out, prog);
+                        puts(out, ": cannot create directory: ");
+                        putb(out, dst_path);
+                        putc(out, b'\n');
+                        *status = 1;
+                        return;
+                    }
+                    if opts.verbose {
+                        putc(out, b'\'');
+                        putb(out, src_path);
+                        puts(out, "' -> '");
+                        putb(out, dst_path);
+                        puts(out, "'\n");
+                    }
+                }
             }
             let mut index = 0usize;
             loop {
@@ -3976,17 +4031,19 @@ fn copy_recursive(prog: &str, shell: &Shell, src_ap: &str, src_path: &[u8], dst_
                     let mut cdst_abs = [0u8; PATH_MAX];
                     let dn = shell.abs_path(&cdst[..dl], &mut cdst_abs);
                     let dap = to_str(&cdst_abs[..dn]);
-                    copy_recursive(prog, shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
+                    copy_recursive(prog, shell, cap, &csrc[..cl], dap, &cdst[..dl], opts, out, status);
                 }
                 index += 1;
             }
         }
-        Some(_) => copy_file(prog, shell, src_ap, dst_ap, out, status),
+        Some(_) => copy_file(prog, shell, src_ap, dst_ap, src_path, dst_path, opts, out, status),
     }
 }
 
 fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut recursive = false;
+    let mut noclobber = false;
+    let mut verbose = false;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
     let mut opts_done = false;
@@ -3995,8 +4052,12 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         if !opts_done && a == b"--" {
             opts_done = true;
         } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--recursive" {
-                recursive = true;
+            if a == b"--recursive" || a == b"--no-clobber" || a == b"--verbose" {
+                match a[2] {
+                    b'r' => recursive = true,
+                    b'n' => noclobber = true,
+                    _ => verbose = true,
+                }
                 continue;
             }
             if a.starts_with(b"--") {
@@ -4013,6 +4074,8 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                      * "target 'b' is not a directory", so the backup it was
                      * supposed to make silently never happened. */
                     b'r' | b'R' => recursive = true,
+                    b'n' => noclobber = true,
+                    b'v' => verbose = true,
                     b'f' => {} /* cp already replaces the target; accepted */
                     _ => {
                         puts(out, "cp: invalid option -- '");
@@ -4027,6 +4090,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             ac += 1;
         }
     }
+    let copts = CopyOpts { noclobber, verbose };
     if ac < 2 {
         /* One operand names a source that has nowhere to go; GNU says so and
          * repeats it, so the message tells the reader which file was left
@@ -4109,7 +4173,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
                 continue;
             }
-            copy_recursive("cp", shell, sap, args[k], dap_str, dpath, out, &mut status);
+            copy_recursive("cp", shell, sap, args[k], dap_str, dpath, copts, out, &mut status);
         } else {
             /* `cp dir file` used to run the directory through copy_file: the
              * open succeeds, every read fails, an empty destination is
@@ -4123,7 +4187,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
                 continue;
             }
-            copy_file("cp", shell, sap, dap_str, out, &mut status);
+            copy_file("cp", shell, sap, dap_str, args[k], dpath, copts, out, &mut status);
         }
     }
     status
@@ -4146,10 +4210,11 @@ fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out:
         return false;
     }
     let mut bad = 0i32;
+    let copts = CopyOpts::default();
     if is_dir {
-        copy_recursive("mv", shell, src_ap, src_disp, dst_ap, dst_ap.as_bytes(), out, &mut bad);
+        copy_recursive("mv", shell, src_ap, src_disp, dst_ap, dst_ap.as_bytes(), copts, out, &mut bad);
     } else {
-        copy_file("mv", shell, src_ap, dst_ap, out, &mut bad);
+        copy_file("mv", shell, src_ap, dst_ap, src_disp, dst_ap.as_bytes(), copts, out, &mut bad);
     }
     if bad != 0 {
         return false;
@@ -4197,6 +4262,8 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
      * `mv -f a b` counted "-f" as the source and the last name as the
      * destination of a two-source move, then failed with "target 'b' is not
      * a directory" - a move that should have been trivial. */
+    let mut noclobber = false;
+    let mut verbose = false;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
     let mut opts_done = false;
@@ -4205,7 +4272,12 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         if !opts_done && a == b"--" {
             opts_done = true;
         } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--force" {
+            if a == b"--force" || a == b"--no-clobber" || a == b"--verbose" {
+                match a[2] {
+                    b'n' => noclobber = true,
+                    b'v' => verbose = true,
+                    _ => {}
+                }
                 continue;
             }
             if a.starts_with(b"--") {
@@ -4217,10 +4289,12 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             for &f in &a[1..] {
                 match f {
                     b'f' => {} /* rename already replaces the target */
+                    b'n' => noclobber = true,
+                    b'v' => verbose = true,
                     _ => {
-                        /* -i and -n cannot be honoured: there is no prompt
-                         * and rename always overwrites, so accepting them
-                         * would quietly do the opposite of what was asked. */
+                        /* -i cannot be honoured: there is no interactive
+                         * prompt, so accepting it would quietly do the
+                         * opposite of what was asked. */
                         puts(out, "mv: invalid option -- '");
                         putc(out, f);
                         puts(out, "'\n");
@@ -4276,9 +4350,17 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(src, &mut sabs);
         let sap = to_str(&sabs[..sn]);
+        if fs::stat(sap).is_none() {
+            puts(out, "mv: cannot stat '");
+            putb(out, src);
+            puts(out, "': No such file or directory\n");
+            status = 1;
+            continue;
+        }
         // Resolve the target path (into an existing directory, or the literal
         // destination) into a stack buffer so we need no allocation.
         let mut tbuf = [0u8; PATH_MAX];
+        let mut tdisp = [0u8; PATH_MAX];
         let tn = if dest_is_dir {
             /* `dabs` is the destination directory normalized to an absolute
              * path; joining the bare relative name onto `dest` (the old
@@ -4288,9 +4370,31 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         } else {
             shell.abs_path(dest, &mut tbuf)
         };
+        let tdlen = if dest_is_dir {
+            /* The display spelling follows the operand (`mv -v a d1` shows
+             * `d1/a`, not the resolved absolute path). */
+            join_path(dest, source_leaf(src), &mut tdisp)
+        } else {
+            let l = dest.len().min(PATH_MAX);
+            tdisp[..l].copy_from_slice(&dest[..l]);
+            l
+        };
         let target = to_str(&tbuf[..tn]);
+        /* -n: an existing target is left untouched and succeeds, but a
+         * missing source is still diagnosed (the source stat below decides
+         * whether to skip; otherwise the rename error path reports it). */
+        if noclobber && fs::stat(target).is_some() && fs::stat(sap).is_some() {
+            continue;
+        }
         let rc = fs::rename_code(sap, target);
         if rc == 0 {
+            if verbose {
+                puts(out, "renamed '");
+                putb(out, src);
+                puts(out, "' -> '");
+                putb(out, &tdisp[..tdlen]);
+                puts(out, "'\n");
+            }
             continue;
         }
         /* Both of these mean "the rename syscall cannot do it, the move can
@@ -4298,6 +4402,12 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         if rc == sys::SVC_EXDEV || rc == sys::SVC_ENOTSUP {
             if !move_by_copy(shell, sap, src, target, out) {
                 status = 1;
+            } else if verbose {
+                puts(out, "renamed '");
+                putb(out, src);
+                puts(out, "' -> '");
+                putb(out, &tdisp[..tdlen]);
+                puts(out, "'\n");
             }
             continue;
         }
