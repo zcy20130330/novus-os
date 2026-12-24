@@ -1452,6 +1452,51 @@ impl Shell {
         r
     }
 
+    /// Run a command on behalf of `env`: variables are expected to already
+    /// carry the env-modified environment and are restored by the caller.
+    /// Cwd, aliases, positional parameters and option state are isolated so
+    /// `env eval 'cd /'` cannot move the outer shell; the child's `exit`
+    /// status becomes this command's status without ending the outer shell.
+    pub fn run_env_command(
+        &mut self,
+        line: &[u8],
+        out: &mut dyn Sink,
+        stdin: &mut Stdin,
+    ) -> i32 {
+        if self.sdepth >= 3 {
+            return -1;
+        }
+        self.sdepth += 1;
+        let saved_vars = self.vars;
+        let saved_vcount = self.vcount;
+        let saved_aliases = self.aliases;
+        let saved_acount = self.acount;
+        let saved_cwd = self.cwd;
+        let saved_cwd_len = self.cwd_len;
+        let saved_pos = self.pos;
+        let saved_pos_len = self.pos_len;
+        let saved_pcount = self.pcount;
+        let outer_exit = self.exit_code.take();
+        self.trace_depth += 1;
+        let mut r = self.run_line_inherit(line, out, stdin);
+        if let Some(c) = self.exit_code.take() {
+            r = c;
+        }
+        self.exit_code = outer_exit;
+        self.vars = saved_vars;
+        self.vcount = saved_vcount;
+        self.aliases = saved_aliases;
+        self.acount = saved_acount;
+        self.cwd = saved_cwd;
+        self.cwd_len = saved_cwd_len;
+        self.pos = saved_pos;
+        self.pos_len = saved_pos_len;
+        self.pcount = saved_pcount;
+        self.trace_depth -= 1;
+        self.sdepth -= 1;
+        r
+    }
+
     /// Run one `;`-/`&&`/`||`-separated statement, which may be a pipeline of
     /// `|`-separated commands. `inh` supplies the input of the first stage
     /// when the caller already has one (alias expansion inside a pipeline).

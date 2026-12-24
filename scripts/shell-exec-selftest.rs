@@ -1407,6 +1407,7 @@ fn main() {
     test_shell_posix_608_target_ln(&mut h);
     test_shell_posix_609_date_find(&mut h);
     test_shell_posix_610_ls(&mut h);
+    test_shell_posix_611_env_posix(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12373,6 +12374,63 @@ fn test_shell_posix_609_date_find(h: &mut Harness) {
     h.expect_out("find609.print0_list", &format!("{rel}find d -name '*.md' -print0 | tr '\\0' '\\n'"), "d/b.md\n");
     h.expect_out("find609.file_not_empty", &format!("{rel}find d/a.txt -not -empty"), "d/a.txt\n");
     h.expect_out("find609.file_empty", &format!("{rel}find d/a.txt -empty"), "");
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_611_env_posix(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* env: options, assignments, command execution and isolation. */
+    h.expect_out("env611.ignore", "env -i PATH=/bin echo hi", "hi\n");
+    h.expect_out("env611.ignore_dash", "env -i - A=1 env | sort", "A=1\n");
+    h.expect_out("env611.assign_print", "env -i A=1 B='x y' env | sort", "A=1\nB=x y\n");
+    h.expect_out("env611.unset", "env -u HOME env | grep -c '^HOME='; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("env611.unset_joined", "env -uHOME env | grep -c '^HOME='; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("env611.unset_long_eq", "env --unset=HOME env | grep -c '^HOME='; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("env611.unset_long_sep", "env --unset HOME env | grep -c '^HOME='; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("env611.nested", "env -i A=1 env -i B=2 env | sort", "B=2\n");
+    h.expect_out("env611.dashdash", "env -- FOO=bar echo yo", "yo\n");
+    h.expect_out("env611.null", "env -i A=1 B=2 env -0 | od -An -tx1", " 41 3d 31 00 42 3d 32 00\n");
+    h.expect_out("env611.quoted_arg", "env FOO='a b' echo ok", "ok\n");
+    h.expect_out("env611.bad_opt", "env -q; echo rc=$?",
+        "env: invalid option -- 'q'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("env611.missing_u", "env -u; echo rc=$?", "env: option requires an argument -- 'u'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("env611.missing_unset", "env --unset; echo rc=$?",
+        "env: option '--unset' requires an argument\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("env611.isolation", "env FOO=bar eval 'echo $FOO'; echo [$FOO]", "bar\n[]\n");
+    h.expect_out("env611.child_exit", "env FOO=bar eval 'exit 7'; echo rc=$?; echo alive",
+        "rc=7\nalive\n");
+    /* test -r/-w/-x: session-granted read/write, directories traversable. */
+    h.expect_rc("test611.mk", "mkdir -p /t611/d; printf x > /t611/f", 0);
+    h.expect_out("test611.r_file", "test -r /t611/f; echo $?", "0\n");
+    h.expect_out("test611.w_file", "test -w /t611/f; echo $?", "0\n");
+    h.expect_out("test611.x_file", "test -x /t611/f; echo $?", "1\n");
+    h.expect_out("test611.r_dir", "test -r /t611/d; echo $?", "0\n");
+    h.expect_out("test611.w_dir", "test -w /t611/d; echo $?", "0\n");
+    h.expect_out("test611.x_dir", "test -x /t611/d; echo $?", "0\n");
+    h.expect_out("test611.missing", "test -r /t611/no; echo $?; test -w /t611/no; echo $?; test -x /t611/no; echo $?",
+        "1\n1\n1\n");
+    h.expect_out("test611.not_x", "test ! -x /t611/f; echo $?", "0\n");
+    /* sort: obsolete +POS/-POS key syntax with local flags. */
+    h.expect_out("sort611.plus1", "printf 'b 3\na 10\nc 2\na 1\n' | sort +1",
+        "a 1\na 10\nc 2\nb 3\n");
+    h.expect_out("sort611.plus1_end2", "printf 'b 3 z\na 10 y\nc 2 x\n' | sort +1 -2",
+        "a 10 y\nc 2 x\nb 3 z\n");
+    h.expect_out("sort611.plus1_end3", "printf 'b 3 z\na 10 y\nc 2 x\n' | sort +1 -3",
+        "a 10 y\nc 2 x\nb 3 z\n");
+    h.expect_out("sort611.end_reverse", "printf 'b 3 z\na 10 y\nc 2 x\n' | sort +1 -2r",
+        "b 3 z\nc 2 x\na 10 y\n");
+    h.expect_out("sort611.start_reverse", "printf 'b 3 z\na 10 y\nc 2 x\n' | sort +0 -1r",
+        "c 2 x\nb 3 z\na 10 y\n");
+    h.expect_out("sort611.plus_flag", "printf 'b 3 z\na 10 y\nc 2 x\n' | sort +1r",
+        "b 3 z\nc 2 x\na 10 y\n");
+    h.expect_out("sort611.numeric", "printf '3\n10\n2\n' | sort +0 -1n",
+        "2\n3\n10\n");
+    /* df: -h is accepted (sizes already human-readable), unknown options still rejected. */
+    h.expect_out("df611.h_header", "df -h | head -n 1", "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
+    h.expect_out("df611.unknown", "df -Q; echo rc=$?",
+        "df: unsupported option: -Q\nrc=2\n");
     h.sh = Shell::new(0);
 }
 

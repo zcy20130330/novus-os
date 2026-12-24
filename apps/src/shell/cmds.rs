@@ -5310,7 +5310,9 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     status
 }
 
-fn cmd_env(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+const ENV_LINE_MAX: usize = 1024;
+
+fn env_print_vars(shell: &Shell, out: &mut dyn Sink, null: bool) {
     /* `vars` is a fixed VAR_MAX-slot array; only the first `vcount` slots
      * hold variables. Iterating the whole array printed every unused slot as
      * a bare "=" line, so plain `env` (and `export` with no arguments)
@@ -5322,9 +5324,209 @@ fn cmd_env(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
         putb(out, &v.name[..v.nlen]);
         putc(out, b'=');
         putb(out, &v.val[..v.vlen]);
-        putc(out, b'\n');
+        putc(out, if null { 0 } else { b'\n' });
     }
-    0
+}
+
+fn env_arg_plain(arg: &[u8]) -> bool {
+    !arg.is_empty() && arg.iter().all(|&c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, b'_' | b'/' | b'.' | b':' | b'=' | b'+' | b'-' | b',' | b'@' | b'%')
+    })
+}
+
+/// Append one argument to the reconstructed command line in a form that the
+/// nsh tokenizer reads back as exactly the same bytes. Plain path/flag words
+/// stay readable; anything else is single-quoted and an embedded quote uses
+/// the standard `'\''` splice.
+fn env_put_quoted(line: &mut [u8], n: &mut usize, arg: &[u8]) -> bool {
+    if env_arg_plain(arg) {
+        if *n + arg.len() > line.len() {
+            return false;
+        }
+        line[*n..*n + arg.len()].copy_from_slice(arg);
+        *n += arg.len();
+        return true;
+    }
+    let mut need = 2usize;
+    for &c in arg {
+        need += if c == b'\'' { 4 } else { 1 };
+    }
+    if *n + need > line.len() {
+        return false;
+    }
+    line[*n] = b'\'';
+    *n += 1;
+    for &c in arg {
+        if c == b'\'' {
+            line[*n..*n + 4].copy_from_slice(b"'\\''");
+            *n += 4;
+        } else {
+            line[*n] = c;
+            *n += 1;
+        }
+    }
+    line[*n] = b'\'';
+    *n += 1;
+    true
+}
+
+fn env_assign_split(a: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut eq = None;
+    for (i, &b) in a.iter().enumerate() {
+        if b == b'=' {
+            eq = Some(i);
+            break;
+        }
+    }
+    let p = eq?;
+    if p == 0 {
+        return None;
+    }
+    let name = &a[..p];
+    if !(name[0] == b'_' || name[0].is_ascii_alphabetic()) {
+        return None;
+    }
+    if !name[1..].iter().all(|&c| c == b'_' || c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((name, &a[p + 1..]))
+}
+
+fn env_die_125(out: &mut dyn Sink, msg: &str) -> i32 {
+    puts(out, msg);
+    puts(out, "\nTry 'env --help' for more information.\n");
+    125
+}
+
+/// `env [-i] [-u NAME] [-0] [--] [NAME=VALUE ...] [COMMAND [ARG ...]]`:
+/// print the environment or run COMMAND against a temporary environment.
+/// Before this batch `env` ignored every argument and always printed the
+/// shell's variables, so `env FOO=bar cmd`, `env -i`, `env -u PATH` and
+/// `env -0` all did the wrong thing.
+fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut clear = false;
+    let mut null = false;
+    let mut unsets: [&[u8]; 16] = [&[]; 16];
+    let mut unset_n = 0usize;
+    let mut assigns: [(&[u8], &[u8]); MAX_ARGS] = [(&[], &[]); MAX_ARGS];
+    let mut assign_n = 0usize;
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && (a == b"-i" || a == b"--ignore-environment" || a == b"-") {
+            clear = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && (a == b"-0" || a == b"--null") {
+            null = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && (a == b"-u" || a == b"--unset") {
+            if k + 1 >= cmd.argc {
+                if a == b"-u" {
+                    return env_die_125(out, "env: option requires an argument -- 'u'");
+                }
+                return env_die_125(out, "env: option '--unset' requires an argument");
+            }
+            k += 1;
+            if unset_n < unsets.len() {
+                unsets[unset_n] = cmd.argv[k];
+                unset_n += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'u' {
+            if unset_n < unsets.len() {
+                unsets[unset_n] = &a[2..];
+                unset_n += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.starts_with(b"--unset=") {
+            if unset_n < unsets.len() {
+                unsets[unset_n] = &a[b"--unset=".len()..];
+                unset_n += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.starts_with(b"--") {
+                puts(out, "env: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\nTry 'env --help' for more information.\n");
+                return 125;
+            }
+            puts(out, "env: invalid option -- '");
+            putc(out, a[1]);
+            puts(out, "'\nTry 'env --help' for more information.\n");
+            return 125;
+        }
+        if let Some(pair) = env_assign_split(a) {
+            if assign_n < assigns.len() {
+                assigns[assign_n] = pair;
+                assign_n += 1;
+            }
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    let saved_vars = shell.vars;
+    let saved_vcount = shell.vcount;
+    if clear {
+        shell.vcount = 0;
+    }
+    for i in 0..unset_n {
+        shell.del_var(unsets[i]);
+    }
+    for i in 0..assign_n {
+        shell.set_var(assigns[i].0, assigns[i].1);
+    }
+    if k >= cmd.argc {
+        env_print_vars(shell, out, null);
+        shell.vars = saved_vars;
+        shell.vcount = saved_vcount;
+        return 0;
+    }
+    let mut line = [0u8; ENV_LINE_MAX];
+    let mut n = 0usize;
+    let mut ok = true;
+    for i in k..cmd.argc {
+        if i > k {
+            if n >= ENV_LINE_MAX {
+                ok = false;
+                break;
+            }
+            line[n] = b' ';
+            n += 1;
+        }
+        if !env_put_quoted(&mut line, &mut n, cmd.argv[i]) {
+            ok = false;
+            break;
+        }
+    }
+    let rc = if !ok {
+        puts(out, "env: command too long\n");
+        2
+    } else {
+        let r = shell.run_env_command(&line[..n], out, stdin);
+        if r < 0 { puts(out, "env: nesting too deep\n"); 1 } else { r }
+    };
+    shell.vars = saved_vars;
+    shell.vcount = saved_vcount;
+    rc
 }
 
 fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -9659,10 +9861,22 @@ fn put_space(out: &mut dyn Sink, bytes: u64, width: usize) {
 /// silently reporting the root disk.
 fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut status = 0i32;
+    let mut operands = 0usize;
+    let mut end_opts = false;
     if cmd.argc > 1 {
         for i in 1..cmd.argc {
             let raw = cmd.argv[i];
-            if raw.first() == Some(&b'-') && raw.len() > 1 {
+            /* Sizes are already printed in human units (K/M/G); accept the
+             * standard -h/--human-readable spelling rather than failing. */
+            if !end_opts && (raw == b"-h" || raw == b"--human-readable") {
+                continue;
+            }
+            if !end_opts && raw == b"--" {
+                end_opts = true;
+                continue;
+            }
+            operands += 1;
+            if !end_opts && raw.first() == Some(&b'-') && raw.len() > 1 {
                 puts(out, "df: unsupported option: ");
                 putb(out, raw);
                 puts(out, "\n");
@@ -9693,7 +9907,9 @@ fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 }
             }
         }
-        return status;
+        if operands > 0 {
+            return status;
+        }
     }
 
     puts(out, "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
@@ -10400,7 +10616,8 @@ fn shell_opt_set(shell: &mut Shell, name: &[u8], on: bool) -> bool {
 /// (an empty value still counts) and accepts `$1`-style positional indexes
 /// (`0` is always set, a `+` sign and leading zeroes are accepted).
 fn test_is_unary(op: &[u8]) -> bool {
-    matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o" | b"-v")
+    matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o" | b"-v"
+        | b"-r" | b"-w" | b"-x")
 }
 
 /// Binary operators (`=`/`==`/`!=`/`<`/`>` are byte-wise string compares;
@@ -10479,7 +10696,7 @@ fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
         b"-z" => arg.is_empty(),
         b"-o" => shell_opt_get(shell, arg).unwrap_or(false),
         b"-v" => test_var_is_set(shell, arg),
-        b"-e" | b"-a" | b"-f" | b"-d" | b"-s" => {
+        b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-r" | b"-w" | b"-x" => {
             /* An empty pathname never names a file; abs_path("") would
              * otherwise fold it to the current directory and make
              * `test -d ""` falsely succeed. */
@@ -10497,6 +10714,13 @@ fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
                      * behaviour instead of claiming every directory is
                      * empty. */
                     b"-s" => st.size > 0 || st.mode == fs::MODE_DIR,
+                    /* NovusFS has no per-file mode bits: readability and
+                     * writability are governed by the session, so an entry
+                     * the session can stat is readable and writable. There
+                     * is no execute bit either; only directories support
+                     * traversal, which is what -x tests. */
+                    b"-r" | b"-w" => true,
+                    b"-x" => st.mode == fs::MODE_DIR,
                     _ => true,
                 },
                 None => false,

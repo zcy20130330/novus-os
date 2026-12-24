@@ -675,6 +675,63 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
     while i < cmd.argc {
         let a = cmd.argv[i];
         i += 1;
+        /* Obsolete POSIX key syntax: `+N` starts at zero-based field N and
+         * an immediately following `-M` ends at zero-based field M. Convert
+         * to the equivalent -k spec (holes shift fields by one, and the end
+         * position M is inclusive field M in -k's one-based numbering). */
+        if !literal && a.len() > 1 && a[0] == b'+' && a[1].is_ascii_digit() {
+            let mut pos = 1usize;
+            let n = match parse_decimal_u32(&a, &mut pos) {
+                Some(v) if v < 1_000_000 => v,
+                _ => {
+                    key_err_spec(out, "invalid field specification", &a[1..]);
+                    return None;
+                }
+            };
+            let mut key = KeySpec {
+                whole: false,
+                sf: n + 1,
+                sc: 1,
+                ef: 0,
+                ec: 0,
+                local: Flags::empty(),
+                has_local: false,
+            };
+            let mut any = false;
+            if !parse_key_letters(&a, &mut pos, &mut key.local, &mut any) || pos != a.len() {
+                key_err_spec(out, "invalid field specification", &a[1..]);
+                return None;
+            }
+            key.has_local = any;
+            if i < cmd.argc {
+                let b = cmd.argv[i];
+                if b.len() > 1 && b[0] == b'-' && b[1].is_ascii_digit() {
+                    let mut pos2 = 1usize;
+                    match parse_decimal_u32(&b, &mut pos2) {
+                        Some(m) if m < 1_000_000 => {
+                            if !parse_key_letters(&b, &mut pos2, &mut key.local, &mut any) || pos2 != b.len() {
+                                key_err_spec(out, "invalid field specification", &b[1..]);
+                                return None;
+                            }
+                            key.has_local = any;
+                            key.ef = m;
+                            i += 1;
+                        }
+                        _ => {
+                            key_err_spec(out, "invalid field specification", &b[1..]);
+                            return None;
+                        }
+                    }
+                }
+            }
+            if p.nkeys >= MAX_KEYS {
+                puts(out, "sort: too many keys\n");
+                return None;
+            }
+            p.keys[p.nkeys] = key;
+            p.nkeys += 1;
+            continue;
+        }
         if literal || a == b"-" || a.len() == 0 || a[0] != b'-' {
             if p.nops >= MAX_ARGS {
                 puts(out, "sort: too many operands\n");
