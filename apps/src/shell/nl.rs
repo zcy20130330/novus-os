@@ -153,7 +153,8 @@ fn parse_i64(v: &[u8]) -> Option<i64> {
     Some(if neg { -n } else { n })
 }
 
-fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
+/// 0 = ok, 1 = usage error (prints Try 'nl --help'), 2 = fatal plain error.
+fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> u8 {
     let idx = match which {
         b'b' => 0usize,
         b'h' => 1,
@@ -166,7 +167,7 @@ fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
         let pat = &v[1..];
         if pat.len() > PAT_CAP {
             puts(out, "nl: Invalid regular expression\n");
-            return false;
+            return 2;
         }
         o.pat[idx][..pat.len()].copy_from_slice(pat);
         o.plen[idx] = pat.len();
@@ -174,7 +175,7 @@ fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
         if !pat.is_empty() {
             if compile_re(pat, false, false, re_ptr(idx)).is_err() {
                 puts(out, "nl: Invalid regular expression\n");
-                return false;
+                return 2;
             }
         }
         match idx {
@@ -182,15 +183,17 @@ fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
             1 => o.header = b'p',
             _ => o.footer = b'p',
         }
-        return true;
+        return 0;
     }
-    if v.len() == 1 && (v[0] == b'a' || v[0] == b't' || v[0] == b'n') {
+    /* GNU nl inspects only the first byte of the a/t/n styles; trailing
+     * characters are accepted and ignored (`-b aZ` behaves like `-b a`). */
+    if !v.is_empty() && (v[0] == b'a' || v[0] == b't' || v[0] == b'n') {
         match which {
             b'b' => o.body = v[0],
             b'h' => o.header = v[0],
             _ => o.footer = v[0],
         }
-        return true;
+        return 0;
     }
     puts(out, "nl: invalid ");
     match which {
@@ -200,10 +203,10 @@ fn set_style(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
     }
     putb(out, v);
     puts(out, "'\n");
-    false
+    1
 }
 
-fn set_fmt(o: &mut Opts, v: &[u8], out: &mut dyn Sink) -> bool {
+fn set_fmt(o: &mut Opts, v: &[u8], out: &mut dyn Sink) -> u8 {
     if v == b"ln" {
         o.fmt = Fmt::Left;
     } else if v == b"rn" {
@@ -214,9 +217,9 @@ fn set_fmt(o: &mut Opts, v: &[u8], out: &mut dyn Sink) -> bool {
         puts(out, "nl: invalid line numbering format: '");
         putb(out, v);
         puts(out, "'\n");
-        return false;
+        return 1;
     }
-    true
+    0
 }
 
 fn num_field_name(which: u8) -> &'static str {
@@ -228,7 +231,7 @@ fn num_field_name(which: u8) -> &'static str {
     }
 }
 
-fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
+fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> u8 {
     let parsed = parse_i64(v);
     if parsed.is_none() {
         puts(out, "nl: ");
@@ -247,7 +250,7 @@ fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
             puts(out, ": Numerical result out of range");
         }
         puts(out, "\n");
-        return false;
+        return 2;
     }
     let n = parsed.unwrap();
     match which {
@@ -256,7 +259,7 @@ fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
                 puts(out, "nl: invalid line number increment: '");
                 putb(out, v);
                 puts(out, "': Numerical result out of range\n");
-                return false;
+                return 2;
             }
             o.inc = n;
         }
@@ -266,7 +269,7 @@ fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
                 puts(out, "nl: invalid line number of blank lines: '");
                 putb(out, v);
                 puts(out, "': Numerical result out of range\n");
-                return false;
+                return 2;
             }
             o.join = n as usize;
         }
@@ -275,12 +278,12 @@ fn set_num(o: &mut Opts, which: u8, v: &[u8], out: &mut dyn Sink) -> bool {
                 puts(out, "nl: invalid line number field width: '");
                 putb(out, v);
                 puts(out, "': Numerical result out of range\n");
-                return false;
+                return 2;
             }
             o.width = n as usize;
         }
     }
-    true
+    0
 }
 
 fn set_sep(o: &mut Opts, v: &[u8]) {
@@ -670,6 +673,7 @@ pub(super) fn cmd_nl(
     let mut files: [&[u8]; 16] = [b""; 16];
     let mut nfiles = 0usize;
     let mut only_operands = false;
+    let mut parse_err = false;
     let mut i = 1usize;
 
     while i < cmd.argc {
@@ -709,8 +713,9 @@ pub(super) fn cmd_nl(
                 puts(out, "nl: unrecognized option '");
                 putb(out, a);
                 puts(out, "'\n");
-                out.write(NL_TRY);
-                return 1;
+                parse_err = true;
+                i += 1;
+                continue;
             }
             if count > 1 {
                 puts(out, "nl: option '");
@@ -724,16 +729,18 @@ pub(super) fn cmd_nl(
                     }
                 }
                 puts(out, "\n");
-                out.write(NL_TRY);
-                return 1;
+                parse_err = true;
+                i += 1;
+                continue;
             }
             let (canonical, which, needs_val) = found.unwrap();
             if !needs_val && eq.is_some() {
                 puts(out, "nl: option '--");
                 putb(out, canonical);
                 puts(out, "' doesn't allow an argument\n");
-                out.write(NL_TRY);
-                return 1;
+                parse_err = true;
+                i += 1;
+                continue;
             }
             if which == b'?' {
                 out.write(NL_HELP);
@@ -751,15 +758,17 @@ pub(super) fn cmd_nl(
                             puts(out, "nl: option '--");
                             putb(out, canonical);
                             puts(out, "' requires an argument\n");
-                            out.write(NL_TRY);
-                            return 1;
+                            parse_err = true;
+                            break;
                         }
                         i += 1;
                         cmd.argv[i]
                     }
                 };
-                if !apply_opt(&mut o, which, val, out) {
-                    return 1;
+                match apply_opt(&mut o, which, val, out) {
+                    0 => {}
+                    1 => parse_err = true,
+                    _ => return 1,
                 }
             } else {
                 o.no_renumber = true;
@@ -784,14 +793,16 @@ pub(super) fn cmd_nl(
                                 puts(out, "nl: option requires an argument -- '");
                                 out.write(&[ch]);
                                 puts(out, "'\n");
-                                out.write(NL_TRY);
-                                return 1;
+                                parse_err = true;
+                                break;
                             }
                             i += 1;
                             cmd.argv[i]
                         };
-                        if !apply_opt(&mut o, ch, val, out) {
-                            return 1;
+                        match apply_opt(&mut o, ch, val, out) {
+                            0 => {}
+                            1 => parse_err = true,
+                            _ => return 1,
                         }
                         j = a.len();
                     }
@@ -799,8 +810,8 @@ pub(super) fn cmd_nl(
                         puts(out, "nl: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(NL_TRY);
-                        return 1;
+                        parse_err = true;
+                        j += 1;
                     }
                 }
             }
@@ -814,6 +825,11 @@ pub(super) fn cmd_nl(
         files[nfiles] = a;
         nfiles += 1;
         i += 1;
+    }
+
+    if parse_err {
+        out.write(NL_TRY);
+        return 1;
     }
 
     let mut c = Counter { next: o.start, section: 0, blank_run: 0 };
@@ -884,19 +900,19 @@ pub(super) fn cmd_nl(
     rc
 }
 
-fn apply_opt(o: &mut Opts, which: u8, val: &[u8], out: &mut dyn Sink) -> bool {
+fn apply_opt(o: &mut Opts, which: u8, val: &[u8], out: &mut dyn Sink) -> u8 {
     match which {
         b'b' | b'h' | b'f' => set_style(o, which, val, out),
         b'd' => {
             set_delim(o, val);
-            true
+            0
         }
         b'i' | b'l' | b'v' | b'w' => set_num(o, which, val, out),
         b'n' => set_fmt(o, val, out),
         b's' => {
             set_sep(o, val);
-            true
+            0
         }
-        _ => true,
+        _ => 0,
     }
 }
