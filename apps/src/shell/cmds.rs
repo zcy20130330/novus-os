@@ -464,6 +464,11 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let mut status = 0;
     for pi in 0..pc {
+        if paths[pi].is_empty() {
+            puts(out, "ls: : no such file or directory\n");
+            status = 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(paths[pi], &mut abs);
         if n == 0 {
@@ -655,6 +660,15 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut status = 0;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
+        /* An empty pathname is not the current directory. abs_path("") folds
+         * to cwd, which made `cat ''` report "is a directory" and `stat ''`
+         * print the cwd metadata with status 0. POSIX empty paths do not
+         * name any file. */
+        if a.is_empty() {
+            puts(out, "cat: : no such file\n");
+            status = 1;
+            continue;
+        }
         let mut absp = [0u8; PATH_MAX];
         let an = shell.abs_path(a, &mut absp);
         let ap = to_str(&absp[..an]);
@@ -2973,6 +2987,11 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     }
     let mut status = 0;
     for pi in 0..pc {
+        if paths[pi].is_empty() {
+            puts(out, "mkdir: cannot create directory: \n");
+            status = 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(paths[pi], &mut abs);
         if n == 0 {
@@ -3299,6 +3318,13 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let mut status = 0;
     for pi in 0..pc {
+        if paths[pi].is_empty() {
+            if !force {
+                puts(out, "rm: cannot remove: : no such file or directory\n");
+                status = 1;
+            }
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(paths[pi], &mut abs);
         if n == 0 {
@@ -3443,6 +3469,11 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     let mut status = 0;
     for pi in 0..pc {
         let mut arg = paths[pi];
+        if arg.is_empty() {
+            puts(out, "rmdir: failed to remove '': not found\n");
+            status = 1;
+            continue;
+        }
         loop {
             if arg == b"." || arg == b".." {
                 puts(out, "rmdir: refusing to remove '.' or '..' directory: skipping ");
@@ -3717,6 +3748,10 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         return 1;
     }
     let dest = args[ac - 1];
+    if dest.is_empty() {
+        puts(out, "cp: cannot create: \n");
+        return 1;
+    }
     let mut dabs = [0u8; PATH_MAX];
     let dn = shell.abs_path(dest, &mut dabs);
     let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
@@ -3734,6 +3769,11 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let mut status = 0;
     for k in 0..ac - 1 {
+        if args[k].is_empty() {
+            puts(out, "cp: cannot open for read: \n");
+            status = 1;
+            continue;
+        }
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(args[k], &mut sabs);
         let sap = to_str(&sabs[..sn]);
@@ -3839,6 +3879,10 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         puts(out, "usage: ln <file> <new-name> (NovusFS hard link)\n");
         return 2;
     }
+    if cmd.argv[1].is_empty() || cmd.argv[2].is_empty() {
+        puts(out, "ln: error\n");
+        return 1;
+    }
     let mut from = [0u8; PATH_MAX];
     let mut to = [0u8; PATH_MAX];
     let f = shell.abs_path(cmd.argv[1], &mut from);
@@ -3910,6 +3954,10 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         return 1;
     }
     let dest = args[ac - 1];
+    if dest.is_empty() {
+        puts(out, "mv: cannot move '': no such file or directory\n");
+        return 1;
+    }
     let mut dabs = [0u8; PATH_MAX];
     let dn = shell.abs_path(dest, &mut dabs);
     let dap = to_str(&dabs[..dn]);
@@ -3927,6 +3975,11 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut status = 0;
     for k in 0..ac - 1 {
         let src = args[k];
+        if src.is_empty() {
+            puts(out, "mv: cannot move '': no such file or directory\n");
+            status = 1;
+            continue;
+        }
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(src, &mut sabs);
         let sap = to_str(&sabs[..sn]);
@@ -4053,6 +4106,11 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     let mut status = 0;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
+        if a.is_empty() {
+            puts(out, "stat: cannot stat ''\n");
+            status = 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
@@ -5223,6 +5281,11 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     let mut status = 0;
     for pi in 0..pc {
         let a = paths[pi];
+        if a.is_empty() {
+            puts(out, "touch: cannot touch ''\n");
+            status = 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
@@ -5538,6 +5601,9 @@ fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel, stdin: &
                 continue;
             }
             let a = cmd.argv[k];
+            if a.is_empty() {
+                continue;
+            }
             if a == b"-" {
                 if let Some(sz) = wc_stdin_regular_size(stdin) {
                     regular_total = regular_total.saturating_add(sz);
@@ -6148,6 +6214,15 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
          * successful opens: `wc missing f` still totals f, and two missing
          * operands print a zero total. */
         files += 1;
+        /* GNU diagnoses an empty operand as an invalid zero-length file name
+         * and emits no count row for it. Before, an empty path was normalized
+         * to the current directory, so `wc -c ""` reported a directory row
+         * and padded the total to seven columns. */
+        if a.is_empty() {
+            puts(out, "wc: invalid zero-length file name\n");
+            status = 1;
+            continue;
+        }
         /* `cat log | wc -` is how everyone spells "count what came down the
          * pipe"; the "-" used to be opened as a file and answered
          * "wc: -: no such file" with exit 1. */

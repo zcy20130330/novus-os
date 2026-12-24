@@ -1586,6 +1586,9 @@ impl Shell {
                          * /dev tree, so the conventional name is honoured
                          * here instead of failing to open. */
                         *saved_stdin = Some(core::mem::replace(stdin, Stdin::new()));
+                    } else if path.is_empty() {
+                        out.write(b"nsh: cannot open: \n");
+                        return (neg_status(1, negate), true);
                     } else {
                         match self.open_input(path) {
                             Some(fd) => {
@@ -1609,6 +1612,10 @@ impl Shell {
             if is_last && cmd.redir_out.is_some() {
                 /* Stream straight into the file. A missing target is reported
                  * here instead of being swallowed as an empty write_file. */
+                if cmd.redir_out.unwrap().is_empty() {
+                    out.write(b"nsh: redirect: cannot open \n");
+                    return (neg_status(1, negate), true);
+                }
                 let mut abs = [0u8; PATH_MAX];
                 let an = self.abs_path(cmd.redir_out.unwrap(), &mut abs);
                 if an == 0 {

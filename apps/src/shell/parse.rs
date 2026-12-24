@@ -494,10 +494,24 @@ fn finish_word(
         *wlen = 0;
         *saw_quote = false;
     } else {
-        /* `echo a "" b` must keep the middle field: an empty word that came
-         * from quotes is still an argument, and dropping it silently shifted
-         * every following argument one slot left. */
-        if *saw_quote && *redir_mode == 0 && *argc < MAX_ARGS {
+        /* An empty redirection target is still a target: `> ""` or `> $unset`
+         * used to clear redir_mode and silently run the command with stdout
+         * unchanged, creating no file and reporting success. Record the empty
+         * path so the statement runner refuses it like any other bad target. */
+        if *redir_mode != 0 {
+            let o = push_bytes(scratch, spos, b"");
+            match *redir_mode {
+                1 => *in_off = Some(o),
+                2 | 3 => {
+                    *out_off = Some(o);
+                    *append_flag = *redir_mode == 3;
+                }
+                _ => {}
+            }
+        } else if *saw_quote && *argc < MAX_ARGS {
+            /* `echo a "" b` must keep the middle field: an empty word that came
+             * from quotes is still an argument, and dropping it silently shifted
+             * every following argument one slot left. */
             offs[*argc] = push_bytes(scratch, spos, b"");
             *argc += 1;
         }

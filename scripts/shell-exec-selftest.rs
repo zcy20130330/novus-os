@@ -1637,6 +1637,23 @@ fn test_redir_pipe(h: &mut Harness) {
     h.expect_out("subst.strip_all_nl", "x=$(printf 'a\\n\\n'); printf '<%s>' \"$x\"", "<a>");
     h.expect_out("subst.strip_only_nl", "x=$(printf '\\n\\n'); printf '<%s>' \"$x\"", "<>");
     h.expect_out("subst.keep_inner_nl", "x=$(printf 'a\\nb\\n\\n'); printf '<%s>' \"$x\"", "<a\nb>");
+    h.expect("redir.out_empty", "printf x > ''; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
+    h.expect("redir.out_empty_var", "unset x; printf x > \"$x\"; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
+    h.expect("redir.out_empty_bare_var", "unset x; printf x > $x; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
+    h.expect("redir.append_empty", "printf x >> ''; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
+    h.expect("redir.in_empty", "cat < ''; echo rc=$?", 0, "nsh: cannot open: \nrc=1\n");
+    h.expect("emptypath.cat", "cat ''; echo rc=$?", 0, "cat: : no such file\nrc=1\n");
+    h.expect("emptypath.ls", "ls ''; echo rc=$?", 0, "ls: : no such file or directory\nrc=1\n");
+    h.expect("emptypath.stat", "stat ''; echo rc=$?", 0, "stat: cannot stat ''\nrc=1\n");
+    h.expect("emptypath.rm", "rm ''; echo rc=$?", 0, "rm: cannot remove: : no such file or directory\nrc=1\n");
+    h.expect("emptypath.rmdir", "rmdir ''; echo rc=$?", 0, "rmdir: failed to remove '': not found\nrc=1\n");
+    h.expect("emptypath.cp_src", "cp '' /ep583b; echo rc=$?", 0, "cp: cannot open for read: \nrc=1\n");
+    h.expect("emptypath.cp_dst", "printf x > /ep583a; cp /ep583a ''; echo rc=$?", 0, "cp: cannot create: \nrc=1\n");
+    h.expect("emptypath.mv_src", "mv '' /ep583b; echo rc=$?", 0, "mv: cannot move '': no such file or directory\nrc=1\n");
+    h.expect("emptypath.mv_dst", "printf x > /ep583a; mv /ep583a ''; echo rc=$?; test -e /ep583a; echo $?", 0, "mv: cannot move '': no such file or directory\nrc=1\n0\n");
+    h.expect("emptypath.touch", "touch ''; echo rc=$?", 0, "touch: cannot touch ''\nrc=1\n");
+    h.expect("emptypath.mkdir", "mkdir ''; echo rc=$?", 0, "mkdir: cannot create directory: \nrc=1\n");
+    h.expect("emptypath.ln", "ln '' /ep583b; echo rc=$?", 0, "ln: error\nrc=1\n");
 
     // A pipeline bigger than the 4 KiB in-memory window must spill intact.
     let mut big = Vec::new();
@@ -1829,6 +1846,9 @@ fn test_text_tools(h: &mut Harness) {
     h.expect("wc.m582.name_ctrl_newline", "mkdir -p /sp570; f=$(printf 'a\\001b\\nc'); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/a'$'\\001''b'$'\\n''c'\n");
     h.expect("wc.m582.name_tab_newline", "mkdir -p /sp570; f=$(printf 'a\\tb\\nc'); printf x > \"/sp570/$f\"; wc -c \"/sp570/$f\"", 0, "1 '/sp570/a'$'\\t''b'$'\\n''c'\n");
     h.expect("wc.m582.files0_newline", "mkdir -p /sp570; f=$(printf 'a\\nb'); printf x > \"/sp570/$f\"; printf '/sp570/%s\\0' \"$f\" > /wlq582; wc -c --files0-from=/wlq582", 0, "1 '/sp570/a'$'\\n''b'\n");
+    h.expect("wc.m583.empty_operand", "wc -c ''; echo rc=$?", 0, "wc: invalid zero-length file name\nrc=1\n");
+    h.expect("wc.m583.empty_operand_mixed", "printf abc > /wce583; wc -c /wce583 ''; echo rc=$?", 0, "3 /wce583\nwc: invalid zero-length file name\n3 total\nrc=1\n");
+    h.expect("wc.m583.empty_operand_lead", "printf abc > /wce583; wc -c '' /wce583; echo rc=$?", 0, "wc: invalid zero-length file name\n3 /wce583\n3 total\nrc=1\n");
 
     /* ---- head/tail GNU count suffixes and overflow refusal ---- */
     h.expect_out("head.suffix.b", "printf '%02048d' 7 > /hs56; head -c 1b /hs56 | wc -c", "512\n");
