@@ -45,6 +45,9 @@ struct GrepFlags {
     group_sep: u8,
     /// `-z/--null-data`: input records and output line terminators are NUL.
     null_data: bool,
+    /// `-T/--initial-tab`: right-align numeric prefix fields to the input
+    /// size's digit width and separate the text with a tab.
+    initial_tab: bool,
 }
 
 impl GrepFlags {
@@ -116,6 +119,41 @@ fn grep_gsep_set(val: &[u8]) -> bool {
     true
 }
 
+struct WidthCell(UnsafeCell<usize>);
+unsafe impl Sync for WidthCell {}
+static GREP_FIELD_WIDTH: WidthCell = WidthCell(UnsafeCell::new(1));
+
+fn grep_field_width_reset() {
+    unsafe { *GREP_FIELD_WIDTH.0.get() = 1; }
+}
+
+fn digits_u64(mut v: u64) -> usize {
+    let mut d = 1usize;
+    while v >= 10 {
+        v /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn grep_field_width_set_for_size(size: u64) {
+    unsafe { *GREP_FIELD_WIDTH.0.get() = digits_u64(size); }
+}
+
+fn grep_field_width() -> usize {
+    unsafe { *GREP_FIELD_WIDTH.0.get() }
+}
+
+fn emit_num_padded(out: &mut dyn Sink, v: u64, width: usize) {
+    let d = digits_u64(v);
+    let mut k = d;
+    while k < width {
+        out.write(b" ");
+        k += 1;
+    }
+    emit_num(out, v);
+}
+
 fn emit_group_separator(flags: GrepFlags, color: bool, out: &mut dyn Sink) {
     if flags.group_sep == 1 {
         return;
@@ -176,7 +214,11 @@ fn emit_grep_prefix(
         if color {
             out.write(GREP_C_NUM);
         }
-        emit_num(out, lineno);
+        if flags.initial_tab {
+            emit_num_padded(out, lineno, grep_field_width());
+        } else {
+            emit_num(out, lineno);
+        }
         if color {
             out.write(GREP_C_RESET);
         }
@@ -186,11 +228,18 @@ fn emit_grep_prefix(
         if color {
             out.write(GREP_C_NUM);
         }
-        emit_num(out, byte_off);
+        if flags.initial_tab {
+            emit_num_padded(out, byte_off, grep_field_width());
+        } else {
+            emit_num(out, byte_off);
+        }
         if color {
             out.write(GREP_C_RESET);
         }
         emit_maybe_color(out, color, GREP_C_SEP, &sepb);
+    }
+    if flags.initial_tab && (label.is_some() || flags.number || flags.byte_offset) {
+        out.write(b"\t");
     }
 }
 
@@ -1225,6 +1274,13 @@ fn grep_one_file(
         run.any_err = true;
         return false;
     };
+    if flags.initial_tab {
+        if let Ok(st) = fs::fstat(fd) {
+            grep_field_width_set_for_size(st.size);
+        } else {
+            grep_field_width_reset();
+        }
+    }
     let outcome = grep_fd(fd, pats, flags, label, out);
     fs::close(fd);
     match outcome {
@@ -1364,6 +1420,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     grep_pat_reset();
     grep_glob_reset();
     grep_gsep_reset();
+    grep_field_width_reset();
     let mut filter_globs: [&[u8]; 32] = [b""; 32];
     let mut filter_include: [bool; 32] = [false; 32];
     let mut nfilter = 0usize;
@@ -1422,6 +1479,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"byte-offset" => flags.byte_offset = true,
                 b"null" => flags.null_after_name = true,
                 b"null-data" => flags.null_data = true,
+                b"initial-tab" => flags.initial_tab = true,
                 b"group-separator" => {
                     let val = match eq {
                         Some(v) => v,
@@ -1646,6 +1704,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'b' => flags.byte_offset = true,
                 b'Z' => flags.null_after_name = true,
                 b'z' => flags.null_data = true,
+                b'T' => flags.initial_tab = true,
                 b'n' => flags.number = true,
                 b'c' => flags.count = true,
                 b'v' => flags.invert = true,
@@ -1761,6 +1820,19 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
 
     if files.is_empty() {
         let label = if flags.with_filename { Some(stdin_label) } else { None };
+        if flags.initial_tab {
+            /* GNU uses the input size when stdin is a regular file and the
+             * full 20-digit u64 width when it is a pipe / unknown size. */
+            let mut w = 20usize;
+            if stdin.is_regular_file() {
+                if let Some(fd) = stdin.fd() {
+                    if let Ok(st) = fs::fstat(fd) {
+                        w = digits_u64(st.size);
+                    }
+                }
+            }
+            unsafe { *GREP_FIELD_WIDTH.0.get() = w; }
+        }
         let result = if let Some(fd) = stdin.fd() {
             grep_fd(fd, pats, flags, label, out)
         } else {

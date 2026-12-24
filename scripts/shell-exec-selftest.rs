@@ -1912,6 +1912,41 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep596.m1.ctx.plain", "grep -C2 -m1 foo /gm596.txt", "foo\nx\nfoo\n");
     h.expect_out("grep596.m1.ctx.vcolor", "grep -C2 -m1 -v --color=always foo /gm596.txt",
                  &format!("{cm}foo{cr}\nx\n{cm}foo{cr}\nb\n"));
+
+    /* grep -T/--initial-tab: numeric prefix fields are right-aligned to the
+     * digit width of the input size (20 for pipe stdin), text follows a tab;
+     * colors include the padding spaces, -Z/-o/context/-c/-l interact. */
+    sys::vfs::put_file("/gt597s.txt", b"foo\nbar\nfoo\n");
+    sys::vfs::put_file("/gt597b.txt", b"foo\nbar\nfoo\n");
+    let mut big597 = vec![b'x'; 140];
+    big597.extend_from_slice(b"\nfoo\nbar foo\n");
+    sys::vfs::put_file("/gt597big.txt", &big597);
+    let mut ctx597 = vec![b'a'; 120];
+    ctx597.extend_from_slice(b"\nfoo\nb\nfoo\nc\n");
+    sys::vfs::put_file("/gt597ctx.txt", &ctx597);
+    h.expect_out("grep597.T.n", "grep -T -n foo /gt597s.txt", " 1:\tfoo\n 3:\tfoo\n");
+    h.expect_out("grep597.T.long", "grep --initial-tab -n foo /gt597s.txt", " 1:\tfoo\n 3:\tfoo\n");
+    h.expect_out("grep597.T.nH", "grep -T -n -H foo /gt597s.txt", "/gt597s.txt: 1:\tfoo\n/gt597s.txt: 3:\tfoo\n");
+    h.expect_out("grep597.T.b", "grep -T -b foo /gt597s.txt", " 0:\tfoo\n 8:\tfoo\n");
+    h.expect_out("grep597.T.nb", "grep -T -n -b -H foo /gt597s.txt",
+                 "/gt597s.txt: 1: 0:\tfoo\n/gt597s.txt: 3: 8:\tfoo\n");
+    h.expect_out("grep597.T.H", "grep -T -H foo /gt597s.txt", "/gt597s.txt:\tfoo\n/gt597s.txt:\tfoo\n");
+    h.expect_out("grep597.T.plain", "grep -T foo /gt597s.txt", "foo\nfoo\n");
+    h.expect_out("grep597.T.o", "grep -T -o -n -H foo /gt597s.txt", "/gt597s.txt: 1:\tfoo\n/gt597s.txt: 3:\tfoo\n");
+    h.expect_out("grep597.T.width", "grep -T -n foo /gt597big.txt", "  2:\tfoo\n  3:\tbar foo\n");
+    h.expect_out("grep597.T.width.b", "grep -T -n -b foo /gt597big.txt", "  2:141:\tfoo\n  3:145:\tbar foo\n");
+    let a120 = "a".repeat(120);
+    h.expect_out("grep597.T.ctx", "grep -T -C1 -n -H foo /gt597ctx.txt",
+                 &format!("/gt597ctx.txt-  1-\t{}\n/gt597ctx.txt:  2:\tfoo\n/gt597ctx.txt-  3-\tb\n/gt597ctx.txt:  4:\tfoo\n/gt597ctx.txt-  5-\tc\n", a120));
+    h.expect_out("grep597.T.Z", "grep -T -Z -n -H foo /gt597s.txt", "/gt597s.txt\x00 1:\tfoo\n/gt597s.txt\x00 3:\tfoo\n");
+    h.expect_out("grep597.T.color", "grep -T --color=always -n -H foo /gt597s.txt",
+                 &format!("{cf}/gt597s.txt{cr}{cs}:{cr}{cn} 1{cr}{cs}:{cr}\t{cm}foo{cr}\n{cf}/gt597s.txt{cr}{cs}:{cr}{cn} 3{cr}{cs}:{cr}\t{cm}foo{cr}\n"));
+    h.expect_out("grep597.T.c", "grep -T -c -H foo /gt597s.txt", "/gt597s.txt:2\n");
+    h.expect_out("grep597.T.l", "grep -T -l foo /gt597s.txt", "/gt597s.txt\n");
+    h.expect_out("grep597.T.pipe", "printf 'foo\nbar\nfoo\n' | grep -T -n foo",
+                 "                   1:\tfoo\n                   3:\tfoo\n");
+    h.expect_out("grep597.T.pipeH", "printf 'foo\n' | grep -T -n --label=MY -H foo",
+                 "MY:                   1:\tfoo\n");
 }
 
 /// Builtins over the in-memory VFS.
