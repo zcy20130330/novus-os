@@ -1367,6 +1367,7 @@ fn main() {
     test_shell_posix_558(&mut h);
     test_shell_posix_559(&mut h);
     test_shell_posix_571(&mut h);
+    test_shell_posix_603_cat(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -11987,5 +11988,62 @@ fn test_shell_posix_571(h: &mut Harness) {
     h.expect("b32.help", "base32 --help | head -n 1", 0, "Usage: base32 [OPTION]... [FILE]\n");
     h.expect("b32.help_prefix", "base32 --h | head -n 1", 0, "Usage: base32 [OPTION]... [FILE]\n");
     h.expect("b32.version", "base32 --version", 0, "base32 (Novus OS nsh) 1.0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_603_cat(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    sys::vfs::put_file("/cat603a", b"a\tb\n   c\n\n\n\nfoo bar\nlong\n\nend");
+    sys::vfs::put_file("/cat603x", b"x\n");
+    sys::vfs::put_file("/cat603nonl", b"a");
+    sys::vfs::put_file("/cat603nonl2", b"b\n");
+    sys::vfs::put_file("/cat603ctl", b"\x01\x08\t\x0b\x0d\x1f\x7f\x80\x9f\xa0\xffA\n");
+    let n_exp = "     1\ta\tb\n     2\t   c\n     3\t\n     4\t\n     5\t\n     6\tfoo bar\n     7\tlong\n     8\t\n     9\tend";
+    h.expect_out("cat603.n", "cat -n /cat603a", n_exp);
+    h.expect_out("cat603.number", "cat --number /cat603a", n_exp);
+    h.expect_out("cat603.prefix.nu", "cat --nu /cat603a",
+        "cat: option '--nu' is ambiguous; possibilities: '--number-nonblank' '--number'\nTry 'cat --help' for more information.\n");
+    h.expect_rc("cat603.prefix.nu.rc", "cat --nu /cat603a", 1);
+    let b_exp = "     1\ta\tb\n     2\t   c\n\n\n\n     3\tfoo bar\n     4\tlong\n\n     5\tend";
+    h.expect_out("cat603.b", "cat -b /cat603a", b_exp);
+    h.expect_out("cat603.b_over_n", "cat -b -n /cat603a", b_exp);
+    h.expect_out("cat603.n_over_b", "cat -n -b /cat603a", b_exp);
+    h.expect_out("cat603.long_b", "cat --number-nonblank /cat603a", b_exp);
+    h.expect_out("cat603.s", "cat -s /cat603a", "a\tb\n   c\n\nfoo bar\nlong\n\nend");
+    h.expect_out("cat603.squeeze.long", "cat --squeeze-blank /cat603a", "a\tb\n   c\n\nfoo bar\nlong\n\nend");
+    h.expect_out("cat603.ns", "cat -ns /cat603a", "     1\ta\tb\n     2\t   c\n     3\t\n     4\tfoo bar\n     5\tlong\n     6\t\n     7\tend");
+    h.expect_out("cat603.bs", "cat -bs /cat603a", "     1\ta\tb\n     2\t   c\n\n     3\tfoo bar\n     4\tlong\n\n     5\tend");
+    h.expect_out("cat603.E", "cat -E /cat603a", "a\tb$\n   c$\n$\n$\n$\nfoo bar$\nlong$\n$\nend");
+    h.expect_out("cat603.ends.long", "cat --show-ends /cat603a", "a\tb$\n   c$\n$\n$\n$\nfoo bar$\nlong$\n$\nend");
+    h.expect_out("cat603.T", "cat -T /cat603a", "a^Ib\n   c\n\n\n\nfoo bar\nlong\n\nend");
+    h.expect_out("cat603.A", "cat -A /cat603a", "a^Ib$\n   c$\n$\n$\n$\nfoo bar$\nlong$\n$\nend");
+    h.expect_out("cat603.show_all.long", "cat --show-all /cat603a", "a^Ib$\n   c$\n$\n$\n$\nfoo bar$\nlong$\n$\nend");
+    h.expect_out("cat603.v", "cat -v /cat603ctl", "^A^H\t^K^M^_^?M-^@M-^_M- M-^?A\n");
+    h.expect_out("cat603.v.long", "cat --show-nonprinting /cat603ctl", "^A^H\t^K^M^_^?M-^@M-^_M- M-^?A\n");
+    h.expect_out("cat603.e", "cat -e /cat603ctl", "^A^H\t^K^M^_^?M-^@M-^_M- M-^?A$\n");
+    h.expect_out("cat603.t", "cat -t /cat603ctl", "^A^H^I^K^M^_^?M-^@M-^_M- M-^?A\n");
+    h.expect_out("cat603.A.ctl", "cat -A /cat603ctl", "^A^H^I^K^M^_^?M-^@M-^_M- M-^?A$\n");
+    h.expect_out("cat603.AT.prefix", "cat -nT /cat603a", "     1\ta^Ib\n     2\t   c\n     3\t\n     4\t\n     5\t\n     6\tfoo bar\n     7\tlong\n     8\t\n     9\tend");
+    h.expect_out("cat603.u_ignored", "cat -u /cat603x", "x\n");
+    h.expect_out("cat603.stdin_only_opts", "printf 'p\n\n\nq' | cat -ns", "     1\tp\n     2\t\n     3\tq");
+    h.expect_out("cat603.stdin_dash", "printf 'x\ny\n' | cat -n -", "     1\tx\n     2\ty\n");
+    h.expect_out("cat603.stdin_dash_mid", "printf 'p\n' | cat -n /cat603x - /cat603x",
+        "     1\tx\n     2\tp\n     3\tx\n");
+    h.expect_out("cat603.multi_join", "cat -n /cat603nonl /cat603nonl2", "     1\tab\n");
+    h.expect_out("cat603.multi_missing", "cat -n /cat603missing /cat603x",
+        "cat: /cat603missing: no such file\n     1\tx\n");
+    h.expect_rc("cat603.multi_missing.rc", "cat -n /cat603missing /cat603x", 1);
+    h.expect_out("cat603.dir", "cat /", "cat: /: is a directory\n");
+    h.expect_rc("cat603.dir.rc", "cat /", 1);
+    h.expect_out("cat603.dashdash", "cat -- --number", "cat: --number: no such file\n");
+    h.expect_rc("cat603.dashdash.rc", "cat -- --number", 1);
+    h.expect_out("cat603.bad_short", "cat -nq /cat603x", "cat: invalid option -- 'q'\nTry 'cat --help' for more information.\n");
+    h.expect_rc("cat603.bad_short.rc", "cat -nq /cat603x", 1);
+    h.expect_out("cat603.bad_long", "cat --bogus /cat603x", "cat: unrecognized option '--bogus'\nTry 'cat --help' for more information.\n");
+    h.expect_out("cat603.long_arg", "cat --number=1 /cat603x", "cat: option '--number' doesn't allow an argument\nTry 'cat --help' for more information.\n");
+    h.expect_out("cat603.help", "cat --help | head -n 1", "Usage: cat [OPTION]... [FILE]...\n");
+    h.expect_out("cat603.help_prefix", "cat --h | head -n 1", "Usage: cat [OPTION]... [FILE]...\n");
+    h.expect_out("cat603.version", "cat --version", "cat (Novus OS nsh) 1.0\n");
     h.sh = Shell::new(0);
 }

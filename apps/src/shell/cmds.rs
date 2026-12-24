@@ -643,48 +643,327 @@ fn cmd_pwd(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     0
 }
 
+const CAT_LONG: [&[u8]; 9] = [
+    b"show-nonprinting", b"show-ends", b"show-tabs", b"show-all",
+    b"number-nonblank", b"number", b"squeeze-blank", b"help", b"version",
+];
+
+#[derive(Clone, Copy, Default)]
+struct CatOpts {
+    number: bool,
+    number_nonblank: bool,
+    show_ends: bool,
+    squeeze: bool,
+    show_tabs: bool,
+    show_nonprint: bool,
+}
+
+struct CatBuf<'a> {
+    out: &'a mut dyn Sink,
+    buf: [u8; 1024],
+    n: usize,
+}
+
+impl<'a> CatBuf<'a> {
+    fn put(&mut self, b: u8) {
+        if self.n == self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.n] = b;
+        self.n += 1;
+    }
+    fn flush(&mut self) {
+        if self.n > 0 {
+            self.out.write(&self.buf[..self.n]);
+            self.n = 0;
+        }
+    }
+}
+
+fn cat_emit_num(w: &mut CatBuf, n: u64) {
+    let mut d = [0u8; 24];
+    let mut len = 0usize;
+    let mut v = n;
+    loop {
+        d[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 || len == d.len() {
+            break;
+        }
+    }
+    let mut pad = if len < 6 { 6 - len } else { 0 };
+    while pad > 0 {
+        w.put(b' ');
+        pad -= 1;
+    }
+    while len > 0 {
+        len -= 1;
+        w.put(d[len]);
+    }
+    w.put(b'\t');
+}
+
+fn cat_nonprint(w: &mut CatBuf, b: u8) {
+    let mut c = b;
+    if c >= 0x80 {
+        w.put(b'M');
+        w.put(b'-');
+        c -= 0x80;
+    }
+    if c < 0x20 {
+        w.put(b'^');
+        w.put(c + 0x40);
+    } else if c == 0x7f {
+        w.put(b'^');
+        w.put(b'?');
+    } else {
+        w.put(c);
+    }
+}
+
+struct CatState {
+    at_bol: bool,
+    last_blank: bool,
+    line: u64,
+}
+
+fn cat_process(data: &[u8], opts: &CatOpts, st: &mut CatState, w: &mut CatBuf) {
+    for &b in data {
+        if b == b'\n' {
+            if st.at_bol {
+                /* -s: a run of blank lines collapses to one. */
+                if opts.squeeze && st.last_blank {
+                    continue;
+                }
+                if opts.number && !opts.number_nonblank {
+                    cat_emit_num(w, st.line);
+                    st.line = st.line.wrapping_add(1);
+                }
+                if opts.show_ends {
+                    w.put(b'$');
+                }
+                w.put(b'\n');
+                st.last_blank = true;
+            } else {
+                if opts.show_ends {
+                    w.put(b'$');
+                }
+                w.put(b'\n');
+                st.at_bol = true;
+                st.last_blank = false;
+            }
+            continue;
+        }
+        if st.at_bol {
+            /* -b wins over -n regardless of option order (GNU behavior). */
+            if opts.number || opts.number_nonblank {
+                cat_emit_num(w, st.line);
+                st.line = st.line.wrapping_add(1);
+            }
+            st.at_bol = false;
+            st.last_blank = false;
+        }
+        if b == b'\t' {
+            if opts.show_tabs {
+                w.put(b'^');
+                w.put(b'I');
+            } else {
+                w.put(b'\t');
+            }
+        } else if opts.show_nonprint && (b < 0x20 || b >= 0x7f) {
+            cat_nonprint(w, b);
+        } else {
+            w.put(b);
+        }
+    }
+}
+
 fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc <= 1 {
-        /* Read the stream in chunks: a `cat < big.txt` or `... | cat` used to
-         * receive one 4 KiB slice and stop there. */
+    let mut opts = CatOpts::default();
+    let mut operands: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
+    let mut nops = 0usize;
+    let mut end_opts = false;
+    let mut want_help = false;
+    let mut want_version = false;
+    let mut status = 0;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if end_opts || a.len() < 2 || a[0] != b'-' {
+            if nops < MAX_ARGS {
+                operands[nops] = a;
+                nops += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if a == b"--" {
+            end_opts = true;
+            k += 1;
+            continue;
+        }
+        if a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at = None;
+            let mut q = 0usize;
+            while q < body.len() {
+                if body[q] == b'=' {
+                    eq_at = Some(q);
+                    break;
+                }
+                q += 1;
+            }
+            let raw = match eq_at { Some(q) => &body[..q], None => body };
+            let eq = eq_at.is_some();
+            let mut name: &[u8] = b"";
+            let mut nmatch = 0usize;
+            let mut exact = false;
+            for cand in CAT_LONG.iter() {
+                if *cand == raw {
+                    name = cand;
+                    exact = true;
+                    break;
+                }
+                if cand.len() > raw.len() && cand.starts_with(raw) {
+                    if nmatch == 0 {
+                        name = cand;
+                    }
+                    nmatch += 1;
+                }
+            }
+            if !exact && nmatch == 0 {
+                puts(out, "cat: unrecognized option '");
+                out.write(a);
+                puts(out, "'\n");
+                puts(out, "Try 'cat --help' for more information.\n");
+                return 1;
+            }
+            if !exact && nmatch > 1 {
+                puts(out, "cat: option '");
+                out.write(a);
+                puts(out, "' is ambiguous; possibilities:");
+                for cand in CAT_LONG.iter() {
+                    if cand.len() > raw.len() && cand.starts_with(raw) {
+                        puts(out, " '--");
+                        out.write(cand);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\nTry 'cat --help' for more information.\n");
+                return 1;
+            }
+            if eq {
+                puts(out, "cat: option '--");
+                out.write(name);
+                puts(out, "' doesn't allow an argument\nTry 'cat --help' for more information.\n");
+                return 1;
+            }
+            match name {
+                b"show-all" => {
+                    opts.show_nonprint = true;
+                    opts.show_ends = true;
+                    opts.show_tabs = true;
+                }
+                b"show-nonprinting" => opts.show_nonprint = true,
+                b"show-ends" => opts.show_ends = true,
+                b"show-tabs" => opts.show_tabs = true,
+                b"number" => opts.number = true,
+                b"number-nonblank" => opts.number_nonblank = true,
+                b"squeeze-blank" => opts.squeeze = true,
+                b"help" => want_help = true,
+                b"version" => want_version = true,
+                _ => {}
+            }
+            k += 1;
+            continue;
+        }
+        let mut j = 1usize;
+        while j < a.len() {
+            match a[j] {
+                b'A' => {
+                    opts.show_nonprint = true;
+                    opts.show_ends = true;
+                    opts.show_tabs = true;
+                }
+                b'b' => opts.number_nonblank = true,
+                b'e' => {
+                    opts.show_nonprint = true;
+                    opts.show_ends = true;
+                }
+                b'E' => opts.show_ends = true,
+                b'n' => opts.number = true,
+                b's' => opts.squeeze = true,
+                b't' => {
+                    opts.show_nonprint = true;
+                    opts.show_tabs = true;
+                }
+                b'T' => opts.show_tabs = true,
+                b'u' => {}
+                b'v' => opts.show_nonprint = true,
+                bad => {
+                    puts(out, "cat: invalid option -- '");
+                    putc(out, bad);
+                    puts(out, "'\nTry 'cat --help' for more information.\n");
+                    return 1;
+                }
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+    if want_help {
+        puts(out, "Usage: cat [OPTION]... [FILE]...\nConcatenate FILE(s) to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -A, --show-all           equivalent to -vET\n  -b, --number-nonblank    number nonempty output lines, overrides -n\n  -e                       equivalent to -vE\n  -E, --show-ends          display $ at end of each line\n  -n, --number             number all output lines\n  -s, --squeeze-blank      suppress repeated empty output lines\n  -t                       equivalent to -vT\n  -T, --show-tabs          display TAB characters as ^I\n  -u                       (ignored)\n  -v, --show-nonprinting   use ^ and M- notation, except for LFD and TAB\n      --help        display this help and exit\n      --version     output version information and exit\n");
+        return 0;
+    }
+    if want_version {
+        puts(out, "cat (Novus OS nsh) 1.0\n");
+        return 0;
+    }
+    let mut st = CatState { at_bol: true, last_blank: false, line: 1 };
+    let mut w = CatBuf { out, buf: [0u8; 1024], n: 0 };
+    let read_stdin = |stdin: &mut Stdin, st: &mut CatState, w: &mut CatBuf| {
         let mut buf = [0u8; fs::IO_MAX];
         loop {
             let r = stdin.read(&mut buf);
             if r == 0 {
                 break;
             }
-            out.write(&buf[..r]);
+            cat_process(&buf[..r], &opts, st, w);
         }
+    };
+    if nops == 0 {
+        read_stdin(stdin, &mut st, &mut w);
+        w.flush();
         return 0;
     }
-    let mut status = 0;
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
+    for oi in 0..nops {
+        let a = operands[oi];
+        if a == b"-" {
+            read_stdin(stdin, &mut st, &mut w);
+            continue;
+        }
         /* An empty pathname is not the current directory. abs_path("") folds
          * to cwd, which made `cat ''` report "is a directory" and `stat ''`
          * print the cwd metadata with status 0. POSIX empty paths do not
          * name any file. */
         if a.is_empty() {
-            puts(out, "cat: : no such file\n");
+            w.flush();
+            puts(w.out, "cat: : no such file\n");
             status = 1;
             continue;
         }
         let mut absp = [0u8; PATH_MAX];
         let an = shell.abs_path(a, &mut absp);
         let ap = to_str(&absp[..an]);
-        /* Stream instead of handing the whole file to one 4 KiB buffer: `cat`
-         * printed only the first block of anything larger, and `cat big >
-         * copy` therefore produced a truncated copy while claiming success.
-         * A file that exists but is empty is not "no such file" either. */
-        /* A directory opens fine on this VFS - only the reads fail - so
-         * `cat /temp` used to dribble out "cat: /temp: read error" with status
-         * 1, which reads as a damaged volume rather than a wrong operand. Ask
-         * stat first and say what the operand actually is. */
-        if let Some(st) = fs::stat(ap) {
-            if st.mode == fs::MODE_DIR {
-                puts(out, "cat: ");
-                putb(out, a);
-                puts(out, ": is a directory\n");
+        /* Stream instead of handing the whole file to one 4 KiB buffer. A
+         * directory opens fine on this VFS, so ask stat first. */
+        if let Some(stt) = fs::stat(ap) {
+            if stt.mode == fs::MODE_DIR {
+                w.flush();
+                puts(w.out, "cat: ");
+                putb(w.out, a);
+                puts(w.out, ": is a directory\n");
                 status = 1;
                 continue;
             }
@@ -692,9 +971,10 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
         let fd = match fs::open(ap, false) {
             Some(f) => f,
             None => {
-                puts(out, "cat: ");
-                putb(out, a);
-                puts(out, ": no such file\n");
+                w.flush();
+                puts(w.out, "cat: ");
+                putb(w.out, a);
+                puts(w.out, ": no such file\n");
                 status = 1;
                 continue;
             }
@@ -704,19 +984,21 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             let r = fs::read(fd, &mut buf);
             if r < 0 {
                 fs::close(fd);
-                puts(out, "cat: ");
-                putb(out, a);
-                puts(out, ": read error\n");
+                w.flush();
+                puts(w.out, "cat: ");
+                putb(w.out, a);
+                puts(w.out, ": read error\n");
                 status = 1;
                 break;
             }
             if r == 0 {
                 break;
             }
-            out.write(&buf[..r as usize]);
+            cat_process(&buf[..r as usize], &opts, &mut st, &mut w);
         }
         fs::close(fd);
     }
+    w.flush();
     status
 }
 
