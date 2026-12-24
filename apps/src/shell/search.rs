@@ -41,6 +41,8 @@ struct GrepFlags {
     byte_offset: bool,
     /// `-Z`: terminate printed file names with NUL instead of ':' / newline.
     null_after_name: bool,
+    /// Context group separator mode: 0 default `--`, 1 none, 2 custom.
+    group_sep: u8,
 }
 
 impl GrepFlags {
@@ -81,6 +83,53 @@ const GREP_C_RESET: &[u8] = b"\x1b[m\x1b[K";
 const GREP_C_FILE: &[u8] = b"\x1b[35m\x1b[K";
 const GREP_C_NUM: &[u8] = b"\x1b[32m\x1b[K";
 const GREP_C_SEP: &[u8] = b"\x1b[36m\x1b[K";
+
+const GREP_GSEP_MAX: usize = 256;
+struct GsepBuf {
+    bytes: [u8; GREP_GSEP_MAX],
+    len: usize,
+}
+struct GsepCell(UnsafeCell<GsepBuf>);
+unsafe impl Sync for GsepCell {}
+static GREP_GSEP: GsepCell = GsepCell(UnsafeCell::new(GsepBuf {
+    bytes: [0u8; GREP_GSEP_MAX],
+    len: 0,
+}));
+
+fn grep_gsep_reset() {
+    unsafe {
+        (*GREP_GSEP.0.get()).len = 0;
+    }
+}
+
+fn grep_gsep_set(val: &[u8]) -> bool {
+    if val.len() > GREP_GSEP_MAX {
+        return false;
+    }
+    unsafe {
+        let g = &mut *GREP_GSEP.0.get();
+        g.bytes[..val.len()].copy_from_slice(val);
+        g.len = val.len();
+    }
+    true
+}
+
+fn emit_group_separator(flags: GrepFlags, color: bool, out: &mut dyn Sink) {
+    if flags.group_sep == 1 {
+        return;
+    }
+    if flags.group_sep == 2 {
+        let (ptr, len) = unsafe {
+            let g = &*GREP_GSEP.0.get();
+            (g.bytes.as_ptr(), g.len)
+        };
+        let sep = unsafe { core::slice::from_raw_parts(ptr, len) };
+        emit_maybe_color(out, color, GREP_C_SEP, sep);
+    } else {
+        emit_maybe_color(out, color, GREP_C_SEP, b"--");
+    }
+    out.write(b"\n");
+}
 
 fn grep_color_on(flags: GrepFlags, out: &dyn Sink) -> bool {
     match flags.color {
@@ -355,8 +404,7 @@ fn ctx_emit(
     let color = grep_color_on(flags, out);
     let printed = unsafe { (*c).printed_any };
     if (last == 0 && printed) || (last != 0 && lineno > last + 1) {
-        emit_maybe_color(out, color, GREP_C_SEP, b"--");
-        out.write(b"\n");
+        emit_group_separator(flags, color, out);
     }
     let sep = if selected { b':' } else { b'-' };
     emit_grep_prefix(label, flags, lineno, byte_off, sep, color, out);
@@ -958,6 +1006,157 @@ fn grep_load_pat_source(
     true
 }
 
+const GREP_GLOB_BYTES: usize = 4096;
+struct GlobBuf {
+    bytes: [u8; GREP_GLOB_BYTES],
+    len: usize,
+}
+struct GlobCell(UnsafeCell<GlobBuf>);
+unsafe impl Sync for GlobCell {}
+static GREP_GLOB: GlobCell = GlobCell(UnsafeCell::new(GlobBuf {
+    bytes: [0u8; GREP_GLOB_BYTES],
+    len: 0,
+}));
+
+fn grep_glob_reset() {
+    unsafe {
+        (*GREP_GLOB.0.get()).len = 0;
+    }
+}
+
+/// `--exclude-from=FILE` appends one exclude rule per line at the current
+/// position in the ordered include/exclude rule list (so later --include
+/// options can override earlier excludes, as in GNU grep).
+fn grep_load_exclude_from(
+    shell: &Shell,
+    val: &[u8],
+    stdin: &mut Stdin,
+    filter_globs: &mut [&[u8]; 32],
+    filter_include: &mut [bool; 32],
+    nfilter: &mut usize,
+    out: &mut dyn Sink,
+) -> bool {
+    let cell = unsafe { &mut *GREP_GLOB.0.get() };
+    let base = cell.len;
+    if base >= GREP_GLOB_BYTES {
+        out.write(b"grep: exclude file too large\n");
+        return false;
+    }
+    let mut got = 0usize;
+    if val == b"-" {
+        if let Some(fd) = stdin.fd() {
+            loop {
+                if base + got >= GREP_GLOB_BYTES {
+                    let mut probe = [0u8; 1];
+                    let r = fs::read(fd, &mut probe);
+                    if r > 0 {
+                        out.write(b"grep: exclude file too large\n");
+                        return false;
+                    }
+                    if r < 0 {
+                        out.write(b"grep: cannot read standard input\n");
+                        return false;
+                    }
+                    break;
+                }
+                let dst = &mut cell.bytes[base + got..];
+                let r = fs::read(fd, dst);
+                if r == 0 {
+                    break;
+                }
+                if r < 0 {
+                    out.write(b"grep: cannot read standard input\n");
+                    return false;
+                }
+                got += r as usize;
+            }
+        } else {
+            loop {
+                if base + got >= GREP_GLOB_BYTES {
+                    let mut probe = [0u8; 1];
+                    if stdin.read(&mut probe) > 0 {
+                        out.write(b"grep: exclude file too large\n");
+                        return false;
+                    }
+                    break;
+                }
+                let dst = &mut cell.bytes[base + got..];
+                let n = stdin.read(dst);
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+        }
+    } else {
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(val, &mut abs);
+        let Some(fd) = (if n > 0 { fs::open(to_str(&abs[..n]), false) } else { None }) else {
+            out.write(b"grep: ");
+            out.write(val);
+            out.write(b": cannot open file\n");
+            return false;
+        };
+        loop {
+            if base + got >= GREP_GLOB_BYTES {
+                let mut probe = [0u8; 1];
+                let r = fs::read(fd, &mut probe);
+                if r > 0 {
+                    fs::close(fd);
+                    out.write(b"grep: exclude file too large\n");
+                    return false;
+                }
+                if r < 0 {
+                    fs::close(fd);
+                    out.write(b"grep: ");
+                    out.write(val);
+                    out.write(b": cannot read file\n");
+                    return false;
+                }
+                break;
+            }
+            let dst = &mut cell.bytes[base + got..];
+            let r = fs::read(fd, dst);
+            if r == 0 {
+                break;
+            }
+            if r < 0 {
+                fs::close(fd);
+                out.write(b"grep: ");
+                out.write(val);
+                out.write(b": cannot read file\n");
+                return false;
+            }
+            got += r as usize;
+        }
+        fs::close(fd);
+    }
+    cell.len = base + got;
+    let region: &'static [u8] = unsafe {
+        let ptr = GREP_GLOB.0.get() as *const u8;
+        core::slice::from_raw_parts(ptr.add(base), got)
+    };
+    let mut st = 0usize;
+    while st < region.len() {
+        let mut en = st;
+        while en < region.len() && region[en] != b'\n' {
+            en += 1;
+        }
+        if *nfilter >= filter_globs.len() {
+            out.write(b"grep: too many file name patterns\n");
+            return false;
+        }
+        filter_globs[*nfilter] = &region[st..en];
+        filter_include[*nfilter] = false;
+        *nfilter += 1;
+        if en == region.len() {
+            break;
+        }
+        st = en + 1;
+    }
+    true
+}
+
 fn grep_glob_any(name: &[u8], globs: &[&[u8]]) -> bool {
     let mut i = 0usize;
     while i < globs.len() {
@@ -1156,6 +1355,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     let mut has_pattern_source = false;
     let mut stdin_label: &[u8] = b"(standard input)";
     grep_pat_reset();
+    grep_glob_reset();
+    grep_gsep_reset();
     let mut filter_globs: [&[u8]; 32] = [b""; 32];
     let mut filter_include: [bool; 32] = [false; 32];
     let mut nfilter = 0usize;
@@ -1213,6 +1414,46 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"recursive" | b"dereference-recursive" => flags.recursive = true,
                 b"byte-offset" => flags.byte_offset = true,
                 b"null" => flags.null_after_name = true,
+                b"group-separator" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--group-separator' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    if !grep_gsep_set(val) {
+                        out.write(b"grep: group separator too long\n");
+                        return 2;
+                    }
+                    flags.group_sep = 2;
+                }
+                b"no-group-separator" => flags.group_sep = 1,
+                b"exclude-from" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--exclude-from' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    if !grep_load_exclude_from(
+                        shell, val, stdin, &mut filter_globs, &mut filter_include, &mut nfilter,
+                        out,
+                    ) {
+                        return 2;
+                    }
+                }
                 b"label" => {
                     let val = match eq {
                         Some(v) => v,

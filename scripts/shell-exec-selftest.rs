@@ -1800,6 +1800,67 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep594.label.plain", "grep --label=MY foo < /gboff.txt",
                  "abc foo\nfoo bar foo\nfoo\n");
     h.expect_out("grep594.label.none", "grep --label=MY -c -H foo < /gboff.txt", "MY:3\n");
+
+    /* grep --group-separator/--no-group-separator (last option wins, empty
+     * separator emits a blank line, colored separators are cyan) and
+     * --exclude-from appending exclude rules in option order, including
+     * reading the rule list from stdin with --exclude-from=-. */
+    sys::vfs::put_file("/ggsep.txt", b"a\nfoo\nb\nx\ny\nfoo\nz\n");
+    h.expect_out("grep595.gsep.default", "grep -n -C1 foo /ggsep.txt",
+                 "1-a\n2:foo\n3-b\n--\n5-y\n6:foo\n7-z\n");
+    h.expect_out("grep595.gsep.eq", "grep -n -C1 --group-separator=XX foo /ggsep.txt",
+                 "1-a\n2:foo\n3-b\nXX\n5-y\n6:foo\n7-z\n");
+    h.expect_out("grep595.gsep.space", "grep -C1 --group-separator XX foo /ggsep.txt",
+                 "a\nfoo\nb\nXX\ny\nfoo\nz\n");
+    h.expect_out("grep595.gsep.empty", "grep -C1 --group-separator= foo /ggsep.txt",
+                 "a\nfoo\nb\n\ny\nfoo\nz\n");
+    h.expect_out("grep595.gsep.none", "grep -C1 --no-group-separator foo /ggsep.txt",
+                 "a\nfoo\nb\ny\nfoo\nz\n");
+    h.expect_out("grep595.gsep.last.custom", "grep -C1 --no-group-separator --group-separator=XX foo /ggsep.txt",
+                 "a\nfoo\nb\nXX\ny\nfoo\nz\n");
+    h.expect_out("grep595.gsep.last.none", "grep -C1 --group-separator=XX --no-group-separator foo /ggsep.txt",
+                 "a\nfoo\nb\ny\nfoo\nz\n");
+    h.expect_out("grep595.gsep.color", "grep -C1 --color=always --group-separator='<<>>' foo /ggsep.txt",
+                 &format!("a\n{cm}foo{cr}\nb\n{cs}<<>>{cr}\ny\n{cm}foo{cr}\nz\n"));
+    h.expect_out("grep595.gsep.color.empty", "grep -C1 --color=always --group-separator= foo /ggsep.txt",
+                 &format!("a\n{cm}foo{cr}\nb\n{cs}{cr}\ny\n{cm}foo{cr}\nz\n"));
+    h.expect_out("grep595.gsep.color.none", "grep -C1 --color=always --no-group-separator foo /ggsep.txt",
+                 &format!("a\n{cm}foo{cr}\nb\ny\n{cm}foo{cr}\nz\n"));
+    h.expect_out("grep595.gsep.Z", "grep -Z -H -C1 --group-separator=ZZ foo /ggsep.txt",
+                 "/ggsep.txt\x00a\n/ggsep.txt\x00foo\n/ggsep.txt\x00b\nZZ\n/ggsep.txt\x00y\n/ggsep.txt\x00foo\n/ggsep.txt\x00z\n");
+    h.expect_out("grep595.gsep.o", "grep -C1 --group-separator=ZZ -o foo /ggsep.txt", "foo\nfoo\n");
+    h.expect_out("grep595.gsep.a0", "grep -A0 --group-separator=ZZ foo /ggsep.txt",
+                 "foo\nZZ\nfoo\n");
+    h.expect_rc("grep595.gsep.bad.missing", "grep --group-separator", 2);
+    h.expect_out("grep595.gsep.bad.diag", "grep --group-separator", 
+                 "grep: option '--group-separator' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+
+    sys::vfs::put_file("/gexc/r/a.txt", b"foo\n");
+    sys::vfs::put_file("/gexc/r/b.log", b"foo\n");
+    sys::vfs::put_file("/gexc/r/c.md", b"foo\n");
+    sys::vfs::put_file("/gexc/r/sub/d.txt", b"foo\n");
+    sys::vfs::put_file("/gexc/r/sub/e.log", b"foo\n");
+    sys::vfs::put_file("/gexc/txt.list", b"*.txt\n");
+    sys::vfs::put_file("/gexc/log.list", b"*.log\n*.md\n");
+    h.expect_out("grep595.ef.explicit", "grep --exclude-from=/gexc/txt.list -l foo /gexc/r/a.txt /gexc/r/b.log",
+                 "/gexc/r/b.log\n");
+    h.expect_out("grep595.ef.rec", "grep --exclude-from=/gexc/txt.list -r -l foo /gexc/r",
+                 "/gexc/r/b.log\n/gexc/r/c.md\n/gexc/r/sub/e.log\n");
+    h.expect_out("grep595.ef.order.after", "grep --exclude-from=/gexc/txt.list --include='*.txt' -l foo /gexc/r/a.txt /gexc/r/b.log",
+                 "/gexc/r/a.txt\n/gexc/r/b.log\n");
+    h.expect_out("grep595.ef.order.before", "grep --include='*.txt' --exclude-from=/gexc/txt.list -l foo /gexc/r/a.txt /gexc/r/b.log", "");
+    h.expect_rc("grep595.ef.order.before.rc", "grep --include='*.txt' --exclude-from=/gexc/txt.list -l foo /gexc/r/a.txt /gexc/r/b.log", 1);
+    h.expect_out("grep595.ef.multi", "grep --exclude-from=/gexc/txt.list --exclude-from=/gexc/log.list -r -l foo /gexc/r",
+                 "");
+    h.expect_rc("grep595.ef.multi.rc", "grep --exclude-from=/gexc/txt.list --exclude-from=/gexc/log.list -r -l foo /gexc/r", 1);
+    h.expect_out("grep595.ef.stdin", "printf '*.txt\n*.md\n' | grep --exclude-from=- -r -l foo /gexc/r",
+                 "/gexc/r/b.log\n/gexc/r/sub/e.log\n");
+    h.expect_out("grep595.ef.missing", "grep --exclude-from=/gexc/nope -r -l foo /gexc/r",
+                 "grep: /gexc/nope: cannot open file\n");
+    h.expect_rc("grep595.ef.missing.rc", "grep --exclude-from=/gexc/nope -r -l foo /gexc/r", 2);
+    h.expect_out("grep595.ef.bad.diag", "grep --exclude-from",
+                 "grep: option '--exclude-from' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep595.ef.bad.missing", "grep --exclude-from", 2);
 }
 
 /// Builtins over the in-memory VFS.
