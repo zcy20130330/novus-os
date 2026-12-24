@@ -1993,6 +1993,80 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep598.dash.l", "grep -l foo - /gb598t.txt < /gb598a.txt", "(standard input)\n/gb598t.txt\n");
     h.expect_out("grep598.dash.I.L", "grep -I -L foo - /gb598t.txt < /gb598a.txt", "(standard input)\n");
     h.expect_rc("grep598.dash.I.L.rc", "grep -I -L foo - /gb598t.txt < /gb598a.txt", 0);
+
+    /* grep directory policy (-d/-D), obsolete -y, --no-ignore-case,
+     * --line-buffered, --help/-V and no-argument long options with '='. */
+    h.expect_rc("grep599.setup",
+        "mkdir -p /gd599/sub /gd599only; printf 'foo\\nbar\\nFOO\\n' > /gd599/a.txt; printf 'foo\\n' > /gd599/sub/b.txt; printf 'foo\\n' > /gd599only/x.txt", 0);
+    h.expect_out("grep599.dir.default", "grep foo /gd599", "grep: /gd599: Is a directory\n");
+    h.expect_rc("grep599.dir.default.rc", "grep foo /gd599", 2);
+    h.expect_out("grep599.dir.skip", "grep -d skip foo /gd599", "");
+    h.expect_rc("grep599.dir.skip.rc", "grep -d skip foo /gd599", 1);
+    h.expect_out("grep599.dir.read.s", "grep -d read -s foo /gd599", "");
+    h.expect_rc("grep599.dir.read.s.rc", "grep -d read -s foo /gd599", 2);
+    h.expect_out("grep599.dir.skip.file", "grep -d skip foo /gd599/a.txt /gd599", "/gd599/a.txt:foo\n");
+    h.expect_out("grep599.dir.long.skip", "grep --directories=skip foo /gd599/a.txt /gd599", "/gd599/a.txt:foo\n");
+    h.expect_out("grep599.dir.long.skip.space", "grep --directories skip foo /gd599/a.txt /gd599", "/gd599/a.txt:foo\n");
+    h.expect_out("grep599.dir.short.attached", "grep -dskip foo /gd599/a.txt /gd599", "/gd599/a.txt:foo\n");
+    h.expect_out("grep599.dir.short.read.attached", "grep -dread -c foo /gd599", "grep: /gd599: Is a directory\n0\n");
+    h.expect_out("grep599.dir.recurse", "grep -d recurse -l foo /gd599", "/gd599/sub/b.txt\n/gd599/a.txt\n");
+    h.expect_out("grep599.dir.long.recurse", "grep --directories=recurse -l foo /gd599only", "/gd599only/x.txt\n");
+    h.expect_out("grep599.dir.recurse.override", "grep -d skip -d recurse -l foo /gd599only", "/gd599only/x.txt\n");
+    h.expect_out("grep599.dir.r.override", "grep -d skip -r -l foo /gd599only", "/gd599only/x.txt\n");
+    h.expect_out("grep599.dir.r.skip", "grep -r -d skip foo /gd599only", "");
+    h.expect_rc("grep599.dir.r.skip.rc", "grep -r -d skip foo /gd599only", 1);
+    h.expect_out("grep599.dir.recurse.noargs", "cd /gd599only; grep -d recurse -l foo", "x.txt\n");
+    h.expect_out("grep599.dir.read.L", "grep -d read -L foo /gd599", "grep: /gd599: Is a directory\n/gd599\n");
+    h.expect_rc("grep599.dir.read.L.rc", "grep -d read -L foo /gd599", 2);
+    h.expect_out("grep599.dir.read.c", "grep -d read -c foo /gd599", "grep: /gd599: Is a directory\n0\n");
+    h.expect_out("grep599.dir.read.Hc", "grep -d read -H -c foo /gd599", "grep: /gd599: Is a directory\n/gd599:0\n");
+    h.expect_out("grep599.dir.read.ZL", "grep -d read -Z -L foo /gd599", "grep: /gd599: Is a directory\n/gd599\x00");
+    h.expect_out("grep599.dir.read.Lc", "grep -d read -L -c foo /gd599", "grep: /gd599: Is a directory\n/gd599\n");
+    h.expect_out("grep599.dir.invalid", "grep -d foo bar /gd599",
+        "grep: invalid argument 'foo' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep599.dir.invalid.rc", "grep -d foo bar /gd599", 1);
+    h.expect_out("grep599.dir.long.invalid", "grep --directories=foo bar /gd599",
+        "grep: invalid argument 'foo' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep599.dir.missing", "grep -d",
+        "grep: option requires an argument -- 'd'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep599.dir.long.missing", "grep --directories",
+        "grep: option '--directories' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep599.dev.skip", "grep -D skip foo /gd599/a.txt", "foo\n");
+    h.expect_out("grep599.dev.long", "grep --devices=read foo /gd599/a.txt", "foo\n");
+    h.expect_out("grep599.dev.long.space", "grep --devices skip foo /gd599/a.txt", "foo\n");
+    h.expect_out("grep599.dev.short.attached", "grep -Dskip foo /gd599/a.txt", "foo\n");
+    h.expect_out("grep599.dev.invalid", "grep -D foo bar /gd599/a.txt", "grep: unknown devices method\n");
+    h.expect_rc("grep599.dev.invalid.rc", "grep -D foo bar /gd599/a.txt", 2);
+    h.expect_out("grep599.dev.long.invalid", "grep --devices=foo bar /gd599/a.txt", "grep: unknown devices method\n");
+    h.expect_rc("grep599.dev.long.invalid.rc", "grep --devices=foo bar /gd599/a.txt", 2);
+    h.expect_out("grep599.dev.missing", "grep -D",
+        "grep: option requires an argument -- 'D'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep599.dev.long.missing", "grep --devices",
+        "grep: option '--devices' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep599.y", "grep -y foo /gd599/a.txt", "foo\nFOO\n");
+    h.expect_out("grep599.noignore.off", "grep -i --no-ignore-case FOO /gd599/a.txt", "FOO\n");
+    h.expect_out("grep599.noignore.on", "grep --no-ignore-case -i FOO /gd599/a.txt", "foo\nFOO\n");
+    h.expect_out("grep599.noignore.y", "grep -i --no-ignore-case -y FOO /gd599/a.txt", "foo\nFOO\n");
+    h.expect_out("grep599.linebuf", "grep --line-buffered -n foo /gd599/a.txt", "1:foo\n");
+    h.expect_out("grep599.help.first", "grep --help | head -n 1", "Usage: grep [OPTION]... PATTERNS [FILE]...\n");
+    h.expect_out("grep599.help.second", "grep --help | sed -n '2p'", "Search for PATTERNS in each FILE.\n");
+    h.expect_rc("grep599.help.rc", "grep --help", 0);
+    h.expect_out("grep599.version", "grep -V", "grep (Novus OS nsh) 1.0\n");
+    h.expect_out("grep599.version.long", "grep --version foo /gd599/a.txt", "grep (Novus OS nsh) 1.0\n");
+    h.expect_out("grep599.help.version", "grep --help --version", "grep (Novus OS nsh) 1.0\n");
+    h.expect_out("grep599.version.invalid", "grep --version --bogus",
+        "grep: unrecognized option '--bogus'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep599.version.invalid.rc", "grep --version --bogus", 2);
+    h.expect_out("grep599.help.eq", "grep --help=1",
+        "grep: option '--help' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep599.help.eq.rc", "grep --help=1", 2);
+    h.expect_out("grep599.count.eq", "grep --count=1 foo /gd599/a.txt",
+        "grep: option '--count' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep599.count.eq.rc", "grep --count=1 foo /gd599/a.txt", 2);
+    h.expect_out("grep599.linebuf.eq", "grep --line-buffered=1 foo /gd599/a.txt",
+        "grep: option '--line-buffered' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep599.recursive.eq", "grep --recursive=1 foo /gd599/a.txt",
+        "grep: option '--recursive' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
 }
 
 /// Builtins over the in-memory VFS.

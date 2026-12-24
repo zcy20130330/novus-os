@@ -51,6 +51,9 @@ struct GrepFlags {
     /// Binary handling: 0 default binary message, 1 text (-a), 2 without
     /// match (-I). Ignored under -z (NUL is the record separator).
     binary_files: u8,
+    /// Directory handling: 0 read (default, error), 1 skip (-d skip), 2
+    /// recurse (-d recurse / -r / -R).
+    directories: u8,
 }
 
 impl GrepFlags {
@@ -933,6 +936,7 @@ fn grep_mem(
 }
 
 const GREP_USAGE: &[u8] = b"usage: grep [OPTION]... PATTERN [FILE]...\n";
+const GREP_HELP: &[u8] = b"Usage: grep [OPTION]... PATTERNS [FILE]...\nSearch for PATTERNS in each FILE.\nExample: grep -i 'hello world' menu.h main.c\nPATTERNS can contain multiple patterns separated by newlines.\n\nPattern selection and interpretation:\n  -E, --extended-regexp     PATTERNS are extended regular expressions\n  -F, --fixed-strings       PATTERNS are strings\n  -G, --basic-regexp        PATTERNS are basic regular expressions\n  -e, --regexp=PATTERNS     use PATTERNS for matching\n  -f, --file=FILE           take PATTERNS from FILE\n  -i, --ignore-case         ignore case distinctions in patterns and data\n      --no-ignore-case      do not ignore case distinctions (default)\n  -w, --word-regexp         match only whole words\n  -x, --line-regexp         match only whole lines\n  -z, --null-data           a data line ends in 0 byte, not newline\n\nMiscellaneous:\n  -s, --no-messages         suppress error messages\n  -v, --invert-match        select non-matching lines\n  -V, --version             display version information and exit\n      --help                display this help text and exit\n\nOutput control:\n  -m, --max-count=NUM       stop after NUM selected lines\n  -b, --byte-offset         print the byte offset with output lines\n  -n, --line-number         print line number with output lines\n      --line-buffered       flush output on every line\n  -H, --with-filename       print file name with output lines\n  -h, --no-filename         suppress the file name prefix on output\n      --label=LABEL         use LABEL as the standard input file name prefix\n  -o, --only-matching       show only nonempty parts of lines that match\n  -q, --quiet, --silent     suppress all normal output\n      --binary-files=TYPE   assume that binary files are TYPE;\n                            TYPE is 'binary', 'text', or 'without-match'\n  -a, --text                equivalent to --binary-files=text\n  -I                        equivalent to --binary-files=without-match\n  -d, --directories=ACTION  how to handle directories;\n                            ACTION is 'read', 'recurse', or 'skip'\n  -D, --devices=ACTION      how to handle devices, FIFOs and sockets;\n                            ACTION is 'read' or 'skip'\n  -r, --recursive           like --directories=recurse\n  -R, --dereference-recursive  likewise, but follow all symlinks\n      --include=GLOB        search only files that match GLOB (a file pattern)\n      --exclude=GLOB        skip files that match GLOB\n      --exclude-from=FILE   skip files that match any file pattern from FILE\n      --exclude-dir=GLOB    skip directories that match GLOB\n  -L, --files-without-match  print only names of FILEs with no selected lines\n  -l, --files-with-matches  print only names of FILEs with selected lines\n  -c, --count               print only a count of selected lines per FILE\n  -T, --initial-tab         make tabs line up (if needed)\n  -Z, --null                print 0 byte after FILE name\n\nContext control:\n  -B, --before-context=NUM  print NUM lines of leading context\n  -A, --after-context=NUM   print NUM lines of trailing context\n  -C, --context=NUM         print NUM lines of output context\n  -NUM                      same as --context=NUM\n      --group-separator=SEP  print SEP on line between matches with context\n      --no-group-separator  do not print separator for matches with context\n      --color[=WHEN],\n      --colour[=WHEN]       use markers to highlight the matching strings;\n                            WHEN is 'always', 'never', or 'auto'\n  -U, --binary              do not strip CR characters at EOL (MSDOS/Windows)\n\nWhen FILE is '-', read standard input.  With no FILE, read '.' if\nrecursive, '-' otherwise.  With fewer than two FILEs, assume -h.\nExit status is 0 if any line is selected, 1 otherwise;\nif any error occurs and -q is not given, the exit status is 2.\n";
 
 fn parse_grep_usize(v: &[u8]) -> Option<usize> {
     if v.is_empty() {
@@ -1563,6 +1567,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     let mut npats = 0usize;
     let mut has_pattern_source = false;
     let mut stdin_label: &[u8] = b"(standard input)";
+    let mut want_help = false;
+    let mut want_version = false;
     grep_pat_reset();
     grep_glob_reset();
     grep_gsep_reset();
@@ -1604,8 +1610,26 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             }
             let name = match eq_at { Some(k) => &body[..k], None => body };
             let eq = eq_at.map(|k| &body[k + 1..]);
+            let takes_arg = matches!(
+                name,
+                b"regexp" | b"file" | b"max-count" | b"after-context" | b"before-context"
+                    | b"context" | b"group-separator" | b"exclude-from" | b"label"
+                    | b"include" | b"exclude" | b"exclude-dir" | b"binary-files"
+                    | b"directories" | b"devices"
+            ) || matches!(name, b"color" | b"colour");
+            if eq.is_some() && !takes_arg {
+                out.write(b"grep: option '--");
+                out.write(name);
+                out.write(b"' doesn't allow an argument\n");
+                out.write(GREP_USAGE);
+                return 2;
+            }
             match name {
                 b"ignore-case" => flags.insensitive = true,
+                b"no-ignore-case" => flags.insensitive = false,
+                b"line-buffered" => {}
+                b"help" => want_help = true,
+                b"version" => want_version = true,
                 b"invert-match" => flags.invert = true,
                 b"count" => flags.count = true,
                 b"line-number" => flags.number = true,
@@ -1621,7 +1645,41 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"no-filename" => flags.no_filename = true,
                 b"with-filename" => flags.with_filename = true,
                 b"no-messages" => flags.silent = true,
-                b"recursive" | b"dereference-recursive" => flags.recursive = true,
+                b"recursive" | b"dereference-recursive" => flags.directories = 2,
+                b"directories" | b"devices" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--");
+                                out.write(name);
+                                out.write(b"' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    if name == b"directories" {
+                        if val == b"read" {
+                            flags.directories = 0;
+                        } else if val == b"skip" {
+                            flags.directories = 1;
+                        } else if val == b"recurse" {
+                            flags.directories = 2;
+                        } else {
+                            out.write(b"grep: invalid argument '");
+                            out.write(val);
+                            out.write(b"' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\n");
+                            out.write(GREP_USAGE);
+                            return 1;
+                        }
+                    } else if val != b"read" && val != b"skip" {
+                        out.write(b"grep: unknown devices method\n");
+                        return 2;
+                    }
+                }
                 b"byte-offset" => flags.byte_offset = true,
                 b"null" => flags.null_after_name = true,
                 b"null-data" => flags.null_data = true,
@@ -1878,7 +1936,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         while j < a.len() {
             let f = a[j];
             match f {
-                b'i' => flags.insensitive = true,
+                b'i' | b'y' => flags.insensitive = true,
+                b'V' => want_version = true,
                 b'b' => flags.byte_offset = true,
                 b'Z' => flags.null_after_name = true,
                 b'z' => flags.null_data = true,
@@ -1902,8 +1961,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'H' => flags.with_filename = true,
                 b'L' => flags.files_without = true,
                 b's' => flags.silent = true,
-                b'r' | b'R' => flags.recursive = true,
-                b'e' | b'f' | b'm' | b'A' | b'B' | b'C' => {
+                b'r' | b'R' => flags.directories = 2,
+                b'e' | b'f' | b'm' | b'A' | b'B' | b'C' | b'd' | b'D' => {
                     let val: &[u8] = if j + 1 < a.len() {
                         &a[j + 1..]
                     } else {
@@ -1938,6 +1997,25 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                                 return 2;
                             }
                         }
+                    } else if f == b'd' {
+                        if val == b"read" {
+                            flags.directories = 0;
+                        } else if val == b"skip" {
+                            flags.directories = 1;
+                        } else if val == b"recurse" {
+                            flags.directories = 2;
+                        } else {
+                            out.write(b"grep: invalid argument '");
+                            out.write(val);
+                            out.write(b"' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\n");
+                            out.write(GREP_USAGE);
+                            return 1;
+                        }
+                    } else if f == b'D' {
+                        if val != b"read" && val != b"skip" {
+                            out.write(b"grep: unknown devices method\n");
+                            return 2;
+                        }
                     } else {
                         let Some(n) = grep_ctx_num(val, out) else { return 2; };
                         flags.context_set = true;
@@ -1965,6 +2043,14 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         index += 1;
     }
 
+    if want_version {
+        out.write(b"grep (Novus OS nsh) 1.0\n");
+        return 0;
+    }
+    if want_help {
+        out.write(GREP_HELP);
+        return 0;
+    }
     let mut first_file = 0usize;
     if !has_pattern_source {
         if nops == 0 {
@@ -1975,6 +2061,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         npats = 1;
         first_file = 1;
     }
+    flags.recursive = flags.directories == 2;
     let pats = &pats[..npats];
     grep_ctx_reset_run();
     let implicit_dot = flags.recursive && first_file == nops;
@@ -2041,9 +2128,12 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             continue;
         }
         let abs = to_str(&path[..n]);
-        if flags.recursive {
-            if let Some(st) = fs::stat(abs) {
-                if st.mode == fs::MODE_DIR {
+        if let Some(st) = fs::stat(abs) {
+            if st.mode == fs::MODE_DIR {
+                if flags.directories == 1 {
+                    continue;
+                }
+                if flags.directories == 2 {
                     if grep_glob_any(grep_basename(file), excdir_slice) {
                         continue;
                     }
@@ -2056,6 +2146,29 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     }
                     continue;
                 }
+                if !flags.silent {
+                    out.write(b"grep: ");
+                    out.write(file);
+                    out.write(b": Is a directory\n");
+                }
+                /* GNU opens the directory, fails on read, then still emits
+                 * the per-file -L / -c result for zero selected lines. */
+                if !flags.quiet {
+                    let color = grep_color_on(flags, out);
+                    if flags.files_without && !flags.names {
+                        emit_listed_name(file, color, flags.null_after_name, out);
+                    } else if flags.count && !flags.files_without && !flags.names {
+                        if !grep_count_suppressed(pats, flags) {
+                            if show_label {
+                                emit_count_label(file, color, flags.null_after_name, out);
+                            }
+                            emit_num(out, 0);
+                            out.write(b"\n");
+                        }
+                    }
+                }
+                run.any_err = true;
+                continue;
             }
         }
         if !grep_file_included(grep_basename(file), rule_globs, rule_inc) {
