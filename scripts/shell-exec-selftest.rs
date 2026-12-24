@@ -2067,6 +2067,29 @@ fn test_grep(h: &mut Harness) {
         "grep: option '--line-buffered' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
     h.expect_out("grep599.recursive.eq", "grep --recursive=1 foo /gd599/a.txt",
         "grep: option '--recursive' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+
+    /* grep binary detection covers the first 32 KiB (GNU buffer window), not
+     * just the first 4 KiB read chunk, for seekable inputs. */
+    let mut mid600 = b"foo\n".to_vec();
+    mid600.extend(core::iter::repeat(b'x').take(5000));
+    mid600.extend_from_slice(b"\n\0tail\n");
+    sys::vfs::put_file("/gb600mid.bin", &mid600);
+    h.expect_out("grep600.mid.msg", "grep foo /gb600mid.bin", "grep: /gb600mid.bin: binary file matches\n");
+    h.expect_out("grep600.mid.n", "grep -n foo /gb600mid.bin", "grep: /gb600mid.bin: binary file matches\n");
+    h.expect_out("grep600.mid.m1", "grep -m1 foo /gb600mid.bin", "grep: /gb600mid.bin: binary file matches\n");
+    h.expect_out("grep600.mid.s", "grep -s foo /gb600mid.bin", "");
+    h.expect_rc("grep600.mid.s.rc", "grep -s foo /gb600mid.bin", 0);
+    h.expect_out("grep600.mid.c", "grep -c foo /gb600mid.bin", "1\n");
+    h.expect_out("grep600.mid.a.c", "grep -a -c foo /gb600mid.bin", "1\n");
+    h.expect_out("grep600.mid.a.n", "grep -a -n foo /gb600mid.bin", "1:foo\n");
+    h.expect_out("grep600.mid.I", "grep -I foo /gb600mid.bin", "");
+    h.expect_rc("grep600.mid.I.rc", "grep -I foo /gb600mid.bin", 1);
+    h.expect_out("grep600.mid.I.c", "grep -I -c foo /gb600mid.bin", "0\n");
+    h.expect_out("grep600.mid.I.L", "grep -I -L foo /gb600mid.bin", "/gb600mid.bin\n");
+    h.expect_rc("grep600.mid.I.L.rc", "grep -I -L foo /gb600mid.bin", 1);
+    h.expect_out("grep600.mid.redir", "grep foo < /gb600mid.bin", "grep: (standard input): binary file matches\n");
+    h.expect_out("grep600.mid.dash.I.L", "grep -I -L foo - < /gb600mid.bin", "(standard input)\n");
+    h.expect_rc("grep600.mid.dash.I.L.rc", "grep -I -L foo - < /gb600mid.bin", 1);
 }
 
 /// Builtins over the in-memory VFS.

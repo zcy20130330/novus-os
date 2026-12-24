@@ -883,6 +883,40 @@ fn grep_fd(
     grep_ctx_reset_file();
     grep_binary_reset();
     let mut buf = [0u8; 4096];
+    /* GNU decides binary/text from its first 32 KiB buffer. For seekable
+     * inputs pre-scan that window before emitting any line so a NUL past the
+     * first 4 KiB chunk still suppresses matching lines from the start. */
+    if !flags.null_data && flags.binary_files != 1 {
+        let cur = fs::lseek(fd, 0, fs::SEEK_CUR);
+        if cur >= 0 {
+            let mut scanned = 0usize;
+            let mut found = false;
+            while scanned < 32768 {
+                let n = fs::read(fd, &mut buf);
+                if n < 0 {
+                    let _ = fs::lseek(fd, cur, fs::SEEK_SET);
+                    return Err(());
+                }
+                if n == 0 {
+                    break;
+                }
+                if buf[..n as usize].contains(&0) {
+                    found = true;
+                    break;
+                }
+                scanned += n as usize;
+            }
+            if fs::lseek(fd, cur, fs::SEEK_SET) < 0 {
+                return Err(());
+            }
+            if found {
+                if flags.binary_files == 2 {
+                    return Ok((false, 0));
+                }
+                grep_binary_set(1);
+            }
+        }
+    }
     let mut len = 0usize;
     let mut lineno = 1u64;
     let mut line_off = 0u64;
