@@ -1931,6 +1931,26 @@ fn test_text_tools(h: &mut Harness) {
     h.expect("tail575.version", "tail --version", 0, "tail (Novus OS nsh) 1.0\n");
     h.expect("tail575.bool_arg", "tail --quiet=1 /ht_a", 1, "tail: option '--quiet' doesn't allow an argument\nTry 'tail --help' for more information.\n");
     h.expect("tail575.bad_short", "tail -Y /c.txt", 1, "tail: invalid option -- 'Y'\nTry 'tail --help' for more information.\n");
+    /* 587: tail's obsolete `+N` first-argument spelling, the `-NUM` invalid
+     * context rule, and sign-preserving overflow diagnostics. */
+    h.expect_out("tail587.plus_n", "tail +2 /c.txt", "line2\nline3\nline4\n");
+    h.expect_out("tail587.plus_0", "tail +0 /c.txt", "line1\nline2\nline3\nline4\n");
+    h.expect_out("tail587.plus_stdin", "printf 'x\\ny\\nz\\n' | tail +2", "y\nz\n");
+    h.expect_out("tail587.plus_dash_stdin", "printf 'x\\ny\\nz\\n' | tail +2 -- -", "y\nz\n");
+    h.expect_out("tail587.plus_dd_file", "tail +2 -- /c.txt", "line2\nline3\nline4\n");
+    h.expect_out("tail587.plus_bare", "tail + /c.txt", "");
+    h.expect_out("tail587.plus_max64", "tail +18446744073709551615 /c.txt", "");
+    h.expect("tail587.plus_overflow", "tail +999999999999999999999 /c.txt", 1, "tail: invalid number: '+999999999999999999999': Numerical result out of range\n");
+    h.expect("tail587.plus_overflow64", "tail +18446744073709551616 /c.txt", 1, "tail: invalid number: '+18446744073709551616': Numerical result out of range\n");
+    h.expect("tail587.obsolete_other_opt", "tail -2 -q /c.txt", 1, "tail: option used in invalid context -- 2\n");
+    h.expect("tail587.obsolete_multi_file", "tail -2 /c.txt /ht_a", 1, "tail: option used in invalid context -- 2\n");
+    h.expect("tail587.obsolete_first_digit", "tail -23 -q /c.txt", 1, "tail: option used in invalid context -- 2\n");
+    h.expect("tail587.obsolete_after_operand", "tail /c.txt -2", 1, "tail: option used in invalid context -- 2\n");
+    h.expect_out("tail587.obsolete_ok", "tail -2 /c.txt", "line3\nline4\n");
+    h.expect_out("tail587.negative_n_arg", "tail -n -2 /c.txt", "line3\nline4\n");
+    h.expect("tail587.obsolete_overflow", "tail -99999999999999999999 /c.txt", 1, "tail: invalid number: '-99999999999999999999': Numerical result out of range\n");
+    h.expect("head587.plus_overflow", "head -n +99999999999999999999 /c.txt", 1, "head: invalid number of lines: '+99999999999999999999': Value too large for defined data type\n");
+    h.expect("tail587.plus_overflow_bytes", "tail -c +99999999999999999999 /c.txt", 1, "tail: invalid number of bytes: '+99999999999999999999': Value too large for defined data type\n");
     /* 576: -z/--zero-terminated selects NUL records for both line and byte paths. */
     h.expect("hz576.setup", "printf 'a\\0bb\\0c\\0' > /hz_t; printf 'a\\0bb\\0c' > /hz_n", 0, "");
     h.expect("hz576.head2", "head -z -n 2 /hz_t | od -An -tx1", 0, " 61 00 62 62 00\n");

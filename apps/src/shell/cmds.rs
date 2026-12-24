@@ -7116,7 +7116,9 @@ fn ht_set_count(
                 ": invalid number of lines: '"
             });
             let mut shown = raw;
-            if shown.first() == Some(&b'+') || shown.first() == Some(&b'-') {
+            /* GNU strips a leading '-' from the overflow diagnostic but
+             * keeps '+' (`-n +999...` says '+999...'). */
+            if shown.first() == Some(&b'-') {
                 shown = &shown[1..];
             }
             putb(out, shown);
@@ -7417,8 +7419,199 @@ fn head_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &m
     }
 }
 
+/// GNU tail's obsolete `+N` first-argument syntax (`tail +2 FILE` /
+/// `tail +2`).  It is only recognised when the rest of the command line has
+/// no options and at most one file operand, optionally after `--`; any other
+/// shape treats `+N` as a file name like GNU.
+fn tail_legacy_plus(cmd: &Cmd) -> Option<(u64, bool, bool)> {
+    if cmd.argc < 2 {
+        return None;
+    }
+    let a = cmd.argv[1];
+    if a.is_empty() || a[0] != b'+' {
+        return None;
+    }
+    let bare = a.len() == 1;
+    let mut n: u64 = 0;
+    let mut overflow = false;
+    let mut j = 1usize;
+    while j < a.len() {
+        let c = a[j];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        if !overflow {
+            match n.checked_mul(10).and_then(|v| v.checked_add((c - b'0') as u64)) {
+                Some(v) => n = v,
+                None => overflow = true,
+            }
+        }
+        j += 1;
+    }
+    if bare {
+        n = 0;
+    }
+    let mut dd_at: Option<usize> = None;
+    let mut operands = 0usize;
+    let mut k = 2usize;
+    while k < cmd.argc {
+        let b = cmd.argv[k];
+        if dd_at.is_none() && b == b"--" {
+            if k != 2 {
+                return None;
+            }
+            dd_at = Some(k);
+            k += 1;
+            continue;
+        }
+        if dd_at.is_none() && b.len() >= 2 && b[0] == b'-' && b != b"-" {
+            return None;
+        }
+        operands += 1;
+        if operands > 1 {
+            return None;
+        }
+        k += 1;
+    }
+    Some((n, overflow, bare))
+}
+
+/// GNU tail rejects the obsolete `-NUM` spelling unless it is the only option
+/// on the command line and there is at most one operand (`tail -2 FILE`,
+/// `tail -2 -- FILE`, `tail -2`).  Any other option or extra operand triggers
+/// `option used in invalid context`; the diagnostic names the first digit.
+fn tail_obsolete_context(cmd: &Cmd) -> Option<u8> {
+    let mut obs_at: Option<usize> = None;
+    let mut obs_digit = 0u8;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            break;
+        }
+        if a.len() >= 2 && a[0] == b'-' && a[1].is_ascii_digit()
+            && a[1..].iter().all(|c| c.is_ascii_digit())
+        {
+            obs_at = Some(k);
+            obs_digit = a[1];
+            break;
+        }
+        /* Skip the argument of `-n`/`-c` (`tail -n -2 FILE` is a negative
+         * last-lines count, not an obsolete `-NUM` option) and long options
+         * that take a separate argument. */
+        if a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
+            if !a[2..].contains(&b'=') {
+                let body = &a[2..];
+                let takes_arg = b"lines".starts_with(body) || body.starts_with(b"lines")
+                    || b"bytes".starts_with(body) || body.starts_with(b"bytes");
+                if takes_arg {
+                    k += 2;
+                    continue;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if a.len() >= 2 && a[0] == b'-' && a[1] != b'-' {
+            let mut i = 1usize;
+            let mut consumes = false;
+            while i < a.len() {
+                if a[i] == b'n' || a[i] == b'c' {
+                    if i + 1 == a.len() {
+                        consumes = true;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            if consumes {
+                k += 2;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    let at = obs_at?;
+    let mut ok = at == 1;
+    let mut dd = false;
+    let mut operands = 0usize;
+    let mut j = 2usize;
+    while ok && j < cmd.argc {
+        let b = cmd.argv[j];
+        if !dd && b == b"--" {
+            if j != 2 {
+                ok = false;
+                break;
+            }
+            dd = true;
+            j += 1;
+            continue;
+        }
+        if !dd && b.len() >= 2 && b[0] == b'-' && b != b"-" {
+            ok = false;
+            break;
+        }
+        operands += 1;
+        if operands > 1 {
+            ok = false;
+            break;
+        }
+        j += 1;
+    }
+    if ok { None } else { Some(obs_digit) }
+}
+
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut mode = HTMode::Lines(10);
+    if let Some(d) = tail_obsolete_context(cmd) {
+        puts(out, "tail: option used in invalid context -- ");
+        out.write(&[d]);
+        out.write(b"\n");
+        return 1;
+    }
+    if cmd.argc >= 2 {
+        let a = cmd.argv[1];
+        if a.len() >= 2 && a[0] == b'-' && a[1].is_ascii_digit()
+            && a[1..].iter().all(|c| c.is_ascii_digit())
+        {
+            if let Err(HtNumErr::Overflow) = parse_ht_count(&a[1..]) {
+                puts(out, "tail: invalid number: '");
+                putb(out, a);
+                puts(out, "': Numerical result out of range\n");
+                return 1;
+            }
+        }
+    }
+    let legacy = tail_legacy_plus(cmd);
+    if let Some((n, overflow, bare)) = legacy {
+        if overflow {
+            puts(out, "tail: invalid number: '");
+            putb(out, cmd.argv[1]);
+            puts(out, "': Numerical result out of range\n");
+            return 1;
+        }
+        mode = if bare { HTMode::Lines(0) } else { HTMode::LinesFrom(n as usize) };
+        let mut mask = 1u64 << 1;
+        if cmd.argc >= 3 && cmd.argv[2] == b"--" {
+            mask |= 1u64 << 2;
+        }
+        let n_operands = (1..cmd.argc).filter(|&k| !arg_is_opt(mask, k)).count();
+        let mut hdr = Hdr {
+            enabled: n_operands > 1,
+            started: false,
+        };
+        if n_operands == 0 {
+            return tail_run(shell, b"-", mode, stdin, &mut hdr, out, b'\n');
+        }
+        let mut status = 0;
+        for k in 1..cmd.argc {
+            if arg_is_opt(mask, k) {
+                continue;
+            }
+            status |= tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, b'\n');
+        }
+        return status;
+    }
     let (opt_mask, hmode, delim) = match head_tail_opts(cmd, b"tail", &mut mode, out) {
         Ok(v) => v,
         Err(code) => return code,
