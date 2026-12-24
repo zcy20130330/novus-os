@@ -2338,6 +2338,11 @@ struct FindOpts<'a> {
     kind_invert: bool,
     empty: bool,
     empty_invert: bool,
+    size_set: bool,
+    size_n: u64,
+    size_unit: u64,
+    size_cmp: u8,
+    size_invert: bool,
     mindepth: Option<usize>,
     maxdepth: Option<usize>,
     print0: bool,
@@ -2394,6 +2399,26 @@ impl FindOpts<'_> {
         }
         if self.empty {
             if find_is_empty(abs, mode) == self.empty_invert {
+                return;
+            }
+        }
+        if self.size_set {
+            /* VFS reports directory st_size as 0; regular file sizes are the
+             * byte count, so -size is exact for files and follows that same
+             * counter for directories. GNU's default unit is 512-byte blocks,
+             * rounded up per file. */
+            let bytes = if mode == fs::MODE_DIR {
+                0u64
+            } else {
+                fs::stat(to_str(abs)).map_or(0, |st| st.size)
+            };
+            let units = if bytes == 0 { 0 } else { (bytes + self.size_unit - 1) / self.size_unit };
+            let hit = match self.size_cmp {
+                0 => units == self.size_n,
+                1 => units > self.size_n,
+                _ => units < self.size_n,
+            };
+            if hit == self.size_invert {
                 return;
             }
         }
@@ -2520,6 +2545,39 @@ fn parse_depth(b: &[u8]) -> Option<usize> {
     Some(v)
 }
 
+/// Parse the operand of `-size`: `[+|-]N[bcwkMG]`. Returns
+/// (cmp, n, unit) where cmp is 0 for exact, 1 for greater, 2 for less.
+fn parse_find_size(b: &[u8]) -> Option<(u8, u64, u64)> {
+    if b.is_empty() { return None; }
+    let mut i = 0usize;
+    let cmp = if b[0] == b'+' { i = 1; 1u8 }
+        else if b[0] == b'-' { i = 1; 2u8 }
+        else { 0u8 };
+    let start = i;
+    let mut v: u64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        v = v.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i == start { return None; }
+    let unit = if i == b.len() {
+        512u64
+    } else if i + 1 == b.len() {
+        match b[i] {
+            b'b' => 512,
+            b'c' => 1,
+            b'w' => 2,
+            b'k' => 1024,
+            b'M' => 1024 * 1024,
+            b'G' => 1024 * 1024 * 1024,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some((cmp, v, unit))
+}
+
 pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Three shapes are accepted, the first two because they are what people
      * type out of muscle memory from GNU find:
@@ -2534,7 +2592,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      * Predicates and the starting path may appear in any order, `--` ends the
      * predicates, and an unknown predicate is an error instead of a pattern
      * that matches nothing. */
-    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-maxdepth N] [-mindepth N] [-empty] [-print0] [{!|-not} PREDICATE]\n";
+    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [{!|-not} PREDICATE]\n";
     let mut start: Option<&[u8]> = None;
     let mut pattern: Option<&[u8]> = None;
     let mut insensitive = false;
@@ -2549,6 +2607,11 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
     let mut mindepth: Option<usize> = None;
     let mut maxdepth: Option<usize> = None;
     let mut print0 = false;
+    let mut size_set = false;
+    let mut size_n = 0u64;
+    let mut size_unit = 512u64;
+    let mut size_cmp = 0u8;
+    let mut size_invert = false;
     let mut negate = false;
     let mut k = 1usize;
     let mut operands_only = false;
@@ -2646,6 +2709,29 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
                     empty = true;
                     empty_invert = negate;
                 }
+                b"-size" => {
+                    let Some(v) = take_arg(cmd, &mut k) else {
+                        out.write(b"find: missing argument to '-size'\n");
+                        out.write(USAGE);
+                        return 2;
+                    };
+                    match parse_find_size(v) {
+                        Some((cmp, n, unit)) => {
+                            size_set = true;
+                            size_cmp = cmp;
+                            size_n = n;
+                            size_unit = unit;
+                            size_invert = negate;
+                        }
+                        None => {
+                            out.write(b"find: invalid argument to -size: '");
+                            out.write(v);
+                            out.write(b"'\n");
+                            out.write(USAGE);
+                            return 2;
+                        }
+                    }
+                }
                 /* `-print` is the default action of GNU find; accepting it keeps
                  * the common `find . -type f -print` from failing. `-print0`
                  * switches the terminator to NUL for xargs -0 pipelines. */
@@ -2689,6 +2775,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
         path_pattern, path_insensitive, path_invert,
         kind, kind_invert,
         empty, empty_invert,
+        size_set, size_n, size_unit, size_cmp, size_invert,
         mindepth, maxdepth, print0,
     };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers

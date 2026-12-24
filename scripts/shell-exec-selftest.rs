@@ -1408,6 +1408,7 @@ fn main() {
     test_shell_posix_609_date_find(&mut h);
     test_shell_posix_610_ls(&mut h);
     test_shell_posix_611_env_posix(&mut h);
+    test_shell_posix_612_coreutils_find_size(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12374,6 +12375,93 @@ fn test_shell_posix_609_date_find(h: &mut Harness) {
     h.expect_out("find609.print0_list", &format!("{rel}find d -name '*.md' -print0 | tr '\\0' '\\n'"), "d/b.md\n");
     h.expect_out("find609.file_not_empty", &format!("{rel}find d/a.txt -not -empty"), "d/a.txt\n");
     h.expect_out("find609.file_empty", &format!("{rel}find d/a.txt -empty"), "");
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("u612.mk", "mkdir -p /u612/d/sub; printf abc > /u612/a; printf 12345 > /u612/d/b; printf 'x y z\n' > /u612/t", 0);
+    /* uname reports the Novus OS identity from VERSION. */
+    h.expect_out("u612.uname", "uname", "NovusOS\n");
+    h.expect_out("u612.uname_s", "uname -s", "NovusOS\n");
+    h.expect_out("u612.uname_r", "uname -r", &format!("{}\n", env!("NOVUS_VERSION")));
+    h.expect_out("u612.uname_v", "uname -v", &format!("{}\n", env!("NOVUS_VERSION_NAME")));
+    h.expect_out("u612.uname_m", "uname -m", "x86_64\n");
+    h.expect_out("u612.uname_a", "uname -a",
+        "NovusOS novus 1.6.0 V1.6-FinalSpec x86_64 x86_64 x86_64 NovusOS\n");
+    h.expect_out("u612.uname_sr", "uname -sr", "NovusOS 1.6.0\n");
+    h.expect_out("u612.uname_pio", "uname -pio", "x86_64 x86_64 NovusOS\n");
+    h.expect_out("u612.uname_bad", "uname -q; echo rc=$?",
+        "uname: invalid option -- 'q'\nTry 'uname --help' for more information.\nrc=1\n");
+    h.expect_out("u612.uname_extra", "uname extra; echo rc=$?",
+        "uname: extra operand 'extra'\nTry 'uname --help' for more information.\nrc=1\n");
+    /* id mirrors whoami/$USER: single user "user" with uid/gid 1000. */
+    h.expect_out("id612.full", "id", "uid=1000(user) gid=1000(user) groups=1000(user)\n");
+    h.expect_out("id612.u", "id -u", "1000\n");
+    h.expect_out("id612.g", "id -g", "1000\n");
+    h.expect_out("id612.G", "id -G", "1000\n");
+    h.expect_out("id612.un", "id -un", "user\n");
+    h.expect_out("id612.gn", "id -gn", "user\n");
+    h.expect_out("id612.Gn", "id -Gn", "user\n");
+    h.expect_out("id612.two", "id -u -g; echo rc=$?",
+        "id: cannot print \"only\" of more than one choice\nrc=1\n");
+    h.expect_out("id612.operand", "id user", "uid=1000(user) gid=1000(user) groups=1000(user)\n");
+    h.expect_out("id612.unknown_user", "id bob; echo rc=$?", "id: 'bob': no such user\nrc=1\n");
+    h.expect_out("id612.bad", "id -q; echo rc=$?",
+        "id: invalid option -- 'q'\nTry 'id --help' for more information.\nrc=1\n");
+    /* realpath / readlink canonicalisation against the VFS tree. */
+    h.expect_out("rp612.abs", "realpath /u612/a", "/u612/a\n");
+    h.expect_out("rp612.dotdot", "realpath /u612/d/../a", "/u612/a\n");
+    h.expect_out("rp612.missing_last", "realpath /u612/d/no", "/u612/d/no\n");
+    h.expect_out("rp612.missing_parent", "realpath /u612/no/f; echo rc=$?",
+        "realpath: /u612/no/f: No such file or directory\nrc=1\n");
+    h.expect_out("rp612.m", "realpath -m /u612/no/f", "/u612/no/f\n");
+    h.expect_out("rp612.e_missing", "realpath -e /u612/d/no; echo rc=$?",
+        "realpath: /u612/d/no: No such file or directory\nrc=1\n");
+    h.expect_out("rp612.q", "realpath -q /u612/no/f; echo rc=$?", "rc=1\n");
+    h.expect_out("rp612.rel", "realpath --relative-to=/u612 /u612/d/b", "d/b\n");
+    h.expect_out("rp612.rel_sep", "realpath --relative-to /u612/d /u612", "..\n");
+    h.expect_out("rp612.rel_same", "realpath --relative-to=/u612 /u612", ".\n");
+    h.expect_out("rp612.zero", "realpath -z /u612/a | od -An -tx1", " 2f 75 36 31 32 2f 61 00\n");
+    h.expect_out("rp612.noarg", "realpath; echo rc=$?",
+        "realpath: missing operand\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rl612.f", "readlink -f /u612/a", "/u612/a\n");
+    h.expect_out("rl612.dotdot", "readlink -f /u612/d/../a", "/u612/a\n");
+    h.expect_out("rl612.f_missing_last", "readlink -f /u612/d/no", "/u612/d/no\n");
+    h.expect_out("rl612.e_missing", "readlink -e /u612/d/no; echo rc=$?", "rc=1\n");
+    h.expect_out("rl612.m", "readlink -m /u612/no/x", "/u612/no/x\n");
+    h.expect_out("rl612.n", "readlink -n -f /u612/a", "/u612/a");
+    h.expect_out("rl612.plain", "readlink /u612/a; echo rc=$?", "rc=1\n");
+    h.expect_out("rl612.v", "readlink -v /u612/a; echo rc=$?",
+        "readlink: /u612/a: Invalid argument\nrc=1\n");
+    h.expect_out("rl612.noarg", "readlink; echo rc=$?",
+        "readlink: missing operand\nTry 'readlink --help' for more information.\nrc=1\n");
+    /* find -size, asserted on regular files where VFS size is the byte count. */
+    h.expect_out("find612.eq_c", "cd /u612; find . -type f -size 3c | sort",
+        "./a\n");
+    h.expect_out("find612.gt_c", "cd /u612; find . -type f -size +3c | sort",
+        "./d/b\n./t\n");
+    h.expect_out("find612.lt_c", "cd /u612; find . -type f -size -3c | sort", "");
+    h.expect_out("find612.eq_blocks", "cd /u612; find . -type f -size 1 | sort",
+        "./a\n./d/b\n./t\n");
+    h.expect_out("find612.gt_blocks", "cd /u612; find . -type f -size +1 | sort", "");
+    h.expect_out("find612.not", "cd /u612; find . -type f -not -size +3c | sort",
+        "./a\n");
+    h.expect_out("find612.bad", "find . -type f -size x; echo rc=$?",
+        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [{!|-not} PREDICATE]\nrc=2\n");
+    /* mktemp: unique names, creation, template/suffix/dir options. */
+    h.expect_out("mk612.unique_form", "mktemp -u /u612/fooXXXX | sed 's#^/u612/foo....$#OK#'", "OK\n");
+    h.expect_out("mk612.create_file", "f=$(mktemp -p /u612); echo $f | sed 's#^/u612/tmp...........$#OK#'; test -f \"$f\"; rm -f \"$f\"; echo $?",
+        "OK\n0\n");
+    h.expect_out("mk612.create_dir", "d=$(mktemp -d -p /u612); test -d \"$d\"; rmdir \"$d\"; echo $?", "0\n");
+    h.expect_out("mk612.default_in_p", "mktemp -u -p /u612 | sed 's#^/u612/tmp...........$#OK#'", "OK\n");
+    h.expect_out("mk612.suffix", "mktemp -u --suffix=.txt /u612/preXXXXXX | sed 's#^/u612/pre......\\.txt$#OK#'", "OK\n");
+    h.expect_out("mk612.too_few_x", "mktemp -u XX; echo rc=$?",
+        "mktemp: too few X's in template 'XX'\nrc=1\n");
+    h.expect_out("mk612.quiet_fail", "mktemp -q -p /u612/nope xXXX; echo rc=$?", "rc=1\n");
+    h.expect_out("mk612.tmpdir", "TMPDIR=/u612 mktemp -u -t relXXXX | sed 's#^/u612/rel....$#OK#'", "OK\n");
     h.sh = Shell::new(0);
 }
 

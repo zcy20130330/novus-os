@@ -6832,6 +6832,732 @@ fn cmd_whoami(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
     0
 }
 
+static MKTEMP_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x9e3779b97f4a7c15);
+
+fn mktemp_fill(seed: u64, count: usize) -> u64 {
+    let mut x = seed | 1;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let _ = count;
+    x
+}
+
+/// `mktemp [-d] [-u] [-q] [-t] [-p DIR] [--suffix=SUF] [--tmpdir[=DIR]] [TEMPLATE]`:
+/// create a unique temporary file or directory (or only print a name with -u)
+/// using the VFS's O_EXCL creation so an existing path is never overwritten.
+fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut dir_mode = false;
+    let mut dry_run = false;
+    let mut quiet = false;
+    let mut use_tmpdir = false;
+    let mut dir_arg: Option<&[u8]> = None;
+    let mut suffix: Option<&[u8]> = None;
+    let mut tmpl: Option<&[u8]> = None;
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--suffix=") {
+                suffix = Some(&a[b"--suffix=".len()..]);
+                k += 1;
+                continue;
+            }
+            if a == b"--suffix" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "mktemp: option '--suffix' requires an argument\n");
+                    return 1;
+                }
+                suffix = Some(cmd.argv[k + 1]);
+                k += 2;
+                continue;
+            }
+            if a.starts_with(b"--tmpdir=") {
+                dir_arg = Some(&a[b"--tmpdir=".len()..]);
+                use_tmpdir = true;
+                k += 1;
+                continue;
+            }
+            if a == b"--tmpdir" {
+                dir_arg = None;
+                use_tmpdir = true;
+                k += 1;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                match a {
+                    b"--directory" => dir_mode = true,
+                    b"--dry-run" => dry_run = true,
+                    b"--quiet" => quiet = true,
+                    b"--treat-template-relative-to-tmpdir" => use_tmpdir = true,
+                    _ => {
+                        puts(out, "mktemp: unrecognized option '");
+                        putb(out, a);
+                        puts(out, "'\nTry 'mktemp --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            let mut ai = 1usize;
+            while ai < a.len() {
+                match a[ai] {
+                    b'd' => dir_mode = true,
+                    b'u' => dry_run = true,
+                    b'q' => quiet = true,
+                    b't' => { use_tmpdir = true; dir_arg = None; }
+                    b'p' => {
+                        if ai + 1 < a.len() {
+                            dir_arg = Some(&a[ai + 1..]);
+                            break;
+                        }
+                        if k + 1 >= cmd.argc {
+                            puts(out, "mktemp: option requires an argument -- 'p'\n");
+                            return 1;
+                        }
+                        dir_arg = Some(cmd.argv[k + 1]);
+                        k += 1;
+                        break;
+                    }
+                    f => {
+                        puts(out, "mktemp: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\nTry 'mktemp --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                ai += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if tmpl.is_some() {
+            puts(out, "mktemp: too many templates\n");
+            return 1;
+        }
+        tmpl = Some(a);
+        k += 1;
+    }
+    let default_tmpl: &[u8] = b"tmp.XXXXXXXXXX";
+    let base_tmpl = tmpl.unwrap_or(default_tmpl);
+    /* Build the template with optional directory prefix and suffix. */
+    let mut full = [0u8; PATH_MAX];
+    let mut fl = 0usize;
+    let mut dir_buf = [0u8; PATH_MAX];
+    let mut prefix: Option<&[u8]> = None;
+    if let Some(d) = dir_arg {
+        prefix = Some(d);
+    } else if use_tmpdir || tmpl.is_none() {
+        /* Prefer $TMPDIR, then the writable scratch dirs the shell uses for
+         * pipeline spills (/temp on the Novus image, /tmp elsewhere, /). */
+        let env_dir = if use_tmpdir { shell.get_var(b"TMPDIR") } else { None };
+        let t = match env_dir {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                if fs::stat("/temp").map_or(false, |st| st.mode == fs::MODE_DIR) {
+                    b"/temp" as &[u8]
+                } else if fs::stat("/tmp").map_or(false, |st| st.mode == fs::MODE_DIR) {
+                    b"/tmp" as &[u8]
+                } else {
+                    b"/" as &[u8]
+                }
+            }
+        };
+        let n = t.len().min(dir_buf.len());
+        dir_buf[..n].copy_from_slice(&t[..n]);
+        prefix = Some(&dir_buf[..n]);
+    }
+    if let Some(p) = prefix {
+        let has_slash = base_tmpl.contains(&b'/');
+        if !has_slash || tmpl.is_none() {
+            if p.len() + 1 >= full.len() { puts(out, "mktemp: template too long\n"); return 1; }
+            full[..p.len()].copy_from_slice(p);
+            fl = p.len();
+            if fl == 0 || full[fl - 1] != b'/' {
+                full[fl] = b'/';
+                fl += 1;
+            }
+        }
+    }
+    let tpl_part = if prefix.is_some() && base_tmpl.contains(&b'/') && tmpl.is_some() {
+        let mut i = base_tmpl.len();
+        while i > 0 && base_tmpl[i - 1] != b'/' { i -= 1; }
+        &base_tmpl[i..]
+    } else {
+        base_tmpl
+    };
+    if fl + tpl_part.len() + suffix.map_or(0, |v| v.len()) >= full.len() {
+        puts(out, "mktemp: template too long\n");
+        return 1;
+    }
+    full[fl..fl + tpl_part.len()].copy_from_slice(tpl_part);
+    fl += tpl_part.len();
+    if let Some(suf) = suffix {
+        full[fl..fl + suf.len()].copy_from_slice(suf);
+        fl += suf.len();
+    }
+    /* Find the last run of X's and require at least three. */
+    let mut run_end = 0usize;
+    let mut run_start = 0usize;
+    let mut i = fl;
+    while i > 0 {
+        if full[i - 1] == b'X' {
+            run_end = i;
+            let mut s = i - 1;
+            while s > 0 && full[s - 1] == b'X' { s -= 1; }
+            run_start = s;
+            break;
+        }
+        i -= 1;
+    }
+    let run_len = run_end - run_start;
+    if run_len < 3 {
+        if !quiet {
+            puts(out, "mktemp: too few X's in template '");
+            putb(out, base_tmpl);
+            puts(out, "'\n");
+        }
+        return 1;
+    }
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let use_order = core::sync::atomic::Ordering::Relaxed;
+    let mut status = 1;
+    for attempt in 0..128u64 {
+        if attempt > 0 {
+            let prev = MKTEMP_STATE.load(use_order);
+            MKTEMP_STATE.store(mktemp_fill(prev, run_len), use_order);
+        }
+        let mut state = MKTEMP_STATE.load(use_order);
+        for j in 0..run_len {
+            state = mktemp_fill(state, run_len);
+            full[run_start + j] = ALPHA[(state as usize) % ALPHA.len()];
+        }
+        MKTEMP_STATE.store(state, use_order);
+        let path = to_str(&full[..fl]);
+        if dry_run {
+            if fs::stat(path).is_none() {
+                putb(out, &full[..fl]);
+                putc(out, b'\n');
+                return 0;
+            }
+            continue;
+        }
+        if dir_mode {
+            if fs::mkdir(path) {
+                putb(out, &full[..fl]);
+                putc(out, b'\n');
+                return 0;
+            }
+        } else {
+            match fs::openat(fs::AT_FDCWD, path, fs::O_WRONLY | fs::O_CREAT | fs::O_EXCL) {
+                Ok(fd) => {
+                    fs::close(fd);
+                    putb(out, &full[..fl]);
+                    putc(out, b'\n');
+                    return 0;
+                }
+                Err(_) => {}
+            }
+        }
+        status = 1;
+    }
+    if !quiet {
+        puts(out, "mktemp: failed to create ");
+        puts(out, if dir_mode { "directory" } else { "file" });
+        puts(out, " via template '");
+        putb(out, &full[..fl]);
+        puts(out, "'\n");
+    }
+    status
+}
+
+fn uname_field(out: &mut dyn Sink, field: &str, first: &mut bool) {
+    if !*first {
+        putc(out, b' ');
+    }
+    puts(out, field);
+    *first = false;
+}
+
+/// `uname [-asnrvmpio]`: report the Novus OS identity. The kernel release is
+/// the OS version from VERSION, and machine/processor/hardware-platform are
+/// x86_64 (the only target this userspace is built for).
+fn cmd_uname(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut bits = 0u16;
+    let mut any = false;
+    let mut k = 1usize;
+    let mut opt_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opt_done && a == b"--" {
+            opt_done = true;
+            k += 1;
+            continue;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                let bit = match a {
+                    b"--all" => 0x1ff,
+                    b"--kernel-name" => 1,
+                    b"--nodename" => 2,
+                    b"--kernel-release" => 4,
+                    b"--kernel-version" => 8,
+                    b"--machine" => 16,
+                    b"--processor" => 32,
+                    b"--hardware-platform" => 64,
+                    b"--operating-system" => 128,
+                    _ => {
+                        puts(out, "uname: unrecognized option '");
+                        putb(out, a);
+                        puts(out, "'\nTry 'uname --help' for more information.\n");
+                        return 1;
+                    }
+                };
+                bits |= bit;
+                any = true;
+                k += 1;
+                continue;
+            }
+            for &f in &a[1..] {
+                let bit = match f {
+                    b'a' => 0x1ff,
+                    b's' => 1,
+                    b'n' => 2,
+                    b'r' => 4,
+                    b'v' => 8,
+                    b'm' => 16,
+                    b'p' => 32,
+                    b'i' => 64,
+                    b'o' => 128,
+                    _ => {
+                        puts(out, "uname: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\nTry 'uname --help' for more information.\n");
+                        return 1;
+                    }
+                };
+                bits |= bit;
+                any = true;
+            }
+            k += 1;
+            continue;
+        }
+        puts(out, "uname: extra operand '");
+        putb(out, a);
+        puts(out, "'\nTry 'uname --help' for more information.\n");
+        return 1;
+    }
+    if !any {
+        bits = 1;
+    }
+    let mut first = true;
+    if bits & 1 != 0 { uname_field(out, "NovusOS", &mut first); }
+    if bits & 2 != 0 { uname_field(out, "novus", &mut first); }
+    if bits & 4 != 0 { uname_field(out, env!("NOVUS_VERSION"), &mut first); }
+    if bits & 8 != 0 { uname_field(out, env!("NOVUS_VERSION_NAME"), &mut first); }
+    if bits & 16 != 0 { uname_field(out, "x86_64", &mut first); }
+    if bits & 32 != 0 { uname_field(out, "x86_64", &mut first); }
+    if bits & 64 != 0 { uname_field(out, "x86_64", &mut first); }
+    if bits & 128 != 0 { uname_field(out, "NovusOS", &mut first); }
+    putc(out, b'\n');
+    0
+}
+
+/// `id`: this session has one user ("user", uid/gid 1000), matching whoami
+/// and $USER. Supports -u/-g/-G with -n and rejects combining choices, as
+/// GNU id does.
+fn cmd_id(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut mode = 0u8; // 0 full line, 1 user, 2 group, 3 groups
+    let mut name = false;
+    let mut k = 1usize;
+    let mut opt_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opt_done && a == b"--" {
+            opt_done = true;
+            k += 1;
+            continue;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                match a {
+                    b"--user" => { if mode != 0 && mode != 1 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; } mode = 1; }
+                    b"--group" => { if mode != 0 && mode != 2 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; } mode = 2; }
+                    b"--groups" => { if mode != 0 && mode != 3 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; } mode = 3; }
+                    b"--name" => name = true,
+                    b"--real" | b"--effective" => {}
+                    _ => {
+                        puts(out, "id: unrecognized option '");
+                        putb(out, a);
+                        puts(out, "'\nTry 'id --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'u' => {
+                        if mode != 0 && mode != 1 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; }
+                        mode = 1;
+                    }
+                    b'g' => {
+                        if mode != 0 && mode != 2 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; }
+                        mode = 2;
+                    }
+                    b'G' => {
+                        if mode != 0 && mode != 3 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; }
+                        mode = 3;
+                    }
+                    b'n' => name = true,
+                    b'r' | b'e' | b'Z' => {}
+                    _ => {
+                        puts(out, "id: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\nTry 'id --help' for more information.\n");
+                        return 1;
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if a == b"user" {
+            k += 1;
+            continue;
+        }
+        puts(out, "id: '");
+        putb(out, a);
+        puts(out, "': no such user\n");
+        return 1;
+    }
+    match mode {
+        0 => puts(out, "uid=1000(user) gid=1000(user) groups=1000(user)\n"),
+        1 => puts(out, if name { "user\n" } else { "1000\n" }),
+        2 => puts(out, if name { "user\n" } else { "1000\n" }),
+        _ => puts(out, if name { "user\n" } else { "1000\n" }),
+    }
+    0
+}
+
+/// Split an absolute path into component slices on '/'.
+fn rp_components<'a>(path: &'a [u8], comps: &mut [&'a [u8]; 64]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' { i += 1; }
+        let s = i;
+        while i < path.len() && path[i] != b'/' { i += 1; }
+        if i > s && n < comps.len() {
+            comps[n] = &path[s..i];
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Compute a lexical relative path from absolute `base` to `target`.
+fn rp_relative(base: &[u8], target: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut bc = [b"" as &[u8]; 64];
+    let mut tc = [b"" as &[u8]; 64];
+    let bn = rp_components(base, &mut bc);
+    let tn = rp_components(target, &mut tc);
+    let mut common = 0usize;
+    while common < bn && common < tn && bc[common] == tc[common] {
+        common += 1;
+    }
+    let mut n = 0usize;
+    let mut first = true;
+    let mut put = |part: &[u8]| -> bool {
+        if !first {
+            if n >= out.len() { return false; }
+            out[n] = b'/';
+            n += 1;
+        }
+        if n + part.len() > out.len() { return false; }
+        out[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+        first = false;
+        true
+    };
+    for _ in common..bn {
+        if !put(b"..") { return None; }
+    }
+    for idx in common..tn {
+        if !put(tc[idx]) { return None; }
+    }
+    if n == 0 {
+        if out.is_empty() { return None; }
+        out[0] = b'.';
+        n = 1;
+    }
+    Some(n)
+}
+
+fn rp_error(out: &mut dyn Sink, prog: &str, arg: &[u8], quiet: bool) {
+    if quiet { return; }
+    puts(out, prog);
+    puts(out, ": ");
+    putb(out, arg);
+    puts(out, ": No such file or directory\n");
+}
+
+/// Canonicalise `arg` into `dst`; mode 0 = default (parent must exist),
+/// 1 = -e (whole path must exist), 2 = -m (missing components allowed).
+fn rp_canon(shell: &Shell, arg: &[u8], mode: u8, dst: &mut [u8]) -> Option<usize> {
+    if arg.is_empty() {
+        return None;
+    }
+    let n = shell.abs_path(arg, dst);
+    if n == 0 {
+        return None;
+    }
+    if mode == 2 {
+        return Some(n);
+    }
+    if mode == 1 {
+        if fs::stat(to_str(&dst[..n])).is_none() {
+            return None;
+        }
+        return Some(n);
+    }
+    if n == 1 {
+        return Some(n);
+    }
+    let mut slash = n;
+    while slash > 0 && dst[slash - 1] != b'/' { slash -= 1; }
+    let plen = if slash == 0 { 1 } else { slash - 1 };
+    if plen == 0 { return Some(n); }
+    let parent = &dst[..plen];
+    match fs::stat(to_str(parent)) {
+        Some(st) if st.mode == fs::MODE_DIR => Some(n),
+        _ => None,
+    }
+}
+
+/// `realpath [-e|-m] [--relative-to=DIR] [-q] [-z] PATH...`.
+fn cmd_realpath(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut mode = 0u8;
+    let mut quiet = false;
+    let mut zero = false;
+    let mut rel: Option<&[u8]> = None;
+    let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pc = 0usize;
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--relative-to=") {
+                rel = Some(&a[b"--relative-to=".len()..]);
+                k += 1;
+                continue;
+            }
+            if a == b"--relative-to" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "realpath: option '--relative-to' requires an argument\n");
+                    return 1;
+                }
+                rel = Some(cmd.argv[k + 1]);
+                k += 2;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                match a {
+                    b"--canonicalize-existing" => mode = 1,
+                    b"--canonicalize-missing" => mode = 2,
+                    b"--quiet" | b"--silent" => quiet = true,
+                    b"--zero" => zero = true,
+                    _ => {
+                        puts(out, "realpath: unrecognized option '");
+                        putb(out, a);
+                        puts(out, "'\nTry 'realpath --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'e' => mode = 1,
+                    b'm' => mode = 2,
+                    b'q' | b's' => quiet = true,
+                    b'z' => zero = true,
+                    _ => {
+                        puts(out, "realpath: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\nTry 'realpath --help' for more information.\n");
+                        return 1;
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if pc < MAX_ARGS {
+            paths[pc] = a;
+            pc += 1;
+        }
+        k += 1;
+    }
+    if pc == 0 {
+        puts(out, "realpath: missing operand\nTry 'realpath --help' for more information.\n");
+        return 1;
+    }
+    let mut status = 0;
+    let mut base = [0u8; PATH_MAX];
+    let mut basen = 0usize;
+    if let Some(r) = rel {
+        let n = shell.abs_path(r, &mut base);
+        if n == 0 {
+            puts(out, "realpath: --relative-to: path too long\n");
+            return 1;
+        }
+        basen = n;
+    }
+    for pi in 0..pc {
+        let arg = paths[pi];
+        let mut abs = [0u8; PATH_MAX];
+        let Some(n) = rp_canon(shell, arg, mode, &mut abs) else {
+            rp_error(out, "realpath", arg, quiet);
+            status = 1;
+            continue;
+        };
+        let mut result = [0u8; PATH_MAX];
+        let rn = if rel.is_some() {
+            match rp_relative(&base[..basen], &abs[..n], &mut result) {
+                Some(v) => v,
+                None => {
+                    puts(out, "realpath: path too long\n");
+                    status = 1;
+                    continue;
+                }
+            }
+        } else {
+            result[..n].copy_from_slice(&abs[..n]);
+            n
+        };
+        putb(out, &result[..rn]);
+        putc(out, if zero { 0 } else { b'\n' });
+    }
+    status
+}
+
+/// `readlink [-f|-e|-m] [-n] [-q|-s] [-v] [-z] PATH...`. NovusFS has no
+/// symbolic links, so only the canonicalising modes produce output; plain
+/// readlink stays silent with status 1 like GNU on a non-symlink.
+fn cmd_readlink(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut canon = false;
+    let mut mode = 0u8;
+    let mut no_nl = false;
+    let mut quiet = false;
+    let mut verbose = false;
+    let mut zero = false;
+    let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pc = 0usize;
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                match a {
+                    b"--canonicalize" => { canon = true; mode = 0; }
+                    b"--canonicalize-existing" => { canon = true; mode = 1; }
+                    b"--canonicalize-missing" => { canon = true; mode = 2; }
+                    b"--no-newline" => no_nl = true,
+                    b"--quiet" | b"--silent" => quiet = true,
+                    b"--verbose" => verbose = true,
+                    b"--zero" => zero = true,
+                    _ => {
+                        puts(out, "readlink: unrecognized option '");
+                        putb(out, a);
+                        puts(out, "'\nTry 'readlink --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'f' => { canon = true; mode = 0; }
+                    b'e' => { canon = true; mode = 1; }
+                    b'm' => { canon = true; mode = 2; }
+                    b'n' => no_nl = true,
+                    b'q' | b's' => quiet = true,
+                    b'v' => verbose = true,
+                    b'z' => zero = true,
+                    _ => {
+                        puts(out, "readlink: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\nTry 'readlink --help' for more information.\n");
+                        return 1;
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if pc < MAX_ARGS {
+            paths[pc] = a;
+            pc += 1;
+        }
+        k += 1;
+    }
+    if pc == 0 {
+        puts(out, "readlink: missing operand\nTry 'readlink --help' for more information.\n");
+        return 1;
+    }
+    let mut status = 0;
+    for pi in 0..pc {
+        let arg = paths[pi];
+        if !canon {
+            if verbose && !quiet {
+                puts(out, "readlink: ");
+                putb(out, arg);
+                puts(out, ": Invalid argument\n");
+            }
+            status = 1;
+            continue;
+        }
+        let mut abs = [0u8; PATH_MAX];
+        let Some(n) = rp_canon(shell, arg, mode, &mut abs) else {
+            /* GNU readlink only explains a failed canonicalisation with -v;
+             * without it the failure is just status 1. */
+            if verbose && !quiet {
+                rp_error(out, "readlink", arg, false);
+            }
+            status = 1;
+            continue;
+        };
+        putb(out, &abs[..n]);
+        if !no_nl {
+            putc(out, if zero { 0 } else { b'\n' });
+        }
+    }
+    status
+}
+
 fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Exit 1 when anything asked for was not found, as `which` does: a
      * script testing `which foo && run` used to take the "not found" line as
@@ -11524,6 +12250,11 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("set", cmd_set),
     ("shift", cmd_shift),
     ("whoami", cmd_whoami),
+    ("id", cmd_id),
+    ("uname", cmd_uname),
+    ("realpath", cmd_realpath),
+    ("readlink", cmd_readlink),
+    ("mktemp", cmd_mktemp),
     ("which", cmd_which),
     ("type", cmd_type),
     ("command", cmd_command),
