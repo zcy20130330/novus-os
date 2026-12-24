@@ -4044,10 +4044,12 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut recursive = false;
     let mut noclobber = false;
     let mut verbose = false;
+    let mut target_dir: Option<&[u8]> = None;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
@@ -4058,6 +4060,22 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'n' => noclobber = true,
                     _ => verbose = true,
                 }
+                k += 1;
+                continue;
+            }
+            if a == b"--target-directory" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "cp: option '--target-directory' requires an argument\nTry 'cp --help' for more information.\n");
+                    return 1;
+                }
+                k += 1;
+                target_dir = Some(cmd.argv[k]);
+                k += 1;
+                continue;
+            }
+            if a.starts_with(b"--target-directory=") {
+                target_dir = Some(&a[b"--target-directory=".len()..]);
+                k += 1;
                 continue;
             }
             if a.starts_with(b"--") {
@@ -4066,7 +4084,10 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 puts(out, "'\n");
                 return 1;
             }
-            for &f in &a[1..] {
+            let mut ci = 1usize;
+            while ci < a.len() {
+                let f = a[ci];
+                ci += 1;
                 match f {
                     /* Only the bundled forms were understood before, and an
                      * unrecognised one became a source operand: `cp -rf a b`
@@ -4077,6 +4098,20 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'n' => noclobber = true,
                     b'v' => verbose = true,
                     b'f' => {} /* cp already replaces the target; accepted */
+                    b't' => {
+                        let val: &[u8];
+                        if ci < a.len() {
+                            val = &a[ci..];
+                            ci = a.len();
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            val = cmd.argv[k];
+                        } else {
+                            puts(out, "cp: option requires an argument -- 't'\nTry 'cp --help' for more information.\n");
+                            return 1;
+                        }
+                        target_dir = Some(val);
+                    }
                     _ => {
                         puts(out, "cp: invalid option -- '");
                         putc(out, f);
@@ -4089,6 +4124,37 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             args[ac] = a;
             ac += 1;
         }
+        k += 1;
+    }
+    if let Some(td) = target_dir {
+        if ac == 0 {
+            puts(out, "cp: missing file operand\nTry 'cp --help' for more information.\n");
+            return 1;
+        }
+        let mut tabs = [0u8; PATH_MAX];
+        let tn = shell.abs_path(td, &mut tabs);
+        let tap = to_str(&tabs[..tn]);
+        match fs::stat(tap) {
+            Some(st) if st.mode == fs::MODE_DIR => {}
+            Some(_) => {
+                puts(out, "cp: target '");
+                putb(out, td);
+                puts(out, "' is not a directory\n");
+                return 1;
+            }
+            None => {
+                puts(out, "cp: failed to access '");
+                putb(out, td);
+                puts(out, "': No such file or directory\n");
+                return 1;
+            }
+        }
+        if ac >= MAX_ARGS {
+            puts(out, "cp: too many operands\n");
+            return 1;
+        }
+        args[ac] = td;
+        ac += 1;
     }
     let copts = CopyOpts { noclobber, verbose };
     if ac < 2 {
@@ -4233,24 +4299,131 @@ fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out:
 }
 
 fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc != 3 || cmd.argv[1].starts_with(b"-") {
+    let mut force = false;
+    let mut verbose = false;
+    let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut ac = 0;
+    let mut opts_done = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--force" {
+                force = true;
+                continue;
+            }
+            if a == b"--verbose" {
+                verbose = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "ln: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'f' => force = true,
+                    b'v' => verbose = true,
+                    _ => {
+                        puts(out, "ln: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\nTry 'ln --help' for more information.\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if ac < MAX_ARGS {
+            args[ac] = a;
+            ac += 1;
+        }
+    }
+    let mut single_disp = [0u8; PATH_MAX];
+    let (src, dst): (&[u8], &[u8]) = if ac == 2 {
+        (args[0], args[1])
+    } else if ac == 1 && !args[0].is_empty() {
+        /* GNU ln with one operand links it into the current directory under
+         * the same leaf name; the diagnostic names the link as `./leaf`. */
+        let leaf = source_leaf(args[0]);
+        if leaf.is_empty() || leaf.len() + 2 > PATH_MAX {
+            puts(out, "usage: ln <file> <new-name> (NovusFS hard link)\n");
+            return 2;
+        }
+        single_disp[0] = b'.';
+        single_disp[1] = b'/';
+        single_disp[2..2 + leaf.len()].copy_from_slice(leaf);
+        (args[0], &single_disp[..2 + leaf.len()])
+    } else {
         puts(out, "usage: ln <file> <new-name> (NovusFS hard link)\n");
         return 2;
-    }
-    if cmd.argv[1].is_empty() || cmd.argv[2].is_empty() {
+    };
+    if src.is_empty() || dst.is_empty() {
         puts(out, "ln: error\n");
         return 1;
     }
     let mut from = [0u8; PATH_MAX];
+    let f = shell.abs_path(src, &mut from);
+    let src_ap = to_str(&from[..f]);
+    /* A missing target is diagnosed before the destination is touched, the
+     * way GNU ln reports `failed to access 'src'` instead of a generic
+     * syscall name. */
+    if fs::stat(src_ap).is_none() {
+        puts(out, "ln: failed to access '");
+        putb(out, src);
+        puts(out, "': No such file or directory\n");
+        return 1;
+    }
+    let mut dabs = [0u8; PATH_MAX];
+    let dn = shell.abs_path(dst, &mut dabs);
+    let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
+        .map(|s| s.mode == fs::MODE_DIR)
+        .unwrap_or(false);
+    /* Two destination buffers: `to` is what fs::link gets (resolved), while
+     * `tdisp` keeps the operand spelling GNU -v prints (`d/a` for `ln a d`). */
     let mut to = [0u8; PATH_MAX];
-    let f = shell.abs_path(cmd.argv[1], &mut from);
-    let t = shell.abs_path(cmd.argv[2], &mut to);
-    let rc = if f != 0 && t != 0 {
-        fs::link(to_str(&from[..f]), to_str(&to[..t]))
+    let mut tdisp = [0u8; PATH_MAX];
+    let (tn, tdlen) = if dest_is_dir {
+        let leaf = source_leaf(src);
+        let n = join_path(&dabs[..dn], leaf, &mut to);
+        let dl = join_path(dst, leaf, &mut tdisp);
+        (n, dl)
     } else {
-        sys::SVC_EINVAL
+        to[..dn].copy_from_slice(&dabs[..dn]);
+        let dl = dst.len().min(PATH_MAX);
+        tdisp[..dl].copy_from_slice(&dst[..dl]);
+        (dn, dl)
     };
-    if rc == 0 { return 0; }
+    let dst_ap = to_str(&to[..tn]);
+    if fs::stat(dst_ap).is_some() {
+        if !force {
+            puts(out, "ln: failed to create hard link '");
+            putb(out, &tdisp[..tdlen]);
+            puts(out, "': File exists\n");
+            return 1;
+        }
+        if dst_ap == src_ap {
+            puts(out, "ln: '");
+            putb(out, src);
+            puts(out, "' and '");
+            putb(out, &tdisp[..tdlen]);
+            puts(out, "' are the same file\n");
+            return 1;
+        }
+        let _ = fs::unlink(dst_ap);
+    }
+    let rc = fs::link(src_ap, dst_ap);
+    if rc == 0 {
+        if verbose {
+            putc(out, b'\'');
+            putb(out, &tdisp[..tdlen]);
+            puts(out, "' => '");
+            putb(out, src);
+            puts(out, "'\n");
+        }
+        return 0;
+    }
     puts(out, "ln: ");
     puts(out, sys::svc_error_name(rc));
     putc(out, b'\n');
@@ -4264,10 +4437,12 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
      * a directory" - a move that should have been trivial. */
     let mut noclobber = false;
     let mut verbose = false;
+    let mut target_dir: Option<&[u8]> = None;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
@@ -4278,6 +4453,22 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'v' => verbose = true,
                     _ => {}
                 }
+                k += 1;
+                continue;
+            }
+            if a == b"--target-directory" {
+                if k + 1 >= cmd.argc {
+                    puts(out, "mv: option '--target-directory' requires an argument\nTry 'mv --help' for more information.\n");
+                    return 1;
+                }
+                k += 1;
+                target_dir = Some(cmd.argv[k]);
+                k += 1;
+                continue;
+            }
+            if a.starts_with(b"--target-directory=") {
+                target_dir = Some(&a[b"--target-directory=".len()..]);
+                k += 1;
                 continue;
             }
             if a.starts_with(b"--") {
@@ -4286,11 +4477,28 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 puts(out, "'\n");
                 return 1;
             }
-            for &f in &a[1..] {
+            let mut ci = 1usize;
+            while ci < a.len() {
+                let f = a[ci];
+                ci += 1;
                 match f {
                     b'f' => {} /* rename already replaces the target */
                     b'n' => noclobber = true,
                     b'v' => verbose = true,
+                    b't' => {
+                        let val: &[u8];
+                        if ci < a.len() {
+                            val = &a[ci..];
+                            ci = a.len();
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            val = cmd.argv[k];
+                        } else {
+                            puts(out, "mv: option requires an argument -- 't'\nTry 'mv --help' for more information.\n");
+                            return 1;
+                        }
+                        target_dir = Some(val);
+                    }
                     _ => {
                         /* -i cannot be honoured: there is no interactive
                          * prompt, so accepting it would quietly do the
@@ -4306,6 +4514,37 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             args[ac] = a;
             ac += 1;
         }
+        k += 1;
+    }
+    if let Some(td) = target_dir {
+        if ac == 0 {
+            puts(out, "mv: missing file operand\nTry 'mv --help' for more information.\n");
+            return 1;
+        }
+        let mut tabs = [0u8; PATH_MAX];
+        let tn = shell.abs_path(td, &mut tabs);
+        let tap = to_str(&tabs[..tn]);
+        match fs::stat(tap) {
+            Some(st) if st.mode == fs::MODE_DIR => {}
+            Some(_) => {
+                puts(out, "mv: target '");
+                putb(out, td);
+                puts(out, "' is not a directory\n");
+                return 1;
+            }
+            None => {
+                puts(out, "mv: failed to access '");
+                putb(out, td);
+                puts(out, "': No such file or directory\n");
+                return 1;
+            }
+        }
+        if ac >= MAX_ARGS {
+            puts(out, "mv: too many operands\n");
+            return 1;
+        }
+        args[ac] = td;
+        ac += 1;
     }
     if ac < 2 {
         /* Zero operands never reached a rename and returned 1 with a message

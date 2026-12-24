@@ -302,12 +302,20 @@ pub mod sys {
     /// In-memory filesystem behind the service calls `fs.rs` issues.
     pub mod vfs {
         use std::cell::RefCell;
+        use std::rc::Rc;
 
         pub struct Node {
             pub name: String,
             pub parent: usize,
             pub is_dir: bool,
-            pub data: Vec<u8>,
+            /* Shared between directory entries: a NovusFS hard link is
+             * another name for the same inode, so writing through one name
+             * has to be visible through the other. */
+            pub data: Rc<RefCell<Vec<u8>>>,
+        }
+
+        fn new_data(v: Vec<u8>) -> Rc<RefCell<Vec<u8>>> {
+            Rc::new(RefCell::new(v))
         }
 
         #[derive(Clone, Copy)]
@@ -343,7 +351,7 @@ pub mod sys {
                         name: "/".to_string(),
                         parent: 0,
                         is_dir: true,
-                        data: Vec::new(),
+                        data: new_data(Vec::new()),
                     }],
                     fds: vec![None, None, None],
                 };
@@ -421,7 +429,7 @@ pub mod sys {
                                 name: comp.to_string(),
                                 parent: cur,
                                 is_dir: true,
-                                data: Vec::new(),
+                                data: new_data(Vec::new()),
                             });
                             self.nodes.len() - 1
                         }
@@ -448,7 +456,7 @@ pub mod sys {
             }
 
             fn used_bytes(&self) -> u64 {
-                self.nodes.iter().map(|n| n.data.len() as u64).sum()
+                self.nodes.iter().map(|n| n.data.borrow().len() as u64).sum()
             }
         }
 
@@ -498,7 +506,7 @@ pub mod sys {
                         match fs.resolve(&path) {
                             Some(idx) => {
                                 let n = &fs.nodes[idx];
-                                let size = if n.is_dir { 0 } else { n.data.len() as u64 };
+                                let size = if n.is_dir { 0 } else { n.data.borrow().len() as u64 };
                                 let mode: u16 = if n.is_dir { 2 } else { 1 };
                                 let mut raw = [0u8; 16];
                                 raw[0..8].copy_from_slice(&size.to_le_bytes());
@@ -579,7 +587,7 @@ pub mod sys {
                             name,
                             parent,
                             is_dir: true,
-                            data: Vec::new(),
+                            data: new_data(Vec::new()),
                         });
                         0
                     }
@@ -640,7 +648,7 @@ pub mod sys {
                                 return -2;
                             }
                             if fs.nodes[dst].is_dir {
-                                if !fs.nodes[dst].data.is_empty() {
+                                if !fs.nodes[dst].data.borrow().is_empty() {
                                     return -27;
                                 }
                                 fs.nodes.remove(dst);
@@ -686,7 +694,31 @@ pub mod sys {
                         unsafe { copy_out(a, &raw) };
                         1
                     }
-                    54 => -18,
+                    54 => {
+                        let from = unsafe { cstr(a) };
+                        let to = unsafe { cstr(b) };
+                        let Some(src) = fs.resolve(&from) else {
+                            return -13;
+                        };
+                        if fs.nodes[src].is_dir {
+                            return -1;
+                        }
+                        let Some((pdir, name)) = Fs::split_parent(&to) else {
+                            return -2;
+                        };
+                        let Some(&parent) = fs.resolve(&pdir).as_ref() else {
+                            return -13;
+                        };
+                        if !fs.nodes[parent].is_dir {
+                            return -24;
+                        }
+                        if fs.resolve(&to).is_some() {
+                            return -12;
+                        }
+                        let data = fs.nodes[src].data.clone();
+                        fs.nodes.push(Node { name, parent, is_dir: false, data });
+                        0
+                    }
                     55 => {
                         let path = unsafe { cstr(b) };
                         let flags = c as u32;
@@ -702,7 +734,7 @@ pub mod sys {
                                     if flags & (O_WRONLY | O_RDWR) == 0 {
                                         return -4;
                                     }
-                                    fs.nodes[idx].data.clear();
+                                    fs.nodes[idx].data.borrow_mut().clear();
                                 }
                                 match fs.alloc_fd(Fd {
                                     node: idx,
@@ -731,7 +763,7 @@ pub mod sys {
                                     name,
                                     parent,
                                     is_dir: false,
-                                    data: Vec::new(),
+                                    data: new_data(Vec::new()),
                                 });
                                 let idx = fs.nodes.len() - 1;
                                 match fs.alloc_fd(Fd {
@@ -753,7 +785,7 @@ pub mod sys {
                         let Some(Some(f)) = fs.fds.get(fd).copied() else {
                             return -4;
                         };
-                        let data = &fs.nodes[f.node].data;
+                        let data = fs.nodes[f.node].data.borrow();
                         if off >= data.len() {
                             return 0;
                         }
@@ -775,11 +807,12 @@ pub mod sys {
                         }
                         let mut buf = vec![0u8; len];
                         unsafe { copy_in(b, &mut buf) };
-                        let node = &mut fs.nodes[f.node];
-                        if node.data.len() < off + len {
-                            node.data.resize(off + len, 0);
+                        let node = &fs.nodes[f.node];
+                        let mut node_data = node.data.borrow_mut();
+                        if node_data.len() < off + len {
+                            node_data.resize(off + len, 0);
                         }
-                        node.data[off..off + len].copy_from_slice(&buf);
+                        node_data[off..off + len].copy_from_slice(&buf);
                         len as i64
                     }
                     58 => 0,
@@ -790,7 +823,7 @@ pub mod sys {
                         let Some(Some(f)) = fs.fds.get_mut(fd) else {
                             return -4;
                         };
-                        let size = fs.nodes[f.node].data.len() as i64;
+                        let size = fs.nodes[f.node].data.borrow().len() as i64;
                         let base = match whence {
                             0 => 0,
                             1 => f.pos as i64,
@@ -873,8 +906,8 @@ pub mod sys {
                         let Some(Some(f)) = fs.fds.get(fd).copied() else {
                             return -4;
                         };
-                        let data = &mut fs.nodes[f.node].data;
-                        data.resize(size, 0);
+                        let data = &fs.nodes[f.node].data;
+                        data.borrow_mut().resize(size, 0);
                         0
                     }
                     75 => {
@@ -911,7 +944,7 @@ pub mod sys {
                             return -4;
                         };
                         let n = &fs.nodes[f.node];
-                        let size = if n.is_dir { 0 } else { n.data.len() as u64 };
+                        let size = if n.is_dir { 0 } else { n.data.borrow().len() as u64 };
                         let mode: u16 = if n.is_dir { 2 } else { 1 };
                         let mut raw = [0u8; 16];
                         raw[0..8].copy_from_slice(&size.to_le_bytes());
@@ -928,7 +961,7 @@ pub mod sys {
                         if fs.nodes[idx].is_dir {
                             return -25;
                         }
-                        fs.nodes[idx].data.resize(size, 0);
+                        fs.nodes[idx].data.borrow_mut().resize(size, 0);
                         0
                     }
                     79 => -18,
@@ -962,7 +995,7 @@ pub mod sys {
             if fs.nodes[f.node].is_dir {
                 return -25;
             }
-            let data = &fs.nodes[f.node].data;
+            let data = fs.nodes[f.node].data.borrow();
             if f.pos >= data.len() {
                 return 0;
             }
@@ -990,14 +1023,13 @@ pub mod sys {
             let mut buf = vec![0u8; len];
             unsafe { copy_in(b, &mut buf) };
             let append = f.flags & O_APPEND != 0;
-            let node = &mut fs.nodes[f.node];
-            let pos = if append { node.data.len() } else { f.pos };
-            if node.data.len() < pos + len {
-                node.data.resize(pos + len, 0);
+            let node = &fs.nodes[f.node];
+            let mut data = node.data.borrow_mut();
+            let pos = if append { data.len() } else { f.pos };
+            if data.len() < pos + len {
+                data.resize(pos + len, 0);
             }
-            let mut data = std::mem::take(&mut node.data);
             data[pos..pos + len].copy_from_slice(&buf);
-            fs.nodes[f.node].data = data;
             if let Some(Some(f)) = fs.fds.get_mut(fd) {
                 f.pos = pos + len;
             }
@@ -1016,13 +1048,13 @@ pub mod sys {
                             .into_iter()
                             .find(|&k| !fs.nodes[k].is_dir && fs.nodes[k].name == name)
                         {
-                            fs.nodes[idx].data = data.to_vec();
+                            fs.nodes[idx].data = new_data(data.to_vec());
                         } else {
                             fs.nodes.push(Node {
                                 name,
                                 parent,
                                 is_dir: false,
-                                data: data.to_vec(),
+                                data: new_data(data.to_vec()),
                             });
                         }
                     }
@@ -1038,7 +1070,7 @@ pub mod sys {
                 if g.nodes[idx].is_dir {
                     None
                 } else {
-                    Some(g.nodes[idx].data.clone())
+                    Some(g.nodes[idx].data.borrow().clone())
                 }
             })
         }
@@ -1372,6 +1404,7 @@ fn main() {
     test_shell_posix_605_find(&mut h);
     test_shell_posix_606_stat(&mut h);
     test_shell_posix_607_cp_mv_ls(&mut h);
+    test_shell_posix_608_target_ln(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12206,5 +12239,65 @@ fn test_shell_posix_607_cp_mv_ls(h: &mut Harness) {
     h.expect("ls607.Rr", "cd /t607/lr; ls -1Rr", 0,
         ".:\ne\nc\nb\na\n\n./c:\n\n./b:\nx\nq\n\n./b/x:\nk\n\n./a:\nz\n");
     h.expect("ls607.ra", "cd /t607/lr; ls -1ar", 0, "e\nc\nb\na\n..\n.\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_608_target_ln(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("cp608.setup", "rm -rf /t608; mkdir -p /t608/d1 /t608/d2 /t608/sub /t608/ld", 0);
+    h.expect_rc("cp608.write", "cd /t608; echo a > a; echo b > b; echo c > c; echo t > sub/t; echo la > l1", 0);
+    h.expect("cp608.t_multi", "cd /t608; cp -t d1 a b; echo rc=$?; cat d1/a; cat d1/b", 0, "rc=0\na\nb\n");
+    h.expect("cp608.t_n_skip", "cd /t608; cp -n -t d1 a; echo rc=$?; cat d1/a", 0, "rc=0\na\n");
+    h.expect("cp608.t_v", "cd /t608; echo z > z; cp -v -t d2 z; echo rc=$?; cat d2/z", 0, "'z' -> 'd2/z'\nrc=0\nz\n");
+    h.expect("cp608.long_eq", "cd /t608; cp --target-directory=d2 a; echo rc=$?; cat d2/a", 0, "rc=0\na\n");
+    h.expect("cp608.long_sep", "cd /t608; cp --target-directory d2 b; echo rc=$?; cat d2/b", 0, "rc=0\nb\n");
+    h.expect("cp608.t_r", "cd /t608; cp -r -t d2 sub; echo rc=$?; cat d2/sub/t", 0, "rc=0\nt\n");
+    h.expect("cp608.t_missing", "cd /t608; cp -t nosuch a; echo rc=$?", 0,
+        "cp: failed to access 'nosuch': No such file or directory\nrc=1\n");
+    h.expect("cp608.t_notdir", "cd /t608; cp -t a b; echo rc=$?", 0, "cp: target 'a' is not a directory\nrc=1\n");
+    h.expect("cp608.t_noarg", "cp -t; echo rc=$?", 0,
+        "cp: option requires an argument -- 't'\nTry 'cp --help' for more information.\nrc=1\n");
+    h.expect("cp608.t_nofile", "cd /t608; cp -t d1; echo rc=$?", 0,
+        "cp: missing file operand\nTry 'cp --help' for more information.\nrc=1\n");
+    h.expect_rc("mv608.write", "cd /t608; echo m1 > m1; echo m2 > m2; echo m3 > m3; echo m4 > m4; echo mm > m5; echo m6 > m6; echo m7 > m7; echo m8 > m8", 0);
+    h.expect("mv608.t", "cd /t608; mv -t d1 m1; echo rc=$?; cat d1/m1", 0, "rc=0\nm1\n");
+    h.expect("mv608.t_multi", "cd /t608; mv -t d1 m2 m3; echo rc=$?; cat d1/m2; cat d1/m3", 0, "rc=0\nm2\nm3\n");
+    h.expect("mv608.t_n_skip", "cd /t608; echo oldtarget > d1/m4; echo new > m4; mv -nv -t d1 m4; echo rc=$?; cat d1/m4; cat m4", 0, "rc=0\noldtarget\nnew\n");
+    h.expect("mv608.t_v", "cd /t608; mv -v -t d1 m5; echo rc=$?; cat d1/m5", 0, "renamed 'm5' -> 'd1/m5'\nrc=0\nmm\n");
+    h.expect("mv608.long_eq", "cd /t608; mv --target-directory=d2 m6; echo rc=$?; cat d2/m6", 0, "rc=0\nm6\n");
+    h.expect("mv608.long_sep", "cd /t608; mv --target-directory d2 m7; echo rc=$?; cat d2/m7", 0, "rc=0\nm7\n");
+    h.expect("mv608.t_missing_dst", "cd /t608; mv -t nosuch m8; echo rc=$?", 0,
+        "mv: failed to access 'nosuch': No such file or directory\nrc=1\n");
+    h.expect("mv608.t_notdir", "cd /t608; mv -t m8 m6; echo rc=$?", 0, "mv: target 'm8' is not a directory\nrc=1\n");
+    h.expect("mv608.t_noarg", "mv -t; echo rc=$?", 0,
+        "mv: option requires an argument -- 't'\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect("mv608.t_nofile", "cd /t608; mv -t d1; echo rc=$?", 0,
+        "mv: missing file operand\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect("mv608.t_missing_src", "cd /t608; mv -t d1 missing; echo rc=$?", 0,
+        "mv: cannot stat 'missing': No such file or directory\nrc=1\n");
+    h.expect("ln608.basic", "cd /t608; ln l1 l2; echo rc=$?; cat l2", 0, "rc=0\nla\n");
+    h.expect("ln608.verbose", "cd /t608; ln -v l1 l3; echo rc=$?; cat l3", 0, "'l3' => 'l1'\nrc=0\nla\n");
+    h.expect("ln608.long_verbose", "cd /t608; ln --verbose l1 l4; echo rc=$?; cat l4", 0, "'l4' => 'l1'\nrc=0\nla\n");
+    h.expect("ln608.exist", "cd /t608; ln l1 l2; echo rc=$?", 0,
+        "ln: failed to create hard link 'l2': File exists\nrc=1\n");
+    h.expect("ln608.force", "cd /t608; echo old > old; ln -f l1 old; echo rc=$?; cat old", 0, "rc=0\nla\n");
+    h.expect("ln608.force_verbose", "cd /t608; echo old > old2; ln -fv l1 old2; echo rc=$?; cat old2", 0,
+        "'old2' => 'l1'\nrc=0\nla\n");
+    h.expect("ln608.same_file", "cd /t608; ln -f l1 l1; echo rc=$?", 0,
+        "ln: 'l1' and 'l1' are the same file\nrc=1\n");
+    h.expect("ln608.into_dir", "cd /t608; ln l1 ld; echo rc=$?; cat ld/l1", 0, "rc=0\nla\n");
+    h.expect("ln608.dir_verbose", "cd /t608; echo f6 > f6; ln -v f6 ld; echo rc=$?; cat ld/f6", 0,
+        "'ld/f6' => 'f6'\nrc=0\nf6\n");
+    h.expect("ln608.dir_force", "cd /t608; ln -fv f6 ld; echo rc=$?; cat ld/f6", 0,
+        "'ld/f6' => 'f6'\nrc=0\nf6\n");
+    h.expect("ln608.missing", "cd /t608; ln nosuch x; echo rc=$?", 0,
+        "ln: failed to access 'nosuch': No such file or directory\nrc=1\n");
+    h.expect("ln608.bad_opt", "ln -q a b; echo rc=$?", 0,
+        "ln: invalid option -- 'q'\nTry 'ln --help' for more information.\nrc=1\n");
+    h.expect("ln608.single", "cd /t608; ln l1; echo rc=$?", 0,
+        "ln: failed to create hard link './l1': File exists\nrc=1\n");
+    h.expect("ln608.shared_write", "cd /t608; echo before > shared; ln shared sh2; echo after > sh2; cat shared", 0, "after\n");
+    h.expect("ln608.shared_append", "cd /t608; echo more >> shared; cat sh2", 0, "after\nmore\n");
     h.sh = Shell::new(0);
 }
