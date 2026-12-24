@@ -10,7 +10,7 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
 const SPLIT_HELP: &str =
-    "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...;\ndefault size is 1000 lines, and default PREFIX is 'x'.\n\n  -a, --suffix-length=N   generate suffixes of length N (default 2)\n      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n  -b, --bytes=SIZE        put SIZE bytes per output file\n  -C, --line-bytes=SIZE   put at most SIZE bytes of lines per output file\n  -d                      use numeric suffixes starting at 0, not alphabetic\n      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n  -x                      use hex suffixes starting at 0, not alphabetic\n      --hex-suffixes[=FROM]  same as -x, but allow setting the start value\n  -l, --lines=NUMBER      put NUMBER lines/records per output file\n  -t, --separator=SEP     use SEP instead of newline\n      --verbose           print a diagnostic before each output file\n      --help     display this help and exit\n      --version  output version information and exit\n";
+    "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...;\ndefault size is 1000 lines, and default PREFIX is 'x'.\n\n  -a, --suffix-length=N   generate suffixes of length N (default 2)\n      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n  -b, --bytes=SIZE        put SIZE bytes per output file\n  -C, --line-bytes=SIZE   put at most SIZE bytes of lines per output file\n  -d                      use numeric suffixes starting at 0, not alphabetic\n      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n  -x                      use hex suffixes starting at 0, not alphabetic\n      --hex-suffixes[=FROM]  same as -x, but allow setting the start value\n  -l, --lines=NUMBER      put NUMBER lines/records per output file\n  -t, --separator=SEP     use SEP instead of newline\n      --verbose           print a diagnostic before each output file\n      --help     display this help and exit\n      --version  output version information and exit\n\nCHUNKS may be:\n  N       split into N files based on size of input\n  K/N     output Kth of N to stdout\n  l/N     split into N files without splitting lines/records\n  l/K/N   output Kth of N to stdout without splitting lines/records\n  r/N     like 'l' but use round robin distribution\n  r/K/N   likewise but only output Kth of N to stdout\n";
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
@@ -29,6 +29,81 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
     Some(v)
 }
 
+
+fn parse_count(s: &[u8]) -> Option<u64> {
+    let mut i = 0usize;
+    if !s.is_empty() && s[0] == b'+' { i = 1; }
+    if i >= s.len() { return None; }
+    let mut v = 0u64;
+    while i < s.len() {
+        let b = s[i];
+        if b < b'0' || b > b'9' { return None; }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn count_overflow(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    if !s.is_empty() && s[0] == b'+' { i = 1; }
+    if i >= s.len() { return false; }
+    let mut v: u128 = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b < b'0' || b > b'9' { return false; }
+        v = v * 10 + (b - b'0') as u128;
+        if v > u64::MAX as u128 { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn number_spec_bad(out: &mut dyn Sink, what: &str, val: &[u8], overflow: bool, range: bool) {
+    puts(out, "split: "); puts(out, what); puts(out, ": '"); putb(out, val); puts(out, "'");
+    if overflow { puts(out, ": Value too large for defined data type"); }
+    else if range { puts(out, ": Numerical result out of range"); }
+    puts(out, "\n");
+}
+
+fn parse_number_spec(val: &[u8], out: &mut dyn Sink) -> Option<NumberSpec> {
+    let (kind, rest): (NKind, &[u8]) =
+        if val.len() >= 2 && val[0] == b'l' && val[1] == b'/' { (NKind::Lines, &val[2..]) }
+        else if val.len() >= 2 && val[0] == b'r' && val[1] == b'/' { (NKind::RoundRobin, &val[2..]) }
+        else { (NKind::Bytes, val) };
+    let mut slash: Option<usize> = None;
+    let mut q = 0usize;
+    while q < rest.len() { if rest[q] == b'/' { slash = Some(q); break; } q += 1; }
+    let (kbytes, nbytes): (&[u8], &[u8]) = match slash {
+        Some(q) => (&rest[..q], &rest[q + 1..]),
+        None => (b"", rest),
+    };
+    let n = match parse_count(nbytes) {
+        Some(0) => { number_spec_bad(out, "invalid number of chunks", nbytes, false, true); return None; }
+        Some(v) => v,
+        None => {
+            number_spec_bad(out, "invalid number of chunks", nbytes, count_overflow(nbytes), false);
+            return None;
+        }
+    };
+    let kth = if slash.is_some() && !kbytes.is_empty() {
+        let k = match parse_count(kbytes) {
+            Some(v) => v,
+            None => {
+                number_spec_bad(out, "invalid chunk number", kbytes, count_overflow(kbytes), false);
+                return None;
+            }
+        };
+        if k == 0 || k > n {
+            number_spec_bad(out, "invalid chunk number", kbytes, false, true);
+            return None;
+        }
+        Some(k)
+    } else {
+        None
+    };
+    Some(NumberSpec { kind, chunks: n, kth })
+}
 
 fn digits_overflow(s: &[u8]) -> bool {
     if s.is_empty() { return false; }
@@ -120,7 +195,13 @@ fn parse_size(s: &[u8]) -> Option<u64> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Lines(u64), Bytes(u64), LineBytes(u64) }
+enum NKind { Bytes, Lines, RoundRobin }
+
+#[derive(Clone, Copy, PartialEq)]
+struct NumberSpec { kind: NKind, chunks: u64, kth: Option<u64> }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Lines(u64), Bytes(u64), LineBytes(u64), Number(NumberSpec) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum SufKind { Alpha, Numeric, Hex }
@@ -172,8 +253,15 @@ impl<'a> OutSet<'a> {
         Some(buf)
     }
 
-    fn open_fresh(&mut self, shell: &Shell, out: &mut dyn Sink) -> Option<u64> {
-        let suf = match self.suffix_ok(self.index) {
+    fn open_at(
+        &self,
+        shell: &Shell,
+        out: &mut dyn Sink,
+        index: u64,
+        append: bool,
+        announce: bool,
+    ) -> Option<u64> {
+        let suf = match self.suffix_ok(index) {
             Some(s) => s,
             None => {
                 puts(out, "split: output file suffixes exhausted\n");
@@ -199,18 +287,16 @@ impl<'a> OutSet<'a> {
             return None;
         }
         let ap = to_str(&abs[..an]);
-        if self.verbose {
+        if announce && self.verbose {
             puts(out, "creating file '");
             putb(out, &full[..len]);
             puts(out, "'\n");
         }
-        let mut flags = fs::O_CREAT | fs::O_TRUNC;
+        let mut flags = fs::O_CREAT;
+        flags |= if append { fs::O_APPEND } else { fs::O_TRUNC };
         flags |= if self.rdwr { fs::O_RDWR } else { fs::O_WRONLY };
         match fs::openat(fs::AT_FDCWD, ap, flags) {
-            Ok(fd) => {
-                self.index += 1;
-                Some(fd)
-            }
+            Ok(fd) => Some(fd),
             Err(code) => {
                 puts(out, "split: cannot open '");
                 putb(out, &full[..len]);
@@ -225,6 +311,16 @@ impl<'a> OutSet<'a> {
                 puts(out, "\n");
                 None
             }
+        }
+    }
+
+    fn open_fresh(&mut self, shell: &Shell, out: &mut dyn Sink) -> Option<u64> {
+        match self.open_at(shell, out, self.index, false, true) {
+            Some(fd) => {
+                self.index += 1;
+                Some(fd)
+            }
+            None => None,
         }
     }
 
@@ -418,6 +514,249 @@ fn run_line_bytes(
     true
 }
 
+/// Copy exactly `left` bytes from `src` to the current output file.
+fn copy_exact(src: &mut Src, set: &mut OutSet, shell: &Shell, out: &mut dyn Sink, mut left: u64) -> bool {
+    let mut buf = [0u8; fs::IO_MAX];
+    while left > 0 {
+        let want = core::cmp::min(left, buf.len() as u64) as usize;
+        let n = src.read(&mut buf[..want]);
+        if n < 0 { puts(out, "split: read error\n"); return false; }
+        if n == 0 { break; }
+        let got = core::cmp::min(n as usize, want);
+        if !set.write(shell, &buf[..got], out) { return false; }
+        left -= got as u64;
+    }
+    true
+}
+
+fn skip_input(src: &mut Src, mut left: u64, out: &mut dyn Sink) -> bool {
+    let mut buf = [0u8; fs::IO_MAX];
+    while left > 0 {
+        let want = core::cmp::min(left, buf.len() as u64) as usize;
+        let n = src.read(&mut buf[..want]);
+        if n < 0 { puts(out, "split: read error\n"); return false; }
+        if n == 0 { break; }
+        let got = core::cmp::min(n as usize, want);
+        left -= got as u64;
+    }
+    true
+}
+
+fn copy_to_out(src: &mut Src, mut left: u64, out: &mut dyn Sink) -> bool {
+    let mut buf = [0u8; fs::IO_MAX];
+    while left > 0 {
+        let want = core::cmp::min(left, buf.len() as u64) as usize;
+        let n = src.read(&mut buf[..want]);
+        if n < 0 { puts(out, "split: read error\n"); return false; }
+        if n == 0 { break; }
+        let got = core::cmp::min(n as usize, want);
+        out.write(&buf[..got]);
+        left -= got as u64;
+    }
+    true
+}
+
+fn number_bytes_files(
+    src: &mut Src, size: u64, n: u64, chunk: u64, elide: bool,
+    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink,
+) -> bool {
+    let mut written: u64 = 0;
+    let mut c: u64 = 0;
+    while c < n {
+        let rem = size.saturating_sub(written);
+        let take = if c + 1 == n { rem } else { core::cmp::min(chunk, rem) };
+        if elide && take == 0 { c += 1; continue; }
+        if !set.open_next(shell, out) { return false; }
+        if !copy_exact(src, set, shell, out, take) { set.close(); return false; }
+        set.close();
+        written = written.saturating_add(take);
+        c += 1;
+    }
+    true
+}
+
+fn number_bytes_stdout(
+    src: &mut Src, k: u64, n: u64, size: u64, chunk: u64, out: &mut dyn Sink,
+) -> bool {
+    let start = (k - 1).saturating_mul(chunk);
+    let len = if k == n { size.saturating_sub(start) }
+              else { core::cmp::min(chunk, size.saturating_sub(start)) };
+    if !skip_input(src, start, out) { return false; }
+    copy_to_out(src, len, out)
+}
+
+/// Close the current `-n l/N` chunk file; when `elide` is false an empty
+/// chunk still produces its output file.
+fn finish_line_chunk(
+    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink, elide: bool,
+) -> bool {
+    if set.fd.is_none() && !elide {
+        if !set.open_next(shell, out) { return false; }
+    }
+    set.close();
+    true
+}
+
+fn number_lines_files(
+    src: &mut Src, size: u64, n: u64, chunk: u64, sep: u8, elide: bool,
+    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink,
+) -> bool {
+    let _ = size;
+    let mut cur: u64 = 1;
+    let mut target: u64 = chunk;
+    let mut pos: u64 = 0;
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let nr = src.read(&mut buf);
+        if nr < 0 { puts(out, "split: read error\n"); return false; }
+        if nr == 0 { break; }
+        let mut start = 0usize;
+        while start < nr as usize {
+            let mut e = start;
+            while e < nr as usize && buf[e] != sep { e += 1; }
+            let ended = e < nr as usize;
+            let seg_end = if ended { e + 1 } else { e };
+            let slice = &buf[start..seg_end];
+            if !slice.is_empty() && !set.write(shell, slice, out) { return false; }
+            pos += slice.len() as u64;
+            if ended {
+                while cur < n && target <= pos {
+                    if !finish_line_chunk(set, shell, out, elide) { return false; }
+                    cur += 1;
+                    target = target.saturating_add(chunk);
+                }
+            }
+            start = seg_end;
+        }
+    }
+    if cur <= n {
+        if !finish_line_chunk(set, shell, out, elide) { return false; }
+        cur += 1;
+    }
+    while cur <= n {
+        if !elide {
+            if !set.open_next(shell, out) { return false; }
+            set.close();
+        }
+        cur += 1;
+    }
+    true
+}
+
+fn number_lines_stdout(
+    src: &mut Src, k: u64, n: u64, chunk: u64, sep: u8, out: &mut dyn Sink,
+) -> bool {
+    let mut cur: u64 = 1;
+    let mut target: u64 = chunk;
+    let mut pos: u64 = 0;
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let nr = src.read(&mut buf);
+        if nr < 0 { puts(out, "split: read error\n"); return false; }
+        if nr == 0 { break; }
+        let mut start = 0usize;
+        while start < nr as usize {
+            let mut e = start;
+            while e < nr as usize && buf[e] != sep { e += 1; }
+            let ended = e < nr as usize;
+            let seg_end = if ended { e + 1 } else { e };
+            let slice = &buf[start..seg_end];
+            if cur == k && !slice.is_empty() { out.write(slice); }
+            pos += slice.len() as u64;
+            if ended {
+                while cur < n && target <= pos {
+                    cur += 1;
+                    target = target.saturating_add(chunk);
+                }
+            }
+            start = seg_end;
+        }
+    }
+    true
+}
+
+fn number_round_robin_files(
+    src: &mut Src, n: u64, sep: u8, elide: bool, base_index: u64,
+    set: &mut OutSet, shell: &Shell, out: &mut dyn Sink,
+) -> bool {
+    if !elide {
+        let mut c: u64 = 0;
+        while c < n {
+            if !set.open_next(shell, out) { return false; }
+            set.close();
+            c += 1;
+        }
+    }
+    let mut rec: u64 = 0;
+    let mut cur_fd: Option<u64> = None;
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let nr = src.read(&mut buf);
+        if nr < 0 {
+            if let Some(fd) = cur_fd { fs::close(fd); }
+            puts(out, "split: read error\n");
+            return false;
+        }
+        if nr == 0 { break; }
+        let mut start = 0usize;
+        while start < nr as usize {
+            let mut e = start;
+            while e < nr as usize && buf[e] != sep { e += 1; }
+            let ended = e < nr as usize;
+            let seg_end = if ended { e + 1 } else { e };
+            let slice = &buf[start..seg_end];
+            let slot = rec % n;
+            if cur_fd.is_none() {
+                let first = rec < n;
+                let append = if elide { !first } else { true };
+                let idx = base_index + slot;
+                match set.open_at(shell, out, idx, append, elide && first) {
+                    Some(fd) => cur_fd = Some(fd),
+                    None => return false,
+                }
+            }
+            if !slice.is_empty() {
+                if !fs::write_all(cur_fd.unwrap(), slice) {
+                    puts(out, "split: write error\n");
+                    fs::close(cur_fd.unwrap());
+                    return false;
+                }
+            }
+            if ended {
+                if let Some(fd) = cur_fd.take() { fs::close(fd); }
+                rec += 1;
+            }
+            start = seg_end;
+        }
+    }
+    if let Some(fd) = cur_fd { fs::close(fd); }
+    true
+}
+
+fn number_round_robin_stdout(
+    src: &mut Src, k: u64, n: u64, sep: u8, out: &mut dyn Sink,
+) -> bool {
+    let mut rec: u64 = 0;
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let nr = src.read(&mut buf);
+        if nr < 0 { puts(out, "split: read error\n"); return false; }
+        if nr == 0 { break; }
+        let mut start = 0usize;
+        while start < nr as usize {
+            let mut e = start;
+            while e < nr as usize && buf[e] != sep { e += 1; }
+            let ended = e < nr as usize;
+            let seg_end = if ended { e + 1 } else { e };
+            let slice = &buf[start..seg_end];
+            if rec % n == k - 1 && !slice.is_empty() { out.write(slice); }
+            if ended { rec += 1; }
+            start = seg_end;
+        }
+    }
+    true
+}
+
 fn bad_short(out: &mut dyn Sink, ch: u8) {
     puts(out, "split: invalid option -- '");
     out.write(&[ch]);
@@ -433,6 +772,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     let mut start: u64 = 0;
     let mut additional: &[u8] = b"";
     let mut verbose = false;
+    let mut elide = false;
     let mut operands = [0usize; MAX_ARGS];
     let mut nops = 0usize;
     let mut i = 1usize;
@@ -539,8 +879,8 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                         if !set_mode(Mode::Lines(v), &mut mode, out) { return 1; }
                     }
                     b"number" => {
-                        puts(out, "split: --number is not supported\n");
-                        return 1;
+                        let Some(spec) = parse_number_spec(val, out) else { return 1; };
+                        if !set_mode(Mode::Number(spec), &mut mode, out) { return 1; }
                     }
                     b"separator" => {
                         if val == b"\\0" { sep = 0; }
@@ -571,7 +911,8 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                     puts(out, "' doesn't allow an argument\n"); try_help(out); return 1;
                 }
                 if name == b"verbose" { verbose = true; }
-                // elide-empty-files / unbuffered accepted as no-ops for line/byte modes
+                else if name == b"elide-empty-files" { elide = true; }
+                // unbuffered accepted as a no-op; files are written synchronously
             }
             i += 1;
             continue;
@@ -594,7 +935,8 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                 match ch {
                     b'd' => { kind = SufKind::Numeric; q += 1; }
                     b'x' => { kind = SufKind::Hex; q += 1; }
-                    b'u' | b'e' => { q += 1; }
+                    b'u' => { q += 1; }
+                    b'e' => { elide = true; q += 1; }
                     b'a' | b'b' | b'l' | b't' | b'C' | b'n' => {
                         let val: &[u8];
                         if q + 1 < a.len() { val = &a[q + 1..]; }
@@ -649,7 +991,10 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                                 }
                                 if !set_mode(Mode::LineBytes(v), &mut mode, out) { return 1; }
                             }
-                            b'n' => { puts(out, "split: -n/--number is not supported\n"); return 1; }
+                            b'n' => {
+                                let Some(spec) = parse_number_spec(val, out) else { return 1; };
+                                if !set_mode(Mode::Number(spec), &mut mode, out) { return 1; }
+                            }
                             _ => { bad_short(out, ch); return 1; }
                         }
                         q = a.len();
@@ -701,7 +1046,12 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                 return 1;
             }
             Some(s) if s.mode == fs::MODE_DIR => {
-                puts(out, "split: "); putb(out, name); puts(out, ": Is a directory\n");
+                puts(out, "split: "); putb(out, name);
+                if matches!(mode, Mode::Number(spec) if spec.kind != NKind::RoundRobin) {
+                    puts(out, ": cannot determine file size: Is a directory\n");
+                } else {
+                    puts(out, ": Is a directory\n");
+                }
                 return 1;
             }
             Some(_) => {
@@ -718,6 +1068,30 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     }
 
     let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose, rdwr: matches!(mode, Mode::LineBytes(_)) };
+    let mut byte_size: Option<u64> = None;
+    if let Mode::Number(spec) = mode {
+        if spec.kind != NKind::RoundRobin {
+            byte_size = if let Some(fd) = file_fd {
+                fs::fstat(fd).ok().map(|st| st.size)
+            } else if stdin.is_regular_file() {
+                if let Some(fd) = stdin.fd() {
+                    fs::fstat(fd).ok().map(|st| {
+                        let cur = fs::lseek(fd, 0, fs::SEEK_CUR);
+                        if cur >= 0 && (cur as u64) <= st.size { st.size - cur as u64 } else { st.size }
+                    })
+                } else { None }
+            } else { None };
+            if byte_size.is_none() {
+                let name: &[u8] = match file_idx {
+                    Some(idx) if cmd.argv[idx] != b"-" => cmd.argv[idx],
+                    _ => b"-",
+                };
+                puts(out, "split: "); putb(out, name); puts(out, ": cannot determine file size\n");
+                if let Some(fd) = file_fd { fs::close(fd); }
+                return 1;
+            }
+        }
+    }
     let ok;
     {
         let mut src = match file_fd {
@@ -728,6 +1102,24 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
             Mode::Bytes(n) => run_bytes(&mut src, n, &mut set, shell, out),
             Mode::Lines(n) => run_lines(&mut src, n, sep, &mut set, shell, out),
             Mode::LineBytes(n) => run_line_bytes(&mut src, n, sep, &mut set, shell, out),
+            Mode::Number(spec) => {
+                let sz = byte_size.unwrap_or(0);
+                let chunk = core::cmp::max(1u64, sz / spec.chunks);
+                match spec.kind {
+                    NKind::Bytes => match spec.kth {
+                        Some(k) => number_bytes_stdout(&mut src, k, spec.chunks, sz, chunk, out),
+                        None => number_bytes_files(&mut src, sz, spec.chunks, chunk, elide, &mut set, shell, out),
+                    },
+                    NKind::Lines => match spec.kth {
+                        Some(k) => number_lines_stdout(&mut src, k, spec.chunks, chunk, sep, out),
+                        None => number_lines_files(&mut src, sz, spec.chunks, chunk, sep, elide, &mut set, shell, out),
+                    },
+                    NKind::RoundRobin => match spec.kth {
+                        Some(k) => number_round_robin_stdout(&mut src, k, spec.chunks, sep, out),
+                        None => number_round_robin_files(&mut src, spec.chunks, sep, elide, start, &mut set, shell, out),
+                    },
+                }
+            }
         };
     }
     set.close();
