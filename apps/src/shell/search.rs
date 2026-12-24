@@ -2386,12 +2386,13 @@ impl FindOpts<'_> {
  * and that one is reported instead of swallowed. */
 fn find_dir(
     path: &[u8],
+    disp: &[u8],
     name: &[u8],
     opts: &FindOpts,
     depth: usize,
     out: &mut dyn Sink,
 ) -> bool {
-    opts.emit(path, name, fs::MODE_DIR, depth, out);
+    opts.emit(disp, name, fs::MODE_DIR, depth, out);
     if !opts.descends(depth) {
         return true;
     }
@@ -2422,9 +2423,12 @@ fn find_dir(
         let sep = usize::from(!path.ends_with(b"/"));
         let name_start = path.len() + sep;
         let end = name_start + name.len();
-        if end >= PATH_MAX - 1 {
+        let dsep = usize::from(!disp.ends_with(b"/"));
+        let dstart = disp.len() + dsep;
+        let dend = dstart + name.len();
+        if end >= PATH_MAX - 1 || dend >= PATH_MAX - 1 {
             out.write(b"find: path too long under ");
-            out.write(path);
+            out.write(disp);
             out.write(b"\n");
             ok = false;
             continue;
@@ -2435,10 +2439,16 @@ fn find_dir(
             child[path.len()] = b'/';
         }
         child[name_start..end].copy_from_slice(name);
+        let mut cdisp = [0; PATH_MAX];
+        cdisp[..disp.len()].copy_from_slice(disp);
+        if dsep != 0 {
+            cdisp[disp.len()] = b'/';
+        }
+        cdisp[dstart..dend].copy_from_slice(name);
         if entry.mode == fs::MODE_DIR {
-            ok &= find_dir(&child[..end], name, opts, depth + 1, out);
+            ok &= find_dir(&child[..end], &cdisp[..dend], name, opts, depth + 1, out);
         } else {
-            opts.emit(&child[..end], name, entry.mode, depth + 1, out);
+            opts.emit(&cdisp[..dend], name, entry.mode, depth + 1, out);
         }
     }
     ok
@@ -2585,8 +2595,8 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      * status 1, which reads as a broken file system rather than a filter that
      * did not match. */
     if st.mode != fs::MODE_DIR {
-        opts.emit(path, name, st.mode, 0, out);
+        opts.emit(start, name, st.mode, 0, out);
         return 0;
     }
-    if find_dir(path, name, &opts, 0, out) { 0 } else { 1 }
+    if find_dir(path, start, name, &opts, 0, out) { 0 } else { 1 }
 }

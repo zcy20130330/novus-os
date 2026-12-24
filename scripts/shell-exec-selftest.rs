@@ -1369,6 +1369,7 @@ fn main() {
     test_shell_posix_571(&mut h);
     test_shell_posix_603_cat(&mut h);
     test_shell_posix_604_ls(&mut h);
+    test_shell_posix_605_find(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12074,5 +12075,38 @@ fn test_shell_posix_604_ls(h: &mut Harness) {
     h.expect_rc("ls604.dir_missing.rc", "ls -d /ls604/nope", 1);
     h.expect_out("ls604.bad_opt", "ls -1Z /ls604", "ls: invalid option -- 'Z'\n");
     h.expect_rc("ls604.bad_opt.rc", "ls -1Z /ls604", 1);
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_605_find(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("find605.mk", "mkdir -p /f605/d/sub /f605/e", 0);
+    h.expect_rc("find605.wr", "echo a > /f605/d/a; echo b > /f605/d/sub/b; echo x > /f605/d/x.md; echo q > /f605/e/q", 0);
+    let rel = "cd /f605; ";
+    h.expect_out("find605.rel", &format!("{rel}find d | sort"),
+        "d\nd/a\nd/sub\nd/sub/b\nd/x.md\n");
+    h.expect_out("find605.rel_slash", &format!("{rel}find d/ | sort"),
+        "d/\nd/a\nd/sub\nd/sub/b\nd/x.md\n");
+    h.expect_out("find605.rel_dot", &format!("{rel}find ./d | sort"),
+        "./d\n./d/a\n./d/sub\n./d/sub/b\n./d/x.md\n");
+    h.expect_out("find605.dot", &format!("{rel}find . | sort"),
+        ".\n./d\n./d/a\n./d/sub\n./d/sub/b\n./d/x.md\n./e\n./e/q\n");
+    h.expect_out("find605.double_slash", &format!("{rel}find d// | sort"),
+        "d//\nd//a\nd//sub\nd//sub/b\nd//x.md\n");
+    h.expect_out("find605.file_rel", &format!("{rel}find d/a"), "d/a\n");
+    h.expect_out("find605.file_dot", &format!("{rel}find ./d/a"), "./d/a\n");
+    h.expect_out("find605.maxdepth0", &format!("{rel}find d -maxdepth 0"), "d\n");
+    h.expect_out("find605.maxdepth0_slash", &format!("{rel}find d/ -maxdepth 0"), "d/\n");
+    h.expect_out("find605.name_rel", &format!("{rel}find ./d -name '*.md'"), "./d/x.md\n");
+    h.expect_out("find605.type_d_slash", &format!("{rel}find d/ -type d | sort"), "d/\nd/sub\n");
+    h.expect_out("find605.type_f_dot", &format!("{rel}find ./d -type f | sort"),
+        "./d/a\n./d/sub/b\n./d/x.md\n");
+    h.expect_out("find605.sub_maxdepth", &format!("{rel}find d/sub -maxdepth 1 | sort"),
+        "d/sub\nd/sub/b\n");
+    h.expect_out("find605.dashdash", &format!("{rel}find -- d | sort"),
+        "d\nd/a\nd/sub\nd/sub/b\nd/x.md\n");
+    h.expect_out("find605.abs", "find /f605/d | sort",
+        "/f605/d\n/f605/d/a\n/f605/d/sub\n/f605/d/sub/b\n/f605/d/x.md\n");
     h.sh = Shell::new(0);
 }
