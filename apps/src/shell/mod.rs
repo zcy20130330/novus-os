@@ -189,6 +189,10 @@ pub struct Stdin {
     len: usize,
     pos: usize,
     fd: Option<u64>,
+    /// True only for a real redirected regular file (`< file`), so tools can
+    /// tell it from a pipeline whose spill happens to be a regular scratch
+    /// file internally (GNU sees the latter as a pipe).
+    regular_file: bool,
 }
 
 impl Stdin {
@@ -198,6 +202,7 @@ impl Stdin {
             len: 0,
             pos: 0,
             fd: None,
+            regular_file: false,
         }
     }
 
@@ -214,13 +219,27 @@ impl Stdin {
     pub fn from_fd(fd: u64) -> Stdin {
         let mut s = Stdin::new();
         s.fd = Some(fd);
+        s.regular_file = true;
         s
+    }
+
+    /// Input handed over by a pipeline spill file: a descriptor internally,
+    /// but semantically a pipe rather than `< regular-file`.
+    pub fn from_pipe_fd(fd: u64) -> Stdin {
+        let mut s = Stdin::new();
+        s.fd = Some(fd);
+        s
+    }
+
+    pub fn is_regular_file(&self) -> bool {
+        self.fd.is_some() && self.regular_file
     }
 
     pub fn reset(&mut self) {
         self.len = 0;
         self.pos = 0;
         self.fd = None;
+        self.regular_file = false;
     }
 
     /// Fill `buf` with the next chunk of input; 0 means end of input.
@@ -1647,7 +1666,7 @@ impl Shell {
                         self.drop_spill(at);
                         status = 1;
                     } else {
-                        *stdin = Stdin::from_fd(f);
+                        *stdin = Stdin::from_pipe_fd(f);
                         *stdin_fd = Some(f);
                         self.keep_spill(at);
                     }

@@ -1747,7 +1747,22 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("wc.long_max_line", "wc --max-line-length /c.txt", "5 /c.txt\n");
     h.expect_out("wc.long_combo", "wc --lines --words /c.txt", " 4  4 /c.txt\n");
     h.expect_out("wc.long_after_file", "wc /c.txt --bytes", "24 /c.txt\n");
-    h.expect("wc.long_bad", "wc --bogus /c.txt", 2, "wc: unrecognized option '--bogus'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
+    h.expect_out("wc575.long_prefix_lines", "wc --l /c.txt", "4 /c.txt\n");
+    h.expect_out("wc575.long_prefix_chars", "wc --ch /c.txt", "24 /c.txt\n");
+    h.expect_out("wc575.long_prefix_max", "wc --ma /c.txt", "5 /c.txt\n");
+    h.expect_out("wc575.help", "wc --help | head -n 1", "Usage: wc [OPTION]... [FILE]...\n");
+    h.expect_out("wc575.help_prefix", "wc --h | head -n 1", "Usage: wc [OPTION]... [FILE]...\n");
+    h.expect_out("wc575.version", "wc --version", "wc (Novus OS nsh) 1.0\n");
+    h.expect_out("wc575.version_prefix", "wc --v", "wc (Novus OS nsh) 1.0\n");
+    h.expect("wc575.long_arg_rejected", "wc --lines=1 /c.txt", 1, "wc: option '--lines' doesn't allow an argument\nTry 'wc --help' for more information.\n");
+    h.expect("wc575.help_arg_rejected", "wc --help=1 /c.txt", 1, "wc: option '--help' doesn't allow an argument\nTry 'wc --help' for more information.\n");
+    h.expect_out("wc575.redir_width", "wc < /c.txt", " 4  4 24\n");
+    h.expect_out("wc575.redir_width_multi", "wc -lc < /c.txt", " 4 24\n");
+    h.expect("wc575.dir_zero_row", "wc /", 1, "wc: /: Is a directory\n      0       0       0 /\n");
+    h.expect("wc575.missing_then_file_total", "wc /nope /c.txt", 1, "wc: /nope: No such file or directory\n 4  4 24 /c.txt\n 4  4 24 total\n");
+    h.expect("wc575.two_missing_total", "wc /nope /nope2", 1, "wc: /nope: No such file or directory\nwc: /nope2: No such file or directory\n0 0 0 total\n");
+    h.expect("wc575.single_missing_no_total", "wc /nope", 1, "wc: /nope: No such file or directory\n");
+    h.expect("wc.long_bad", "wc --bogus /c.txt", 1, "wc: unrecognized option '--bogus'\nTry 'wc --help' for more information.\n");
 
     /* ---- wc column alignment (GNU number_width from regular sizes) ---- */
     h.expect_out("wc.align.default", "printf '1234567890\\n' > /wa1; wc /wa1", " 1  1 11 /wa1\n");
@@ -1786,6 +1801,8 @@ fn test_text_tools(h: &mut Harness) {
                  "2 /wca\n");
     h.expect_out("wc.f0.bytes", &run563("wc --files0-from=/wl0 -c"),
                  "6 /wca\n2 /wcb\n8 total\n");
+    h.expect_out("wc575.f0_long_prefix", &run563("wc --f=/wl1"), "2 3 6 /wca\n");
+    h.expect_out("wc575.f0_long_prefix_sep", &run563("wc --files /wl1"), "2 3 6 /wca\n");
     h.expect("wc.f0.bad_list", &run563("wc --files0-from=/nope"), 1,
              "wc: cannot open '/nope' for reading: No such file or directory\n");
     h.expect("wc.f0.empty_arg", &run563("wc --files0-from="), 1,
@@ -1817,8 +1834,8 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("head.suffix.n", "seq 1 1200 > /hs56l; head -n 1k /hs56l | wc -l", "1024\n");
     h.expect_out("tail.suffix.nkB", "tail -n 1kB /hs56l | wc -l", "1000\n");
     h.expect_out("head.suffix.n2b", "head -n 2b /hs56l | wc -l", "1024\n");
-    h.expect("head.bad.overflow", "head -n 99999999999999999999 /c.txt", 2, "head: invalid number of lines: '99999999999999999999'\nusage: head [-n N|-c N|-N] [file...]\n");
-    h.expect("head.bad.suffix", "head -c 1Z /c.txt", 2, "head: invalid number of bytes: '1Z'\nusage: head [-n N|-c N|-N] [file...]\n");
+    h.expect("head.bad.overflow", "head -n 99999999999999999999 /c.txt", 1, "head: invalid number of lines: '99999999999999999999': Value too large for defined data type\n");
+    h.expect("head.bad.suffix", "head -c 1Z /c.txt", 1, "head: invalid number of bytes: '1Z'\n");
 
     /* ---- head/tail: signs, multi-file headers, -q/-v, long counts ---- */
     sys::vfs::put_file("/ht_a", b"aaa\nbbb\n");
@@ -1855,8 +1872,30 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("head.permute.quiet", "head /ht_a -q /ht_b", "aaa\nbbb\nccc\n");
     h.expect("head.missing.multi", "head /nope /ht_b", 1, "head: /nope: no such file\n==> /ht_b <==\nccc\n");
     h.expect("headc.dir", "head -c 1 /dir", 1, "head: /dir: is a directory\n");
-    h.expect("head.long_bad", "head --bogus /c.txt", 2, "head: unrecognized option '--bogus'\nusage: head [-n N|-c N|-N] [file...]\n");
-    h.expect("head.long_missing", "head --lines", 2, "head: option '--lines' requires an argument\nusage: head [-n N|-c N|-N] [file...]\n");
+    h.expect("head.long_bad", "head --bogus /c.txt", 1, "head: unrecognized option '--bogus'\nTry 'head --help' for more information.\n");
+    h.expect("head.long_missing", "head --lines", 1, "head: option '--lines' requires an argument\nTry 'head --help' for more information.\n");
+    /* 575: head/tail long-option prefix/ambiguity/help/version and GNU rc1 diagnostics. */
+    h.expect("head575.long_prefix_lines_eq", "head --l=2 /c.txt", 0, "line1\nline2\n");
+    h.expect("head575.long_prefix_lines_sp", "head --li 2 /c.txt", 0, "line1\nline2\n");
+    h.expect("head575.long_prefix_bytes", "head --b=3 /c.txt", 0, "lin");
+    h.expect("head575.long_prefix_quiet", "head --q /ht_a /ht_b", 0, "aaa\nbbb\nccc\n");
+    h.expect("head575.long_prefix_verbose", "head --verb /ht_b", 0, "==> /ht_b <==\nccc\n");
+    h.expect("head575.ambig_v", "head --v /ht_b", 1, "head: option '--v' is ambiguous; possibilities: '--verbose' '--version'\nTry 'head --help' for more information.\n");
+    h.expect("head575.help", "head --h | head -n 1", 0, "Usage: head [OPTION]... [FILE]...\n");
+    h.expect("head575.version", "head --version", 0, "head (Novus OS nsh) 1.0\n");
+    h.expect("head575.bool_arg", "head --quiet=1 /ht_a", 1, "head: option '--quiet' doesn't allow an argument\nTry 'head --help' for more information.\n");
+    h.expect("head575.overflow_sign", "head -n -99999999999999999999 /c.txt", 1, "head: invalid number of lines: '99999999999999999999': Value too large for defined data type\n");
+    h.expect("head575.bad_short", "head -Y /c.txt", 1, "head: invalid option -- 'Y'\nTry 'head --help' for more information.\n");
+    h.expect("head575.missing_short", "head -n", 1, "head: option requires an argument -- 'n'\nTry 'head --help' for more information.\n");
+    h.expect("head575.long_missing_body", "head --b", 1, "head: option '--bytes' requires an argument\nTry 'head --help' for more information.\n");
+    h.expect("tail575.long_prefix_lines", "tail --l=2 /c.txt", 0, "line3\nline4\n");
+    h.expect("tail575.long_prefix_bytes", "tail --b=4 /c.txt", 0, "ne4\n");
+    h.expect("tail575.silent_prefix", "tail --si /ht_a /ht_b", 0, "aaa\nbbb\nccc\n");
+    h.expect("tail575.ambig_s", "tail --s /ht_a", 1, "tail: option '--s' is ambiguous; possibilities: '--silent' '--sleep-interval'\nTry 'tail --help' for more information.\n");
+    h.expect("tail575.help", "tail --h | head -n 1", 0, "Usage: tail [OPTION]... [FILE]...\n");
+    h.expect("tail575.version", "tail --version", 0, "tail (Novus OS nsh) 1.0\n");
+    h.expect("tail575.bool_arg", "tail --quiet=1 /ht_a", 1, "tail: option '--quiet' doesn't allow an argument\nTry 'tail --help' for more information.\n");
+    h.expect("tail575.bad_short", "tail -Y /c.txt", 1, "tail: invalid option -- 'Y'\nTry 'tail --help' for more information.\n");
 }
 
 /// Odds and ends the shell promises: globbing, status shortcuts, cd/pwd,
@@ -2041,9 +2080,9 @@ fn test_shell_posix_452(h: &mut Harness) {
     h.expect_out("which2.exit", "which exit", "exit is a shell builtin\n");
 
     /* ---- wc on a directory ---- */
-    h.expect("wc2.dir", "wc /lsd", 1, "wc: /lsd: is a directory\n");
-    h.expect("wc2.missing", "wc /nope", 1, "wc: /nope: no such file\n");
-    h.expect("wc2.dir.and.file", "wc -l /lsd /c.txt", 1, "wc: /lsd: is a directory\n      4 /c.txt\n");
+    h.expect("wc2.dir", "wc /lsd", 1, "wc: /lsd: Is a directory\n      0       0       0 /lsd\n");
+    h.expect("wc2.missing", "wc /nope", 1, "wc: /nope: No such file or directory\n");
+    h.expect("wc2.dir.and.file", "wc -l /lsd /c.txt", 1, "wc: /lsd: Is a directory\n      0 /lsd\n      4 /c.txt\n      4 total\n");
     h.expect_out("wc2.file", "wc -l /c.txt", "4 /c.txt\n");
 
     /* ---- tilde expansion in ordinary words ---- */
@@ -5621,8 +5660,8 @@ fn test_shell_posix_486(h: &mut Harness) {
              0, "3 /wcm2\n1 /wcm3\n4 total\n");
     h.expect("wcm.stdin.dash", "printf 'éé' | wc -m -", 0, "2 -\n");
     h.expect("wcm.invalid", "printf 'a\\377b' | wc -m", 0, "2\n");
-    h.expect("wcm.opt.err", "wc -q /wcm1", 2,
-             "wc: invalid option -- 'q'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
+    h.expect("wcm.opt.err", "wc -q /wcm1", 1,
+             "wc: invalid option -- 'q'\nTry 'wc --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -5648,8 +5687,8 @@ fn test_shell_posix_487(h: &mut Harness) {
     h.expect("wcL.total.max", "printf 'a\\n' > /wcL2; printf 'abcd\\n' > /wcL3; wc -L /wcL2 /wcL3",
              0, "1 /wcL2\n4 /wcL3\n4 total\n");
     h.expect("wcL.stdin.dash", "printf 'abc\\n' | wc -L -", 0, "3 -\n");
-    h.expect("wcL.opt.err", "wc -Lq /wcL1", 2,
-             "wc: invalid option -- 'q'\nusage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n");
+    h.expect("wcL.opt.err", "wc -Lq /wcL1", 1,
+             "wc: invalid option -- 'q'\nTry 'wc --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }

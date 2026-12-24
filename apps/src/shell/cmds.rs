@@ -5449,7 +5449,18 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
 /// special-cased to width 1, which is why `wc -l f` has no leading space while
 /// `wc f` and `wc -l f g` do. This replaces the previous unaligned output
 /// (`2 2 4 a` / `1 1 10 b` instead of GNU's column-aligned table).
-fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel) -> usize {
+fn wc_stdin_regular_size(stdin: &Stdin) -> Option<u64> {
+    if !stdin.is_regular_file() {
+        return None;
+    }
+    let fd = stdin.fd()?;
+    match fs::fstat(fd) {
+        Ok(st) if st.mode == fs::MODE_FILE => Some(st.size),
+        _ => None,
+    }
+}
+
+fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel, stdin: &Stdin) -> usize {
     let mut nfiles = 0usize;
     for k in 1..cmd.argc {
         if !arg_is_opt(opt_mask, k) {
@@ -5471,7 +5482,11 @@ fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel) -> usize
     let mut min_width = 1usize;
     let mut regular_total = 0u64;
     if implicit_stdin {
-        min_width = 7;
+        if let Some(sz) = wc_stdin_regular_size(stdin) {
+            regular_total = regular_total.saturating_add(sz);
+        } else {
+            min_width = 7;
+        }
     } else {
         for k in 1..cmd.argc {
             if arg_is_opt(opt_mask, k) {
@@ -5479,7 +5494,11 @@ fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel) -> usize
             }
             let a = cmd.argv[k];
             if a == b"-" {
-                min_width = 7;
+                if let Some(sz) = wc_stdin_regular_size(stdin) {
+                    regular_total = regular_total.saturating_add(sz);
+                } else {
+                    min_width = 7;
+                }
                 continue;
             }
             let mut abs = [0u8; PATH_MAX];
@@ -5519,100 +5538,162 @@ fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel) -> usize
  * "wc: -x: no such file" and then counted the file anyway, so a typo looked
  * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
  * not a switch: it is the operand that names standard input. */
+const WC_TRY: &[u8] = b"Try 'wc --help' for more information.\n";
+const WC_HELP: &[u8] = b"Usage: wc [OPTION]... [FILE]...\nPrint newline, word, and byte counts for each FILE, and a total line if\nmore than one FILE is specified.  With no FILE, or when FILE is -,\nread standard input.\n\n  -c, --bytes            print the byte counts\n  -m, --chars            print the character counts\n  -l, --lines            print the newline counts\n      --files0-from=F    read NUL-terminated file names from file F\n  -L, --max-line-length  print the maximum display width\n  -w, --words            print the word counts\n      --help        display this help and exit\n      --version     output version information and exit\n";
+const WC_VERSION: &[u8] = b"wc (Novus OS nsh) 1.0\n";
+
+/* GNU long-option table.  Every first letter in this set is unique, so all
+ * common spellings such as `--l`, `--ch`, `--ma` resolve by unique prefix. */
+const WC_LONG_OPTS: [(&[u8], u8); 8] = [
+    (b"bytes", b'b'),
+    (b"chars", b'm'),
+    (b"lines", b'l'),
+    (b"words", b'w'),
+    (b"max-line-length", b'L'),
+    (b"files0-from", b'f'),
+    (b"help", b'h'),
+    (b"version", b'V'),
+];
+
+fn wc_set_sel(
+    sel: &mut WcSel,
+    explicit: &mut bool,
+    flag: u8,
+) {
+    if !*explicit {
+        *sel = WcSel { lines: false, words: false, chars: false, bytes: false, max_line: false };
+        *explicit = true;
+    }
+    match flag {
+        b'l' => sel.lines = true,
+        b'w' => sel.words = true,
+        b'm' => sel.chars = true,
+        b'b' | b'c' => sel.bytes = true,
+        b'L' => sel.max_line = true,
+        _ => {}
+    }
+}
+
 fn parse_wc_flags<'a>(cmd: &Cmd<'a>, out: &mut dyn Sink) -> Result<(WcSel, u64, Option<&'a [u8]>), i32> {
     let mut sel = WcSel { lines: true, words: true, chars: false, bytes: true, max_line: false };
     let mut mask = 0u64;
     let mut explicit = false;
     let mut files0: Option<&[u8]> = None;
-    for k in 1..cmd.argc.min(64) {
+    let argc = cmd.argc.min(64);
+    let mut k = 1usize;
+    while k < argc {
         let a = cmd.argv[k];
         if a == b"--" {
             mask |= 1u64 << k;
             break;
         }
         if a.len() < 2 || a[0] != b'-' {
+            k += 1;
             continue;
         }
-        if a == b"--files0-from"
-            || (a.len() > 13 && a.starts_with(b"--files0-from="))
-        {
-            let val: &[u8];
-            if a.len() > 13 {
-                val = &a[14..];
-            } else if k + 1 < cmd.argc {
-                mask |= 1u64 << (k + 1);
-                val = cmd.argv[k + 1];
-            } else {
-                puts(out, "wc: option '--files0-from' requires an argument\nTry 'wc --help' for more information.\n");
-                return Err(1);
+        if a[1] == b'-' {
+            let body = &a[2..];
+            let (name, val) = match body.iter().position(|&c| c == b'=') {
+                Some(p) => (&body[..p], Some(&body[p + 1..])),
+                None => (body, None),
+            };
+            let mut hit: Option<(&[u8], u8)> = None;
+            let mut ambiguous = 0usize;
+            for &(long, flag) in WC_LONG_OPTS.iter() {
+                if long == name {
+                    hit = Some((long, flag));
+                    ambiguous = 0;
+                    break;
+                }
+                if long.starts_with(name) {
+                    hit = Some((long, flag));
+                    ambiguous += 1;
+                }
             }
-            files0 = Some(val);
-            mask |= 1u64 << k;
-            continue;
-        }
-        if a.len() > 2 && a[1] == b'-' {
-            /* GNU long spellings: --lines/--words/--bytes/--chars/
-             * --max-line-length.  Previously every one fell into the
-             * single-letter loop and was refused as "invalid option '--'". */
-            let name = &a[2..];
-            let (l, w, m, c, big_l) = if name == b"lines" {
-                (true, false, false, false, false)
-            } else if name == b"words" {
-                (false, true, false, false, false)
-            } else if name == b"bytes" {
-                (false, false, false, true, false)
-            } else if name == b"chars" {
-                (false, false, true, false, false)
-            } else if name == b"max-line-length" {
-                (false, false, false, false, true)
-            } else {
-                puts(out, "wc: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(WC_USAGE);
-                return Err(2);
+            let (long, flag) = match hit {
+                Some(v) if ambiguous <= 1 => v,
+                Some(_) => {
+                    puts(out, "wc: option '--");
+                    putb(out, name);
+                    puts(out, "' is ambiguous; possibilities:");
+                    for &(cand, _) in WC_LONG_OPTS.iter() {
+                        if cand.starts_with(name) {
+                            puts(out, " '--");
+                            putb(out, cand);
+                            puts(out, "'");
+                        }
+                    }
+                    puts(out, "\n");
+                    out.write(WC_TRY);
+                    return Err(1);
+                }
+                None => {
+                    /* GNU quotes the whole offending argument, including an
+                     * attached `=value`. */
+                    puts(out, "wc: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(WC_TRY);
+                    return Err(1);
+                }
             };
             mask |= 1u64 << k;
-            if !explicit {
-                sel = WcSel { lines: false, words: false, chars: false, bytes: false, max_line: false };
-                explicit = true;
+            if flag == b'h' || flag == b'V' {
+                if val.is_some() {
+                    puts(out, "wc: option '--");
+                    putb(out, long);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(WC_TRY);
+                    return Err(1);
+                }
+                out.write(if flag == b'h' { WC_HELP } else { WC_VERSION });
+                return Err(0);
             }
-            sel.lines |= l;
-            sel.words |= w;
-            sel.chars |= m;
-            sel.bytes |= c;
-            sel.max_line |= big_l;
+            if flag == b'f' {
+                let v: &'a [u8];
+                if let Some(x) = val {
+                    v = x;
+                } else if k + 1 < cmd.argc {
+                    mask |= 1u64 << (k + 1);
+                    v = cmd.argv[k + 1];
+                    k += 1;
+                } else {
+                    puts(out, "wc: option '--files0-from' requires an argument\n");
+                    out.write(WC_TRY);
+                    return Err(1);
+                }
+                files0 = Some(v);
+                k += 1;
+                continue;
+            }
+            if val.is_some() {
+                puts(out, "wc: option '--");
+                putb(out, long);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(WC_TRY);
+                return Err(1);
+            }
+            wc_set_sel(&mut sel, &mut explicit, flag);
+            k += 1;
             continue;
         }
-        let (mut l, mut w, mut m, mut c, mut big_l) = (false, false, false, false, false);
         for &ch in a[1..].iter() {
             match ch {
-                b'l' => l = true,
-                b'w' => w = true,
-                b'm' => m = true,
-                b'c' => c = true,
-                b'L' => big_l = true,
+                b'l' | b'w' | b'm' | b'c' | b'L' => wc_set_sel(&mut sel, &mut explicit, ch),
                 _ => {
-                    bad_option(out, b"wc", ch, WC_USAGE);
-                    return Err(2);
+                    puts(out, "wc: invalid option -- '");
+                    putc(out, ch);
+                    puts(out, "'\n");
+                    out.write(WC_TRY);
+                    return Err(1);
                 }
             }
         }
         mask |= 1u64 << k;
-        if !explicit {
-            sel = WcSel { lines: false, words: false, chars: false, bytes: false, max_line: false };
-            explicit = true;
-        }
-        sel.lines |= l;
-        sel.words |= w;
-        sel.chars |= m;
-        sel.bytes |= c;
-        sel.max_line |= big_l;
+        k += 1;
     }
     Ok((sel, mask, files0))
 }
-
-const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-m] [-L] [-c] [file...]\n";
 
 /* `wc --files0-from=F` has to know every name before printing its first
  * result: GNU derives the numeric column width from the total size of all
@@ -5995,7 +6076,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
         }
         return wc_run_files0(shell, src, sel, stdin, out);
     }
-    let width = wc_number_width(shell, cmd, opt_mask, sel);
+    let width = wc_number_width(shell, cmd, opt_mask, sel, stdin);
     if !any_file {
         let mut c = WcCount::default();
         let mut buf = [0u8; fs::IO_MAX];
@@ -6018,6 +6099,10 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             continue;
         }
         let a = cmd.argv[k];
+        /* GNU decides whether to print a total from the operand count, not
+         * successful opens: `wc missing f` still totals f, and two missing
+         * operands print a zero total. */
+        files += 1;
         /* `cat log | wc -` is how everyone spells "count what came down the
          * pipe"; the "-" used to be opened as a file and answered
          * "wc: -: no such file" with exit 1. */
@@ -6032,7 +6117,6 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
                 c.feed(&buf[..r]);
             }
             c.finish_line_width();
-            files += 1;
             total.merge_total(&c);
             print_wc_line(out, &c, sel, Some(b"-"), width);
             continue;
@@ -6045,16 +6129,20 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
          * give. Ask stat first and name what the operand really is. */
         match fs::stat(ap) {
             Some(st) if st.mode == fs::MODE_DIR => {
+                /* GNU diagnoses the directory and still emits a zero row for
+                 * it (and includes that row in the file count/total). */
                 puts(out, "wc: ");
                 putb(out, a);
-                puts(out, ": is a directory\n");
+                puts(out, ": Is a directory\n");
+                let zero = WcCount::default();
+                print_wc_line(out, &zero, sel, Some(a), width);
                 status = 1;
                 continue;
             }
             None => {
                 puts(out, "wc: ");
                 putb(out, a);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 status = 1;
                 continue;
             }
@@ -6068,7 +6156,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             None => {
                 puts(out, "wc: ");
                 putb(out, a);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 status = 1;
                 continue;
             }
@@ -6091,7 +6179,6 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
         }
         fs::close(fd);
         c.finish_line_width();
-        files += 1;
         total.merge_total(&c);
         print_wc_line(out, &c, sel, Some(a), width);
     }
@@ -6481,7 +6568,18 @@ enum HTMode {
 /// are powers of 1000. Overflow is refused instead of wrapping to a small
 /// count, which used to make `head -n 99999999999999999999` look like it
 /// asked for a few lines.
-fn signed_num(b: &[u8]) -> Option<(Sign, usize)> {
+#[derive(Clone, Copy, PartialEq)]
+enum HtNumErr {
+    Invalid,
+    Overflow,
+}
+
+/// `[+-]?digits[suffix]`, the count syntax GNU `head`/`tail` accept.
+/// Suffixes follow coreutils' human-count table: `b` is 512-byte blocks,
+/// bare `k`/`K` (and `KiB`) are powers of 1024, and `kB`/`KB`/`MB`/`GB`...
+/// are powers of 1000. Overflow is reported separately so diagnostics can
+/// append GNU's `: Value too large for defined data type`.
+fn parse_ht_count(b: &[u8]) -> Result<(Sign, usize), HtNumErr> {
     let (sign, digits) = match b.first() {
         Some(b'+') => (Sign::Plus, &b[1..]),
         Some(b'-') => (Sign::Minus, &b[1..]),
@@ -6490,11 +6588,14 @@ fn signed_num(b: &[u8]) -> Option<(Sign, usize)> {
     let mut i = 0usize;
     let mut v: u128 = 0;
     while i < digits.len() && digits[i].is_ascii_digit() {
-        v = v.checked_mul(10)?.checked_add((digits[i] - b'0') as u128)?;
+        v = match v.checked_mul(10).and_then(|x| x.checked_add((digits[i] - b'0') as u128)) {
+            Some(x) => x,
+            None => return Err(HtNumErr::Overflow),
+        };
         i += 1;
     }
     if i == 0 {
-        return None;
+        return Err(HtNumErr::Invalid);
     }
     let mult: u128 = match &digits[i..] {
         b"" => 1,
@@ -6511,55 +6612,15 @@ fn signed_num(b: &[u8]) -> Option<(Sign, usize)> {
         b"PB" => 1000u128 * 1000 * 1000 * 1000 * 1000,
         b"E" | b"EiB" => 1024u128 * 1024 * 1024 * 1024 * 1024 * 1024,
         b"EB" => 1000u128 * 1000 * 1000 * 1000 * 1000 * 1000,
-        _ => return None,
+        _ => return Err(HtNumErr::Invalid),
     };
-    let total = v.checked_mul(mult)?;
-    let v = usize::try_from(total).ok()?;
-    Some((sign, v))
-}
-
-/// One recognised count option. `Missing`/`Bad` carry the switch letter so the
-/// diagnostic can name the right unit (`-c` counts bytes, `-n` lines); `raw`
-/// keeps the spelled count so a refused sign is echoed back verbatim.
-enum COpt<'a> {
-    Count {
-        sign: Sign,
-        unit: u8,
-        v: usize,
-        span: usize,
-        raw: &'a [u8],
-    },
-    Missing(u8),
-    Bad(u8, &'a [u8]),
-    NotOpt,
-}
-
-fn count_option<'a>(cmd: &Cmd<'a>, k: usize) -> COpt<'a> {
-    let a = cmd.argv[k];
-    if a.len() < 2 || a[0] != b'-' {
-        return COpt::NotOpt;
-    }
-    let kind = a[1];
-    if kind != b'n' && kind != b'c' {
-        /* Bare `-3` is the historical lines form. */
-        return match signed_num(&a[1..]) {
-            Some((sign, v)) => COpt::Count { sign, unit: b'n', v, span: 1, raw: &a[1..] },
-            None => COpt::NotOpt,
-        };
-    }
-    if a.len() > 2 {
-        return match signed_num(&a[2..]) {
-            Some((sign, v)) => COpt::Count { sign, unit: kind, v, span: 1, raw: &a[2..] },
-            None => COpt::Bad(kind, &a[2..]),
-        };
-    }
-    if k + 1 >= cmd.argc {
-        return COpt::Missing(kind);
-    }
-    let raw = cmd.argv[k + 1];
-    match signed_num(raw) {
-        Some((sign, v)) => COpt::Count { sign, unit: kind, v, span: 2, raw },
-        None => COpt::Bad(kind, raw),
+    let total = match v.checked_mul(mult) {
+        Some(x) => x,
+        None => return Err(HtNumErr::Overflow),
+    };
+    match usize::try_from(total) {
+        Ok(x) => Ok((sign, x)),
+        Err(_) => Err(HtNumErr::Overflow),
     }
 }
 
@@ -6906,31 +6967,91 @@ enum HeaderMode {
 fn ht_set_count(
     out: &mut dyn Sink,
     name: &[u8],
-    usage: &[u8],
     mode: &mut HTMode,
     tail: bool,
     unit: u8,
     raw: &[u8],
 ) -> Result<(), i32> {
-    let Some((sign, v)) = signed_num(raw) else {
-        bad_count(out, name, unit, Some(raw), usage);
-        return Err(2);
-    };
-    *mode = mode_from(tail, unit, sign, v);
-    Ok(())
+    match parse_ht_count(raw) {
+        Ok((sign, v)) => {
+            *mode = mode_from(tail, unit, sign, v);
+            Ok(())
+        }
+        Err(HtNumErr::Invalid) => {
+            putb(out, name);
+            puts(out, if unit == b'c' {
+                ": invalid number of bytes: '"
+            } else {
+                ": invalid number of lines: '"
+            });
+            putb(out, raw);
+            puts(out, "'\n");
+            Err(1)
+        }
+        Err(HtNumErr::Overflow) => {
+            putb(out, name);
+            puts(out, if unit == b'c' {
+                ": invalid number of bytes: '"
+            } else {
+                ": invalid number of lines: '"
+            });
+            let mut shown = raw;
+            if shown.first() == Some(&b'+') || shown.first() == Some(&b'-') {
+                shown = &shown[1..];
+            }
+            putb(out, shown);
+            puts(out, "': Value too large for defined data type\n");
+            Err(1)
+        }
+    }
 }
 
-fn ht_long_missing(out: &mut dyn Sink, name: &[u8], opt: &[u8], usage: &[u8]) {
+fn ht_try(out: &mut dyn Sink, name: &[u8]) {
+    out.write(b"Try '");
     putb(out, name);
-    puts(out, ": option '--");
-    putb(out, opt);
-    puts(out, "' requires an argument\n");
-    out.write(usage);
+    out.write(b" --help' for more information.\n");
 }
+
+fn ht_usage_error(out: &mut dyn Sink, name: &[u8], msg: &[u8]) -> i32 {
+    putb(out, name);
+    out.write(b": ");
+    out.write(msg);
+    out.write(b"\nTry '");
+    putb(out, name);
+    out.write(b" --help' for more information.\n");
+    1
+}
+
+const HEAD_HELP: &[u8] = b"Usage: head [OPTION]... [FILE]...\nPrint the first 10 lines of each FILE to standard output.\n  -c, --bytes=[-]NUM       print the first NUM bytes of each file\n  -n, --lines=[-]NUM       print the first NUM lines instead of the first 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n      --help               display this help and exit\n      --version            output version information and exit\n";
+const TAIL_HELP: &[u8] = b"Usage: tail [OPTION]... [FILE]...\nPrint the last 10 lines of each FILE to standard output.\n  -c, --bytes=[+]NUM       output the last NUM bytes\n  -n, --lines=[+]NUM       output the last NUM lines instead of the last 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n      --help               display this help and exit\n      --version            output version information and exit\n";
+const HEAD_VERSION: &[u8] = b"head (Novus OS nsh) 1.0\n";
+const TAIL_VERSION: &[u8] = b"tail (Novus OS nsh) 1.0\n";
+
+/* GNU long options (subset implemented by nsh; sleep-interval is accepted
+ * and ignored for tail, matching GNU when --follow is absent). */
+const HEAD_LONG: [(&[u8], u8); 7] = [
+    (b"bytes", b'c'),
+    (b"lines", b'n'),
+    (b"quiet", b'q'),
+    (b"silent", b'q'),
+    (b"verbose", b'v'),
+    (b"help", b'h'),
+    (b"version", b'V'),
+];
+const TAIL_LONG: [(&[u8], u8); 8] = [
+    (b"bytes", b'c'),
+    (b"lines", b'n'),
+    (b"quiet", b'q'),
+    (b"silent", b'q'),
+    (b"sleep-interval", b's'),
+    (b"verbose", b'v'),
+    (b"help", b'h'),
+    (b"version", b'V'),
+];
 
 fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink) -> Result<(u64, HeaderMode), i32> {
-    let usage: &[u8] = if name == b"head" { HEAD_USAGE } else { TAIL_USAGE };
     let tail = name == b"tail";
+    let long_opts: &[(&[u8], u8)] = if tail { &TAIL_LONG } else { &HEAD_LONG };
     let mut mask = 0u64;
     let mut header = HeaderMode::Default;
     let mut k = 1usize;
@@ -6941,156 +7062,163 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
             break;
         }
         if a.len() < 2 || a[0] != b'-' {
-            /* Operands may be interleaved with options, as GNU getopt
-             * permutes them; keep scanning instead of stopping at the first
-             * file name (`head log -n 1` used to open files named "-n"). */
             k += 1;
             continue;
         }
-        if a.len() > 2 && a[1] == b'-' {
+        if a[1] == b'-' {
             let body = &a[2..];
-            if body == b"quiet" || body == b"silent" {
-                header = HeaderMode::Quiet;
-                mask |= 1u64 << k;
-                k += 1;
-                continue;
-            }
-            if body == b"verbose" {
-                header = HeaderMode::Verbose;
-                mask |= 1u64 << k;
-                k += 1;
-                continue;
-            }
-            let (unit, inline) = if body == b"lines" {
-                (b'n', None)
-            } else if body == b"bytes" {
-                (b'c', None)
-            } else if body.starts_with(b"lines=") {
-                (b'n', Some(&body[6..]))
-            } else if body.starts_with(b"bytes=") {
-                (b'c', Some(&body[6..]))
-            } else {
-                putb(out, name);
-                puts(out, ": unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                out.write(usage);
-                return Err(2);
+            let (lname, inline) = match body.iter().position(|&c| c == b'=') {
+                Some(p) => (&body[..p], Some(&body[p + 1..])),
+                None => (body, None),
             };
-            if let Some(raw) = inline {
-                mask |= 1u64 << k;
-                ht_set_count(out, name, usage, mode, tail, unit, raw)?;
-                k += 1;
-            } else {
-                if k + 1 >= cmd.argc {
-                    let opt = if unit == b'c' { b"bytes".as_slice() } else { b"lines".as_slice() };
-                    ht_long_missing(out, name, opt, usage);
-                    return Err(2);
+            let mut hit: Option<(&[u8], u8)> = None;
+            let mut nmatches = 0usize;
+            for &(cand, flag) in long_opts.iter() {
+                if cand == lname {
+                    hit = Some((cand, flag));
+                    nmatches = 1;
+                    break;
                 }
-                mask |= 1u64 << k;
-                if k + 1 < 64 {
-                    mask |= 1u64 << (k + 1);
+                if cand.starts_with(lname) {
+                    hit = Some((cand, flag));
+                    nmatches += 1;
                 }
-                let raw = cmd.argv[k + 1];
-                ht_set_count(out, name, usage, mode, tail, unit, raw)?;
-                k += 2;
             }
-            continue;
-        }
-        if a[1] == b'q' || a[1] == b'v' {
-            let mut i = 1usize;
-            let mut took_count = false;
-            while i < a.len() {
-                match a[i] {
-                    b'q' => {
-                        header = HeaderMode::Quiet;
-                        i += 1;
-                    }
-                    b'v' => {
-                        header = HeaderMode::Verbose;
-                        i += 1;
-                    }
-                    unit @ (b'n' | b'c') => {
-                        let raw = &a[i + 1..];
-                        if raw.is_empty() {
-                            if k + 1 >= cmd.argc {
-                                bad_count(out, name, unit, None, usage);
-                                return Err(2);
-                            }
-                            mask |= 1u64 << k;
-                            if k + 1 < 64 {
-                                mask |= 1u64 << (k + 1);
-                            }
-                            ht_set_count(out, name, usage, mode, tail, unit, cmd.argv[k + 1])?;
-                            k += 2;
-                        } else {
-                            mask |= 1u64 << k;
-                            ht_set_count(out, name, usage, mode, tail, unit, raw)?;
-                            k += 1;
+            let (canon, flag) = match hit {
+                Some(v) if nmatches == 1 => v,
+                Some(_) => {
+                    putb(out, name);
+                    puts(out, ": option '--");
+                    putb(out, lname);
+                    puts(out, "' is ambiguous; possibilities:");
+                    for &(cand, _) in long_opts.iter() {
+                        if cand.starts_with(lname) {
+                            puts(out, " '--");
+                            putb(out, cand);
+                            puts(out, "'");
                         }
-                        took_count = true;
-                        break;
                     }
-                    ch => {
-                        bad_option(out, name, ch, usage);
-                        return Err(2);
-                    }
+                    puts(out, "\n");
+                    ht_try(out, name);
+                    return Err(1);
                 }
+                None => {
+                    putb(out, name);
+                    puts(out, ": unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    ht_try(out, name);
+                    return Err(1);
+                }
+            };
+            if flag == b'h' || flag == b'V' {
+                if inline.is_some() {
+                    putb(out, name);
+                    puts(out, ": option '--");
+                    putb(out, canon);
+                    puts(out, "' doesn't allow an argument\n");
+                    ht_try(out, name);
+                    return Err(1);
+                }
+                out.write(if flag == b'h' {
+                    if tail { TAIL_HELP } else { HEAD_HELP }
+                } else if tail { TAIL_VERSION } else { HEAD_VERSION });
+                return Err(0);
             }
-            if !took_count {
-                mask |= 1u64 << k;
-                k += 1;
+            if flag == b'c' || flag == b'n' || flag == b's' {
+                let raw: &[u8];
+                if let Some(v) = inline {
+                    mask |= 1u64 << k;
+                    raw = v;
+                    k += 1;
+                } else if k + 1 < cmd.argc {
+                    mask |= 1u64 << k;
+                    if k + 1 < 64 {
+                        mask |= 1u64 << (k + 1);
+                    }
+                    raw = cmd.argv[k + 1];
+                    k += 2;
+                } else {
+                    putb(out, name);
+                    puts(out, ": option '--");
+                    putb(out, canon);
+                    puts(out, "' requires an argument\n");
+                    ht_try(out, name);
+                    return Err(1);
+                }
+                if flag != b's' {
+                    ht_set_count(out, name, mode, tail, if flag == b'c' { b'c' } else { b'n' }, raw)?;
+                }
+                continue;
             }
+            if inline.is_some() {
+                putb(out, name);
+                puts(out, ": option '--");
+                putb(out, canon);
+                puts(out, "' doesn't allow an argument\n");
+                ht_try(out, name);
+                return Err(1);
+            }
+            header = if flag == b'v' { HeaderMode::Verbose } else { HeaderMode::Quiet };
+            mask |= 1u64 << k;
+            k += 1;
             continue;
         }
-        match count_option(cmd, k) {
-            COpt::Count { sign, unit, v, span, raw: _ } => {
-                *mode = mode_from(tail, unit, sign, v);
-                for j in k..(k + span).min(64) {
-                    mask |= 1u64 << j;
+        /* Obsolete bare `-NUM` spelling. */
+        if a[1].is_ascii_digit() {
+            ht_set_count(out, name, mode, tail, b'n', &a[1..])?;
+            mask |= 1u64 << k;
+            k += 1;
+            continue;
+        }
+        let mut i = 1usize;
+        let mut consumed_next = false;
+        while i < a.len() {
+            match a[i] {
+                b'q' => {
+                    header = HeaderMode::Quiet;
+                    i += 1;
                 }
-                k += span;
-            }
-            COpt::Missing(kind) => {
-                bad_count(out, name, kind, None, usage);
-                return Err(2);
-            }
-            COpt::Bad(kind, bad) => {
-                bad_count(out, name, kind, Some(bad), usage);
-                return Err(2);
-            }
-            COpt::NotOpt => {
-                bad_option(out, name, a[1], usage);
-                return Err(2);
+                b'v' => {
+                    header = HeaderMode::Verbose;
+                    i += 1;
+                }
+                unit @ (b'n' | b'c') => {
+                    let raw = &a[i + 1..];
+                    mask |= 1u64 << k;
+                    if raw.is_empty() {
+                        if k + 1 >= cmd.argc {
+                            let msg = if unit == b'c' {
+                                b"option requires an argument -- 'c'".as_slice()
+                            } else {
+                                b"option requires an argument -- 'n'".as_slice()
+                            };
+                            return Err(ht_usage_error(out, name, msg));
+                        }
+                        if k + 1 < 64 {
+                            mask |= 1u64 << (k + 1);
+                        }
+                        ht_set_count(out, name, mode, tail, unit, cmd.argv[k + 1])?;
+                        consumed_next = true;
+                    } else {
+                        ht_set_count(out, name, mode, tail, unit, raw)?;
+                    }
+                    break;
+                }
+                ch => {
+                    let mut msg = [0u8; 32];
+                    let pre = b"invalid option -- '";
+                    msg[..pre.len()].copy_from_slice(pre);
+                    msg[pre.len()] = ch;
+                    msg[pre.len() + 1] = b'\'';
+                    return Err(ht_usage_error(out, name, &msg[..pre.len() + 2]));
+                }
             }
         }
+        mask |= 1u64 << k;
+        k += if consumed_next { 2 } else { 1 };
     }
     Ok((mask, header))
-}
-
-const HEAD_USAGE: &[u8] = b"usage: head [-n N|-c N|-N] [file...]\n";
-const TAIL_USAGE: &[u8] = b"usage: tail [-n N|-c N|-N] [file...]\n";
-
-fn bad_count(out: &mut dyn Sink, name: &[u8], kind: u8, bad: Option<&[u8]>, usage: &[u8]) {
-    match bad {
-        Some(b) => {
-            putb(out, name);
-            puts(out, if kind == b'c' {
-                ": invalid number of bytes: '"
-            } else {
-                ": invalid number of lines: '"
-            });
-            putb(out, b);
-            puts(out, "'\n");
-        }
-        None => {
-            putb(out, name);
-            puts(out, ": option requires an argument -- '");
-            putc(out, kind);
-            puts(out, "'\n");
-        }
-    }
-    out.write(usage);
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
