@@ -10965,6 +10965,119 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
     status
 }
 
+/// Parse one `sleep` operand into milliseconds. Accepts a decimal number
+/// with an optional s/m/h/d suffix (`.` and trailing fraction allowed, up to
+/// six fractional digits, truncated beyond that).
+fn sleep_parse_ms(tok: &[u8]) -> Option<u128> {
+    if tok.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    if tok[0] == b'+' {
+        i = 1;
+    } else if tok[0] == b'-' {
+        return None;
+    }
+    let mut whole = 0u128;
+    let mut digits = 0usize;
+    while i < tok.len() && tok[i].is_ascii_digit() {
+        whole = whole.checked_mul(10)?.checked_add((tok[i] - b'0') as u128)?;
+        i += 1;
+        digits += 1;
+    }
+    let mut frac = 0u128;
+    let mut frac_scale = 1u128;
+    let mut frac_digits = 0usize;
+    if i < tok.len() && tok[i] == b'.' {
+        i += 1;
+        while i < tok.len() && tok[i].is_ascii_digit() {
+            if frac_digits < 6 {
+                frac = frac.checked_mul(10)?.checked_add((tok[i] - b'0') as u128)?;
+                frac_scale *= 10;
+            }
+            frac_digits += 1;
+            digits += 1;
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let mult: u128 = if i == tok.len() {
+        1000
+    } else if i + 1 == tok.len() {
+        match tok[i] {
+            b's' => 1000,
+            b'm' => 60_000,
+            b'h' => 3_600_000,
+            b'd' => 86_400_000,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let base = whole.checked_mul(mult)?;
+    Some(base + (frac * mult) / frac_scale)
+}
+
+fn cmd_sleep(_shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut total_ms: u128 = 0;
+    let mut operands = 0usize;
+    let mut end_opts = false;
+    for i in 1..cmd.argc {
+        let raw = cmd.argv[i];
+        if !end_opts && raw == b"--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && raw.len() > 1 && raw[0] == b'-' {
+            if raw == b"--help" {
+                puts(out, "usage: sleep NUMBER[SUFFIX]...\n  or:  sleep OPTION\n");
+                return 0;
+            }
+            let c = raw[1];
+            puts(out, "sleep: invalid option -- '");
+            putc(out, c);
+            puts(out, "'\nTry 'sleep --help' for more information.\n");
+            return 1;
+        }
+        let Some(ms) = sleep_parse_ms(raw) else {
+            puts(out, "sleep: invalid time interval '");
+            out.write(raw);
+            puts(out, "'\nTry 'sleep --help' for more information.\n");
+            return 1;
+        };
+        operands += 1;
+        match total_ms.checked_add(ms) {
+            Some(v) => total_ms = v,
+            None => {
+                puts(out, "sleep: invalid time interval '");
+                out.write(raw);
+                puts(out, "'\nTry 'sleep --help' for more information.\n");
+                return 1;
+            }
+        }
+    }
+    if operands == 0 {
+        puts(out, "sleep: missing operand\nTry 'sleep --help' for more information.\n");
+        return 1;
+    }
+    /* The kernel parks at most 6000 ticks (60 s) per SYS_SLEEP call, so long
+     * intervals are split into chunks. 100 Hz -> one tick per 10 ms; round
+     * sub-tick intervals up so `sleep 0.001` actually yields the CPU. */
+    let ticks = if total_ms == 0 { 0u64 } else {
+        let t = (total_ms + 9) / 10;
+        if t > u64::MAX as u128 { u64::MAX } else { t as u64 }
+    };
+    let mut remaining = ticks;
+    while remaining > 0 {
+        let chunk = remaining.min(6000);
+        sys::sleep_ticks(chunk);
+        remaining -= chunk;
+    }
+    0
+}
+
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
@@ -12573,6 +12686,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("drives", cmd_drives),
     ("df", cmd_df),
     ("du", cmd_du),
+    ("sleep", cmd_sleep),
     ("mount", cmd_mount),
     ("umount", cmd_umount),
     ("nuomi", cmd_nuomi),

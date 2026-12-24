@@ -1410,6 +1410,7 @@ fn main() {
     test_shell_posix_611_env_posix(&mut h);
     test_shell_posix_612_coreutils_find_size(&mut h);
     test_shell_posix_613_ls_inode_find_exec(&mut h);
+    test_shell_posix_614_sleep_printf(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12451,7 +12452,7 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
     h.expect_out("find612.not", "cd /u612; find . -type f -not -size +3c | sort",
         "./a\n");
     h.expect_out("find612.bad", "find . -type f -size x; echo rc=$?",
-        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\nrc=2\n");
+        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\nrc=2\n");
     /* mktemp: unique names, creation, template/suffix/dir options. */
     h.expect_out("mk612.unique_form", "mktemp -u /u612/fooXXXX | sed 's#^/u612/foo....$#OK#'", "OK\n");
     h.expect_out("mk612.create_file", "f=$(mktemp -p /u612); echo $f | sed 's#^/u612/tmp...........$#OK#'; test -f \"$f\"; rm -f \"$f\"; echo $?",
@@ -12466,6 +12467,56 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
     h.sh = Shell::new(0);
 }
 
+
+
+
+fn test_shell_posix_614_sleep_printf(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("s614.setup",
+        "mkdir -p /u614/sub /u614/empty; printf abcde > /u614/a.txt; printf xy > /u614/sub/b", 0);
+    /* sleep: suffix-aware duration parsing, validation and option handling.
+     * Host sleep_ticks is a stub so only exit status and diagnostics are
+     * asserted here; the kernel path is SYS_SLEEP via sys::sleep_ticks. */
+    h.expect_out("sleep614.zero", "sleep 0; echo rc=$?", "rc=0\n");
+    h.expect_out("sleep614.frac", "sleep 0.05; echo rc=$?", "rc=0\n");
+    h.expect_out("sleep614.suffix", "sleep 1s 1m 1h; echo rc=$?", "rc=0\n");
+    h.expect_out("sleep614.multi", "sleep 0.01 0.02; echo rc=$?", "rc=0\n");
+    h.expect_out("sleep614.plus_dot", "sleep +0.01 .01; echo rc=$?", "rc=0\n");
+    h.expect_out("sleep614.dashdash", "sleep -- 0.01; echo rc=$?", "rc=0\n");
+    h.expect_out("sleep614.missing", "sleep; echo rc=$?",
+        "sleep: missing operand\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("sleep614.bad_interval", "sleep 1x; echo rc=$?",
+        "sleep: invalid time interval '1x'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("sleep614.negative_after_dashdash", "sleep -- -1; echo rc=$?",
+        "sleep: invalid time interval '-1'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("sleep614.bad_opt", "sleep -1; echo rc=$?",
+        "sleep: invalid option -- '1'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("sleep614.bad_opt_x", "sleep -x; echo rc=$?",
+        "sleep: invalid option -- 'x'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("sleep614.bad_suffix", "sleep 1.5x; echo rc=$?",
+        "sleep: invalid time interval '1.5x'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("sleep614.help", "sleep --help | head -n 1", "usage: sleep NUMBER[SUFFIX]...\n");
+    /* find -printf: supported directives/escapes, action ordering and errors. */
+    h.expect_out("printf614.fields", "cd /u614; find . -type f -printf '%f:%s:%y:%d\\n' | sort",
+        "a.txt:5:f:1\nb:2:f:2\n");
+    h.expect_out("printf614.rel", "cd /u614; find . -name a.txt -printf 'P=%P H=. h=. p=./a.txt %%\\n'",
+        "P=a.txt H=. h=. p=./a.txt %\n");
+    h.expect_out("printf614.root", "cd /u614; find . -maxdepth 0 -printf '[%P][%f][%h][%d]\\n'",
+        "[][.][.][0]\n");
+    h.expect_out("printf614.nul", "cd /u614; find . -type f -printf '%p\\0' | tr '\\0' '\\n' | sort",
+        "./a.txt\n./sub/b\n");
+    h.expect_out("printf614.stop_escape", "cd /u614; find . -name a.txt -printf '%p\\cSTOP'", "./a.txt");
+    h.expect_out("printf614.tabs", "cd /u614; find . -name a.txt -printf '%f\\t%f\\n'", "a.txt\ta.txt\n");
+    h.expect_out("printf614.then_print", "cd /u614; find . -type f -printf '%p\\n' -print | sort",
+        "./a.txt\n./a.txt\n./sub/b\n./sub/b\n");
+    h.expect_out("printf614.print_then_printf", "cd /u614; find . -type f -print -printf 'P%f\\n' | sort",
+        "./a.txt\n./sub/b\nPa.txt\nPb\n");
+    h.expect_out("printf614.with_exec", "cd /u614; find . -type f -printf '%p\\n' -exec echo E {} \\; | sort",
+        "./a.txt\n./sub/b\nE ./a.txt\nE ./sub/b\n");
+    h.expect_out("printf614.missing_arg", "find . -printf", "find: missing argument to '-printf'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n");
+    h.sh = Shell::new(0);
+}
 
 
 fn test_shell_posix_613_ls_inode_find_exec(h: &mut Harness) {
