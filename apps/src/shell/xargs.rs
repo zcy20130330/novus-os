@@ -384,6 +384,12 @@ fn parse_default(
     let mut cur_off = 0usize;
     let mut cur_len = 0usize;
     let mut stopped = false;
+    let mut warned_nul = false;
+    /* Once a token contains a NUL, GNU keeps parsing delimiters and quotes
+     * from the physical input, but the argument's C-string value stops at
+     * that byte. Everything the same token would have contributed after the
+     * NUL is dropped, while later tokens are still passed through. */
+    let mut trunc = false;
 
     while r < data_len && !stopped {
         let c = unsafe { *d.add(r) };
@@ -393,18 +399,37 @@ fn parse_default(
             }
             if c == quote {
                 quote = 0;
-                in_tok = true;
-            } else {
+                if !in_tok {
+                    in_tok = true;
+                    cur_off = w;
+                    cur_len = 0;
+                    trunc = false;
+                }
+            } else if c == 0 {
+                if !warned_nul {
+                    errs(out, NUL_WARNING);
+                    warned_nul = true;
+                }
                 if !in_tok {
                     in_tok = true;
                     cur_off = w;
                     cur_len = 0;
                 }
-                unsafe {
-                    *d.add(w) = c;
+                trunc = true;
+            } else {
+                if !in_tok {
+                    in_tok = true;
+                    cur_off = w;
+                    cur_len = 0;
+                    trunc = false;
                 }
-                w += 1;
-                cur_len += 1;
+                if !trunc {
+                    unsafe {
+                        *d.add(w) = c;
+                    }
+                    w += 1;
+                    cur_len += 1;
+                }
             }
             phys_nonblank = true;
             last_blank = false;
@@ -414,32 +439,38 @@ fn parse_default(
         if c == b'\\' {
             phys_nonblank = true;
             last_blank = false;
-            if r + 1 < data_len {
-                let nxt = unsafe { *d.add(r + 1) };
-                if !in_tok {
-                    in_tok = true;
-                    cur_off = w;
-                    cur_len = 0;
-                }
-                unsafe {
-                    *d.add(w) = nxt;
-                }
-                w += 1;
-                cur_len += 1;
-                r += 2;
-                continue;
-            }
-            /* A trailing backslash at EOF is a literal backslash. */
             if !in_tok {
                 in_tok = true;
                 cur_off = w;
                 cur_len = 0;
+                trunc = false;
             }
-            unsafe {
-                *d.add(w) = b'\\';
+            if r + 1 < data_len {
+                let nxt = unsafe { *d.add(r + 1) };
+                if nxt == 0 {
+                    if !warned_nul {
+                        errs(out, NUL_WARNING);
+                        warned_nul = true;
+                    }
+                    trunc = true;
+                } else if !trunc {
+                    unsafe {
+                        *d.add(w) = nxt;
+                    }
+                    w += 1;
+                    cur_len += 1;
+                }
+                r += 2;
+                continue;
             }
-            w += 1;
-            cur_len += 1;
+            /* A trailing backslash at EOF is a literal backslash. */
+            if !trunc {
+                unsafe {
+                    *d.add(w) = b'\\';
+                }
+                w += 1;
+                cur_len += 1;
+            }
             r += 1;
             continue;
         }
@@ -449,6 +480,7 @@ fn parse_default(
                 in_tok = true;
                 cur_off = w;
                 cur_len = 0;
+                trunc = false;
             }
             phys_nonblank = true;
             last_blank = false;
@@ -463,6 +495,7 @@ fn parse_default(
                     push_item(cur_off, cur_len, line_id, &mut nitems, out)?;
                 }
                 in_tok = false;
+                trunc = false;
             }
             last_blank = true;
             r += 1;
@@ -476,6 +509,7 @@ fn parse_default(
                     push_item(cur_off, cur_len, line_id, &mut nitems, out)?;
                 }
                 in_tok = false;
+                trunc = false;
             }
             if !stopped && phys_nonblank {
                 if !last_blank {
@@ -488,15 +522,21 @@ fn parse_default(
             continue;
         }
         if c == 0 {
-            /* GNU warns and stops passing input through at a NUL byte. */
-            err_str(out, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n");
-            if in_tok {
-                if !is_eof_slice(d, cur_off, cur_len, eof) {
-                    push_item(cur_off, cur_len, line_id, &mut nitems, out)?;
-                }
-                in_tok = false;
+            /* GNU warns once and truncates the current token at the NUL,
+             * then keeps splitting the rest of the input. Stopping here
+             * dropped every token after the first NUL. */
+            if !warned_nul {
+                errs(out, NUL_WARNING);
+                warned_nul = true;
             }
-            stopped = true;
+            if !in_tok {
+                in_tok = true;
+                cur_off = w;
+                cur_len = 0;
+            }
+            trunc = true;
+            phys_nonblank = true;
+            last_blank = false;
             r += 1;
             continue;
         }
@@ -504,12 +544,15 @@ fn parse_default(
             in_tok = true;
             cur_off = w;
             cur_len = 0;
+            trunc = false;
         }
-        unsafe {
-            *d.add(w) = c;
+        if !trunc {
+            unsafe {
+                *d.add(w) = c;
+            }
+            w += 1;
+            cur_len += 1;
         }
-        w += 1;
-        cur_len += 1;
         phys_nonblank = true;
         last_blank = false;
         r += 1;

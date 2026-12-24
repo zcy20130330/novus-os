@@ -7292,6 +7292,26 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("truncate.bad_short", "truncate -Z", 1, "truncate: invalid option -- 'Z'\nTry 'truncate --help' for more information.\n");
     h.expect("truncate.help", "truncate --help | head -1", 0, "Usage: truncate OPTION... FILE...\n");
     h.expect("truncate.version", "truncate --version", 0, "truncate (Novus OS nsh) 1.0\n");
+    /* 578: GNU size diagnostics, overflowing Z/Y multipliers, bare scales and
+     * blanks after comparison/rounding operators. */
+    h.expect("tr578.overflow_digits", "printf x > /trm; truncate -s 999999999999999999999999 /trm", 1, "truncate: Invalid number: '999999999999999999999999': Value too large for defined data type\n");
+    h.expect("tr578.overflow_suffix", "printf x > /trm; truncate -s 5Z /trm", 1, "truncate: Invalid number: '5Z': Value too large for defined data type\n");
+    h.expect("tr578.overflow_op", "printf x > /trm; truncate -s '<5Z' /trm", 1, "truncate: Invalid number: '5Z': Value too large for defined data type\n");
+    h.expect("tr578.overflow_sign", "printf x > /trm; truncate -s '+5Z' /trm", 1, "truncate: Invalid number: '+5Z': Value too large for defined data type\n");
+    h.expect("tr578.overflow_bare", "printf x > /trm; truncate -s Z /trm", 1, "truncate: Invalid number: 'Z': Value too large for defined data type\n");
+    h.expect("tr578.overflow_mul", "printf x > /trm; truncate -s 18446744073709551615K /trm", 1, "truncate: Invalid number: '18446744073709551615K': Value too large for defined data type\n");
+    h.expect("tr578.invalid_suffix_precedence", "printf x > /trm; truncate -s 999999999999999999999999Q /trm", 1, "truncate: Invalid number: '999999999999999999999999Q'\n");
+    h.expect("tr578.zero_huge_suffix", "printf x > /trm; truncate -s 0Z /trm; wc -c < /trm", 0, "0\n");
+    h.expect("tr578.zero_huge_y", "printf x > /trm; truncate -s 0Y /trm; wc -c < /trm", 0, "0\n");
+    h.expect("tr578.bare_k", "printf x > /trm; truncate -s K /trm; wc -c < /trm", 0, "1024\n");
+    h.expect("tr578.bare_k_op", "printf x > /trm; truncate -s '> K' /trm; wc -c < /trm", 0, "1024\n");
+    h.expect("tr578.sign_bare_k", "printf x > /trm; truncate -s '+K' /trm", 1, "truncate: Invalid number: '+K'\n");
+    h.expect("tr578.op_invalid_diag", "printf x > /trm; truncate -s '<5%' /trm", 1, "truncate: Invalid number: '5%'\n");
+    h.expect("tr578.space_invalid_diag", "printf x > /trm; truncate -s ' 5%' /trm", 1, "truncate: Invalid number: '5%'\n");
+    h.expect("tr578.op_space_value", "printf abc > /trm; truncate -s '> 5' /trm; wc -c < /trm", 0, "5\n");
+    h.expect("tr578.op_sign_multi", "printf x > /trm; truncate -s '> +5' /trm", 1, "truncate: multiple relative modifiers specified\nTry 'truncate --help' for more information.\n");
+    h.expect("tr578.blank_only", "printf x > /trm; truncate -s '  ' /trm", 1, "truncate: Invalid number: ''\n");
+    h.expect("tr578.op_blank_only", "printf x > /trm; truncate -s '<  ' /trm", 1, "truncate: Invalid number: ''\n");
 
     /* ---- split: lines/bytes, suffixes, separators, diagnostics -------- */
     h.expect("split.setup", "mkdir -p /sp570; printf 'abcdef' > /sp570/in; printf 'a\\nb\\nc\\nd\\ne' > /sp570/lines; printf 'a,b,c,d' > /sp570/csv; echo ok", 0, "ok\n");
@@ -7939,6 +7959,16 @@ fn test_shell_posix_505(h: &mut Harness) {
     h.expect("xargs.hash_arg", "xargs -a /sxhash_505 printf '<%s>\\n'", 0, "<#rg>\n");
     h.expect("xargs.dash_arg", "xargs -a /sxopt_505 printf '<%s>\\n'", 0, "<-n>\n<x>\n");
     h.expect("xargs.nul_warning", "xargs -a /sxz_505 printf '<%s>\\n'", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n");
+    /* 578: a NUL truncates only its own token; later tokens still run. */
+    h.expect("xargs578.nul_continues", "printf 'a\\0b c\\n' | xargs printf '<%s>\\n'", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<c>\n");
+    h.expect_out("xargs578.nul_leading_empty", "printf '\\0a b\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<>\n<b>\n");
+    h.expect_out("xargs578.nul_empty_token", "printf 'a b \\0 c d\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<b>\n<>\n<c>\n<d>\n");
+    h.expect_out("xargs578.nul_in_quotes", "printf \"a\\0'b' c\\n\" | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<c>\n");
+    h.expect("xargs578.nul_unmatched_after", "printf \"a\\0'b c\\n\" | xargs echo", 1, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\nxargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
+    h.expect_out("xargs578.nul_backslash", "printf 'a\\0\\\\ b\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n");
+    h.expect_out("xargs578.nul_backslash_next", "printf '\\\\\\0 b\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<>\n<b>\n");
+    h.expect_out("xargs578.nul_L1_continues", "printf 'a\\0b c\\nd e\\n' | xargs -L1 printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<c>\n<d>\n<e>\n");
+    h.expect_out("xargs578.nul_multi_warn_once", "printf 'a\\0b c\\0d e\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<c>\n<e>\n");
     h.expect("xargs.unmatched_single", "printf \"a 'b\\n\" | xargs echo", 1, "xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
     h.expect("xargs.unmatched_double", "printf 'a \"b\\n' | xargs echo", 1, "xargs: unmatched double quote; by default quotes are special to xargs unless you use the -0 option\n");
     h.expect("xargs.unmatched_inline_single", "printf \"'unterminated\\n\" | xargs echo", 1, "xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");

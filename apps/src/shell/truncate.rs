@@ -25,13 +25,15 @@ fn diag_name(out: &mut dyn Sink, prefix: &str, name: &[u8], tail: &str) {
     puts(out, "\n");
 }
 
-fn invalid_number(out: &mut dyn Sink, arg: &[u8]) {
-    diag_name(out, "Invalid number: ", arg, "");
+enum SuffixMult {
+    Valid(u64),
+    Overflow,
+    Invalid,
 }
 
-fn suffix_mult(s: &[u8]) -> Option<u64> {
-    if s.is_empty() { return Some(1); }
-    if s.len() != 1 && s.len() != 2 && s.len() != 3 { return None; }
+fn suffix_mult(s: &[u8]) -> SuffixMult {
+    if s.is_empty() { return SuffixMult::Valid(1); }
+    if s.len() != 1 && s.len() != 2 && s.len() != 3 { return SuffixMult::Invalid; }
     let base = s[0];
     let power = match base {
         b'K' | b'k' => 1u32,
@@ -42,7 +44,7 @@ fn suffix_mult(s: &[u8]) -> Option<u64> {
         b'E' | b'e' => 6,
         b'Z' | b'z' => 7,
         b'Y' | b'y' => 8,
-        _ => return None,
+        _ => return SuffixMult::Invalid,
     };
     let mult_base: u64 = if s.len() == 1 {
         1024
@@ -50,31 +52,50 @@ fn suffix_mult(s: &[u8]) -> Option<u64> {
         1000
     } else if s.len() == 3 && s[1] == b'i' && s[2] == b'B' {
         1024
-    } else { return None; };
+    } else { return SuffixMult::Invalid; };
     let mut r = 1u64;
     let mut p = power;
     while p > 0 {
-        r = match r.checked_mul(mult_base) { Some(v) => v, None => return None };
+        /* Z/Y multipliers exceed 64 bits; that is a numeric overflow when
+         * the coefficient is nonzero, but "0Z" is still accepted as zero. */
+        r = match r.checked_mul(mult_base) {
+            Some(v) => v,
+            None => return SuffixMult::Overflow,
+        };
         p -= 1;
     }
-    Some(r)
+    SuffixMult::Valid(r)
 }
 
 enum Mode { Set, Add, Sub, AtMost, AtLeast, RoundDown, RoundUp }
 
 struct SizeSpec { mode: Mode, value: u64 }
 
+fn invalid_number(out: &mut dyn Sink, arg: &[u8]) {
+    diag_name(out, "Invalid number: ", arg, "");
+}
+
+fn overflow_number(out: &mut dyn Sink, arg: &[u8]) {
+    diag_name(out, "Invalid number: ", arg, ": Value too large for defined data type");
+}
+
 fn parse_size(arg: &[u8], io_blocks: bool, out: &mut dyn Sink) -> Option<SizeSpec> {
     let mut s = arg;
     while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t') { s = &s[1..]; }
-    if s.is_empty() { invalid_number(out, arg); return None; }
+    if s.is_empty() { invalid_number(out, s); return None; }
+    /* The diagnostic quotes the number after leading blanks and any
+     * comparison/rounding operator (< > / %), but keeps a + or - sign:
+     * GNU's xstrtoumax sees "+5Z" as one number, while "<5Z" strips '<'. */
+    let mut diag = s;
     let mut mode = Mode::Set;
+    let mut had_sign = false;
     match s[0] {
         b'+' | b'-' => {
             mode = if s[0] == b'+' { Mode::Add } else { Mode::Sub };
+            had_sign = true;
             s = &s[1..];
             if s.is_empty() || !(s[0] >= b'0' && s[0] <= b'9') {
-                invalid_number(out, arg);
+                invalid_number(out, diag);
                 return None;
             }
         }
@@ -84,12 +105,14 @@ fn parse_size(arg: &[u8], io_blocks: bool, out: &mut dyn Sink) -> Option<SizeSpe
                 b'/' => Mode::RoundDown, _ => Mode::RoundUp,
             };
             s = &s[1..];
-            if !s.is_empty() && (s[0] == b'+' || s[0] == b'-') {
-                puts(out, "truncate: multiple relative modifiers specified\nTry 'truncate --help' for more information.\n");
-                return None;
-            }
-            if s.is_empty() || !(s[0] >= b'0' && s[0] <= b'9') {
-                invalid_number(out, s);
+            while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t') { s = &s[1..]; }
+            diag = s;
+            if s.is_empty() || (s[0] == b'+' || s[0] == b'-') {
+                if !s.is_empty() && (s[0] == b'+' || s[0] == b'-') {
+                    puts(out, "truncate: multiple relative modifiers specified\nTry 'truncate --help' for more information.\n");
+                    return None;
+                }
+                invalid_number(out, diag);
                 return None;
             }
         }
@@ -107,20 +130,48 @@ fn parse_size(arg: &[u8], io_blocks: bool, out: &mut dyn Sink) -> Option<SizeSpe
         }
         s = &s[1..];
     }
-    if !any { invalid_number(out, arg); return None; }
-    let mult = match suffix_mult(s) {
-        Some(m) => m,
-        None => { invalid_number(out, arg); return None; }
+    let sm = suffix_mult(s);
+    if let SuffixMult::Invalid = sm {
+        invalid_number(out, diag);
+        return None;
+    }
+    if !any {
+        /* GNU accepts a bare scale ("K", "MiB") as one unit, but not after
+         * a + or - sign ("+K" is an invalid number). */
+        if had_sign {
+            invalid_number(out, diag);
+            return None;
+        }
+        match sm {
+            SuffixMult::Valid(_) => { val = 1; }
+            SuffixMult::Overflow => { overflow_number(out, diag); return None; }
+            SuffixMult::Invalid => unreachable!(),
+        }
+    }
+    let mult = match sm {
+        SuffixMult::Valid(m) => m,
+        SuffixMult::Overflow => {
+            /* 0Z/0Y are zero regardless of the overflowing multiplier. */
+            if overflow || val != 0 {
+                overflow_number(out, diag);
+                return None;
+            }
+            1
+        }
+        SuffixMult::Invalid => unreachable!(),
     };
-    if overflow { invalid_number(out, arg); return None; }
+    if overflow {
+        overflow_number(out, diag);
+        return None;
+    }
     val = match val.checked_mul(mult) {
         Some(v) => v,
-        None => { invalid_number(out, arg); return None; }
+        None => { overflow_number(out, diag); return None; }
     };
     if io_blocks {
         val = match val.checked_mul(TRUNC_BLOCK) {
             Some(v) => v,
-            None => { invalid_number(out, arg); return None; }
+            None => { overflow_number(out, diag); return None; }
         };
     }
     Some(SizeSpec { mode, value: val })
