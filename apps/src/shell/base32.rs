@@ -3,10 +3,12 @@
 //! Streaming encoder/decoder using the standard A-Z2-7 alphabet with `=`
 //! padding and GNU's default 76-column wrapping.  Decoding accepts newlines,
 //! validates padding (2/4/5/7 data symbols per final 8-symbol block), and
-//! emits the bytes already determined by a partial block before diagnosing
-//! an invalid character, matching GNU base32.  `-i` skips garbage outside
-//! the alphabet; unique long-option prefixes and `--help`/`--version` work
-//! like the other nsh hashing/base commands.
+//! works on complete 8-symbol quanta: an incomplete final block is rejected
+//! without emitting partial bytes, while a malformed full quantum flushes
+//! the bytes determined by its valid prefix before diagnosing the error,
+//! matching GNU base32.  `-i` skips garbage outside the alphabet; unique
+//! long-option prefixes and `--help`/`--version` work like the other nsh
+//! hashing/base commands.
 
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
@@ -154,53 +156,50 @@ struct DecState {
     n: usize,
 }
 
-/// One decoding pass over a chunk.  Returns Err(()) on malformed input after
-/// flushing any complete bytes that preceded the defect.
+/// One decoding pass over a chunk.  GNU's decoder consumes complete
+/// 8-symbol quanta: malformed input only reports an error once the quantum
+/// is full (or at EOF for an incomplete block).  A malformed full quantum
+/// first flushes the bytes determined by its leading alphabet symbols; an
+/// incomplete final block is rejected without output.
 fn decode_stream(data: &[u8], ignore: bool, st: &mut DecState, out: &mut dyn Sink) -> Result<(), ()> {
     for &ch in data {
         if ch == b'\n' {
             continue;
         }
-        if ch == b'=' {
-            if st.n == 0 {
-                return Err(());
-            }
-            st.q[st.n] = -1;
-            st.n += 1;
-            if st.n == 8 {
-                let k = pad_prefix(&st.q, 8);
-                if !valid_pad_count(k) {
-                    flush_partial(&st.q, k, out);
-                    st.n = 0;
-                    return Err(());
-                }
-                flush_partial(&st.q, k, out);
-                st.n = 0;
-            }
-            continue;
-        }
         let v = sextet(ch);
-        if v < 0 {
+        if ch == b'=' {
+            st.q[st.n] = -1;
+        } else if v < 0 {
             if ignore {
                 continue;
             }
-            let k = pad_prefix(&st.q, st.n);
-            flush_partial(&st.q, k, out);
-            st.n = 0;
-            return Err(());
+            st.q[st.n] = -2;
+        } else {
+            st.q[st.n] = v;
         }
-        if st.n > 0 && st.q[st.n - 1] < 0 {
-            /* Data after padding inside one 8-symbol block. */
-            let k = pad_prefix(&st.q, st.n);
-            flush_partial(&st.q, k, out);
-            st.n = 0;
-            return Err(());
-        }
-        st.q[st.n] = v;
         st.n += 1;
         if st.n == 8 {
-            flush_partial(&st.q, 8, out);
+            let k = pad_prefix(&st.q, 8);
+            if k == 8 {
+                flush_partial(&st.q, 8, out);
+                st.n = 0;
+                continue;
+            }
+            let is_pad = st.q[k] == -1;
+            let mut all_pad = is_pad;
+            if is_pad {
+                let mut j = k;
+                while j < 8 {
+                    if st.q[j] != -1 { all_pad = false; break; }
+                    j += 1;
+                }
+            }
+            let ok = is_pad && all_pad && valid_pad_count(k);
+            flush_partial(&st.q, k, out);
             st.n = 0;
+            if !ok {
+                return Err(());
+            }
         }
     }
     Ok(())

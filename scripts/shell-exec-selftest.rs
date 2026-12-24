@@ -11314,6 +11314,13 @@ fn test_shell_posix_571(h: &mut Harness) {
     h.expect("b32.decode_pad_mid", "printf 'MZ=ZW6==' | base32 -d", 1, "fbase32: invalid input\n");
     h.expect("b32.decode_extra_pad", "printf 'AA=======' | base32 -d", 1, "\x00base32: invalid input\n");
     h.expect("b32.decode_eof_partial", "printf 'MZ' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_short_bad_char_no_flush", "printf 'MZ!' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_short_space_no_flush", "printf 'ZDR A' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_short_pad_mid_no_flush", "printf 'MZ=Z' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_7sym_bad_char_no_flush", "printf 'MZ!XXXX' | base32 -d", 1, "base32: invalid input\n");
+    h.expect("b32.decode_8sym_bad_char_flush", "printf 'MZ!XXXXX' | base32 -d", 1, "fbase32: invalid input\n");
+    h.expect("b32.decode_nl_bad_char_8sym_flush", "printf 'MZ\\n!XXXXX' | base32 -d", 1, "fbase32: invalid input\n");
+    h.expect("b32.decode_nl_short_bad_char_no_flush", "printf 'MZ!\\n\\n\\n\\nX' | base32 -d", 1, "base32: invalid input\n");
     h.expect("b32.decode_concat_pad", "printf 'MZXW6===MZXW6===' | base32 -d", 0, "foofoo");
     h.expect("b32.decode_pad_after_pad", "printf 'MZXW6===AA======' | base32 -d", 0, "foo\x00");
     h.expect("b32.decode_badpad_partial_flush", "printf 'FYFB6C==' | base32 -d", 1, ".\n\x1fbase32: invalid input\n");
