@@ -1671,7 +1671,7 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep592.f.empty.count", "grep -c -f /gfempty /gf.txt", "");
     h.expect_out("grep592.f.empty.inv.count", "grep -v -c -f /gfempty /gf.txt", "3\n");
     h.expect_out("grep592.f.missing", "grep -f /gfmissing /gf.txt",
-                 "grep: /gfmissing: cannot open file\n");
+                 "grep: /gfmissing: No such file or directory\n");
     h.expect_rc("grep592.f.missing.rc", "grep -f /gfmissing /gf.txt", 2);
     let mut pat4096 = vec![b'a'; 4095];
     pat4096.push(b'\n');
@@ -1856,7 +1856,7 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep595.ef.stdin", "printf '*.txt\n*.md\n' | grep --exclude-from=- -r -l foo /gexc/r",
                  "/gexc/r/b.log\n/gexc/r/sub/e.log\n");
     h.expect_out("grep595.ef.missing", "grep --exclude-from=/gexc/nope -r -l foo /gexc/r",
-                 "grep: /gexc/nope: cannot open file\n");
+                 "grep: /gexc/nope: No such file or directory\n");
     h.expect_rc("grep595.ef.missing.rc", "grep --exclude-from=/gexc/nope -r -l foo /gexc/r", 2);
     h.expect_out("grep595.ef.bad.diag", "grep --exclude-from",
                  "grep: option '--exclude-from' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
@@ -2131,12 +2131,44 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep601.m0.L", "grep -L -m0 foo /gd599/a.txt", "/gd599/a.txt\n");
     h.expect_rc("grep601.m0.L.rc", "grep -L -m0 foo /gd599/a.txt", 1);
     h.expect_out("grep601.m0.L.missing", "grep -L -m0 foo /gd599/nope",
-        "grep: /gd599/nope: cannot open file\n");
+        "grep: /gd599/nope: No such file or directory\n");
     h.expect_rc("grep601.m0.L.missing.rc", "grep -L -m0 foo /gd599/nope", 2);
     h.expect_out("grep601.m0.dir.count", "grep -d read -c -m0 foo /gd599", "");
     h.expect_rc("grep601.m0.dir.count.rc", "grep -d read -c -m0 foo /gd599", 1);
     h.expect_out("grep601.m0.stdin", "printf 'foo\n' | grep -m0 foo", "");
     h.expect_rc("grep601.m0.stdin.rc", "printf 'foo\n' | grep -m0 foo", 1);
+
+    /* grep602: --fixed-regexp alias, obsolete -u warning, GNU missing-file
+     * diagnostics. */
+    h.expect_out("grep602.fixedre.literal", "grep --fixed-regexp 'f.o' /gd599/a.txt", "");
+    h.expect_rc("grep602.fixedre.literal.rc", "grep --fixed-regexp 'f.o' /gd599/a.txt", 1);
+    h.expect_out("grep602.fixedre.hit", "grep --fixed-regexp foo /gd599/a.txt", "foo\n");
+    h.expect_out("grep602.fixed.short", "grep --fixed-r 'f.o' /gd599/a.txt", "");
+    h.expect_rc("grep602.fixed.short.rc", "grep --fixed-r 'f.o' /gd599/a.txt", 1);
+    h.expect_out("grep602.fixed.single", "grep --fixed-s foo /gd599/a.txt", "foo\n");
+    h.expect_out("grep602.ambig.fi", "grep --fi foo /gd599/a.txt",
+        "grep: option '--fi' is ambiguous; possibilities: '--fixed-regexp' '--file' '--files-with-matches' '--files-without-match'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_rc("grep602.ambig.fi.rc", "grep --fi foo /gd599/a.txt", 2);
+    let uw = "grep: warning: --unix-byte-offsets (-u) is obsolete\n";
+    h.expect_out("grep602.u", "grep -u foo /gd599/a.txt", &format!("{uw}foo\n"));
+    h.expect_rc("grep602.u.rc", "grep -u foo /gd599/a.txt", 0);
+    h.expect_out("grep602.u.long", "grep --unix-byte-offsets foo /gd599/a.txt", &format!("{uw}foo\n"));
+    h.expect_out("grep602.u.abbrev", "grep --uni foo /gd599/a.txt", &format!("{uw}foo\n"));
+    h.expect_out("grep602.u.twice", "grep -u --unix-byte-offsets foo /gd599/a.txt",
+        &format!("{uw}{uw}foo\n"));
+    h.expect_out("grep602.missing", "grep foo /gd599/nope",
+        "grep: /gd599/nope: No such file or directory\n");
+    h.expect_rc("grep602.missing.rc", "grep foo /gd599/nope", 2);
+    h.expect_out("grep602.missing.q", "grep -q foo /gd599/nope /gd599/a.txt",
+        "grep: /gd599/nope: No such file or directory\n");
+    h.expect_rc("grep602.missing.q.rc", "grep -q foo /gd599/nope /gd599/a.txt", 0);
+    h.expect_out("grep602.missing.q.early", "grep -q foo /gd599/a.txt /gd599/nope", "");
+    h.expect_rc("grep602.missing.q.early.rc", "grep -q foo /gd599/a.txt /gd599/nope", 0);
+    h.expect_out("grep602.missing.s", "grep -s foo /gd599/nope", "");
+    h.expect_rc("grep602.missing.s.rc", "grep -s foo /gd599/nope", 2);
+    h.expect_out("grep602.missing.L", "grep -L foo /gd599/nope /gd599/a.txt /ld602",
+        "grep: /gd599/nope: No such file or directory\ngrep: /ld602: No such file or directory\n");
+    h.expect_rc("grep602.missing.L.rc", "grep -L foo /gd599/nope /gd599/a.txt /ld602", 2);
 }
 
 /// Builtins over the in-memory VFS.

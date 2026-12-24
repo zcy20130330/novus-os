@@ -1093,7 +1093,7 @@ fn grep_load_pat_source(
         let Some(fd) = (if n > 0 { fs::open(to_str(&abs[..n]), false) } else { None }) else {
             out.write(b"grep: ");
             out.write(val);
-            out.write(b": cannot open file\n");
+            out.write(b": No such file or directory\n");
             return false;
         };
         loop {
@@ -1243,7 +1243,7 @@ fn grep_load_exclude_from(
         let Some(fd) = (if n > 0 { fs::open(to_str(&abs[..n]), false) } else { None }) else {
             out.write(b"grep: ");
             out.write(val);
-            out.write(b": cannot open file\n");
+            out.write(b": No such file or directory\n");
             return false;
         };
         loop {
@@ -1362,7 +1362,7 @@ fn grep_one_file(
         if !flags.silent {
             out.write(b"grep: ");
             out.write(shown);
-            out.write(b": cannot open file\n");
+            out.write(b": No such file or directory\n");
         }
         run.any_err = true;
         return false;
@@ -1598,12 +1598,13 @@ fn grep_stdin_run(
 
 /// GNU getopt_long accepts unique prefixes of long options and reports
 /// ambiguous prefixes in declaration order. Keep that order here.
-const GREP_LONG_OPTS: [&[u8]; 47] = [
+const GREP_LONG_OPTS: [&[u8]; 49] = [
     b"after-context", b"basic-regexp", b"before-context", b"binary-files",
     b"byte-offset", b"binary", b"color", b"colour", b"context", b"count",
     b"dereference-recursive", b"devices", b"directories", b"extended-regexp",
-    b"exclude", b"exclude-from", b"exclude-dir", b"file", b"files-with-matches",
-    b"files-without-match", b"fixed-strings", b"group-separator", b"help",
+    b"exclude", b"exclude-from", b"exclude-dir", b"fixed-regexp", b"file",
+    b"files-with-matches", b"files-without-match", b"fixed-strings",
+    b"group-separator", b"help", b"unix-byte-offsets",
     b"ignore-case", b"include", b"initial-tab", b"invert-match", b"label",
     b"line-buffered", b"line-number", b"line-regexp", b"max-count",
     b"no-ignore-case", b"no-filename", b"no-group-separator", b"no-messages",
@@ -1699,8 +1700,11 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     let color_alias = nmatch == 2
                         && ((prefix == b"color" && second == b"colour")
                             || (prefix == b"colour" && second == b"color"));
-                    if color_alias {
-                        name = prefix;
+                    let fixed_alias = nmatch == 2
+                        && ((prefix == b"fixed-regexp" && second == b"fixed-strings")
+                            || (prefix == b"fixed-strings" && second == b"fixed-regexp"));
+                    if color_alias || fixed_alias {
+                        name = if fixed_alias { b"fixed-regexp" } else { prefix };
                     } else {
                         out.write(b"grep: option '");
                         out.write(a);
@@ -1709,9 +1713,17 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         while ai < GREP_LONG_OPTS.len() {
                             let cand = GREP_LONG_OPTS[ai];
                             if cand.len() > raw_name.len() && cand.starts_with(raw_name) {
-                                out.write(b" '--");
-                                out.write(cand);
-                                out.write(b"'");
+                                /* glibc suppresses a same-value alias whose twin
+                                 * was already listed for a non-empty prefix. */
+                                let twin_listed = raw_name.len() > 0
+                                    && ((cand == b"colour" && prefix == b"color")
+                                        || (cand == b"fixed-strings"
+                                            && prefix == b"fixed-regexp"));
+                                if !twin_listed {
+                                    out.write(b" '--");
+                                    out.write(cand);
+                                    out.write(b"'");
+                                }
                             }
                             ai += 1;
                         }
@@ -1747,7 +1759,10 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"quiet" | b"silent" => flags.quiet = true,
                 b"files-with-matches" => flags.names = true,
                 b"files-without-match" => flags.files_without = true,
-                b"fixed-strings" => flags.pattern_mode = 2,
+                b"fixed-strings" | b"fixed-regexp" => flags.pattern_mode = 2,
+                b"unix-byte-offsets" => {
+                    out.write(b"grep: warning: --unix-byte-offsets (-u) is obsolete\n");
+                }
                 b"extended-regexp" => flags.pattern_mode = 1,
                 b"basic-regexp" => flags.pattern_mode = 0,
                 b"word-regexp" => flags.word = true,
@@ -2056,6 +2071,9 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'a' => flags.binary_files = 1,
                 b'I' => flags.binary_files = 2,
                 b'U' => {}
+                b'u' => {
+                    out.write(b"grep: warning: --unix-byte-offsets (-u) is obsolete\n");
+                }
 
                 b'n' => flags.number = true,
                 b'c' => flags.count = true,
@@ -2239,7 +2257,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             if !flags.silent {
                 out.write(b"grep: ");
                 out.write(file);
-                out.write(b": cannot open file\n");
+                out.write(b": No such file or directory\n");
             }
             run.any_err = true;
             continue;
