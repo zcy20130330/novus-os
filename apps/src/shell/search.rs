@@ -30,6 +30,7 @@ struct GrepFlags {
     with_filename: bool,
     files_without: bool,
     silent: bool,
+    recursive: bool,
     max_count: Option<usize>,
 }
 
@@ -394,6 +395,154 @@ fn parse_grep_usize(v: &[u8]) -> Option<usize> {
     Some(n)
 }
 
+struct GrepRun {
+    status: i32,
+    any_err: bool,
+}
+
+/// Search one regular file already resolved to an absolute path. `shown` is
+/// what diagnostics and -l/-L print; `label` is the filename prefix used for
+/// matching lines / -c, when the caller decided filenames should be shown.
+fn grep_one_file(
+    abs: &str,
+    shown: &[u8],
+    label: Option<&[u8]>,
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    out: &mut dyn Sink,
+    run: &mut GrepRun,
+) -> bool {
+    let Some(fd) = fs::open(abs, false) else {
+        if !flags.silent {
+            out.write(b"grep: ");
+            out.write(shown);
+            out.write(b": cannot open file\n");
+        }
+        run.any_err = true;
+        return false;
+    };
+    let outcome = grep_fd(fd, pats, flags, label, out);
+    fs::close(fd);
+    match outcome {
+        Ok((hit, count)) => {
+            if hit {
+                run.status = 0;
+            }
+            if !flags.quiet {
+                if flags.files_without {
+                    if count == 0 {
+                        out.write(shown);
+                        out.write(b"\n");
+                    }
+                } else if flags.names {
+                    if hit {
+                        out.write(shown);
+                        out.write(b"\n");
+                    }
+                } else if flags.count {
+                    if !(flags.invert && pats.iter().any(|p| p.is_empty())) {
+                        if let Some(l) = label {
+                            out.write(l);
+                            out.write(b":");
+                        }
+                        emit_num(out, count as u64);
+                        out.write(b"\n");
+                    }
+                }
+            }
+            flags.quiet && hit
+        }
+        Err(()) => {
+            if !flags.silent {
+                out.write(b"grep: ");
+                out.write(shown);
+                out.write(b": cannot read file\n");
+            }
+            run.any_err = true;
+            false
+        }
+    }
+}
+
+/// Depth-first recursive walk for `grep -r/-R`. Uses dir_entry_at so only one
+/// directory descriptor is alive at a time (same constraint as find/rm -r).
+fn grep_walk_dir(
+    dir_disp: &[u8],
+    dir_abs: &[u8],
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    out: &mut dyn Sink,
+    run: &mut GrepRun,
+) -> bool {
+    let mut index = 0usize;
+    loop {
+        let entry = match dir_entry_at(to_str(dir_abs), index) {
+            DirPick::Entry(e) => e,
+            DirPick::End => return false,
+            DirPick::Unopenable => {
+                if !flags.silent {
+                    out.write(b"grep: ");
+                    out.write(dir_disp);
+                    out.write(b": cannot open directory\n");
+                }
+                run.any_err = true;
+                return false;
+            }
+            DirPick::Unreadable => {
+                if !flags.silent {
+                    out.write(b"grep: ");
+                    out.write(dir_disp);
+                    out.write(b": cannot read directory\n");
+                }
+                run.any_err = true;
+                return false;
+            }
+        };
+        index += 1;
+        let name = &entry.name[..entry.name_len];
+        if name.is_empty() || name == b"." || name == b".." {
+            continue;
+        }
+        let sep = usize::from(!dir_disp.is_empty() && !dir_disp.ends_with(b"/"));
+        let dlen = dir_disp.len() + sep + name.len();
+        let asep = usize::from(!dir_abs.ends_with(b"/"));
+        let alen = dir_abs.len() + asep + name.len();
+        if dlen >= PATH_MAX - 1 || alen >= PATH_MAX - 1 {
+            if !flags.silent {
+                out.write(b"grep: path too long under ");
+                out.write(dir_disp);
+                out.write(b"\n");
+            }
+            run.any_err = true;
+            continue;
+        }
+        let mut child_disp = [0u8; PATH_MAX];
+        child_disp[..dir_disp.len()].copy_from_slice(dir_disp);
+        if sep != 0 {
+            child_disp[dir_disp.len()] = b'/';
+        }
+        child_disp[dir_disp.len() + sep..dlen].copy_from_slice(name);
+        let mut child_abs = [0u8; PATH_MAX];
+        child_abs[..dir_abs.len()].copy_from_slice(dir_abs);
+        if asep != 0 {
+            child_abs[dir_abs.len()] = b'/';
+        }
+        child_abs[dir_abs.len() + asep..alen].copy_from_slice(name);
+        let cd = &child_disp[..dlen];
+        let ca = &child_abs[..alen];
+        if entry.mode == fs::MODE_DIR {
+            if grep_walk_dir(cd, ca, pats, flags, out, run) {
+                return true;
+            }
+        } else if entry.mode == fs::MODE_FILE {
+            let label = if flags.no_filename { None } else { Some(cd) };
+            if grep_one_file(to_str(ca), cd, label, pats, flags, out, run) {
+                return true;
+            }
+        }
+    }
+}
+
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut flags = GrepFlags::default();
     let mut pats: [&[u8]; GREP_PATS] = [b""; GREP_PATS];
@@ -447,6 +596,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"no-filename" => flags.no_filename = true,
                 b"with-filename" => flags.with_filename = true,
                 b"no-messages" => flags.silent = true,
+                b"recursive" | b"dereference-recursive" => flags.recursive = true,
                 b"regexp" => {
                     let val = match eq {
                         Some(v) => v,
@@ -519,6 +669,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'H' => flags.with_filename = true,
                 b'L' => flags.files_without = true,
                 b's' => flags.silent = true,
+                b'r' | b'R' => flags.recursive = true,
                 b'e' | b'm' => {
                     let val: &[u8] = if j + 1 < a.len() {
                         &a[j + 1..]
@@ -575,6 +726,15 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         first_file = 1;
     }
     let pats = &pats[..npats];
+    let implicit_dot = flags.recursive && first_file == nops;
+    if implicit_dot {
+        if nops >= MAX_ARGS {
+            out.write(b"grep: too many operands\n");
+            return 2;
+        }
+        operands[nops] = b".";
+        nops += 1;
+    }
     let files = &operands[first_file..nops];
 
     if flags.pattern_mode != 2 {
@@ -648,66 +808,37 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     } else {
         many
     };
-    let mut status = 1;
-    let mut any_err = false;
+    let mut run = GrepRun { status: 1, any_err: false };
     for file in files {
         let mut path = [0; PATH_MAX];
         let n = shell.abs_path(file, &mut path);
-        let fd = if n == 0 { None } else { fs::open(to_str(&path[..n]), false) };
-        let Some(fd) = fd else {
+        if n == 0 {
             if !flags.silent {
                 out.write(b"grep: ");
                 out.write(file);
                 out.write(b": cannot open file\n");
             }
-            any_err = true;
+            run.any_err = true;
             continue;
-        };
-        let label = if show_label { Some(*file) } else { None };
-        let outcome = grep_fd(fd, pats, flags, label, out);
-        fs::close(fd);
-        match outcome {
-            Ok((hit, count)) => {
-                if hit {
-                    status = 0;
-                }
-                if !flags.quiet {
-                    if flags.files_without {
-                        if count == 0 {
-                            out.write(file);
-                            out.write(b"\n");
-                        }
-                    } else if flags.names {
-                        if hit {
-                            out.write(file);
-                            out.write(b"\n");
-                        }
-                    } else if flags.count {
-                        if !(flags.invert && pats.iter().any(|p| p.is_empty())) {
-                            if let Some(l) = label {
-                                out.write(l);
-                                out.write(b":");
-                            }
-                            emit_num(out, count as u64);
-                            out.write(b"\n");
-                        }
+        }
+        let abs = to_str(&path[..n]);
+        if flags.recursive {
+            if let Some(st) = fs::stat(abs) {
+                if st.mode == fs::MODE_DIR {
+                    let shown = if implicit_dot { b"" } else { &file[..] };
+                    if grep_walk_dir(shown, &path[..n], pats, flags, out, &mut run) {
+                        return 0;
                     }
+                    continue;
                 }
-                if flags.quiet && hit {
-                    return 0;
-                }
-            }
-            Err(()) => {
-                if !flags.silent {
-                    out.write(b"grep: ");
-                    out.write(file);
-                    out.write(b": cannot read file\n");
-                }
-                any_err = true;
             }
         }
+        let label = if show_label { Some(*file) } else { None };
+        if grep_one_file(abs, file, label, pats, flags, out, &mut run) {
+            return 0;
+        }
     }
-    if any_err { 2 } else { status }
+    if run.any_err { 2 } else { run.status }
 }
 
 /// `-name` / `-iname` matching is the shell's own glob matcher, so `find`

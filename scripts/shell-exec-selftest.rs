@@ -1601,6 +1601,26 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep589.inv.empty.count", "grep -v -c '' /g.txt", "");
     h.expect_rc("grep589.inv.empty.count.rc", "grep -v -c '' /g.txt", 1);
     h.expect_rc("grep589.bad.regex", "grep -E '(' /g.txt", 2);
+
+    /* grep -r/-R: recursive directory traversal, filename prefixes inside
+     * directories (but not for a lone explicit file), -h/-l/-c/-n/-q. */
+    sys::vfs::put_file("/grtree/f.txt", b"beta\n");
+    sys::vfs::put_file("/grtree/sub/g.txt", b"beta sub\nalpha\n");
+    sys::vfs::put_file("/grtree/sub2/h.txt", b"nothing\n");
+    h.expect_out("grep590.r", "grep -r beta /grtree", "/grtree/f.txt:beta\n/grtree/sub/g.txt:beta sub\n");
+    h.expect_out("grep590.rn", "grep -rn beta /grtree/sub", "/grtree/sub/g.txt:1:beta sub\n");
+    h.expect_out("grep590.r.h", "grep -r -h beta /grtree", "beta\nbeta sub\n");
+    h.expect_out("grep590.r.l", "grep -r -l beta /grtree", "/grtree/f.txt\n/grtree/sub/g.txt\n");
+    h.expect_out("grep590.r.count", "grep -r -c beta /grtree", "/grtree/f.txt:1\n/grtree/sub/g.txt:1\n/grtree/sub2/h.txt:0\n");
+    h.expect_out("grep590.r.alpha", "grep -r alpha /grtree", "/grtree/sub/g.txt:alpha\n");
+    h.expect_out("grep590.r.none", "grep -r zeta /grtree/sub2", "");
+    h.expect_rc("grep590.r.none.rc", "grep -r zeta /grtree/sub2", 1);
+    h.expect_out("grep590.r.onefile", "grep -r beta /grtree/f.txt", "beta\n");
+    h.expect_out("grep590.R.multi", "grep -R beta /grtree/f.txt /grtree/sub/g.txt", "/grtree/f.txt:beta\n/grtree/sub/g.txt:beta sub\n");
+    h.expect_out("grep590.longrec", "grep --recursive alpha /grtree", "/grtree/sub/g.txt:alpha\n");
+    h.expect_rc("grep590.r.q.hit", "grep -r -q beta /grtree", 0);
+    h.expect_rc("grep590.r.q.miss", "grep -r -q zeta /grtree", 1);
+    h.expect_rc("grep590.r.missing.rc", "grep -r beta /grtree/missing", 2);
 }
 
 /// Builtins over the in-memory VFS.
@@ -5832,6 +5852,18 @@ fn test_shell_posix_488(h: &mut Harness) {
     h.expect("cut.decreasing", "cut -d: -f1,3-2 /cutf", 1, "cut: invalid decreasing range\nTry 'cut --help' for more information.\n");
     h.expect("cut.zero", "cut -f0 /cutf", 1, "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
     h.expect("cut.bad_delim", "cut -d:: -f1 /cutf", 1, "cut: the delimiter must be a single character\nTry 'cut --help' for more information.\n");
+    h.expect("cut590.suppress_precedence", "printf 'abc\\n' | cut -b x -s", 1,
+             "cut: suppressing non-delimited lines makes sense\n\tonly when operating on fields\nTry 'cut --help' for more information.\n");
+    h.expect("cut590.delim_precedence", "printf 'a:b\\n' | cut -f x -d ab", 1,
+             "cut: the delimiter must be a single character\nTry 'cut --help' for more information.\n");
+    h.expect("cut590.one_type", "printf 'a:b\\n' | cut -b 1 -c 2", 1,
+             "cut: only one type of list may be specified\nTry 'cut --help' for more information.\n");
+    h.expect("cut590.delim_no_list", "cut -d :", 1,
+             "cut: you must specify a list of bytes, characters, or fields\nTry 'cut --help' for more information.\n");
+    h.expect("cut590.delim_fields_only", "printf 'abc\\n' | cut -b x -d :", 1,
+             "cut: an input delimiter may be specified only when operating on fields\nTry 'cut --help' for more information.\n");
+    h.expect("cut590.field_zero_suppress", "printf 'a:b\\n' | cut -f 0 -d : -s", 1,
+             "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
 
     h.sh = Shell::new(0);
 }
@@ -6135,6 +6167,10 @@ fn test_shell_posix_491(h: &mut Harness) {
     h.expect("tr.missing_set2", "tr abc", 1, "tr: missing operand after 'abc'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\n");
     h.expect("tr.missing_ds_set2", "tr -ds abc", 1,
              "tr: missing operand after 'abc'\nTwo strings must be given when both deleting and squeezing repeats.\nTry 'tr --help' for more information.\n");
+    h.expect("tr590.quote_backslash", "tr -t -c '\\n\\t'", 1,
+             "tr: missing operand after '\\\\n\\\\t'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\n");
+    h.expect("tr590.quote_apostrophe", "tr -d a \"b'c\"", 1,
+             "tr: extra operand 'b\\'c'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\n");
     h.expect("tr.extra_operand", "tr a b c", 1,
              "tr: extra operand 'c'\nTry 'tr --help' for more information.\n");
     h.expect("tr.delete_extra", "tr -d a b", 1,

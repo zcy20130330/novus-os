@@ -144,6 +144,31 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
 }
 
+/// GNU quotearg shell-escape form used in tr operand diagnostics:
+/// `'...'` with `\` and `'` backslash-escaped and non-printable bytes named
+/// (`\t`, `\n`, ...) or octal (`\ooo`).
+fn put_quoted(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b"'");
+    for &c in b {
+        match c {
+            b'\\' => out.write(b"\\\\"),
+            b'\'' => out.write(b"\\'"),
+            b'\n' => out.write(b"\\n"),
+            b'\t' => out.write(b"\\t"),
+            b'\r' => out.write(b"\\r"),
+            0x07 => out.write(b"\\a"),
+            0x08 => out.write(b"\\b"),
+            0x0b => out.write(b"\\v"),
+            0x0c => out.write(b"\\f"),
+            0x20..=0x7e => out.write(&[c]),
+            _ => {
+                out.write(&[b'\\', b'0' + ((c >> 6) & 7), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]);
+            }
+        }
+    }
+    out.write(b"'");
+}
+
 fn class_bits(name: &[u8], bits: &mut [bool; 256]) -> bool {
     let mut b = 0usize;
     while b < 256 {
@@ -488,9 +513,9 @@ pub(super) fn cmd_tr(
             i += 1;
             while i < cmd.argc {
                 if nops >= 4 {
-                    puts(out, "tr: extra operand '");
-                    putb(out, cmd.argv[i]);
-                    puts(out, "'\n");
+                    puts(out, "tr: extra operand ");
+                    put_quoted(out, cmd.argv[i]);
+                    puts(out, "\n");
                     out.write(TR_TRY);
                     return 1;
                 }
@@ -570,9 +595,9 @@ pub(super) fn cmd_tr(
             continue;
         }
         if nops >= 4 {
-            puts(out, "tr: extra operand '");
-            putb(out, a);
-            puts(out, "'\n");
+            puts(out, "tr: extra operand ");
+            put_quoted(out, a);
+            puts(out, "\n");
             out.write(TR_TRY);
             return 1;
         }
@@ -587,30 +612,30 @@ pub(super) fn cmd_tr(
         return 1;
     }
     if nops > 2 {
-        puts(out, "tr: extra operand '");
-        putb(out, operands[2]);
-        puts(out, "'\n");
+        puts(out, "tr: extra operand ");
+        put_quoted(out, operands[2]);
+        puts(out, "\n");
         out.write(TR_TRY);
         return 1;
     }
     if delete && !squeeze && nops != 1 {
-        puts(out, "tr: extra operand '");
-        putb(out, operands[1]);
-        puts(out, "'\nOnly one string may be given when deleting without squeezing repeats.\n");
+        puts(out, "tr: extra operand ");
+        put_quoted(out, operands[1]);
+        puts(out, "\nOnly one string may be given when deleting without squeezing repeats.\n");
         out.write(TR_TRY);
         return 1;
     }
     if delete && squeeze && nops != 2 {
-        puts(out, "tr: missing operand after '");
-        putb(out, operands[0]);
-        puts(out, "'\nTwo strings must be given when both deleting and squeezing repeats.\n");
+        puts(out, "tr: missing operand after ");
+        put_quoted(out, operands[0]);
+        puts(out, "\nTwo strings must be given when both deleting and squeezing repeats.\n");
         out.write(TR_TRY);
         return 1;
     }
     if !delete && !squeeze && nops < 2 {
-        puts(out, "tr: missing operand after '");
-        putb(out, operands[0]);
-        puts(out, "'\nTwo strings must be given when translating.\n");
+        puts(out, "tr: missing operand after ");
+        put_quoted(out, operands[0]);
+        puts(out, "\nTwo strings must be given when translating.\n");
         out.write(TR_TRY);
         return 1;
     }

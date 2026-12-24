@@ -503,6 +503,7 @@ pub(super) fn cmd_cut(
         term: b'\n',
     };
     let mut mask = 0u64;
+    let mut list_val: Option<&[u8]> = None;
     let mut i = 1usize;
     while i < cmd.argc.min(64) {
         let opt_i = i;
@@ -620,9 +621,7 @@ pub(super) fn cmd_cut(
                         return 1;
                     }
                     o.mode = opt;
-                    if let Err(e) = parse_list(val, &mut o) {
-                        return report_range_error(out, &o, e);
-                    }
+                    list_val = Some(val);
                 }
             }
             mask |= 1u64 << opt_i;
@@ -684,9 +683,7 @@ pub(super) fn cmd_cut(
                             return 1;
                         }
                         o.mode = ch;
-                        if let Err(e) = parse_list(val, &mut o) {
-                            return report_range_error(out, &o, e);
-                        }
+                        list_val = Some(val);
                     }
                     j = a.len();
                 }
@@ -720,6 +717,11 @@ pub(super) fn cmd_cut(
         puts(out, "cut: suppressing non-delimited lines makes sense\n\tonly when operating on fields\n");
         out.write(CUT_TRY);
         return 1;
+    }
+    if let Some(val) = list_val {
+        if let Err(e) = parse_list(val, &mut o) {
+            return report_range_error(out, &o, e);
+        }
     }
 
     let mut any_file = false;
