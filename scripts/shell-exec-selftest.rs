@@ -7386,7 +7386,16 @@ fn test_shell_posix_501(h: &mut Harness) {
     h.expect("sort.empty_stdin", "printf '' | sort", 0, "");
     h.expect("sort.single_newline", "sort /snl501", 0, "\n");
     h.expect("sort.blank_lines", "printf '\\n\\nb\\n\\na\\n' | sort", 0, "\n\n\na\nb\n");
-    h.expect("sort.merge_two", "sort -m /s501 /s501", 0, "a\na\nb\nb\nc\nc\n");
+    h.expect("sort.merge_two", "sort -m /s501 /s501", 0, "b\na\nb\na\nc\nc\n");
+    /* 579: -m is now a real k-way merge instead of an ordinary sort. */
+    h.expect("sort.m579_single_preserves", "printf 'c\\na\\nb\\n' > /sm579a; sort -m /sm579a", 0, "c\na\nb\n");
+    h.expect("sort.m579_two_unsorted", "printf 'c\\na\\n' > /sm579b; printf 'b\\n' > /sm579c; sort -m /sm579b /sm579c", 0, "b\nc\na\n");
+    h.expect("sort.m579_peek", "printf 'b\\na\\n' > /sm579d; printf 'c\\nd\\n' > /sm579e; sort -m /sm579d /sm579e", 0, "b\na\nc\nd\n");
+    h.expect("sort.m579_reverse", "sort -m -r /sm579b /sm579c", 0, "c\nb\na\n");
+    h.expect("sort.m579_unique", "printf 'a\\na\\nb\\n' > /sm579f; printf 'a\\nc\\n' > /sm579g; sort -m -u /sm579f /sm579g", 0, "a\nb\nc\n");
+    h.expect("sort.m579_output", "sort -m -o /sm579o /sm579b /sm579c; cat /sm579o", 0, "b\nc\na\n");
+    h.expect("sort.m579_stable_keys", "sort -m -s -k1,1 /sm579d /sm579c", 0, "b\na\nb\n");
+
     h.expect("sort.stable_opt", "printf 'b\\na\\n' | sort --stable", 0, "a\nb\n");
     h.expect("sort.dashdash", "mkdir -p /sd501x; cd /sd501x; printf 'b\\na\\n' > ./-r; sort -- -r", 0, "a\nb\n");
     h.expect("sort.cd_root", "cd /", 0, "");
@@ -7969,6 +7978,22 @@ fn test_shell_posix_505(h: &mut Harness) {
     h.expect_out("xargs578.nul_backslash_next", "printf '\\\\\\0 b\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<>\n<b>\n");
     h.expect_out("xargs578.nul_L1_continues", "printf 'a\\0b c\\nd e\\n' | xargs -L1 printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<c>\n<d>\n<e>\n");
     h.expect_out("xargs578.nul_multi_warn_once", "printf 'a\\0b c\\0d e\\n' | xargs printf '<%s>\\n'", "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<a>\n<c>\n<e>\n");
+    /* 579: -s charges the logical token length including bytes lost after a NUL;
+     * quotes/backslashes are syntax and do not count; -I uses "argument list too long"
+     * and stops generated text at the NUL point like GNU's C-string splice. */
+    h.expect("xargs579.s_nul_too_long", "printf 'a\\0bbb' | xargs -s 10 echo", 1, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\nxargs: argument line too long\n");
+    h.expect("xargs579.s_nul_fits", "printf 'a\\0bbb' | xargs -s 11 echo", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\na\n");
+    h.expect("xargs579.s_quote_too_long", "printf '\"a b\"' | xargs -s 8 echo", 1, "xargs: argument line too long\n");
+    h.expect("xargs579.s_quote_fits", "printf '\"a b\"' | xargs -s 9 echo", 0, "a b\n");
+    h.expect("xargs579.s_delim_too_long", "printf 'a\\0bbb:x' | xargs -d : -s 10 echo", 1, "xargs: argument line too long\n");
+    h.expect("xargs579.s_delim_fits", "printf 'a\\0bbb:x' | xargs -d : -s 11 echo", 0, "a\nx\n");
+    h.expect("xargs579.replace_too_long", "printf 'a\\0bbb\\n' | xargs -I{} -s 10 echo {}", 1, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\nxargs: argument list too long\n");
+    h.expect("xargs579.replace_fits", "printf 'a\\0bbb\\n' | xargs -I{} -s 11 echo {}", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\na\n");
+    h.expect("xargs579.replace_cut_suffix", "printf 'a\\0bbb\\n' | xargs -I{} printf '<%s>\\n' 'x{}y'", 0, "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?\n<xa>\n");
+    h.expect("xargs579.init_too_big", "printf 'b' | xargs -s 4 echo", 1, "xargs: cannot fit single argument within argument list size limit\n");
+    h.expect("xargs579.final_empty_quote_dropped", "printf \"c ''\" | xargs printf '<%s>\\n'", 0, "<c>\n");
+    h.expect("xargs579.only_empty_quote_kept", "printf \"''\" | xargs printf '<%s>\\n'", 0, "<>\n");
+    h.expect("xargs579.quoted_empty_before_blank_kept", "printf \"c '' \" | xargs printf '<%s>\\n'", 0, "<c>\n<>\n");
     h.expect("xargs.unmatched_single", "printf \"a 'b\\n\" | xargs echo", 1, "xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
     h.expect("xargs.unmatched_double", "printf 'a \"b\\n' | xargs echo", 1, "xargs: unmatched double quote; by default quotes are special to xargs unless you use the -0 option\n");
     h.expect("xargs.unmatched_inline_single", "printf \"'unterminated\\n\" | xargs echo", 1, "xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");

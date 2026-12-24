@@ -42,6 +42,7 @@ struct Store {
     data: UnsafeCell<[u8; DATA_MAX]>,
     lines: UnsafeCell<[LineRec; MAX_LINES]>,
     order: UnsafeCell<[u16; MAX_LINES]>,
+    mheads: UnsafeCell<[u16; MAX_LINES]>,
 }
 
 unsafe impl Sync for Store {}
@@ -88,6 +89,7 @@ static STORE: Store = Store {
     data: UnsafeCell::new([0u8; DATA_MAX]),
     lines: UnsafeCell::new([LineRec { off: 0, len: 0, src: 0, ln: 0 }; MAX_LINES]),
     order: UnsafeCell::new([0u16; MAX_LINES]),
+    mheads: UnsafeCell::new([0u16; MAX_LINES]),
 };
 
 fn line_rec(i: usize) -> LineRec {
@@ -1980,6 +1982,75 @@ fn sort_indices(n: usize, plan: &Plan) {
     }
 }
 
+/* ---- k-way merge (`-m`) ------------------------------------------------ */
+
+/* GNU `sort -m` never reorders lines inside a single input: it keeps one
+ * cursor per source and repeatedly emits the smallest pending head.  Sources
+ * are contiguous in STORE.lines because they are loaded one file at a time,
+ * so the next cursor entry is simply index + 1 while its src is unchanged.
+ * This also preserves unsorted input order for a single file (GNU copies it
+ * verbatim) and reproduces GNU's behavior on out-of-order multi-file input
+ * when a source's next line has to be peeked at mid-merge. */
+fn merge_indices(n: usize, nsources: usize, plan: &Plan) {
+    let order = STORE.order.get() as *mut u16;
+    let heads = STORE.mheads.get() as *mut u16;
+    if nsources == 0 || nsources > MAX_LINES {
+        sort_indices(n, plan);
+        return;
+    }
+    let mut s = 0usize;
+    while s < nsources {
+        unsafe {
+            *heads.add(s) = u16::MAX;
+        }
+        s += 1;
+    }
+    let mut i = 0usize;
+    while i < n {
+        let src = line_rec(i).src as usize;
+        if src < nsources && unsafe { *heads.add(src) } == u16::MAX {
+            unsafe {
+                *heads.add(src) = i as u16;
+            }
+        }
+        i += 1;
+    }
+    let mut pos = 0usize;
+    while pos < n {
+        let mut best_s = usize::MAX;
+        s = 0;
+        while s < nsources {
+            let h = unsafe { *heads.add(s) };
+            if h != u16::MAX {
+                if best_s == usize::MAX
+                    || cmp_sort_lines(h as usize, unsafe { *heads.add(best_s) } as usize, plan) < 0
+                {
+                    best_s = s;
+                }
+            }
+            s += 1;
+        }
+        if best_s == usize::MAX {
+            break;
+        }
+        let idx = unsafe { *heads.add(best_s) } as usize;
+        unsafe {
+            *order.add(pos) = idx as u16;
+        }
+        pos += 1;
+        let next = idx + 1;
+        if next < n && line_rec(next).src as usize == best_s {
+            unsafe {
+                *heads.add(best_s) = next as u16;
+            }
+        } else {
+            unsafe {
+                *heads.add(best_s) = u16::MAX;
+            }
+        }
+    }
+}
+
 /* ---- output and check mode --------------------------------------------- */
 
 fn write_delim(out: &mut dyn Sink, b: &[u8], delim: u8) {
@@ -2431,13 +2502,16 @@ pub(super) fn cmd_sort(
         puts(out, "sort: input too large (limit 262144 bytes or 8192 lines)\n");
         return 1;
     }
-    let _ = nsources;
     let n = loader.n;
 
     if plan.check {
         return run_check(n, &plan, out);
     }
-    sort_indices(n, &plan);
+    if plan.merge {
+        merge_indices(n, nsources, &plan);
+    } else {
+        sort_indices(n, &plan);
+    }
     if let Some(path) = plan.output {
         return write_file_output(path, n, &plan, delim, shell, out);
     }

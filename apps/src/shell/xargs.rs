@@ -34,6 +34,10 @@ const TRY_HELP: &[u8] = b"Try 'xargs --help' for more information.\n";
 struct Item {
     off: u32,
     len: u32,
+    /* Logical length before NUL truncation (quoting/backslash syntax bytes
+     * are not counted).  GNU xargs -s accounts for this length even though
+     * the passed C-string argument stops at the first NUL. */
+    raw_len: u32,
     line: u16,
 }
 
@@ -47,7 +51,7 @@ unsafe impl Sync for XStore {}
 
 static STORE: XStore = XStore {
     data: UnsafeCell::new([0u8; INPUT_MAX]),
-    items: UnsafeCell::new([Item { off: 0, len: 0, line: 0 }; MAX_ITEMS]),
+    items: UnsafeCell::new([Item { off: 0, len: 0, raw_len: 0, line: 0 }; MAX_ITEMS]),
     line: UnsafeCell::new([0u8; CMD_LINE_MAX + 16]),
 };
 
@@ -322,6 +326,7 @@ struct Parsed {
 fn push_item(
     off: usize,
     len: usize,
+    raw_len: usize,
     line: u16,
     nitems: &mut usize,
     out: &mut dyn Sink,
@@ -334,6 +339,7 @@ fn push_item(
         *item_ptr().add(*nitems) = Item {
             off: off as u32,
             len: len as u32,
+            raw_len: raw_len as u32,
             line,
         };
     }
@@ -383,6 +389,7 @@ fn parse_default(
     let mut in_tok = false;
     let mut cur_off = 0usize;
     let mut cur_len = 0usize;
+    let mut cur_raw = 0usize;
     let mut stopped = false;
     let mut warned_nul = false;
     /* Once a token contains a NUL, GNU keeps parsing delimiters and quotes
@@ -403,6 +410,7 @@ fn parse_default(
                     in_tok = true;
                     cur_off = w;
                     cur_len = 0;
+                    cur_raw = 0;
                     trunc = false;
                 }
             } else if c == 0 {
@@ -414,15 +422,19 @@ fn parse_default(
                     in_tok = true;
                     cur_off = w;
                     cur_len = 0;
+                    cur_raw = 0;
                 }
+                cur_raw += 1;
                 trunc = true;
             } else {
                 if !in_tok {
                     in_tok = true;
                     cur_off = w;
                     cur_len = 0;
+                    cur_raw = 0;
                     trunc = false;
                 }
+                cur_raw += 1;
                 if !trunc {
                     unsafe {
                         *d.add(w) = c;
@@ -443,10 +455,12 @@ fn parse_default(
                 in_tok = true;
                 cur_off = w;
                 cur_len = 0;
+                cur_raw = 0;
                 trunc = false;
             }
             if r + 1 < data_len {
                 let nxt = unsafe { *d.add(r + 1) };
+                cur_raw += 1;
                 if nxt == 0 {
                     if !warned_nul {
                         errs(out, NUL_WARNING);
@@ -464,6 +478,7 @@ fn parse_default(
                 continue;
             }
             /* A trailing backslash at EOF is a literal backslash. */
+            cur_raw += 1;
             if !trunc {
                 unsafe {
                     *d.add(w) = b'\\';
@@ -480,6 +495,7 @@ fn parse_default(
                 in_tok = true;
                 cur_off = w;
                 cur_len = 0;
+                cur_raw = 0;
                 trunc = false;
             }
             phys_nonblank = true;
@@ -492,10 +508,11 @@ fn parse_default(
                 if is_eof_slice(d, cur_off, cur_len, eof) {
                     stopped = true;
                 } else {
-                    push_item(cur_off, cur_len, line_id, &mut nitems, out)?;
+                    push_item(cur_off, cur_len, cur_raw, line_id, &mut nitems, out)?;
                 }
                 in_tok = false;
                 trunc = false;
+                cur_raw = 0;
             }
             last_blank = true;
             r += 1;
@@ -506,10 +523,11 @@ fn parse_default(
                 if is_eof_slice(d, cur_off, cur_len, eof) {
                     stopped = true;
                 } else {
-                    push_item(cur_off, cur_len, line_id, &mut nitems, out)?;
+                    push_item(cur_off, cur_len, cur_raw, line_id, &mut nitems, out)?;
                 }
                 in_tok = false;
                 trunc = false;
+                cur_raw = 0;
             }
             if !stopped && phys_nonblank {
                 if !last_blank {
@@ -533,7 +551,9 @@ fn parse_default(
                 in_tok = true;
                 cur_off = w;
                 cur_len = 0;
+                cur_raw = 0;
             }
+            cur_raw += 1;
             trunc = true;
             phys_nonblank = true;
             last_blank = false;
@@ -544,8 +564,10 @@ fn parse_default(
             in_tok = true;
             cur_off = w;
             cur_len = 0;
+            cur_raw = 0;
             trunc = false;
         }
+        cur_raw += 1;
         if !trunc {
             unsafe {
                 *d.add(w) = c;
@@ -561,8 +583,13 @@ fn parse_default(
         return unmatched(quote, out);
     }
     if in_tok && !stopped {
-        if !is_eof_slice(d, cur_off, cur_len, eof) {
-            push_item(cur_off, cur_len, line_id, &mut nitems, out)?;
+        /* GNU drops a final token consisting only of quote syntax when it
+         * already emitted at least one item (`c ''` -> c, but `''` -> one
+         * empty item; `c '' ` commits the quoted empty token at the blank).
+         * A final empty token carrying a NUL/escape (raw > 0) is kept. */
+        let trailing_quote_empty = cur_len == 0 && cur_raw == 0 && nitems > 0;
+        if !trailing_quote_empty && !is_eof_slice(d, cur_off, cur_len, eof) {
+            push_item(cur_off, cur_len, cur_raw, line_id, &mut nitems, out)?;
         }
     }
     Ok(Parsed { nitems })
@@ -609,7 +636,7 @@ fn parse_delim(
             if is_eof_slice(d, start, ilen, eof) {
                 stop = true;
             } else {
-                push_item(start, ilen, line_no, &mut nitems, out)?;
+                push_item(start, ilen, i - start, line_no, &mut nitems, out)?;
                 line_no = line_no.saturating_add(1);
             }
             start = i + 1;
@@ -621,7 +648,7 @@ fn parse_delim(
         if is_eof_slice(d, start, ilen, eof) {
             /* logical EOF stops before adding this last item */
         } else {
-            push_item(start, ilen, line_no, &mut nitems, out)?;
+            push_item(start, ilen, data_len - start, line_no, &mut nitems, out)?;
         }
     }
     Ok(Parsed { nitems })
@@ -661,6 +688,7 @@ fn parse_replace_lines(
         }
         let cur_off = w;
         let mut cur_len = 0usize;
+        let mut cur_raw = 0usize;
         let mut quote = 0u8;
         let mut done = false;
         let mut trunc = false;
@@ -674,6 +702,7 @@ fn parse_replace_lines(
                     errs(out, NUL_WARNING);
                     warned_nul = true;
                 }
+                cur_raw += 1;
                 trunc = true;
                 r += 1;
                 continue;
@@ -684,12 +713,15 @@ fn parse_replace_lines(
                 }
                 if c == quote {
                     quote = 0;
-                } else if !trunc {
-                    unsafe {
-                        *d.add(w) = c;
+                } else {
+                    cur_raw += 1;
+                    if !trunc {
+                        unsafe {
+                            *d.add(w) = c;
+                        }
+                        w += 1;
+                        cur_len += 1;
                     }
-                    w += 1;
-                    cur_len += 1;
                 }
                 r += 1;
                 continue;
@@ -704,6 +736,7 @@ fn parse_replace_lines(
                     let nxt = unsafe { *d.add(r + 1) };
                     /* backslash-newline keeps the newline in the item and
                      * continues onto the next physical line. */
+                    cur_raw += 1;
                     if !trunc {
                         unsafe {
                             *d.add(w) = nxt;
@@ -713,6 +746,7 @@ fn parse_replace_lines(
                     }
                     r += 2;
                 } else {
+                    cur_raw += 1;
                     if !trunc {
                         unsafe {
                             *d.add(w) = b'\\';
@@ -729,6 +763,7 @@ fn parse_replace_lines(
                 r += 1;
                 continue;
             }
+            cur_raw += 1;
             if !trunc {
                 unsafe {
                     *d.add(w) = c;
@@ -744,7 +779,7 @@ fn parse_replace_lines(
         if is_eof_slice(d, cur_off, cur_len, eof) {
             stopped = true;
         } else {
-            push_item(cur_off, cur_len, 0, &mut nitems, out)?;
+            push_item(cur_off, cur_len, cur_raw, 0, &mut nitems, out)?;
         }
     }
     Ok(Parsed { nitems })
@@ -844,7 +879,7 @@ fn build_initial(
         }
         raw += a.len() + 1;
         if raw > size_limit {
-            err_str(out, "xargs: argument line too long\n");
+            err_str(out, "xargs: cannot fit single argument within argument list size limit\n");
             return Err(1);
         }
         if i > 0 && !line_put(dst, &mut len, CMD_LINE_MAX, b' ') {
@@ -891,11 +926,18 @@ fn replace_expand(
     arg: &[u8],
     rep: &[u8],
     item: &[u8],
+    item_raw_len: usize,
+    raw_out: &mut usize,
     dst: &mut [u8; PATH_MAX],
 ) -> Option<usize> {
     let mut o = 0usize;
+    *raw_out = 0;
     let mut i = 0usize;
     let rl = rep.len();
+    /* GNU substitutes the raw item buffer, including bytes after an embedded
+     * NUL, then relies on C-string termination: everything after the visible
+     * item bytes is dropped from the generated argument. */
+    let mut cut = false;
     while i < arg.len() {
         let mut hit = false;
         if rl > 0 && i + rl <= arg.len() {
@@ -908,22 +950,31 @@ fn replace_expand(
             }
         }
         if hit {
-            let mut k = 0usize;
-            while k < item.len() {
-                if o >= MAX_RAW_ARG {
-                    return None;
+            *raw_out += item_raw_len;
+            if !cut {
+                let mut k = 0usize;
+                while k < item.len() {
+                    if o >= MAX_RAW_ARG {
+                        return None;
+                    }
+                    dst[o] = item[k];
+                    o += 1;
+                    k += 1;
                 }
-                dst[o] = item[k];
-                o += 1;
-                k += 1;
+                if item_raw_len > item.len() {
+                    cut = true;
+                }
             }
             i += rl;
         } else {
-            if o >= MAX_RAW_ARG {
-                return None;
+            *raw_out += 1;
+            if !cut {
+                if o >= MAX_RAW_ARG {
+                    return None;
+                }
+                dst[o] = arg[i];
+                o += 1;
             }
-            dst[o] = arg[i];
-            o += 1;
             i += 1;
         }
     }
@@ -1377,7 +1428,9 @@ fn xargs_main<'a>(
 
     if replace_mode {
         for idx in 0..nitems {
+            let it_rec = unsafe { *items.add(idx) };
             let item = item_slice(idx);
+            let it_raw_fn = it_rec.raw_len as usize;
             let dst = line_ptr();
             let mut len = 0usize;
             if cmd_name.len() > MAX_RAW_ARG {
@@ -1388,9 +1441,10 @@ fn xargs_main<'a>(
                 err_str(out, "xargs: argument line too long\n");
                 return Ok(1);
             }
+            let it_raw = core::cmp::max(it_raw_fn, item.len());
             let mut raw = cmd_name.len() + 1;
             if raw > size_limit {
-                err_str(out, "xargs: argument line too long\n");
+                err_str(out, "xargs: cannot fit single argument within argument list size limit\n");
                 return Ok(1);
             }
             let mut j = 1usize;
@@ -1398,16 +1452,24 @@ fn xargs_main<'a>(
             while j <= ninit && !bad {
                 let arg = args_all[j];
                 let mut tmp = [0u8; PATH_MAX];
-                let elen = match replace_expand(arg, &rep_buf[..rep_len], item, &mut tmp) {
+                let mut rlen = 0usize;
+                let elen = match replace_expand(
+                    arg,
+                    &rep_buf[..rep_len],
+                    item,
+                    it_raw,
+                    &mut rlen,
+                    &mut tmp,
+                ) {
                     Some(v) => v,
                     None => {
                         err_str(out, "xargs: argument too long (limit 255 bytes)\n");
                         return Ok(1);
                     }
                 };
-                raw += elen + 1;
+                raw += rlen + 1;
                 if raw > size_limit {
-                    err_str(out, "xargs: argument line too long\n");
+                    err_str(out, "xargs: argument list too long\n");
                     return Ok(1);
                 }
                 if !line_put(dst, &mut len, CMD_LINE_MAX, b' ')
@@ -1463,6 +1525,7 @@ fn xargs_main<'a>(
         }
         let it = unsafe { *items.add(idx) };
         let item = item_slice(idx);
+        let raw_it = core::cmp::max(it.raw_len as usize, item.len());
         if item.len() > MAX_RAW_ARG {
             err_str(out, "xargs: argument too long (limit 255 bytes)\n");
             return Ok(1);
@@ -1494,7 +1557,7 @@ fn xargs_main<'a>(
         }
         /* Try adding this item to the current palette. */
         let saved_len = line_len;
-        let mut ok = arg_count + 1 <= MAX_ARGS && raw_sum + item.len() + 1 <= size_limit;
+        let mut ok = arg_count + 1 <= MAX_ARGS && raw_sum + raw_it + 1 <= size_limit;
         if ok {
             ok = line_put(line_ptr(), &mut line_len, CMD_LINE_MAX, b' ')
                 && quote_arg(line_ptr(), &mut line_len, CMD_LINE_MAX, item);
@@ -1528,7 +1591,7 @@ fn xargs_main<'a>(
                 have_cur_line = true;
             }
             let saved_len2 = line_len;
-            let mut ok2 = arg_count + 1 <= MAX_ARGS && raw_sum + item.len() + 1 <= size_limit;
+            let mut ok2 = arg_count + 1 <= MAX_ARGS && raw_sum + raw_it + 1 <= size_limit;
             if ok2 {
                 ok2 = line_put(line_ptr(), &mut line_len, CMD_LINE_MAX, b' ')
                     && quote_arg(line_ptr(), &mut line_len, CMD_LINE_MAX, item);
@@ -1540,11 +1603,11 @@ fn xargs_main<'a>(
                 err_str(out, "xargs: argument line too long\n");
                 return Ok(1);
             }
-            raw_sum += item.len() + 1;
+            raw_sum += raw_it + 1;
             arg_count += 1;
             batch_items += 1;
         } else {
-            raw_sum += item.len() + 1;
+            raw_sum += raw_it + 1;
             arg_count += 1;
             batch_items += 1;
         }
