@@ -1653,6 +1653,57 @@ fn test_grep(h: &mut Harness) {
     sys::vfs::put_file("/gctxwe.txt", b"a\n\nfoo\nbar baz\n123\n!\n");
     h.expect_out("grep591.word_empty", "grep -w '' /gctxwe.txt", "\n!\n");
     h.expect_out("grep591.word_empty_n", "grep -w -n '' /gctxwe.txt", "2:\n6:!\n");
+
+    /* grep -f FILE patterns and --include/--exclude/--exclude-dir filters. */
+    sys::vfs::put_file("/gfpat", b"beta\n");
+    sys::vfs::put_file("/gfpat2", b"alpha\n\ngamma\n");
+    sys::vfs::put_file("/gfempty", b"");
+    sys::vfs::put_file("/gf.txt", b"alpha\nbeta\ngamma\n");
+    h.expect_out("grep592.f", "grep -f /gfpat /gf.txt", "beta\n");
+    h.expect_out("grep592.f.long", "grep --file=/gfpat /gf.txt", "beta\n");
+    h.expect_out("grep592.f.attached", "grep -f/gfpat /gf.txt", "beta\n");
+    h.expect_out("grep592.f.multi", "grep -f /gfpat2 /gf.txt", "alpha\nbeta\ngamma\n");
+    h.expect_out("grep592.f.combine", "grep -f /gfpat -e alpha /gf.txt", "alpha\nbeta\n");
+    h.expect_out("grep592.f.stdin", "echo beta | grep -f - /gf.txt", "beta\n");
+    h.expect_out("grep592.f.empty", "grep -f /gfempty /gf.txt", "");
+    h.expect_rc("grep592.f.empty.rc", "grep -f /gfempty /gf.txt", 1);
+    h.expect_out("grep592.f.empty.v", "grep -v -f /gfempty /gf.txt", "alpha\nbeta\ngamma\n");
+    h.expect_out("grep592.f.empty.count", "grep -c -f /gfempty /gf.txt", "");
+    h.expect_out("grep592.f.empty.inv.count", "grep -v -c -f /gfempty /gf.txt", "3\n");
+    h.expect_out("grep592.f.missing", "grep -f /gfmissing /gf.txt",
+                 "grep: /gfmissing: cannot open file\n");
+    h.expect_rc("grep592.f.missing.rc", "grep -f /gfmissing /gf.txt", 2);
+    let mut pat4096 = vec![b'a'; 4095];
+    pat4096.push(b'\n');
+    sys::vfs::put_file("/gf4096", &pat4096);
+    sys::vfs::put_file("/gf4096.txt", b"foo\nbar\n");
+    h.expect_out("grep592.f.exact_cap", "grep -F -f /gf4096 /gf4096.txt", "");
+    h.expect_rc("grep592.f.exact_cap.rc", "grep -F -f /gf4096 /gf4096.txt", 1);
+    let mut pat4097 = pat4096.clone();
+    pat4097.push(b'x');
+    sys::vfs::put_file("/gf4097", &pat4097);
+    h.expect_out("grep592.f.over_cap", "grep -F -f /gf4097 /gf4096.txt",
+                 "grep: pattern file too large\n");
+    h.expect_rc("grep592.f.over_cap.rc", "grep -F -f /gf4097 /gf4096.txt", 2);
+
+    sys::vfs::put_file("/gflt/a.txt", b"beta\n");
+    sys::vfs::put_file("/gflt/b.log", b"beta\n");
+    sys::vfs::put_file("/gflt/sub/c.txt", b"beta\n");
+    sys::vfs::put_file("/gflt/sub/d.log", b"beta\n");
+    h.expect_out("grep592.inc.explicit", "grep --include='*.txt' beta /gflt/a.txt /gflt/b.log",
+                 "/gflt/a.txt:beta\n");
+    h.expect_out("grep592.exc.explicit", "grep --exclude='a*' beta /gflt/a.txt /gflt/b.log",
+                 "/gflt/b.log:beta\n");
+    h.expect_out("grep592.inc.r", "grep -r --include='*.txt' beta /gflt",
+                 "/gflt/a.txt:beta\n/gflt/sub/c.txt:beta\n");
+    h.expect_out("grep592.inc.union", "grep -r --include='*.txt' --include='*.log' beta /gflt",
+                 "/gflt/a.txt:beta\n/gflt/b.log:beta\n/gflt/sub/c.txt:beta\n/gflt/sub/d.log:beta\n");
+    h.expect_out("grep592.inc.exc", "grep -r --include='*.txt' --exclude='a*' beta /gflt",
+                 "/gflt/sub/c.txt:beta\n");
+    h.expect_out("grep592.excdir", "grep -r --exclude-dir=sub beta /gflt",
+                 "/gflt/a.txt:beta\n/gflt/b.log:beta\n");
+    h.expect_out("grep592.excdir.root", "grep -r --exclude-dir=gflt beta /gflt", "");
+    h.expect_rc("grep592.excdir.root.rc", "grep -r --exclude-dir=gflt beta /gflt", 1);
 }
 
 /// Builtins over the in-memory VFS.

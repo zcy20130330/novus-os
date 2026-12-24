@@ -43,6 +43,14 @@ impl GrepFlags {
     }
 }
 
+/// GNU grep omits the `-c` line in two "no line can be printed" cases: an
+/// empty pattern with `-v` makes every line match, and an empty `-f FILE`
+/// (no patterns at all) without `-v` matches nothing.
+fn grep_count_suppressed(pats: &[&[u8]], flags: GrepFlags) -> bool {
+    (flags.invert && pats.iter().any(|p| p.is_empty()))
+        || (pats.is_empty() && !flags.invert)
+}
+
 /// Decimal output without allocating.
 fn emit_num(out: &mut dyn Sink, mut v: u64) {
     let mut d = [0u8; 20];
@@ -647,6 +655,186 @@ struct GrepRun {
     any_err: bool,
 }
 
+/// Storage for patterns loaded from `-f FILE`: slices in `pats` point here,
+/// so the bytes must outlive option parsing (and the whole grep call).
+const GREP_PAT_BYTES: usize = 4096;
+struct GrepPatBuf {
+    bytes: [u8; GREP_PAT_BYTES],
+    len: usize,
+}
+struct GrepPatCell(UnsafeCell<GrepPatBuf>);
+unsafe impl Sync for GrepPatCell {}
+static GREP_PAT: GrepPatCell = GrepPatCell(UnsafeCell::new(GrepPatBuf {
+    bytes: [0u8; GREP_PAT_BYTES],
+    len: 0,
+}));
+
+fn grep_pat_reset() {
+    unsafe {
+        (*GREP_PAT.0.get()).len = 0;
+    }
+}
+
+/// Read one line per pattern, GNU style: a trailing newline terminates the
+/// last line rather than creating another empty pattern; an empty file
+/// contributes no patterns at all. `-` reads the source from stdin.
+fn grep_load_pat_source(
+    shell: &Shell,
+    val: &[u8],
+    stdin: &mut Stdin,
+    pats: &mut [&[u8]; GREP_PATS],
+    npats: &mut usize,
+    out: &mut dyn Sink,
+) -> bool {
+    let cell = unsafe { &mut *GREP_PAT.0.get() };
+    let base = cell.len;
+    if base >= GREP_PAT_BYTES {
+        out.write(b"grep: pattern file too large\n");
+        return false;
+    }
+    let mut got = 0usize;
+    if val == b"-" {
+        if let Some(fd) = stdin.fd() {
+            loop {
+                if base + got >= GREP_PAT_BYTES {
+                    let mut probe = [0u8; 1];
+                    let r = fs::read(fd, &mut probe);
+                    if r > 0 {
+                        out.write(b"grep: pattern file too large\n");
+                        return false;
+                    }
+                    if r < 0 {
+                        out.write(b"grep: cannot read standard input\n");
+                        return false;
+                    }
+                    break;
+                }
+                let dst = &mut cell.bytes[base + got..];
+                let r = fs::read(fd, dst);
+                if r == 0 {
+                    break;
+                }
+                if r < 0 {
+                    out.write(b"grep: cannot read standard input\n");
+                    return false;
+                }
+                got += r as usize;
+            }
+        } else {
+            loop {
+                if base + got >= GREP_PAT_BYTES {
+                    let mut probe = [0u8; 1];
+                    if stdin.read(&mut probe) > 0 {
+                        out.write(b"grep: pattern file too large\n");
+                        return false;
+                    }
+                    break;
+                }
+                let dst = &mut cell.bytes[base + got..];
+                let n = stdin.read(dst);
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+        }
+    } else {
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(val, &mut abs);
+        let Some(fd) = (if n > 0 { fs::open(to_str(&abs[..n]), false) } else { None }) else {
+            out.write(b"grep: ");
+            out.write(val);
+            out.write(b": cannot open file\n");
+            return false;
+        };
+        loop {
+            if base + got >= GREP_PAT_BYTES {
+                let mut probe = [0u8; 1];
+                let r = fs::read(fd, &mut probe);
+                if r > 0 {
+                    fs::close(fd);
+                    out.write(b"grep: pattern file too large\n");
+                    return false;
+                }
+                if r < 0 {
+                    fs::close(fd);
+                    out.write(b"grep: ");
+                    out.write(val);
+                    out.write(b": cannot read file\n");
+                    return false;
+                }
+                break;
+            }
+            let dst = &mut cell.bytes[base + got..];
+            let r = fs::read(fd, dst);
+            if r == 0 {
+                break;
+            }
+            if r < 0 {
+                fs::close(fd);
+                out.write(b"grep: ");
+                out.write(val);
+                out.write(b": cannot read file\n");
+                return false;
+            }
+            got += r as usize;
+        }
+        fs::close(fd);
+    }
+    cell.len = base + got;
+    let region: &'static [u8] = unsafe {
+        let ptr = GREP_PAT.0.get() as *const u8;
+        core::slice::from_raw_parts(ptr.add(base), got)
+    };
+    let mut st = 0usize;
+    while st < region.len() {
+        let mut en = st;
+        while en < region.len() && region[en] != b'\n' {
+            en += 1;
+        }
+        if *npats >= GREP_PATS {
+            out.write(b"grep: too many patterns\n");
+            return false;
+        }
+        pats[*npats] = &region[st..en];
+        *npats += 1;
+        if en == region.len() {
+            break;
+        }
+        st = en + 1;
+    }
+    true
+}
+
+fn grep_glob_any(name: &[u8], globs: &[&[u8]]) -> bool {
+    let mut i = 0usize;
+    while i < globs.len() {
+        if name_matches(name, globs[i], false) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn grep_file_included(name: &[u8], includes: &[&[u8]], excludes: &[&[u8]]) -> bool {
+    if !includes.is_empty() && !grep_glob_any(name, includes) {
+        return false;
+    }
+    !grep_glob_any(name, excludes)
+}
+
+fn grep_basename(path: &[u8]) -> &[u8] {
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            return &path[i + 1..];
+        }
+    }
+    path
+}
+
 /// Search one regular file already resolved to an absolute path. `shown` is
 /// what diagnostics and -l/-L print; `label` is the filename prefix used for
 /// matching lines / -c, when the caller decided filenames should be shown.
@@ -687,7 +875,7 @@ fn grep_one_file(
                         out.write(b"\n");
                     }
                 } else if flags.count {
-                    if !(flags.invert && pats.iter().any(|p| p.is_empty())) {
+                    if !grep_count_suppressed(pats, flags) {
                         if let Some(l) = label {
                             out.write(l);
                             out.write(b":");
@@ -718,6 +906,9 @@ fn grep_walk_dir(
     dir_abs: &[u8],
     pats: &[&[u8]],
     flags: GrepFlags,
+    includes: &[&[u8]],
+    excludes: &[&[u8]],
+    exclude_dirs: &[&[u8]],
     out: &mut dyn Sink,
     run: &mut GrepRun,
 ) -> bool {
@@ -778,10 +969,15 @@ fn grep_walk_dir(
         let cd = &child_disp[..dlen];
         let ca = &child_abs[..alen];
         if entry.mode == fs::MODE_DIR {
-            if grep_walk_dir(cd, ca, pats, flags, out, run) {
+            if !grep_glob_any(name, exclude_dirs)
+                && grep_walk_dir(cd, ca, pats, flags, includes, excludes, exclude_dirs, out, run)
+            {
                 return true;
             }
         } else if entry.mode == fs::MODE_FILE {
+            if !grep_file_included(name, includes, excludes) {
+                continue;
+            }
             let label = if flags.no_filename { None } else { Some(cd) };
             if grep_one_file(to_str(ca), cd, label, pats, flags, out, run) {
                 return true;
@@ -794,6 +990,14 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     let mut flags = GrepFlags::default();
     let mut pats: [&[u8]; GREP_PATS] = [b""; GREP_PATS];
     let mut npats = 0usize;
+    let mut has_pattern_source = false;
+    grep_pat_reset();
+    let mut includes: [&[u8]; 8] = [b""; 8];
+    let mut nincludes = 0usize;
+    let mut excludes: [&[u8]; 8] = [b""; 8];
+    let mut nexcludes = 0usize;
+    let mut exclude_dirs: [&[u8]; 8] = [b""; 8];
+    let mut nexclude_dirs = 0usize;
     let mut index = 1usize;
     let mut operands: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut nops = 0usize;
@@ -844,6 +1048,54 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"with-filename" => flags.with_filename = true,
                 b"no-messages" => flags.silent = true,
                 b"recursive" | b"dereference-recursive" => flags.recursive = true,
+                b"include" | b"exclude" | b"exclude-dir" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--");
+                                out.write(name);
+                                out.write(b"' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    if name == b"include" {
+                        if nincludes < includes.len() {
+                            includes[nincludes] = val;
+                            nincludes += 1;
+                        }
+                    } else if name == b"exclude" {
+                        if nexcludes < excludes.len() {
+                            excludes[nexcludes] = val;
+                            nexcludes += 1;
+                        }
+                    } else if nexclude_dirs < exclude_dirs.len() {
+                        exclude_dirs[nexclude_dirs] = val;
+                        nexclude_dirs += 1;
+                    }
+                }
+                b"file" => {
+                    let val = match eq {
+                        Some(v) => v,
+                        None => {
+                            if index + 1 >= cmd.argc {
+                                out.write(b"grep: option '--file' requires an argument\n");
+                                out.write(GREP_USAGE);
+                                return 2;
+                            }
+                            index += 1;
+                            cmd.argv[index]
+                        }
+                    };
+                    has_pattern_source = true;
+                    if !grep_load_pat_source(shell, val, stdin, &mut pats, &mut npats, out) {
+                        return 2;
+                    }
+                }
                 b"after-context" | b"before-context" | b"context" => {
                     let val = match eq {
                         Some(v) => v,
@@ -889,6 +1141,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     }
                     pats[npats] = val;
                     npats += 1;
+                    has_pattern_source = true;
                 }
                 b"max-count" => {
                     let val = match eq {
@@ -962,7 +1215,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'L' => flags.files_without = true,
                 b's' => flags.silent = true,
                 b'r' | b'R' => flags.recursive = true,
-                b'e' | b'm' | b'A' | b'B' | b'C' => {
+                b'e' | b'f' | b'm' | b'A' | b'B' | b'C' => {
                     let val: &[u8] = if j + 1 < a.len() {
                         &a[j + 1..]
                     } else {
@@ -983,6 +1236,12 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         }
                         pats[npats] = val;
                         npats += 1;
+                        has_pattern_source = true;
+                    } else if f == b'f' {
+                        has_pattern_source = true;
+                        if !grep_load_pat_source(shell, val, stdin, &mut pats, &mut npats, out) {
+                            return 2;
+                        }
                     } else if f == b'm' {
                         match parse_grep_usize(val) {
                             Some(n) => flags.max_count = Some(n),
@@ -1019,7 +1278,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     }
 
     let mut first_file = 0usize;
-    if npats == 0 {
+    if !has_pattern_source {
         if nops == 0 {
             out.write(GREP_USAGE);
             return 2;
@@ -1091,7 +1350,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     out.write(b"(standard input)\n");
                 }
             } else if flags.count {
-                if !(flags.invert && pats.iter().any(|p| p.is_empty())) {
+                if !grep_count_suppressed(pats, flags) {
                     if let Some(l) = label {
                         out.write(l);
                         out.write(b":");
@@ -1112,6 +1371,9 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     } else {
         many
     };
+    let inc_slice = &includes[..nincludes];
+    let exc_slice = &excludes[..nexcludes];
+    let excdir_slice = &exclude_dirs[..nexclude_dirs];
     let mut run = GrepRun { status: 1, any_err: false };
     for file in files {
         let mut path = [0; PATH_MAX];
@@ -1129,13 +1391,19 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         if flags.recursive {
             if let Some(st) = fs::stat(abs) {
                 if st.mode == fs::MODE_DIR {
+                    if grep_glob_any(grep_basename(file), excdir_slice) {
+                        continue;
+                    }
                     let shown = if implicit_dot { b"" } else { &file[..] };
-                    if grep_walk_dir(shown, &path[..n], pats, flags, out, &mut run) {
+                    if grep_walk_dir(shown, &path[..n], pats, flags, inc_slice, exc_slice, excdir_slice, out, &mut run) {
                         return 0;
                     }
                     continue;
                 }
             }
+        }
+        if !grep_file_included(grep_basename(file), inc_slice, exc_slice) {
+            continue;
         }
         let label = if show_label { Some(*file) } else { None };
         if grep_one_file(abs, file, label, pats, flags, out, &mut run) {
