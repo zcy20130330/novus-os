@@ -1896,6 +1896,32 @@ fn test_text_tools(h: &mut Harness) {
     h.expect("tail575.version", "tail --version", 0, "tail (Novus OS nsh) 1.0\n");
     h.expect("tail575.bool_arg", "tail --quiet=1 /ht_a", 1, "tail: option '--quiet' doesn't allow an argument\nTry 'tail --help' for more information.\n");
     h.expect("tail575.bad_short", "tail -Y /c.txt", 1, "tail: invalid option -- 'Y'\nTry 'tail --help' for more information.\n");
+    /* 576: -z/--zero-terminated selects NUL records for both line and byte paths. */
+    h.expect("hz576.setup", "printf 'a\\0bb\\0c\\0' > /hz_t; printf 'a\\0bb\\0c' > /hz_n", 0, "");
+    h.expect("hz576.head2", "head -z -n 2 /hz_t | od -An -tx1", 0, " 61 00 62 62 00\n");
+    h.expect("hz576.head_allbut", "head -z -n -1 /hz_t | od -An -tx1", 0, " 61 00 62 62 00\n");
+    h.expect("hz576.head_allbut2", "head -z -n -2 /hz_t | od -An -tx1", 0, " 61 00\n");
+    h.expect("hz576.head1", "head -z -n 1 /hz_n | od -An -tx1", 0, " 61 00\n");
+    h.expect("hz576.head0", "head -z -n 0 /hz_t | od -An -tx1", 0, "");
+    h.expect("hz576.tail2", "tail -z -n 2 /hz_t | od -An -tx1", 0, " 62 62 00 63 00\n");
+    h.expect("hz576.tail_from2", "tail -z -n +2 /hz_t | od -An -tx1", 0, " 62 62 00 63 00\n");
+    h.expect("hz576.tail1_nonl", "tail -z -n 1 /hz_n | od -An -tx1", 0, " 63\n");
+    h.expect("hz576.tail0", "tail -z -n 0 /hz_t | od -An -tx1", 0, "");
+    h.expect_out("hz576.head_bytes", "head -z -c 2 /hz_t | od -An -tx1", " 61 00\n");
+    h.expect_out("hz576.tail_bytes", "tail -z -c 3 /hz_t | od -An -tx1", " 00 63 00\n");
+    h.expect_out("hz576.long_head", "head --zero-terminated -n 1 /hz_t | od -An -tx1", " 61 00\n");
+    h.expect_out("hz576.long_tail", "tail --zero-terminated -n 1 /hz_t | od -An -tx1", " 63 00\n");
+    h.expect_out("hz576.prefix_head", "head --zero -n 1 /hz_t | od -An -tx1", " 61 00\n");
+    h.expect_out("hz576.prefix_tail", "tail --ze -n 1 /hz_t | od -An -tx1", " 63 00\n");
+    h.expect_out("hz576.cluster_head", "head -zn1 /hz_t | od -An -tx1", " 61 00\n");
+    h.expect_out("hz576.cluster_tail", "tail -zn1 /hz_t | od -An -tx1", " 63 00\n");
+    h.expect_out("hz576.pipe_head", "cat /hz_t | head -z -n 2 | od -An -tx1", " 61 00 62 62 00\n");
+    h.expect_out("hz576.pipe_tail", "cat /hz_t | tail -z -n 2 | od -An -tx1", " 62 62 00 63 00\n");
+    h.expect_out("hz576.pipe_tail_from", "cat /hz_n | tail -z -n +2 | od -An -tx1", " 62 62 00 63\n");
+    h.expect_out("hz576.pipe_head_allbut", "cat /hz_n | head -z -n -1 | od -An -tx1", " 61 00 62 62 00\n");
+    h.expect_out("hz576.headers", "head -z -n 1 /hz_t /hz_n | od -An -tx1 | tr -d \" \\n\"", "3d3d3e202f687a5f74203c3d3d0a61000a3d3d3e202f687a5f6e203c3d3d0a6100");
+    h.expect_out("hz576.help_line", "head --help | grep zero-terminated", "  -z, --zero-terminated    line delimiter is NUL, not newline\n");
+    h.expect_out("hz576.help_tail_line", "tail --help | grep zero-terminated", "  -z, --zero-terminated    line delimiter is NUL, not newline\n");
 }
 
 /// Odds and ends the shell promises: globbing, status shortcuts, cd/pwd,

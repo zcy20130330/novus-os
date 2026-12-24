@@ -6193,17 +6193,17 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
 /// A file that ends in a newline has one more line terminator than it has
 /// lines, so the terminating newline of the final line is not counted as the
 /// separator in front of a line that does not exist.
-fn tail_start(data: &[u8], lines: usize) -> usize {
+fn tail_start(data: &[u8], lines: usize, delim: u8) -> usize {
     if data.is_empty() || lines == 0 {
         return data.len();
     }
-    let trailing = data[data.len() - 1] == b'\n';
+    let trailing = data[data.len() - 1] == delim;
     let target = lines + usize::from(trailing);
     let mut seen = 0usize;
     let mut i = data.len();
     while i > 0 {
         i -= 1;
-        if data[i] == b'\n' {
+        if data[i] == delim {
             seen += 1;
             if seen == target {
                 return i + 1;
@@ -6220,13 +6220,13 @@ fn tail_start(data: &[u8], lines: usize) -> usize {
 /// Offset of the (1-based) `n`th line of `data`, i.e. where `tail -n +N`
 /// starts. A buffer that does not hold that many lines yields its length, so
 /// the caller prints nothing instead of repeating the last line.
-fn line_start(data: &[u8], n: usize) -> usize {
+fn line_start(data: &[u8], n: usize, delim: u8) -> usize {
     if n <= 1 {
         return 0;
     }
     let mut seen = 0usize;
     for (i, &b) in data.iter().enumerate() {
-        if b == b'\n' {
+        if b == delim {
             seen += 1;
             if seen == n - 1 {
                 return i + 1;
@@ -6682,7 +6682,7 @@ enum LineFrom {
 /// Byte offset of the first byte of the last `lines` lines of a `size`-byte
 /// file behind `fd`, or the size when `lines` is zero. Shared: `tail` starts
 /// printing there, and `head -n -N` stops there.
-fn tail_start_fd(fd: u64, size: u64, lines: usize) -> u64 {
+fn tail_start_fd(fd: u64, size: u64, lines: usize, delim: u8) -> u64 {
     if lines == 0 {
         return size;
     }
@@ -6693,7 +6693,7 @@ fn tail_start_fd(fd: u64, size: u64, lines: usize) -> u64 {
     let mut trailing = false;
     if fs::lseek(fd, -1, fs::SEEK_END) >= 0 {
         let mut one = [0u8; 1];
-        if fs::read(fd, &mut one) == 1 && one[0] == b'\n' {
+        if fs::read(fd, &mut one) == 1 && one[0] == delim {
             trailing = true;
         }
     }
@@ -6718,7 +6718,7 @@ fn tail_start_fd(fd: u64, size: u64, lines: usize) -> u64 {
         let mut i = got;
         while i > 0 {
             i -= 1;
-            if buf[i] == b'\n' {
+            if buf[i] == delim {
                 seen += 1;
                 if seen == target {
                     return base + i as u64 + 1;
@@ -6732,7 +6732,7 @@ fn tail_start_fd(fd: u64, size: u64, lines: usize) -> u64 {
 
 /// Byte offset of the 1-based `n`th line of the file behind `fd`. `None` means
 /// the file holds fewer lines, so `tail -n +N` has nothing to print.
-fn line_start_fd(fd: u64, n: usize) -> Option<u64> {
+fn line_start_fd(fd: u64, n: usize, delim: u8) -> Option<u64> {
     if n <= 1 {
         return Some(0);
     }
@@ -6748,7 +6748,7 @@ fn line_start_fd(fd: u64, n: usize) -> Option<u64> {
             return None;
         }
         for (i, &b) in buf[..r as usize].iter().enumerate() {
-            if b == b'\n' {
+            if b == delim {
                 seen += 1;
                 if seen == n - 1 {
                     return Some(base + i as u64 + 1);
@@ -6759,7 +6759,7 @@ fn line_start_fd(fd: u64, n: usize) -> Option<u64> {
     }
 }
 
-fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -6791,7 +6791,7 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mu
     let status = match lim {
         LineLimit::AllBut(lines) => match fs::lseek(fd, 0, fs::SEEK_END) {
             size if size >= 0 => {
-                let stop = tail_start_fd(fd, size as u64, lines);
+                let stop = tail_start_fd(fd, size as u64, lines, delim);
                 if fs::lseek(fd, 0, fs::SEEK_SET) < 0 {
                     puts(out, "head: seek error\n");
                     1
@@ -6823,7 +6823,7 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mu
                 let n = r as usize;
                 let mut end = n;
                 for i in 0..n {
-                    if buf[i] == b'\n' {
+                    if buf[i] == delim {
                         seen += 1;
                         if seen == lines {
                             end = i + 1;
@@ -6843,7 +6843,7 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mu
     status
 }
 
-fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -6870,7 +6870,7 @@ fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mu
         }
     };
     hdr_emit(hdr, out, path);
-    let status = tail_fd(fd, from, out);
+    let status = tail_fd(fd, from, out, delim);
     fs::close(fd);
     status
 }
@@ -6878,14 +6878,14 @@ fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mu
 /// Last `lines` lines, or everything from line `n` on, of an open file. Split
 /// out of [`tail_file`] so `tail` can run on the descriptor a pipeline stage
 /// left behind, instead of on the 4 KiB slice its stdin used to be.
-fn tail_fd(fd: u64, from: LineFrom, out: &mut dyn Sink) -> i32 {
+fn tail_fd(fd: u64, from: LineFrom, out: &mut dyn Sink, delim: u8) -> i32 {
     let size = match fs::lseek(fd, 0, fs::SEEK_END) {
         v if v >= 0 => v as u64,
         _ => 0,
     };
     let start = match from {
-        LineFrom::Last(lines) => tail_start_fd(fd, size, lines),
-        LineFrom::From(n) => match line_start_fd(fd, n) {
+        LineFrom::Last(lines) => tail_start_fd(fd, size, lines, delim),
+        LineFrom::From(n) => match line_start_fd(fd, n, delim) {
             Some(s) => s,
             None => return 0,
         },
@@ -6903,7 +6903,7 @@ fn tail_fd(fd: u64, from: LineFrom, out: &mut dyn Sink) -> i32 {
 /// The first `lines` lines of a stream, read in chunks so a long input is only
 /// pulled as far as the last line that gets printed, or everything except the
 /// last `lines` lines, which can only be decided at end of input.
-fn head_stream(stdin: &mut Stdin, lim: LineLimit, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+fn head_stream(stdin: &mut Stdin, lim: LineLimit, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
     hdr_emit(hdr, out, b"-");
     match lim {
         LineLimit::First(0) => 0,
@@ -6917,7 +6917,7 @@ fn head_stream(stdin: &mut Stdin, lim: LineLimit, hdr: &mut Hdr, out: &mut dyn S
                 }
                 let mut end = r;
                 for i in 0..r {
-                    if buf[i] == b'\n' {
+                    if buf[i] == delim {
                         seen += 1;
                         if seen == lines {
                             end = i + 1;
@@ -6935,7 +6935,7 @@ fn head_stream(stdin: &mut Stdin, lim: LineLimit, hdr: &mut Hdr, out: &mut dyn S
         LineLimit::AllBut(lines) => {
             let mut buf = [0u8; super::SPILL_RAM];
             let n = slurp(stdin, &mut buf);
-            let stop = tail_start(&buf[..n], lines);
+            let stop = tail_start(&buf[..n], lines, delim);
             out.write(&buf[..stop]);
             0
         }
@@ -7022,38 +7022,41 @@ fn ht_usage_error(out: &mut dyn Sink, name: &[u8], msg: &[u8]) -> i32 {
     1
 }
 
-const HEAD_HELP: &[u8] = b"Usage: head [OPTION]... [FILE]...\nPrint the first 10 lines of each FILE to standard output.\n  -c, --bytes=[-]NUM       print the first NUM bytes of each file\n  -n, --lines=[-]NUM       print the first NUM lines instead of the first 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n      --help               display this help and exit\n      --version            output version information and exit\n";
-const TAIL_HELP: &[u8] = b"Usage: tail [OPTION]... [FILE]...\nPrint the last 10 lines of each FILE to standard output.\n  -c, --bytes=[+]NUM       output the last NUM bytes\n  -n, --lines=[+]NUM       output the last NUM lines instead of the last 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n      --help               display this help and exit\n      --version            output version information and exit\n";
+const HEAD_HELP: &[u8] = b"Usage: head [OPTION]... [FILE]...\nPrint the first 10 lines of each FILE to standard output.\n  -c, --bytes=[-]NUM       print the first NUM bytes of each file\n  -n, --lines=[-]NUM       print the first NUM lines instead of the first 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n  -z, --zero-terminated    line delimiter is NUL, not newline\n      --help               display this help and exit\n      --version            output version information and exit\n";
+const TAIL_HELP: &[u8] = b"Usage: tail [OPTION]... [FILE]...\nPrint the last 10 lines of each FILE to standard output.\n  -c, --bytes=[+]NUM       output the last NUM bytes\n  -n, --lines=[+]NUM       output the last NUM lines instead of the last 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n  -z, --zero-terminated    line delimiter is NUL, not newline\n      --help               display this help and exit\n      --version            output version information and exit\n";
 const HEAD_VERSION: &[u8] = b"head (Novus OS nsh) 1.0\n";
 const TAIL_VERSION: &[u8] = b"tail (Novus OS nsh) 1.0\n";
 
 /* GNU long options (subset implemented by nsh; sleep-interval is accepted
  * and ignored for tail, matching GNU when --follow is absent). */
-const HEAD_LONG: [(&[u8], u8); 7] = [
+const HEAD_LONG: [(&[u8], u8); 8] = [
     (b"bytes", b'c'),
     (b"lines", b'n'),
     (b"quiet", b'q'),
     (b"silent", b'q'),
     (b"verbose", b'v'),
+    (b"zero-terminated", b'z'),
     (b"help", b'h'),
     (b"version", b'V'),
 ];
-const TAIL_LONG: [(&[u8], u8); 8] = [
+const TAIL_LONG: [(&[u8], u8); 9] = [
     (b"bytes", b'c'),
     (b"lines", b'n'),
     (b"quiet", b'q'),
     (b"silent", b'q'),
     (b"sleep-interval", b's'),
     (b"verbose", b'v'),
+    (b"zero-terminated", b'z'),
     (b"help", b'h'),
     (b"version", b'V'),
 ];
 
-fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink) -> Result<(u64, HeaderMode), i32> {
+fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink) -> Result<(u64, HeaderMode, u8), i32> {
     let tail = name == b"tail";
     let long_opts: &[(&[u8], u8)] = if tail { &TAIL_LONG } else { &HEAD_LONG };
     let mut mask = 0u64;
     let mut header = HeaderMode::Default;
+    let mut delim = b'\n';
     let mut k = 1usize;
     while k < cmd.argc.min(64) {
         let a = cmd.argv[k];
@@ -7159,7 +7162,11 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
                 ht_try(out, name);
                 return Err(1);
             }
-            header = if flag == b'v' { HeaderMode::Verbose } else { HeaderMode::Quiet };
+            if flag == b'z' {
+                delim = 0;
+            } else {
+                header = if flag == b'v' { HeaderMode::Verbose } else { HeaderMode::Quiet };
+            }
             mask |= 1u64 << k;
             k += 1;
             continue;
@@ -7181,6 +7188,10 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
                 }
                 b'v' => {
                     header = HeaderMode::Verbose;
+                    i += 1;
+                }
+                b'z' => {
+                    delim = 0;
                     i += 1;
                 }
                 unit @ (b'n' | b'c') => {
@@ -7218,12 +7229,12 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
         mask |= 1u64 << k;
         k += if consumed_next { 2 } else { 1 };
     }
-    Ok((mask, header))
+    Ok((mask, header, delim))
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut mode = HTMode::Lines(10);
-    let (opt_mask, hmode) = match head_tail_opts(cmd, b"head", &mut mode, out) {
+    let (opt_mask, hmode, delim) = match head_tail_opts(cmd, b"head", &mut mode, out) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -7234,7 +7245,7 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         started: false,
     };
     if n_operands == 0 {
-        return head_run(shell, b"-", mode, stdin, &mut hdr, out);
+        return head_run(shell, b"-", mode, stdin, &mut hdr, out, delim);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
@@ -7243,28 +7254,28 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         }
         /* "-" is the operand that names standard input, so `cat log | head -`
          * works instead of opening a file called "-". */
-        status |= head_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out);
+        status |= head_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, delim);
     }
     status
 }
 
 /// Run one `head` operand (`-` = standard input) in the mode the options asked
 /// for, so the four ways of counting are written once instead of per operand.
-fn head_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+fn head_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
     let file = path != b"-";
     match mode {
         HTMode::Lines(n) => {
             if file {
-                head_file(shell, path, LineLimit::First(n), hdr, out)
+                head_file(shell, path, LineLimit::First(n), hdr, out, delim)
             } else {
-                head_stream(stdin, LineLimit::First(n), hdr, out)
+                head_stream(stdin, LineLimit::First(n), hdr, out, delim)
             }
         }
         HTMode::LinesAllBut(n) => {
             if file {
-                head_file(shell, path, LineLimit::AllBut(n), hdr, out)
+                head_file(shell, path, LineLimit::AllBut(n), hdr, out, delim)
             } else {
-                head_stream(stdin, LineLimit::AllBut(n), hdr, out)
+                head_stream(stdin, LineLimit::AllBut(n), hdr, out, delim)
             }
         }
         HTMode::Bytes(n) => {
@@ -7288,7 +7299,7 @@ fn head_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &m
 
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut mode = HTMode::Lines(10);
-    let (opt_mask, hmode) = match head_tail_opts(cmd, b"tail", &mut mode, out) {
+    let (opt_mask, hmode, delim) = match head_tail_opts(cmd, b"tail", &mut mode, out) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -7299,33 +7310,33 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         started: false,
     };
     if n_operands == 0 {
-        return tail_run(shell, b"-", mode, stdin, &mut hdr, out);
+        return tail_run(shell, b"-", mode, stdin, &mut hdr, out, delim);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
         if arg_is_opt(opt_mask, k) {
             continue;
         }
-        status |= tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out);
+        status |= tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, delim);
     }
     status
 }
 
-fn tail_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+fn tail_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
     let file = path != b"-";
     match mode {
         HTMode::Lines(n) => {
             if file {
-                tail_file(shell, path, LineFrom::Last(n), hdr, out)
+                tail_file(shell, path, LineFrom::Last(n), hdr, out, delim)
             } else {
-                tail_stream(stdin, LineFrom::Last(n), hdr, out)
+                tail_stream(stdin, LineFrom::Last(n), hdr, out, delim)
             }
         }
         HTMode::LinesFrom(n) => {
             if file {
-                tail_file(shell, path, LineFrom::From(n), hdr, out)
+                tail_file(shell, path, LineFrom::From(n), hdr, out, delim)
             } else {
-                tail_stream(stdin, LineFrom::From(n), hdr, out)
+                tail_stream(stdin, LineFrom::From(n), hdr, out, delim)
             }
         }
         HTMode::Bytes(n) => {
@@ -7351,17 +7362,17 @@ fn tail_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, hdr: &m
 /// line `n` on: a pipeline stage hands over an open file, which is scanned in
 /// place. Only a memory stream (`< file` too small to spill, or no scratch
 /// space) is materialised, and then it is at most SPILL_RAM.
-fn tail_stream(stdin: &mut Stdin, from: LineFrom, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+fn tail_stream(stdin: &mut Stdin, from: LineFrom, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
     hdr_emit(hdr, out, b"-");
     if let Some(fd) = stdin.fd() {
-        return tail_fd(fd, from, out);
+        return tail_fd(fd, from, out, delim);
     }
     let mut buf = [0u8; super::SPILL_RAM];
     let n = slurp(stdin, &mut buf);
     let data = &buf[..n];
     let start = match from {
-        LineFrom::Last(lines) => tail_start(data, lines),
-        LineFrom::From(line) => line_start(data, line),
+        LineFrom::Last(lines) => tail_start(data, lines, delim),
+        LineFrom::From(line) => line_start(data, line, delim),
     };
     out.write(&data[start..]);
     0
