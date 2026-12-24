@@ -1704,6 +1704,65 @@ fn test_grep(h: &mut Harness) {
                  "/gflt/a.txt:beta\n/gflt/b.log:beta\n");
     h.expect_out("grep592.excdir.root", "grep -r --exclude-dir=gflt beta /gflt", "");
     h.expect_rc("grep592.excdir.root.rc", "grep -r --exclude-dir=gflt beta /gflt", 1);
+
+    /* grep --color uses GNU default GREP_COLORS sequences; auto stays plain
+     * on non-tty capture sinks. include/exclude rules follow GNU's ordered
+     * last-matching-rule semantics (default = opposite of first rule). */
+    sys::vfs::put_file("/gcol.txt", b"foo bar foo\nFOO\nzzz\n");
+    sys::vfs::put_file("/gcolsub.txt", b"a\nfoo\nb\n");
+    let cm = "\x1b[01;31m\x1b[K";
+    let cr = "\x1b[m\x1b[K";
+    let cf = "\x1b[35m\x1b[K";
+    let cn = "\x1b[32m\x1b[K";
+    let cs = "\x1b[36m\x1b[K";
+    h.expect_out("grep593.color.basic", "grep --color=always foo /gcol.txt",
+                 &format!("{cm}foo{cr} bar {cm}foo{cr}\n"));
+    h.expect_out("grep593.color.colour", "grep --colour=always foo /gcol.txt",
+                 &format!("{cm}foo{cr} bar {cm}foo{cr}\n"));
+    h.expect_out("grep593.color.never", "grep --color=never foo /gcol.txt", "foo bar foo\n");
+    h.expect_out("grep593.color.auto", "grep --color=auto foo /gcol.txt", "foo bar foo\n");
+    h.expect_out("grep593.color.n", "grep -n --color=always foo /gcol.txt",
+                 &format!("{cn}1{cr}{cs}:{cr}{cm}foo{cr} bar {cm}foo{cr}\n"));
+    h.expect_out("grep593.color.H", "grep -H --color=always foo /gcol.txt",
+                 &format!("{cf}/gcol.txt{cr}{cs}:{cr}{cm}foo{cr} bar {cm}foo{cr}\n"));
+    h.expect_out("grep593.color.Hn", "grep -H -n --color=always foo /gcol.txt",
+                 &format!("{cf}/gcol.txt{cr}{cs}:{cr}{cn}1{cr}{cs}:{cr}{cm}foo{cr} bar {cm}foo{cr}\n"));
+    h.expect_out("grep593.color.i", "grep -i --color=always foo /gcol.txt",
+                 &format!("{cm}foo{cr} bar {cm}foo{cr}\n{cm}FOO{cr}\n"));
+    h.expect_out("grep593.color.v", "grep -v --color=always foo /gcol.txt", "FOO\nzzz\n");
+    h.expect_out("grep593.color.o", "grep -o --color=always foo /gcol.txt",
+                 &format!("{cm}foo{cr}\n{cm}foo{cr}\n"));
+    h.expect_out("grep593.color.cH", "grep -c -H --color=always foo /gcol.txt",
+                 &format!("{cf}/gcol.txt{cr}{cs}:{cr}1\n"));
+    h.expect_out("grep593.color.l", "grep -l --color=always foo /gcol.txt",
+                 &format!("{cf}/gcol.txt{cr}\n"));
+    h.expect_out("grep593.color.L", "grep -L --color=always qqq /gcol.txt",
+                 &format!("{cf}/gcol.txt{cr}\n"));
+    h.expect_out("grep593.color.ctx", "grep -n -A1 --color=always foo /gcolsub.txt",
+                 &format!("{cn}2{cr}{cs}:{cr}{cm}foo{cr}\n{cn}3{cr}{cs}-{cr}b\n"));
+    h.expect_out("grep593.color.invctx", "grep -v -n -A1 --color=always foo /gcolsub.txt",
+                 &format!("{cn}1{cr}{cs}:{cr}a\n{cn}2{cr}{cs}-{cr}{cm}foo{cr}\n{cn}3{cr}{cs}:{cr}b\n"));
+    sys::vfs::put_file("/gcolgrp.txt", b"foo\nx\ny\nb\n");
+    h.expect_out("grep593.color.groupsep", "grep -n -A0 --color=always -e foo -e b /gcolgrp.txt",
+                 &format!("{cn}1{cr}{cs}:{cr}{cm}foo{cr}\n{cs}--{cr}\n{cn}4{cr}{cs}:{cr}{cm}b{cr}\n"));
+    h.expect_out("grep593.color.o.label", "grep -o -n -H --color=always foo /gcol.txt",
+                 &format!("{cf}/gcol.txt{cr}{cs}:{cr}{cn}1{cr}{cs}:{cr}{cm}foo{cr}\n{cf}/gcol.txt{cr}{cs}:{cr}{cn}1{cr}{cs}:{cr}{cm}foo{cr}\n"));
+
+    sys::vfs::put_file("/gord/a.txt", b"beta\n");
+    sys::vfs::put_file("/gord/b.log", b"beta\n");
+    sys::vfs::put_file("/gord/c.md", b"beta\n");
+    sys::vfs::put_file("/gord/d.log", b"beta\n");
+    h.expect_out("grep593.rules.exc_inc", "grep --exclude='*.txt' --include='*.txt' -l beta /gord/a.txt /gord/b.log /gord/c.md",
+                 "/gord/a.txt\n/gord/b.log\n/gord/c.md\n");
+    h.expect_out("grep593.rules.inc_exc", "grep --include='*.txt' --exclude='*.txt' -l beta /gord/a.txt /gord/b.log /gord/c.md", "");
+    h.expect_rc("grep593.rules.inc_exc.rc", "grep --include='*.txt' --exclude='*.txt' -l beta /gord/a.txt /gord/b.log /gord/c.md", 1);
+    h.expect_out("grep593.rules.star_inc", "grep --exclude='*' --include='*.txt' -l beta /gord/a.txt /gord/b.log /gord/c.md",
+                 "/gord/a.txt\n");
+    h.expect_out("grep593.rules.inc_star", "grep --include='*.txt' --exclude='*' -l beta /gord/a.txt /gord/b.log /gord/c.md", "");
+    h.expect_out("grep593.rules.exc_inc_default", "grep --exclude='a*' --include='*.md' -l beta /gord/a.txt /gord/b.log /gord/c.md",
+                 "/gord/b.log\n/gord/c.md\n");
+    h.expect_out("grep593.rules.inc_exc_default", "grep --include='*.md' --exclude='a*' -l beta /gord/a.txt /gord/b.log /gord/c.md",
+                 "/gord/c.md\n");
 }
 
 /// Builtins over the in-memory VFS.

@@ -257,6 +257,9 @@ impl<'a> shell::Sink for TermSink<'a> {
     fn clear_screen(&mut self) {
         self.scroll.clear();
     }
+    fn is_tty(&self) -> bool {
+        true
+    }
 }
 
 /// Paints text runs across visual rows, tracking colour changes and wrapping.

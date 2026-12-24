@@ -35,6 +35,8 @@ struct GrepFlags {
     after: usize,
     context_set: bool,
     max_count: Option<usize>,
+    /// `--color`: 0 never, 1 always, 2 auto (only when the sink is a tty).
+    color: u8,
 }
 
 impl GrepFlags {
@@ -68,6 +70,117 @@ fn emit_num(out: &mut dyn Sink, mut v: u64) {
         n -= 1;
         out.write(&d[n..n + 1]);
     }
+}
+
+const GREP_C_MATCH: &[u8] = b"\x1b[01;31m\x1b[K";
+const GREP_C_RESET: &[u8] = b"\x1b[m\x1b[K";
+const GREP_C_FILE: &[u8] = b"\x1b[35m\x1b[K";
+const GREP_C_NUM: &[u8] = b"\x1b[32m\x1b[K";
+const GREP_C_SEP: &[u8] = b"\x1b[36m\x1b[K";
+
+fn grep_color_on(flags: GrepFlags, out: &dyn Sink) -> bool {
+    match flags.color {
+        1 => true,
+        2 => out.is_tty(),
+        _ => false,
+    }
+}
+
+fn emit_maybe_color(out: &mut dyn Sink, on: bool, color: &[u8], text: &[u8]) {
+    if on {
+        out.write(color);
+        out.write(text);
+        out.write(GREP_C_RESET);
+    } else {
+        out.write(text);
+    }
+}
+
+/// Prefix in GNU grep's default GREP_COLORS palette: file name magenta,
+/// line number green, separator cyan (each sequence ends with `ESC[m ESC[K`).
+fn emit_grep_prefix(
+    label: Option<&[u8]>,
+    flags: GrepFlags,
+    lineno: u64,
+    sep: u8,
+    color: bool,
+    out: &mut dyn Sink,
+) {
+    let sepb = [sep];
+    if let Some(l) = label {
+        emit_maybe_color(out, color, GREP_C_FILE, l);
+        emit_maybe_color(out, color, GREP_C_SEP, &sepb);
+        if flags.number {
+            if color {
+                out.write(GREP_C_NUM);
+            }
+            emit_num(out, lineno);
+            if color {
+                out.write(GREP_C_RESET);
+            }
+            emit_maybe_color(out, color, GREP_C_SEP, &sepb);
+        }
+    } else if flags.number {
+        if color {
+            out.write(GREP_C_NUM);
+        }
+        emit_num(out, lineno);
+        if color {
+            out.write(GREP_C_RESET);
+        }
+        emit_maybe_color(out, color, GREP_C_SEP, &sepb);
+    }
+}
+
+/// Write `line`, wrapping every non-empty leftmost/longest match in the
+/// match color. Zero-width matches are skipped without consuming bytes.
+fn emit_highlight_line(
+    line: &[u8],
+    pats: &[&[u8]],
+    flags: GrepFlags,
+    color: bool,
+    out: &mut dyn Sink,
+) {
+    if !color || line.is_empty() {
+        out.write(line);
+        return;
+    }
+    let mut emitted = 0usize;
+    let mut search = 0usize;
+    while search <= line.len() {
+        match find_any(line, pats, flags, search) {
+            Some((s, e)) if e > s => {
+                if s > emitted {
+                    out.write(&line[emitted..s]);
+                }
+                out.write(GREP_C_MATCH);
+                out.write(&line[s..e]);
+                out.write(GREP_C_RESET);
+                emitted = e;
+                search = e;
+            }
+            Some((s, _)) => {
+                if s >= line.len() {
+                    break;
+                }
+                search = s + 1;
+            }
+            None => break,
+        }
+    }
+    if emitted < line.len() {
+        out.write(&line[emitted..]);
+    }
+}
+
+fn emit_listed_name(name: &[u8], color: bool, out: &mut dyn Sink) {
+    emit_maybe_color(out, color, GREP_C_FILE, name);
+    out.write(b"\n");
+}
+
+fn emit_count_label(label: &[u8], color: bool, out: &mut dyn Sink) {
+    emit_maybe_color(out, color, GREP_C_FILE, label);
+    emit_maybe_color(out, color, GREP_C_SEP, b":");
 }
 
 const GREP_LINE_MAX: usize = 64 * 1024;
@@ -208,6 +321,7 @@ fn ctx_emit(
     label: Option<&[u8]>,
     flags: GrepFlags,
     selected: bool,
+    pats: &[&[u8]],
     out: &mut dyn Sink,
 ) {
     let c = ctx_ptr();
@@ -215,24 +329,15 @@ fn ctx_emit(
     if lineno <= last {
         return;
     }
+    let color = grep_color_on(flags, out);
     let printed = unsafe { (*c).printed_any };
     if (last == 0 && printed) || (last != 0 && lineno > last + 1) {
-        out.write(b"--\n");
+        emit_maybe_color(out, color, GREP_C_SEP, b"--");
+        out.write(b"\n");
     }
-    if let Some(l) = label {
-        out.write(l);
-        if flags.number {
-            out.write(if selected { b":" } else { b"-" });
-            emit_num(out, lineno);
-            out.write(if selected { b":" } else { b"-" });
-        } else {
-            out.write(if selected { b":" } else { b"-" });
-        }
-    } else if flags.number {
-        emit_num(out, lineno);
-        out.write(if selected { b":" } else { b"-" });
-    }
-    out.write(line);
+    let sep = if selected { b':' } else { b'-' };
+    emit_grep_prefix(label, flags, lineno, sep, color, out);
+    emit_highlight_line(line, pats, flags, color, out);
     out.write(b"\n");
     unsafe {
         (*c).last_printed = lineno;
@@ -243,6 +348,7 @@ fn ctx_emit(
 fn ctx_flush_before(
     label: Option<&[u8]>,
     flags: GrepFlags,
+    pats: &[&[u8]],
     out: &mut dyn Sink,
 ) {
     let c = ctx_ptr();
@@ -256,7 +362,7 @@ fn ctx_flush_before(
                 let bp = (*c).buf.as_ptr();
                 core::slice::from_raw_parts(bp.add(e.off as usize), e.len as usize)
             };
-            ctx_emit(line, e.lineno, label, flags, false, out);
+            ctx_emit(line, e.lineno, label, flags, false, pats, out);
         }
         i += 1;
     }
@@ -397,15 +503,29 @@ fn emit_span(
     lineno: u64,
     out: &mut dyn Sink,
 ) {
-    if let Some(l) = label {
-        out.write(l);
-        out.write(b":");
+    let color = grep_color_on(flags, out);
+    emit_grep_prefix(label, flags, lineno, b':', color, out);
+    if color {
+        out.write(GREP_C_MATCH);
+        out.write(&line[s..e]);
+        out.write(GREP_C_RESET);
+    } else {
+        out.write(&line[s..e]);
     }
-    if flags.number {
-        emit_num(out, lineno);
-        out.write(b":");
-    }
-    out.write(&line[s..e]);
+    out.write(b"\n");
+}
+
+fn emit_full_line(
+    line: &[u8],
+    pats: &[&[u8]],
+    label: Option<&[u8]>,
+    flags: GrepFlags,
+    lineno: u64,
+    out: &mut dyn Sink,
+) {
+    let color = grep_color_on(flags, out);
+    emit_grep_prefix(label, flags, lineno, b':', color, out);
+    emit_highlight_line(line, pats, flags, color, out);
     out.write(b"\n");
 }
 
@@ -434,7 +554,7 @@ fn grep_line(
         if unsafe { (*c).stop_after_ctx } {
             let left = unsafe { (*c).after_left };
             if left > 0 {
-                ctx_emit(line, lineno, label, flags, false, out);
+                ctx_emit(line, lineno, label, flags, false, pats, out);
                 unsafe { (*c).after_left = left - 1; }
                 return left == 1;
             }
@@ -448,9 +568,9 @@ fn grep_line(
                 None => false,
             };
             if flags.before > 0 {
-                ctx_flush_before(label, flags, out);
+                ctx_flush_before(label, flags, pats, out);
             }
-            ctx_emit(line, lineno, label, flags, true, out);
+            ctx_emit(line, lineno, label, flags, true, pats, out);
             if flags.before > 0 {
                 ctx_push(line, lineno, flags.before.min(GREP_CTX_LINES));
             }
@@ -468,7 +588,7 @@ fn grep_line(
         }
         let left = unsafe { (*c).after_left };
         if left > 0 {
-            ctx_emit(line, lineno, label, flags, false, out);
+            ctx_emit(line, lineno, label, flags, false, pats, out);
             unsafe { (*c).after_left = left - 1; }
             if left == 1 && unsafe { (*c).stop_after_ctx } {
                 return true;
@@ -510,7 +630,7 @@ fn grep_line(
         }
         return reached;
     }
-    emit_span(line, 0, line.len(), label, flags, lineno, out);
+    emit_full_line(line, pats, label, flags, lineno, out);
     reached
 }
 
@@ -817,11 +937,22 @@ fn grep_glob_any(name: &[u8], globs: &[&[u8]]) -> bool {
     false
 }
 
-fn grep_file_included(name: &[u8], includes: &[&[u8]], excludes: &[&[u8]]) -> bool {
-    if !includes.is_empty() && !grep_glob_any(name, includes) {
-        return false;
+/// GNU grep's --include/--exclude rule: options form one ordered rule list;
+/// the first rule's polarity is the default for unmatched names, and the
+/// last matching rule wins when several globs match.
+fn grep_file_included(name: &[u8], globs: &[&[u8]], include: &[bool]) -> bool {
+    if globs.is_empty() {
+        return true;
     }
-    !grep_glob_any(name, excludes)
+    let mut keep = !include[0];
+    let mut i = 0usize;
+    while i < globs.len() {
+        if name_matches(name, globs[i], false) {
+            keep = include[i];
+        }
+        i += 1;
+    }
+    keep
 }
 
 fn grep_basename(path: &[u8]) -> &[u8] {
@@ -864,21 +995,19 @@ fn grep_one_file(
                 run.status = 0;
             }
             if !flags.quiet {
+                let color = grep_color_on(flags, out);
                 if flags.files_without {
                     if count == 0 {
-                        out.write(shown);
-                        out.write(b"\n");
+                        emit_listed_name(shown, color, out);
                     }
                 } else if flags.names {
                     if hit {
-                        out.write(shown);
-                        out.write(b"\n");
+                        emit_listed_name(shown, color, out);
                     }
                 } else if flags.count {
                     if !grep_count_suppressed(pats, flags) {
                         if let Some(l) = label {
-                            out.write(l);
-                            out.write(b":");
+                            emit_count_label(l, color, out);
                         }
                         emit_num(out, count as u64);
                         out.write(b"\n");
@@ -906,8 +1035,8 @@ fn grep_walk_dir(
     dir_abs: &[u8],
     pats: &[&[u8]],
     flags: GrepFlags,
-    includes: &[&[u8]],
-    excludes: &[&[u8]],
+    filter_globs: &[&[u8]],
+    filter_include: &[bool],
     exclude_dirs: &[&[u8]],
     out: &mut dyn Sink,
     run: &mut GrepRun,
@@ -970,12 +1099,14 @@ fn grep_walk_dir(
         let ca = &child_abs[..alen];
         if entry.mode == fs::MODE_DIR {
             if !grep_glob_any(name, exclude_dirs)
-                && grep_walk_dir(cd, ca, pats, flags, includes, excludes, exclude_dirs, out, run)
+                && grep_walk_dir(
+                    cd, ca, pats, flags, filter_globs, filter_include, exclude_dirs, out, run,
+                )
             {
                 return true;
             }
         } else if entry.mode == fs::MODE_FILE {
-            if !grep_file_included(name, includes, excludes) {
+            if !grep_file_included(name, filter_globs, filter_include) {
                 continue;
             }
             let label = if flags.no_filename { None } else { Some(cd) };
@@ -992,10 +1123,9 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     let mut npats = 0usize;
     let mut has_pattern_source = false;
     grep_pat_reset();
-    let mut includes: [&[u8]; 8] = [b""; 8];
-    let mut nincludes = 0usize;
-    let mut excludes: [&[u8]; 8] = [b""; 8];
-    let mut nexcludes = 0usize;
+    let mut filter_globs: [&[u8]; 32] = [b""; 32];
+    let mut filter_include: [bool; 32] = [false; 32];
+    let mut nfilter = 0usize;
     let mut exclude_dirs: [&[u8]; 8] = [b""; 8];
     let mut nexclude_dirs = 0usize;
     let mut index = 1usize;
@@ -1048,6 +1178,21 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"with-filename" => flags.with_filename = true,
                 b"no-messages" => flags.silent = true,
                 b"recursive" | b"dereference-recursive" => flags.recursive = true,
+                b"color" | b"colour" => {
+                    let when = eq.unwrap_or(b"auto");
+                    if when == b"always" || when == b"yes" || when == b"force" {
+                        flags.color = 1;
+                    } else if when == b"never" || when == b"no" || when == b"none" {
+                        flags.color = 0;
+                    } else if when == b"auto" || when == b"tty" || when == b"if-tty" {
+                        flags.color = 2;
+                    } else {
+                        out.write(b"grep: invalid argument '");
+                        out.write(when);
+                        out.write(b"' for '--color'\n");
+                        return 2;
+                    }
+                }
                 b"include" | b"exclude" | b"exclude-dir" => {
                     let val = match eq {
                         Some(v) => v,
@@ -1063,19 +1208,19 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                             cmd.argv[index]
                         }
                     };
-                    if name == b"include" {
-                        if nincludes < includes.len() {
-                            includes[nincludes] = val;
-                            nincludes += 1;
+                    if name == b"exclude-dir" {
+                        if nexclude_dirs < exclude_dirs.len() {
+                            exclude_dirs[nexclude_dirs] = val;
+                            nexclude_dirs += 1;
                         }
-                    } else if name == b"exclude" {
-                        if nexcludes < excludes.len() {
-                            excludes[nexcludes] = val;
-                            nexcludes += 1;
+                    } else {
+                        if nfilter >= filter_globs.len() {
+                            out.write(b"grep: too many file name patterns\n");
+                            return 2;
                         }
-                    } else if nexclude_dirs < exclude_dirs.len() {
-                        exclude_dirs[nexclude_dirs] = val;
-                        nexclude_dirs += 1;
+                        filter_globs[nfilter] = val;
+                        filter_include[nfilter] = name == b"include";
+                        nfilter += 1;
                     }
                 }
                 b"file" => {
@@ -1341,19 +1486,19 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             }
         };
         if !flags.quiet {
+            let color = grep_color_on(flags, out);
             if flags.files_without {
                 if count == 0 {
-                    out.write(b"(standard input)\n");
+                    emit_listed_name(b"(standard input)", color, out);
                 }
             } else if flags.names {
                 if any {
-                    out.write(b"(standard input)\n");
+                    emit_listed_name(b"(standard input)", color, out);
                 }
             } else if flags.count {
                 if !grep_count_suppressed(pats, flags) {
                     if let Some(l) = label {
-                        out.write(l);
-                        out.write(b":");
+                        emit_count_label(l, color, out);
                     }
                     emit_num(out, count as u64);
                     out.write(b"\n");
@@ -1371,8 +1516,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     } else {
         many
     };
-    let inc_slice = &includes[..nincludes];
-    let exc_slice = &excludes[..nexcludes];
+    let rule_globs = &filter_globs[..nfilter];
+    let rule_inc = &filter_include[..nfilter];
     let excdir_slice = &exclude_dirs[..nexclude_dirs];
     let mut run = GrepRun { status: 1, any_err: false };
     for file in files {
@@ -1395,14 +1540,17 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         continue;
                     }
                     let shown = if implicit_dot { b"" } else { &file[..] };
-                    if grep_walk_dir(shown, &path[..n], pats, flags, inc_slice, exc_slice, excdir_slice, out, &mut run) {
+                    if grep_walk_dir(
+                        shown, &path[..n], pats, flags, rule_globs, rule_inc, excdir_slice, out,
+                        &mut run,
+                    ) {
                         return 0;
                     }
                     continue;
                 }
             }
         }
-        if !grep_file_included(grep_basename(file), inc_slice, exc_slice) {
+        if !grep_file_included(grep_basename(file), rule_globs, rule_inc) {
             continue;
         }
         let label = if show_label { Some(*file) } else { None };

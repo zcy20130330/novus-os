@@ -148,6 +148,11 @@ pub trait Sink {
     /// `clear` asks the real terminal to wipe its scrollback; a capture buffer
     /// ignores it.
     fn clear_screen(&mut self) {}
+    /// True for a sink backed by an interactive terminal; `--color=auto`
+    /// uses this to decide whether ANSI escapes are appropriate.
+    fn is_tty(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory buffer that implements [`Sink`]; used for command substitution
