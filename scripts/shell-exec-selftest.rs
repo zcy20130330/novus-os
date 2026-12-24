@@ -1412,6 +1412,7 @@ fn main() {
     test_shell_posix_613_ls_inode_find_exec(&mut h);
     test_shell_posix_614_sleep_printf(&mut h);
     test_shell_posix_615_ls_more_test_unary(&mut h);
+    test_shell_posix_616_expr(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12470,6 +12471,60 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
 
 
 
+
+
+
+fn test_shell_posix_616_expr(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* expr: arithmetic/precedence/overflow validation, comparisons, logical
+     * operators, string functions, anchored BRE match with capture group and
+     * GNU-compatible exit status (0 truthy, 1 zero/empty, 2 syntax/error). */
+    h.expect_out("expr616.add", "expr 1 + 2", "3\n");
+    h.expect_out("expr616.precedence", "expr 1 + 2 \\* 3", "7\n");
+    h.expect_out("expr616.parens", "expr \\( 1 + 2 \\) \\* 3", "9\n");
+    h.expect_out("expr616.mod", "expr 10 % 3", "1\n");
+    h.expect_out("expr616.neg", "expr -5 + 2", "-3\n");
+    h.expect_out("expr616.neg_rhs", "expr 1 + -5", "-4\n");
+    h.expect_out("expr616.dashdash", "expr -- -1", "-1\n");
+    h.expect_out("expr616.divzero", "expr 1 / 0; echo rc=$?", "expr: division by zero\nrc=2\n");
+    h.expect_out("expr616.modzero", "expr 1 % 0; echo rc=$?", "expr: division by zero\nrc=2\n");
+    h.expect_out("expr616.nonint", "expr 1 + a; echo rc=$?", "expr: non-integer argument\nrc=2\n");
+    h.expect_out("expr616.extra", "expr 1 2; echo rc=$?",
+        "expr: syntax error: unexpected argument '2'\nrc=2\n");
+    h.expect_out("expr616.missing", "expr; echo rc=$?",
+        "expr: missing operand\nTry 'expr --help' for more information.\nrc=2\n");
+    h.expect_out("expr616.missing_after", "expr 1 +; echo rc=$?",
+        "expr: syntax error: missing argument after '+'\nrc=2\n");
+    h.expect_out("expr616.missing_paren", "expr \\( 1 + 2; echo rc=$?",
+        "expr: syntax error: expecting ')'\nrc=2\n");
+    h.expect_out("expr616.cmp_num", "expr 2 \\< 10", "1\n");
+    h.expect_out("expr616.cmp_str", "expr abc \\< abd", "1\n");
+    h.expect_out("expr616.eq", "expr 1 = 1; expr a = a", "1\n1\n");
+    h.expect_out("expr616.ne", "expr a != b", "1\n");
+    h.expect_out("expr616.or", "expr 0 \\| 5", "5\n");
+    h.expect_out("expr616.and", "expr 5 \\& 2", "5\n");
+    h.expect_out("expr616.match_len", "expr abc : a", "1\n");
+    h.expect_out("expr616.match_group", "expr abc : \"a\\(b\\)\"", "b\n");
+    h.expect_out("expr616.match_fn", "expr match abc \"a\\(b\\)\"", "b\n");
+    h.expect_out("expr616.match_fail_group", "expr abc : \"b\\(c\\)\"; echo rc=$?", "\nrc=1\n");
+    h.expect_out("expr616.match_fail", "expr abc : b; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("expr616.match_unmatched_group", "expr abc : \"a\\(x\\)\\?\"; echo rc=$?", "\nrc=1\n");
+    h.expect_out("expr616.match_bad_re", "expr match abc \"[\"; echo rc=$?",
+        "expr: invalid regular expression\nrc=2\n");
+    h.expect_out("expr616.length", "expr length abcde", "5\n");
+    h.expect_out("expr616.substr", "expr substr abcde 2 3", "bcd\n");
+    h.expect_out("expr616.substr_oob", "expr substr abcde 9 2; echo rc=$?", "\nrc=1\n");
+    h.expect_out("expr616.substr_zero", "expr substr abcde 0 2; echo rc=$?", "\nrc=1\n");
+    h.expect_out("expr616.index", "expr index abcde cd", "3\n");
+    h.expect_out("expr616.index_missing", "expr index abcde z; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("expr616.zero_status", "expr 0; echo rc=$?", "0\nrc=1\n");
+    h.expect_out("expr616.leading_zeros", "expr 00; echo rc=$?", "00\nrc=1\n");
+    h.expect_out("expr616.plus_literal", "expr +2; echo rc=$?", "+2\nrc=0\n");
+    h.expect_out("expr616.string_truthy", "expr abc; echo rc=$?", "abc\nrc=0\n");
+    h.expect_out("expr616.help", "expr --help | head -n 1", "usage: expr EXPRESSION\n");
+    h.sh = Shell::new(0);
+}
 
 
 fn test_shell_posix_615_ls_more_test_unary(h: &mut Harness) {

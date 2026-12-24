@@ -1581,6 +1581,24 @@ pub(super) fn re_match_at(
     best
 }
 
+pub(super) fn re_has_groups(prog: &ReProg) -> bool {
+    prog.ngroups > 0
+}
+
+/* Anchored match at offset zero returning the first capture group (or the
+ * whole match when the pattern has no group). Used by `expr STR : RE`. */
+pub(super) fn re_capture_at(prog: &ReProg, line: &[u8]) -> Option<(usize, usize)> {
+    let (s, e, caps) = re_search(prog, line, 0, false, false)?;
+    if s != 0 {
+        return None;
+    }
+    if prog.ngroups > 0 {
+        Some(caps.pair(1).unwrap_or((0, 0)))
+    } else {
+        Some((s, e))
+    }
+}
+
 /* ---- script model ------------------------------------------------------ */
 
 #[derive(Clone, Copy)]

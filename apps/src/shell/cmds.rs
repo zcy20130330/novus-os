@@ -36,7 +36,7 @@ use super::sha512sum::cmd_sha512sum;
 use super::sort::cmd_sort;
 use super::od::cmd_od;
 use super::join::cmd_join;
-use super::sed::cmd_sed;
+use super::sed::{cmd_sed, compile_re, re_capture_at, re_has_groups, ReProg};
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
@@ -11183,6 +11183,356 @@ fn cmd_sleep(_shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -
     0
 }
 
+/* ---- expr -------------------------------------------------------------- */
+
+const EVAL_CAP: usize = 512;
+
+#[derive(Clone, Copy)]
+struct EVal {
+    b: [u8; EVAL_CAP],
+    len: usize,
+}
+
+impl EVal {
+    const fn empty() -> EVal {
+        EVal { b: [0; EVAL_CAP], len: 0 }
+    }
+    fn from_bytes(s: &[u8]) -> EVal {
+        let mut v = EVal::empty();
+        let n = s.len().min(EVAL_CAP);
+        v.b[..n].copy_from_slice(&s[..n]);
+        v.len = n;
+        v
+    }
+    fn from_i64(x: i64) -> EVal {
+        let mut tmp = [0u8; 24];
+        let mut n = 0usize;
+        let neg = x < 0;
+        let mut u = x.unsigned_abs();
+        if u == 0 {
+            tmp[0] = b'0';
+            n = 1;
+        } else {
+            while u > 0 {
+                tmp[n] = b'0' + (u % 10) as u8;
+                n += 1;
+                u /= 10;
+            }
+            if neg {
+                tmp[n] = b'-';
+                n += 1;
+            }
+        }
+        let mut v = EVal::empty();
+        for i in 0..n {
+            v.b[i] = tmp[n - 1 - i];
+        }
+        v.len = n;
+        v
+    }
+    fn bytes(&self) -> &[u8] { &self.b[..self.len] }
+}
+
+/// Integer parse matching what expr arithmetic accepts: optional sign and
+/// decimal digits, no whitespace, no trailing junk. Leading zeros are
+/// accepted and do not by themselves change the stored string form.
+fn eval_int(b: &[u8]) -> Option<i64> {
+    if b.is_empty() { return None; }
+    let mut i = 0usize;
+    let mut neg = false;
+    if b[0] == b'-' { neg = true; i = 1; }
+    else if b[0] == b'+' { i = 1; }
+    if i >= b.len() { return None; }
+    let mut acc = 0u64;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() { return None; }
+        acc = acc.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 { Some(i64::MIN) }
+        else if acc <= i64::MAX as u64 { Some(-(acc as i64)) }
+        else { None }
+    } else if acc <= i64::MAX as u64 {
+        Some(acc as i64)
+    } else {
+        None
+    }
+}
+
+fn eval_truthy(v: &EVal) -> bool {
+    if v.len == 0 { return false; }
+    match eval_int(v.bytes()) {
+        Some(n) => n != 0,
+        None => true,
+    }
+}
+
+struct ExprParser<'a, 'b> {
+    args: &'a [&'a [u8]],
+    pos: usize,
+    out: &'b mut dyn Sink,
+}
+
+impl<'a, 'b> ExprParser<'a, 'b> {
+    fn msg(&mut self, m: &[u8]) {
+        puts(self.out, "expr: ");
+        self.out.write(m);
+        putc(self.out, b'\n');
+    }
+    fn msg_arg(&mut self, pre: &[u8], arg: &[u8], post: &[u8]) {
+        puts(self.out, "expr: ");
+        self.out.write(pre);
+        self.out.write(arg);
+        self.out.write(post);
+        putc(self.out, b'\n');
+    }
+    fn missing_after(&mut self, op: &[u8]) {
+        self.msg_arg(b"syntax error: missing argument after '", op, b"'");
+    }
+    fn nonint(&mut self) {
+        self.msg(b"non-integer argument");
+    }
+    fn expect_operand(&mut self, op: &[u8]) -> Result<EVal, ()> {
+        if self.pos >= self.args.len() {
+            self.missing_after(op);
+            return Err(());
+        }
+        self.parse_primary()
+    }
+    fn parse_or(&mut self) -> Result<EVal, ()> {
+        let mut left = self.parse_and()?;
+        while self.pos < self.args.len() && self.args[self.pos] == b"|" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"|"); return Err(()); }
+            let right = self.parse_and()?;
+            if !eval_truthy(&left) {
+                left = right;
+            }
+        }
+        Ok(left)
+    }
+    fn parse_and(&mut self) -> Result<EVal, ()> {
+        let mut left = self.parse_cmp()?;
+        while self.pos < self.args.len() && self.args[self.pos] == b"&" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"&"); return Err(()); }
+            let right = self.parse_cmp()?;
+            if !(eval_truthy(&left) && eval_truthy(&right)) {
+                left = EVal::from_i64(0);
+            }
+        }
+        Ok(left)
+    }
+    fn parse_cmp(&mut self) -> Result<EVal, ()> {
+        let left = self.parse_add()?;
+        if self.pos < self.args.len() {
+            let op = self.args[self.pos];
+            let is_cmp = matches!(op, b"<" | b"<=" | b"=" | b"==" | b"!=" | b">" | b">=");
+            if is_cmp {
+                self.pos += 1;
+                if self.pos >= self.args.len() { self.missing_after(op); return Err(()); }
+                let right = self.parse_add()?;
+                let r = match (eval_int(left.bytes()), eval_int(right.bytes())) {
+                    (Some(x), Some(y)) => match op {
+                        b"<" => x < y, b"<=" => x <= y, b"=" | b"==" => x == y,
+                        b"!=" => x != y, b">" => x > y, _ => x >= y,
+                    },
+                    _ => match op {
+                        b"<" => left.bytes() < right.bytes(),
+                        b"<=" => left.bytes() <= right.bytes(),
+                        b"=" | b"==" => left.bytes() == right.bytes(),
+                        b"!=" => left.bytes() != right.bytes(),
+                        b">" => left.bytes() > right.bytes(),
+                        _ => left.bytes() >= right.bytes(),
+                    },
+                };
+                return Ok(EVal::from_i64(r as i64));
+            }
+        }
+        Ok(left)
+    }
+    fn parse_add(&mut self) -> Result<EVal, ()> {
+        let mut left = self.parse_mul()?;
+        while self.pos < self.args.len()
+            && (self.args[self.pos] == b"+" || self.args[self.pos] == b"-")
+        {
+            let op = self.args[self.pos];
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(op); return Err(()); }
+            let right = self.parse_mul()?;
+            let (Some(x), Some(y)) = (eval_int(left.bytes()), eval_int(right.bytes())) else {
+                self.nonint();
+                return Err(());
+            };
+            let z = if op == b"+" { x.checked_add(y) } else { x.checked_sub(y) };
+            let Some(z) = z else { self.msg(b"integer overflow"); return Err(()); };
+            left = EVal::from_i64(z);
+        }
+        Ok(left)
+    }
+    fn parse_mul(&mut self) -> Result<EVal, ()> {
+        let mut left = self.parse_colon()?;
+        while self.pos < self.args.len()
+            && (self.args[self.pos] == b"*" || self.args[self.pos] == b"/" || self.args[self.pos] == b"%")
+        {
+            let op = self.args[self.pos];
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(op); return Err(()); }
+            let right = self.parse_colon()?;
+            let (Some(x), Some(y)) = (eval_int(left.bytes()), eval_int(right.bytes())) else {
+                self.nonint();
+                return Err(());
+            };
+            let z = match op {
+                b"*" => x.checked_mul(y),
+                b"/" => {
+                    if y == 0 { self.msg(b"division by zero"); return Err(()); }
+                    x.checked_div(y)
+                }
+                _ => {
+                    if y == 0 { self.msg(b"division by zero"); return Err(()); }
+                    x.checked_rem(y)
+                }
+            };
+            let Some(z) = z else { self.msg(b"integer overflow"); return Err(()); };
+            left = EVal::from_i64(z);
+        }
+        Ok(left)
+    }
+    fn parse_colon(&mut self) -> Result<EVal, ()> {
+        let mut left = self.parse_primary()?;
+        while self.pos < self.args.len()
+            && (self.args[self.pos] == b":" || self.args[self.pos] == b"match")
+        {
+            let op = self.args[self.pos];
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(op); return Err(()); }
+            let right = self.parse_primary()?;
+            left = self.expr_match(&left, &right)?;
+        }
+        Ok(left)
+    }
+    fn expr_match(&mut self, s: &EVal, pat: &EVal) -> Result<EVal, ()> {
+        let mut prog = ReProg::blank(false);
+        if compile_re(pat.bytes(), false, false, &mut prog).is_err() {
+            self.msg(b"invalid regular expression");
+            return Err(());
+        }
+        let has_groups = re_has_groups(&prog);
+        match re_capture_at(&prog, s.bytes()) {
+            None => {
+                /* GNU expr distinguishes a pattern with a group (empty
+                 * string on failure) from a whole-match pattern (0). */
+                if has_groups { Ok(EVal::empty()) } else { Ok(EVal::from_i64(0)) }
+            }
+            Some((a, b)) => {
+                if has_groups {
+                    Ok(EVal::from_bytes(&s.bytes()[a..b]))
+                } else {
+                    Ok(EVal::from_i64((b - a) as i64))
+                }
+            }
+        }
+    }
+    fn parse_primary(&mut self) -> Result<EVal, ()> {
+        if self.pos >= self.args.len() {
+            self.msg(b"syntax error: missing operand");
+            return Err(());
+        }
+        let tok = self.args[self.pos];
+        if tok == b"(" {
+            self.pos += 1;
+            let v = self.parse_or()?;
+            if self.pos >= self.args.len() || self.args[self.pos] != b")" {
+                self.msg(b"syntax error: expecting ')'");
+                return Err(());
+            }
+            self.pos += 1;
+            return Ok(v);
+        }
+        if tok == b"length" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"length"); return Err(()); }
+            let s = self.parse_primary()?;
+            return Ok(EVal::from_i64(s.len as i64));
+        }
+        if tok == b"index" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"index"); return Err(()); }
+            let s = self.parse_primary()?;
+            if self.pos >= self.args.len() { self.missing_after(b"index"); return Err(()); }
+            let chars = self.parse_primary()?;
+            let mut found = 0i64;
+            for (i, &c) in s.bytes().iter().enumerate() {
+                if chars.bytes().contains(&c) {
+                    found = i as i64 + 1;
+                    break;
+                }
+            }
+            return Ok(EVal::from_i64(found));
+        }
+        if tok == b"substr" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"substr"); return Err(()); }
+            let s = self.parse_primary()?;
+            if self.pos >= self.args.len() { self.missing_after(b"substr"); return Err(()); }
+            let pv = self.parse_primary()?;
+            if self.pos >= self.args.len() { self.missing_after(b"substr"); return Err(()); }
+            let lv = self.parse_primary()?;
+            let (Some(p), Some(l)) = (eval_int(pv.bytes()), eval_int(lv.bytes())) else {
+                self.nonint();
+                return Err(());
+            };
+            if p < 1 || l < 1 { return Ok(EVal::empty()); }
+            let start = (p - 1) as usize;
+            if start >= s.len { return Ok(EVal::empty()); }
+            let take = (l as usize).min(s.len - start);
+            return Ok(EVal::from_bytes(&s.bytes()[start..start + take]));
+        }
+        if tok == b"match" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"match"); return Err(()); }
+            let s = self.parse_primary()?;
+            if self.pos >= self.args.len() { self.missing_after(b"match"); return Err(()); }
+            let pat = self.parse_primary()?;
+            return self.expr_match(&s, &pat);
+        }
+        self.pos += 1;
+        Ok(EVal::from_bytes(tok))
+    }
+}
+
+fn cmd_expr(_shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut start = 1usize;
+    if cmd.argc > 1 && cmd.argv[1] == b"--" {
+        start = 2;
+    }
+    if start < cmd.argc && cmd.argv[start] == b"--help" {
+        puts(out, "usage: expr EXPRESSION\n  or:  expr OPTION\n");
+        return 0;
+    }
+    if start >= cmd.argc {
+        puts(out, "expr: missing operand\nTry 'expr --help' for more information.\n");
+        return 2;
+    }
+    let args = &cmd.argv[start..cmd.argc];
+    let mut p = ExprParser { args, pos: 0, out };
+    match p.parse_or() {
+        Ok(v) => {
+            if p.pos < args.len() {
+                let a = args[p.pos];
+                p.msg_arg(b"syntax error: unexpected argument '", a, b"'");
+                return 2;
+            }
+            out.write(v.bytes());
+            putc(out, b'\n');
+            if eval_truthy(&v) { 0 } else { 1 }
+        }
+        Err(()) => 2,
+    }
+}
+
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
@@ -12797,6 +13147,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("df", cmd_df),
     ("du", cmd_du),
     ("sleep", cmd_sleep),
+    ("expr", cmd_expr),
     ("mount", cmd_mount),
     ("umount", cmd_umount),
     ("nuomi", cmd_nuomi),
