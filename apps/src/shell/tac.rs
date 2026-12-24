@@ -167,7 +167,13 @@ fn tac_fd(fd: u64, len: usize, sep: &[u8], before: bool, out: &mut dyn Sink) -> 
                         Some(p) => {
                             if !copy_range(fd, p + k, region_end, out) { return false; }
                             region_end = p + k;
-                            if p == 0 { return true; }
+                            /* A separator at offset zero is the terminator of
+                             * a leading (possibly empty) record. In default
+                             * mode it belongs to that record and must be
+                             * copied after the records that follow it; the
+                             * old early return dropped it (e.g. "\na\n"
+                             * produced "a\n" instead of "a\n\n"). */
+                            if p == 0 { return copy_range(fd, 0, region_end, out); }
                             search_limit = p;
                         }
                         None => return copy_range(fd, 0, region_end, out),

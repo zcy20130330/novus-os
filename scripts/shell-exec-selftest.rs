@@ -7240,6 +7240,17 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("tac.help", "tac --help | head -1", 0, "Usage: tac [OPTION]... [FILE]...\n");
     h.expect("tac.version", "tac --version", 0, "tac (Novus OS nsh) 1.0\n");
     h.expect("tac.regex_unsupported", "printf 'a1b2' | tac -r -s '[0-9]'", 1, "tac: regular expression separators (-r) are not supported\n");
+    /* 577: a separator at offset zero belongs to a leading empty record and
+     * must not be dropped by the file/pread path (default mode). */
+    h.expect("tac577.setup", "printf '\\na\\n' > /tlead; printf '\\n\\n' > /tlead2; printf '\\na' > /tlead3; printf ',a,' > /tsep; printf '::a::' > /tsep2", 0, "");
+    h.expect_out("tac577.file_leading", "tac /tlead | od -An -tx1", " 61 0a 0a\n");
+    h.expect_out("tac577.file_leading_two", "tac /tlead2 | od -An -tx1", " 0a 0a\n");
+    h.expect_out("tac577.file_leading_no_trail", "tac /tlead3 | od -An -tx1", " 61 0a\n");
+    h.expect_out("tac577.file_sep_leading", "tac -s , /tsep | od -An -tx1", " 61 2c 2c\n");
+    h.expect_out("tac577.file_sep_multibyte_leading", "tac -s :: /tsep2 | od -An -tx1", " 61 3a 3a 3a 3a\n");
+    h.expect_out("tac577.file_multi_leading", "tac /tlead /tlead2 | od -An -tx1", " 61 0a 0a 0a 0a\n");
+    h.expect_out("tac577.stdin_leading", "cat /tlead | tac | od -An -tx1", " 61 0a 0a\n");
+    h.expect_out("tac577.stdin_sep_leading", "cat /tsep | tac -s , | od -An -tx1", " 61 2c 2c\n");
 
     /* ---- truncate: set/adjust sizes, create/no-create, reference ----- */
     h.expect("truncate.extend", "printf 'abcd' > /tr1; truncate -s 10 /tr1; wc -c < /tr1; cksum /tr1", 0, "10\n3303802166 10 /tr1\n");
