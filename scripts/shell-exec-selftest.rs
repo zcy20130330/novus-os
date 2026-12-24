@@ -1861,6 +1861,57 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep595.ef.bad.diag", "grep --exclude-from",
                  "grep: option '--exclude-from' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
     h.expect_rc("grep595.ef.bad.missing", "grep --exclude-from", 2);
+
+    /* grep -z/--null-data: NUL-terminated input records and output lines,
+     * group separators still end in newline, -l/-c keep newline, and
+     * trailing context after -m no longer highlights later matches. */
+    sys::vfs::put_file("/gz596.txt", b"a\0foo\0b\0x\0y\0foo\0z\0");
+    sys::vfs::put_file("/gz596b.txt", b"foo\0bar foo\0");
+    sys::vfs::put_file("/gz596mix.txt", b"foo\nbar\0x\nfoo\0");
+    sys::vfs::put_file("/gz596nonl.txt", b"foo\0bar");
+    sys::vfs::put_file("/gz596pat.txt", b"foo\n");
+    sys::vfs::put_file("/gm596.txt", b"foo\nx\nfoo\nb\n");
+    h.expect_out("grep596.z.basic", "grep -z foo /gz596.txt", "foo\0foo\0");
+    h.expect_out("grep596.z.long", "grep --null-data foo /gz596.txt", "foo\0foo\0");
+    h.expect_out("grep596.z.nH", "grep -z -n -H foo /gz596.txt /gz596b.txt",
+                 "/gz596.txt:2:foo\0/gz596.txt:6:foo\0/gz596b.txt:1:foo\0/gz596b.txt:2:bar foo\0");
+    h.expect_out("grep596.z.bnH", "grep -z -b -n -H foo /gz596.txt",
+                 "/gz596.txt:2:2:foo\0/gz596.txt:6:12:foo\0");
+    h.expect_out("grep596.z.ctx", "grep -z -C1 -n foo /gz596.txt",
+                 "1-a\x002:foo\x003-b\0--\n5-y\x006:foo\x007-z\0");
+    h.expect_out("grep596.z.gsep", "grep -z --group-separator=XX -C1 -n foo /gz596.txt",
+                 "1-a\x002:foo\x003-b\0XX\n5-y\x006:foo\x007-z\0");
+    h.expect_out("grep596.z.nogsep", "grep -z --no-group-separator -C1 -n foo /gz596.txt",
+                 "1-a\x002:foo\x003-b\x005-y\x006:foo\x007-z\0");
+    h.expect_out("grep596.z.ZHn", "grep -z -Z -H -n foo /gz596.txt",
+                 "/gz596.txt\x002:foo\0/gz596.txt\x006:foo\0");
+    h.expect_out("grep596.z.o", "grep -z -o foo /gz596.txt", "foo\0foo\0");
+    h.expect_out("grep596.z.color", "grep -z --color=always -n -H foo /gz596.txt",
+                 &format!("{cf}/gz596.txt{cr}{cs}:{cr}{cn}2{cr}{cs}:{cr}{cm}foo{cr}\0{cf}/gz596.txt{cr}{cs}:{cr}{cn}6{cr}{cs}:{cr}{cm}foo{cr}\0"));
+    h.expect_out("grep596.z.colorctx", "grep -z --color=always -C1 -n foo /gz596.txt",
+                 &format!("{cn}1{cr}{cs}-{cr}a\0{cn}2{cr}{cs}:{cr}{cm}foo{cr}\0{cn}3{cr}{cs}-{cr}b\0{cs}--{cr}\n{cn}5{cr}{cs}-{cr}y\0{cn}6{cr}{cs}:{cr}{cm}foo{cr}\0{cn}7{cr}{cs}-{cr}z\0"));
+    h.expect_out("grep596.z.c", "grep -z -c foo /gz596.txt", "2\n");
+    h.expect_out("grep596.z.l", "grep -z -l foo /gz596.txt /gz596b.txt", "/gz596.txt\n/gz596b.txt\n");
+    h.expect_out("grep596.z.L", "grep -z -L qqq /gz596.txt /gz596b.txt", "/gz596.txt\n/gz596b.txt\n");
+    h.expect_rc("grep596.z.L.rc", "grep -z -L qqq /gz596.txt /gz596b.txt", 1);
+    h.expect_out("grep596.z.v", "grep -z -v foo /gz596.txt", "a\0b\0x\0y\0z\0");
+    h.expect_out("grep596.z.mix", "grep -z foo /gz596mix.txt", "foo\nbar\0x\nfoo\0");
+    h.expect_out("grep596.z.mix.A1", "grep -z -H -A1 foo /gz596mix.txt",
+                 "/gz596mix.txt:foo\nbar\0/gz596mix.txt:x\nfoo\0");
+    h.expect_out("grep596.z.nonl", "grep -z foo /gz596mix.txt /gz596nonl.txt",
+                 "/gz596mix.txt:foo\nbar\0/gz596mix.txt:x\nfoo\0/gz596nonl.txt:foo\0");
+    h.expect_out("grep596.z.stdin", "printf 'foo\0bar' | grep -z foo", "foo\0");
+    h.expect_out("grep596.z.m1", "grep -z -m1 foo /gz596.txt", "foo\0");
+    h.expect_out("grep596.z.fpat", "grep -z -f /gz596pat.txt /gz596.txt", "foo\0foo\0");
+    h.expect_out("grep596.z.word", "grep -z -w foo /gz596b.txt", "foo\0bar foo\0");
+    h.expect_out("grep596.z.E", "grep -z -E 'f(o)+' /gz596.txt", "foo\0foo\0");
+    h.expect_out("grep596.z.label", "grep -z --label=MY -H -n foo < /gz596.txt",
+                 "MY:2:foo\0MY:6:foo\0");
+    h.expect_out("grep596.m1.ctx.nohl", "grep -C2 -m1 --color=always foo /gm596.txt",
+                 &format!("{cm}foo{cr}\nx\nfoo\n"));
+    h.expect_out("grep596.m1.ctx.plain", "grep -C2 -m1 foo /gm596.txt", "foo\nx\nfoo\n");
+    h.expect_out("grep596.m1.ctx.vcolor", "grep -C2 -m1 -v --color=always foo /gm596.txt",
+                 &format!("{cm}foo{cr}\nx\n{cm}foo{cr}\nb\n"));
 }
 
 /// Builtins over the in-memory VFS.

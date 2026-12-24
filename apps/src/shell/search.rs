@@ -43,6 +43,8 @@ struct GrepFlags {
     null_after_name: bool,
     /// Context group separator mode: 0 default `--`, 1 none, 2 custom.
     group_sep: u8,
+    /// `-z/--null-data`: input records and output line terminators are NUL.
+    null_data: bool,
 }
 
 impl GrepFlags {
@@ -409,7 +411,7 @@ fn ctx_emit(
     let sep = if selected { b':' } else { b'-' };
     emit_grep_prefix(label, flags, lineno, byte_off, sep, color, out);
     emit_highlight_line(line, pats, flags, color, out);
-    out.write(b"\n");
+    out.write(&[if flags.null_data { 0 } else { b'\n' }]);
     unsafe {
         (*c).last_printed = lineno;
         (*c).printed_any = true;
@@ -584,7 +586,7 @@ fn emit_span(
     } else {
         out.write(&line[s..e]);
     }
-    out.write(b"\n");
+    out.write(&[if flags.null_data { 0 } else { b'\n' }]);
 }
 
 fn emit_full_line(
@@ -599,7 +601,7 @@ fn emit_full_line(
     let color = grep_color_on(flags, out);
     emit_grep_prefix(label, flags, lineno, byte_off, b':', color, out);
     emit_highlight_line(line, pats, flags, color, out);
-    out.write(b"\n");
+    out.write(&[if flags.null_data { 0 } else { b'\n' }]);
 }
 
 /// Process one complete line. Returns true when `-m` reached its cap.
@@ -628,7 +630,11 @@ fn grep_line(
         if unsafe { (*c).stop_after_ctx } {
             let left = unsafe { (*c).after_left };
             if left > 0 {
-                ctx_emit(line, lineno, byte_off, label, flags, false, pats, out);
+                /* GNU grep prints trailing context after -m hit its cap
+                 * without match highlighting in normal mode; with -v the
+                 * trailing context is still scanned and highlighted. */
+                let ctx_pats: &[&[u8]] = if flags.invert { pats } else { &[] };
+                ctx_emit(line, lineno, byte_off, label, flags, false, ctx_pats, out);
                 unsafe { (*c).after_left = left - 1; }
                 return left == 1;
             }
@@ -723,8 +729,9 @@ fn grep_bytes(
     out: &mut dyn Sink,
 ) -> Result<bool, ()> {
     let lp = grep_line_ptr();
+    let rec_sep = if flags.null_data { 0 } else { b'\n' };
     for &b in data {
-        if b == b'\n' {
+        if b == rec_sep {
             let line = unsafe { core::slice::from_raw_parts(lp, *len) };
             let stop = grep_line(line, pats, flags, *lineno, *line_off, label, any, count, out);
             *line_off += *len as u64 + 1;
@@ -1414,6 +1421,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b"recursive" | b"dereference-recursive" => flags.recursive = true,
                 b"byte-offset" => flags.byte_offset = true,
                 b"null" => flags.null_after_name = true,
+                b"null-data" => flags.null_data = true,
                 b"group-separator" => {
                     let val = match eq {
                         Some(v) => v,
@@ -1637,6 +1645,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'i' => flags.insensitive = true,
                 b'b' => flags.byte_offset = true,
                 b'Z' => flags.null_after_name = true,
+                b'z' => flags.null_data = true,
                 b'n' => flags.number = true,
                 b'c' => flags.count = true,
                 b'v' => flags.invert = true,
