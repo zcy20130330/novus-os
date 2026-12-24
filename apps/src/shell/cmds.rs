@@ -212,6 +212,7 @@ struct LsOpts<'a> {
     one: bool,
     reverse: bool,
     classify: bool,
+    inode: bool,
     dirs_first: bool,
     sort_size: bool,
     sort_ext: bool,
@@ -294,6 +295,60 @@ fn ls_item_size(abs: &[u8], name: &[u8], need_size: bool) -> u64 {
     fs::stat(to_str(&full[..fl])).map(|s| s.size as u64).unwrap_or(0)
 }
 
+fn ls_dec_digits(mut v: u64) -> usize {
+    let mut d = 1usize;
+    while v >= 10 { v /= 10; d += 1; }
+    d
+}
+
+fn ls_put_ino(out: &mut dyn Sink, ino: u64, width: usize) {
+    let d = ls_dec_digits(ino);
+    for _ in d..width {
+        putc(out, b' ');
+    }
+    put_dec(out, ino);
+}
+
+/// Find the inode of a normalized absolute path by reading its parent
+/// directory entry (SYS_STAT has no inode field). Falls back to 0 when the
+/// backend does not report it.
+fn ls_lookup_ino(abs: &[u8]) -> u64 {
+    if abs.is_empty() { return 0; }
+    let (parent, leaf): (&[u8], &[u8]) = if abs == b"/" {
+        (b"/", b".")
+    } else {
+        let mut sl = abs.len();
+        while sl > 0 && abs[sl - 1] != b'/' { sl -= 1; }
+        let plen = if sl <= 1 { 1 } else { sl - 1 };
+        (&abs[..plen], &abs[sl..])
+    };
+    let Some(fd) = fs::opendir(to_str(parent)) else { return 0; };
+    let mut ino = 0u64;
+    while let Some(Some(e)) = fs::readdir(fd) {
+        if e.name().as_bytes() == leaf {
+            ino = e.ino as u64;
+            break;
+        }
+    }
+    fs::close(fd);
+    ino
+}
+
+fn ls_visibility_ok(nb: &[u8], opts: &LsOpts) -> bool {
+    if nb.is_empty() || nb.len() > 64 {
+        return false;
+    }
+    if !opts.all {
+        if (nb == b"." || nb == b"..") && opts.almost_all {
+            return false;
+        }
+        if nb[0] == b'.' && !opts.almost_all {
+            return false;
+        }
+    }
+    !opts.hidden(nb)
+}
+
 fn ls_put_name(out: &mut dyn Sink, name: &[u8], mode: u16, opts: &LsOpts) {
     putb(out, name);
     if opts.classify && mode == fs::MODE_DIR {
@@ -320,6 +375,20 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
     let mut prev_size = 0u64;
     let mut have_prev = false;
     let mut any = false;
+    let mut ino_width = 1usize;
+    if opts.inode {
+        let mut max_ino = 0u64;
+        if let Some(fd) = fs::opendir(shown) {
+            while let Some(Some(e)) = fs::readdir(fd) {
+                let nb = e.name().as_bytes();
+                if ls_visibility_ok(nb, opts) && (e.ino as u64) > max_ino {
+                    max_ino = e.ino as u64;
+                }
+            }
+            fs::close(fd);
+        }
+        ino_width = ls_dec_digits(max_ino);
+    }
     loop {
         let fd = match fs::opendir(shown) {
             Some(fd) => fd,
@@ -335,22 +404,12 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
         let mut best_len = 0usize;
         let mut best_mode = 0u16;
         let mut best_size = 0u64;
+        let mut best_ino = 0u64;
         let mut found = false;
         while let Some(Some(e)) = fs::readdir(fd) {
             let nm = e.name();
             let nb = nm.as_bytes();
-            if nb.is_empty() || nb.len() > 64 {
-                continue;
-            }
-            if !opts.all {
-                if (nb == b"." || nb == b"..") && opts.almost_all {
-                    continue;
-                }
-                if nb[0] == b'.' && !opts.almost_all {
-                    continue;
-                }
-            }
-            if opts.hidden(nb) {
+            if !ls_visibility_ok(nb, opts) {
                 continue;
             }
             let sz = ls_item_size(abs, nb, opts.sort_size);
@@ -372,6 +431,7 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
                 best_len = nb.len();
                 best_mode = e.mode;
                 best_size = sz;
+                best_ino = e.ino as u64;
                 found = true;
             }
         }
@@ -381,6 +441,10 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
         }
         let nb = &best[..best_len];
         if opts.long {
+            if opts.inode {
+                ls_put_ino(out, best_ino, ino_width);
+                putc(out, b' ');
+            }
             putc(out, if best_mode == fs::MODE_DIR { b'd' } else { b'-' });
             putc(out, b' ');
             let mut full = [0u8; PATH_MAX];
@@ -393,6 +457,10 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
             ls_put_name(out, nb, best_mode, opts);
             putc(out, b'\n');
         } else if opts.one {
+            if opts.inode {
+                ls_put_ino(out, best_ino, ino_width);
+                putc(out, b' ');
+            }
             ls_put_name(out, nb, best_mode, opts);
             putc(out, b'\n');
         } else {
@@ -401,6 +469,10 @@ fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], opts: &LsOpts, status: &
              * (`a b \n`), and an empty directory printed a lone blank line. */
             if any {
                 putc(out, b' ');
+                putc(out, b' ');
+            }
+            if opts.inode {
+                ls_put_ino(out, best_ino, ino_width);
                 putc(out, b' ');
             }
             ls_put_name(out, nb, best_mode, opts);
@@ -554,7 +626,7 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOp
 fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut opts = LsOpts {
         all: false, almost_all: false, long: false, human: false, one: false, reverse: false,
-        classify: false, dirs_first: false, sort_size: false, sort_ext: false,
+        classify: false, inode: false, dirs_first: false, sort_size: false, sort_ext: false,
         hide: [&[]; 16], hide_n: 0, ignore: [&[]; 16], ignore_n: 0,
     };
     let mut recursive = false;
@@ -599,6 +671,10 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             if a == b"--classify" {
                 opts.classify = true;
+                continue;
+            }
+            if a == b"--inode" {
+                opts.inode = true;
                 continue;
             }
             if a == b"--group-directories-first" {
@@ -658,6 +734,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'r' => opts.reverse = true,
                     b'd' => list_dirs = true,
                     b'F' => opts.classify = true,
+                    b'i' => opts.inode = true,
                     b'S' => { opts.sort_size = true; opts.sort_ext = false; }
                     b'X' => { opts.sort_ext = true; opts.sort_size = false; }
                     _ => {
@@ -736,7 +813,12 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         ls_walk(out, ap, &abs[..n], paths[pi], &opts, 0, &mut status);
                     }
                 } else {
+                    let exp_ino = if opts.inode { ls_lookup_ino(&abs[..n]) } else { 0 };
                     if opts.long {
+                        if opts.inode {
+                            ls_put_ino(out, exp_ino, 1);
+                            putc(out, b' ');
+                        }
                         putc(out, if st.mode == fs::MODE_DIR { b'd' } else { b'-' });
                         putc(out, b' ');
                         put_size(out, st.size as u64, opts.human);
@@ -747,6 +829,10 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         }
                         putc(out, b'\n');
                         continue;
+                    }
+                    if opts.inode {
+                        ls_put_ino(out, exp_ino, 1);
+                        putc(out, b' ');
                     }
                     putb(out, paths[pi]);
                     if opts.classify && st.mode == fs::MODE_DIR {
@@ -10691,6 +10777,194 @@ fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     status
 }
 
+/// Options for `du`: `-a` list files, `-s` only each operand, `-c` grand
+/// total, `-b` apparent bytes, `-k`/default 1 KiB blocks, `-h` human units.
+#[derive(Clone, Copy)]
+struct DuOpts {
+    all: bool,
+    summary: bool,
+    total: bool,
+    human: bool,
+    bytes: bool,
+}
+
+/* Each file occupies at least one 1 KiB block in the block-counting modes,
+ * matching how `du` accounts disk usage per inode; `-b` reports apparent
+ * bytes instead. Both totals travel together so a directory sums the same
+ * units its children print. */
+fn du_print(out: &mut dyn Sink, bytes: u64, blocks: u64, path: &[u8], opts: DuOpts) {
+    if opts.human {
+        put_size(out, blocks.saturating_mul(1024), true);
+    } else if opts.bytes {
+        put_dec(out, bytes);
+    } else {
+        put_dec(out, blocks);
+    }
+    putc(out, b'\t');
+    out.write(path);
+    putc(out, b'\n');
+}
+
+fn du_blocks(bytes: u64) -> u64 {
+    if bytes == 0 { 0 } else { (bytes + 1023) / 1024 }
+}
+
+/// Sum a tree without keeping descriptors open across recursion (same
+/// one-entry-at-a-time walk as find/tree). Directories have no bytes of their
+/// own in this VFS, so only regular files contribute.
+fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
+           out: &mut dyn Sink, status: &mut i32) -> (u64, u64) {
+    let Some(st) = fs::stat(to_str(path)) else {
+        puts(out, "du: cannot access '");
+        out.write(disp);
+        puts(out, "': No such file or directory\n");
+        *status = 1;
+        return (0, 0);
+    };
+    if st.mode != fs::MODE_DIR {
+        let sz = st.size as u64;
+        let bl = du_blocks(sz);
+        if root || (opts.all && !opts.summary) {
+            du_print(out, sz, bl, disp, opts);
+        }
+        return (sz, bl);
+    }
+    let mut total = 0u64;
+    let mut total_blocks = 0u64;
+    let mut index = 0usize;
+    loop {
+        let entry = match dir_entry_at(to_str(path), index) {
+            DirPick::Entry(e) => e,
+            DirPick::End => break,
+            DirPick::Unopenable | DirPick::Unreadable => {
+                puts(out, "du: cannot read directory ");
+                out.write(disp);
+                putc(out, b'\n');
+                *status = 1;
+                break;
+            }
+        };
+        index += 1;
+        let name = &entry.name[..entry.name_len];
+        if name.is_empty() || name == b"." || name == b".." {
+            continue;
+        }
+        let mut cpath = [0u8; PATH_MAX];
+        let mut cdisp = [0u8; PATH_MAX];
+        let cl = join_path(path, name, &mut cpath);
+        let dl = join_path(disp, name, &mut cdisp);
+        if cl >= PATH_MAX - 1 || dl >= PATH_MAX - 1 {
+            puts(out, "du: path too long under ");
+            out.write(disp);
+            putc(out, b'\n');
+            *status = 1;
+            continue;
+        }
+        if entry.mode == fs::MODE_DIR {
+            let (b, u) = du_walk(&cpath[..cl], &cdisp[..dl], opts, false, out, status);
+            total += b;
+            total_blocks += u;
+        } else {
+            match fs::stat(to_str(&cpath[..cl])) {
+                Some(cs) => {
+                    let sz = cs.size as u64;
+                    let bl = du_blocks(sz);
+                    total += sz;
+                    total_blocks += bl;
+                    if opts.all && !opts.summary {
+                        du_print(out, sz, bl, &cdisp[..dl], opts);
+                    }
+                }
+                None => {
+                    puts(out, "du: cannot access '");
+                    out.write(&cdisp[..dl]);
+                    puts(out, "': No such file or directory\n");
+                    *status = 1;
+                }
+            }
+        }
+    }
+    if root || !opts.summary {
+        du_print(out, total, total_blocks, disp, opts);
+    }
+    (total, total_blocks)
+}
+
+fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut opts = DuOpts { all: false, summary: false, total: false, human: false, bytes: false };
+    let mut operands = 0usize;
+    let mut status = 0i32;
+    let mut grand = 0u64;
+    let mut grand_blocks = 0u64;
+    let mut end_opts = false;
+    if cmd.argc > 1 {
+        for i in 1..cmd.argc {
+            let raw = cmd.argv[i];
+            if !end_opts && raw == b"--" {
+                end_opts = true;
+                continue;
+            }
+            if !end_opts && raw.len() > 1 && raw[0] == b'-' {
+                if raw.starts_with(b"--") {
+                    match raw {
+                        b"--all" => opts.all = true,
+                        b"--summarize" => opts.summary = true,
+                        b"--total" => opts.total = true,
+                        b"--human-readable" => opts.human = true,
+                        b"--bytes" => opts.bytes = true,
+                        b"--block-size=1024" | b"--block-size=1K" | b"--block-size=1k" => {}
+                        _ => {
+                            puts(out, "du: unrecognized option '");
+                            out.write(raw);
+                            puts(out, "'\nTry 'du --help' for more information.\n");
+                            return 1;
+                        }
+                    }
+                    continue;
+                }
+                for &c in &raw[1..] {
+                    match c {
+                        b'a' => opts.all = true,
+                        b's' => opts.summary = true,
+                        b'c' => opts.total = true,
+                        b'h' => opts.human = true,
+                        b'b' => opts.bytes = true,
+                        b'k' => {}
+                        _ => {
+                            puts(out, "du: invalid option -- '");
+                            putc(out, c);
+                            puts(out, "'\nTry 'du --help' for more information.\n");
+                            return 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            operands += 1;
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(raw, &mut abs);
+            if n == 0 {
+                puts(out, "du: path too long\n");
+                status = 1;
+                continue;
+            }
+            let (b, u) = du_walk(&abs[..n], raw, opts, true, out, &mut status);
+            grand += b;
+            grand_blocks += u;
+        }
+    }
+    if operands == 0 {
+        let (b, u) = du_walk(b".", b".", opts, true, out, &mut status);
+        grand += b;
+        grand_blocks += u;
+        operands = 1;
+    }
+    if opts.total && operands > 0 {
+        du_print(out, grand, grand_blocks, b"total", opts);
+    }
+    status
+}
+
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
@@ -12298,6 +12572,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("unalias", cmd_unalias),
     ("drives", cmd_drives),
     ("df", cmd_df),
+    ("du", cmd_du),
     ("mount", cmd_mount),
     ("umount", cmd_umount),
     ("nuomi", cmd_nuomi),

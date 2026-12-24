@@ -1409,6 +1409,7 @@ fn main() {
     test_shell_posix_610_ls(&mut h);
     test_shell_posix_611_env_posix(&mut h);
     test_shell_posix_612_coreutils_find_size(&mut h);
+    test_shell_posix_613_ls_inode_find_exec(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12450,7 +12451,7 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
     h.expect_out("find612.not", "cd /u612; find . -type f -not -size +3c | sort",
         "./a\n");
     h.expect_out("find612.bad", "find . -type f -size x; echo rc=$?",
-        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [{!|-not} PREDICATE]\nrc=2\n");
+        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\nrc=2\n");
     /* mktemp: unique names, creation, template/suffix/dir options. */
     h.expect_out("mk612.unique_form", "mktemp -u /u612/fooXXXX | sed 's#^/u612/foo....$#OK#'", "OK\n");
     h.expect_out("mk612.create_file", "f=$(mktemp -p /u612); echo $f | sed 's#^/u612/tmp...........$#OK#'; test -f \"$f\"; rm -f \"$f\"; echo $?",
@@ -12462,6 +12463,64 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
         "mktemp: too few X's in template 'XX'\nrc=1\n");
     h.expect_out("mk612.quiet_fail", "mktemp -q -p /u612/nope xXXX; echo rc=$?", "rc=1\n");
     h.expect_out("mk612.tmpdir", "TMPDIR=/u612 mktemp -u -t relXXXX | sed 's#^/u612/rel....$#OK#'", "OK\n");
+    h.sh = Shell::new(0);
+}
+
+
+
+fn test_shell_posix_613_ls_inode_find_exec(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect_rc("ls613.setup",
+        "mkdir -p /u613/i/d /u613/t/sub '/u613/t/a b' /u613/m /u613/du/sub /u613/du/empty; touch /u613/i/a /u613/i/b /u613/i/longname /u613/t/a.txt /u613/t/b.txt /u613/t/sub/z '/u613/t/a b/c d.txt' /u613/m/1 /u613/m/2 /u613/m/3 /u613/m/4 /u613/m/5 /u613/m/6 /u613/m/7 /u613/m/8 /u613/m/9 /u613/m/10; printf 12345 > /u613/du/a; printf abc > /u613/du/sub/b; printf xyz > /u613/du/c", 0);
+    /* ls -i / --inode prints the inode ahead of the name in single-column
+     * and long formats, and for explicit operands uses the parent lookup. */
+    h.expect_out("ls613.i1", "cd /u613; ls -i1 i | sed 's/^ *[0-9][0-9]* /INO /'",
+        "INO a\nINO b\nINO d\nINO longname\n");
+    h.expect_out("ls613.i_longopt", "cd /u613; ls --inode -1 i | sed 's/^ *[0-9][0-9]* /INO /'",
+        "INO a\nINO b\nINO d\nINO longname\n");
+    h.expect_out("ls613.i_long", "cd /u613; ls -il i | sed 's/^ *[0-9][0-9]* /INO /'",
+        "INO - 0 a\nINO - 0 b\nINO d 0 d\nINO - 0 longname\n");
+    h.expect_out("ls613.i_d", "cd /u613; ls -id i i/a | sed 's/^ *[0-9][0-9]* /INO /'",
+        "INO i\nINO i/a\n");
+    h.expect_out("ls613.i_file", "cd /u613; ls -i i/a | sed 's/^ *[0-9][0-9]* /INO /'", "INO i/a\n");
+    h.expect_out("ls613.i_width", "cd /u613; ls -i1 i | awk '{print $1}' | sort -n | tr '\n' ' ' | sed 's/ *$//' | wc -w", "4\n");
+    /* find -exec: ... \\; runs once per match, suppresses the default print
+     * unless -print is also given, and keeps print/exec in command order. */
+    h.expect_out("find613.exec_f", "cd /u613/t; find . -type f -exec echo F {} \\; | sort",
+        "F ./a b/c d.txt\nF ./a.txt\nF ./b.txt\nF ./sub/z\n");
+    h.expect_out("find613.exec_d", "cd /u613/t; find . -type d -exec echo D {} \\; | sort",
+        "D .\nD ./a b\nD ./sub\n");
+    h.expect_out("find613.exec_subst", "cd /u613/t; find . -name a.txt -exec echo P{}Q \\;", "P./a.txtQ\n");
+    h.expect_out("find613.exec_quote_space", "cd /u613/t; find . -name 'c d.txt' -exec test -f {} \\; ; echo rc=$?", "rc=0\n");
+    h.expect_out("find613.exec_print_before", "cd /u613/t; find . -name a.txt -print -exec echo Z {} \\;",
+        "./a.txt\nZ ./a.txt\n");
+    h.expect_out("find613.exec_print_after", "cd /u613/t; find . -name a.txt -exec echo Z {} \\; -print",
+        "Z ./a.txt\n./a.txt\n");
+    h.expect_out("find613.exec_fail", "cd /u613/t; find . -name a.txt -exec test -d {} \\; ; echo rc=$?", "rc=1\n");
+    h.expect_out("find613.exec_maxdepth0", "cd /u613/t; find . -maxdepth 0 -exec echo top {} \\;", "top .\n");
+    h.expect_out("find613.exec_plus", "cd /u613; find m -type f -exec echo X {} + | tr ' ' '\n' | sort | tr '\n' ','",
+        "X,X,m/1,m/10,m/2,m/3,m/4,m/5,m/6,m/7,m/8,m/9,");
+    h.expect_out("find613.exec_plus_space", "cd /u613/t; find . -name 'c d.txt' -exec test -f {} + ; echo rc=$?", "rc=0\n");
+    h.expect_out("find613.exec_missing", "find . -exec \\; | head -n 1", "find: missing argument to '-exec'\n");
+    /* du: per-inode 1 KiB block accounting, apparent bytes with -b,
+     * summary/total switches and the same one-entry-at-a-time walk. */
+    h.expect_out("du613.dir", "cd /u613; du du | sort", "0\tdu/empty\n1\tdu/sub\n3\tdu\n");
+    h.expect_out("du613.all", "cd /u613; du -a du | sort",
+        "0\tdu/empty\n1\tdu/a\n1\tdu/c\n1\tdu/sub\n1\tdu/sub/b\n3\tdu\n");
+    h.expect_out("du613.summary", "cd /u613; du -s du", "3\tdu\n");
+    h.expect_out("du613.bytes", "cd /u613; du -b -a du | sort",
+        "0\tdu/empty\n11\tdu\n3\tdu/c\n3\tdu/sub\n3\tdu/sub/b\n5\tdu/a\n");
+    h.expect_out("du613.human", "cd /u613; du -h du | sort", "0\tdu/empty\n1K\tdu/sub\n3K\tdu\n");
+    h.expect_out("du613.total", "cd /u613; du -c du/a du/c", "1\tdu/a\n1\tdu/c\n2\ttotal\n");
+    h.expect_out("du613.onefile", "cd /u613; du du/a", "1\tdu/a\n");
+    h.expect_out("du613.total_bytes", "cd /u613; du --total --bytes du/a du/c",
+        "5\tdu/a\n3\tdu/c\n8\ttotal\n");
+    h.expect_out("du613.longopt", "cd /u613; du --all du/sub | sort", "1\tdu/sub\n1\tdu/sub/b\n");
+    h.expect_out("du613.badopt", "du -q; echo rc=$?",
+        "du: invalid option -- 'q'\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("du613.missing", "du /u613/nope; echo rc=$?",
+        "du: cannot access '/u613/nope': No such file or directory\nrc=1\n");
     h.sh = Shell::new(0);
 }
 

@@ -2346,6 +2346,12 @@ struct FindOpts<'a> {
     mindepth: Option<usize>,
     maxdepth: Option<usize>,
     print0: bool,
+    print_explicit: bool,
+    print_early: bool,
+    exec_set: bool,
+    exec_plus: bool,
+    exec_argc: usize,
+    exec_argv: [&'a [u8]; MAX_ARGS],
 }
 
 /// True when `abs` names an empty file or a directory with no entries other
@@ -2370,8 +2376,183 @@ fn find_is_empty(abs: &[u8], mode: u16) -> bool {
     }
 }
 
+fn find_exec_plain(arg: &[u8]) -> bool {
+    !arg.is_empty() && arg.iter().all(|&c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, b'_' | b'/' | b'.' | b':' | b'=' | b'+' | b'-' | b',' | b'@' | b'%')
+    })
+}
+
+fn find_put_quoted(line: &mut [u8], n: &mut usize, arg: &[u8]) -> bool {
+    if find_exec_plain(arg) {
+        if *n + arg.len() > line.len() { return false; }
+        line[*n..*n + arg.len()].copy_from_slice(arg);
+        *n += arg.len();
+        return true;
+    }
+    let mut need = 2usize;
+    for &c in arg { need += if c == b'\'' { 4 } else { 1 }; }
+    if *n + need > line.len() { return false; }
+    line[*n] = b'\'';
+    *n += 1;
+    for &c in arg {
+        if c == b'\'' {
+            line[*n..*n + 4].copy_from_slice(b"'\\''");
+            *n += 4;
+        } else {
+            line[*n] = c;
+            *n += 1;
+        }
+    }
+    line[*n] = b'\'';
+    *n += 1;
+    true
+}
+
+fn find_exec_subst(arg: &[u8], disp: &[u8], buf: &mut [u8; PATH_MAX + 64]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < arg.len() {
+        if i + 1 < arg.len() && arg[i] == b'{' && arg[i + 1] == b'}' {
+            if n + disp.len() > buf.len() { return None; }
+            buf[n..n + disp.len()].copy_from_slice(disp);
+            n += disp.len();
+            i += 2;
+        } else {
+            if n >= buf.len() { return None; }
+            buf[n] = arg[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    Some(n)
+}
+
+struct FindExecState {
+    failed: bool,
+    batch_count: usize,
+    batch_len: usize,
+    batch: [u8; 2048],
+}
+
+fn find_exec_run_line(shell: &mut Shell, line: &[u8], state: &mut FindExecState,
+                      out: &mut dyn Sink, stdin: &mut Stdin) {
+    if line.is_empty() {
+        state.failed = true;
+        return;
+    }
+    let rc = shell.run_env_command(line, out, stdin);
+    if rc != 0 {
+        state.failed = true;
+    }
+}
+
+fn find_exec_one(opts: &FindOpts, disp: &[u8], shell: &mut Shell, state: &mut FindExecState,
+                 out: &mut dyn Sink, stdin: &mut Stdin) {
+    let mut line = [0u8; 2048];
+    let mut n = 0usize;
+    let mut ok = true;
+    for ai in 0..opts.exec_argc {
+        if ai > 0 {
+            if n >= line.len() { ok = false; break; }
+            line[n] = b' ';
+            n += 1;
+        }
+        let mut sub = [0u8; PATH_MAX + 64];
+        let Some(sl) = find_exec_subst(opts.exec_argv[ai], disp, &mut sub) else {
+            ok = false;
+            break;
+        };
+        if !find_put_quoted(&mut line, &mut n, &sub[..sl]) {
+            ok = false;
+            break;
+        }
+    }
+    if !ok {
+        out.write(b"find: -exec command too long\n");
+        state.failed = true;
+        return;
+    }
+    find_exec_run_line(shell, &line[..n], state, out, stdin);
+}
+
+fn find_exec_flush_plus(opts: &FindOpts, shell: &mut Shell, state: &mut FindExecState,
+                        out: &mut dyn Sink, stdin: &mut Stdin) {
+    if state.batch_count == 0 {
+        return;
+    }
+    let mut line = [0u8; 2048];
+    let mut n = 0usize;
+    let mut ok = true;
+    for ai in 0..opts.exec_argc {
+        let arg = opts.exec_argv[ai];
+        if ai > 0 {
+            if n >= line.len() { ok = false; break; }
+            line[n] = b' ';
+            n += 1;
+        }
+        if arg == b"{}" {
+            let mut pos = 0usize;
+            let mut first = true;
+            while pos < state.batch_len {
+                let mut end = pos;
+                while end < state.batch_len && state.batch[end] != 0 { end += 1; }
+                if !first {
+                    if n >= line.len() { ok = false; break; }
+                    line[n] = b' ';
+                    n += 1;
+                }
+                if !find_put_quoted(&mut line, &mut n, &state.batch[pos..end]) {
+                    ok = false;
+                    break;
+                }
+                first = false;
+                pos = end + 1;
+            }
+            if !ok { break; }
+        } else {
+            /* In the + form GNU replaces {} only as a standalone argument;
+             * ordinary arguments are passed through verbatim. */
+            if !find_put_quoted(&mut line, &mut n, arg) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if !ok {
+        out.write(b"find: -exec command too long\n");
+        state.failed = true;
+    } else {
+        find_exec_run_line(shell, &line[..n], state, out, stdin);
+    }
+    state.batch_count = 0;
+    state.batch_len = 0;
+}
+
+fn find_exec_add_batch(opts: &FindOpts, disp: &[u8], shell: &mut Shell,
+                       state: &mut FindExecState, out: &mut dyn Sink, stdin: &mut Stdin) {
+    if disp.len() + 1 > state.batch.len() {
+        state.failed = true;
+        return;
+    }
+    if state.batch_count >= 8 || state.batch_len + disp.len() + 1 > 1024 {
+        find_exec_flush_plus(opts, shell, state, out, stdin);
+    }
+    if state.batch_len + disp.len() + 1 > state.batch.len() {
+        state.failed = true;
+        return;
+    }
+    state.batch[state.batch_len..state.batch_len + disp.len()].copy_from_slice(disp);
+    state.batch_len += disp.len();
+    state.batch[state.batch_len] = 0;
+    state.batch_len += 1;
+    state.batch_count += 1;
+}
+
 impl FindOpts<'_> {
-    fn emit(&self, abs: &[u8], disp: &[u8], name: &[u8], mode: u16, depth: usize, out: &mut dyn Sink) {
+    fn emit(&self, abs: &[u8], disp: &[u8], name: &[u8], mode: u16, depth: usize,
+            shell: &mut Shell, state: &mut FindExecState,
+            out: &mut dyn Sink, stdin: &mut Stdin) {
         if let Some(max) = self.maxdepth {
             if depth > max {
                 return;
@@ -2422,8 +2603,26 @@ impl FindOpts<'_> {
                 return;
             }
         }
-        out.write(disp);
-        out.write(if self.print0 { b"\0" } else { b"\n" });
+        let emit_term = |out: &mut dyn Sink| {
+            out.write(disp);
+            out.write(if self.print0 { b"\0" } else { b"\n" });
+        };
+        if self.print_explicit && self.print_early {
+            emit_term(out);
+        }
+        if self.exec_set {
+            if self.exec_plus {
+                find_exec_add_batch(self, disp, shell, state, out, stdin);
+            } else {
+                find_exec_one(self, disp, shell, state, out, stdin);
+            }
+            if self.print_explicit && !self.print_early {
+                emit_term(out);
+            }
+        } else if !self.print_explicit {
+            /* No action predicate: printing the path is find's default. */
+            emit_term(out);
+        }
     }
 
     /// Whether the walk may still descend below `depth`.
@@ -2457,9 +2656,12 @@ fn find_dir(
     name: &[u8],
     opts: &FindOpts,
     depth: usize,
+    shell: &mut Shell,
+    state: &mut FindExecState,
     out: &mut dyn Sink,
+    stdin: &mut Stdin,
 ) -> bool {
-    opts.emit(path, disp, name, fs::MODE_DIR, depth, out);
+    opts.emit(path, disp, name, fs::MODE_DIR, depth, shell, state, out, stdin);
     if !opts.descends(depth) {
         return true;
     }
@@ -2513,9 +2715,11 @@ fn find_dir(
         }
         cdisp[dstart..dend].copy_from_slice(name);
         if entry.mode == fs::MODE_DIR {
-            ok &= find_dir(&child[..end], &cdisp[..dend], name, opts, depth + 1, out);
+            ok &= find_dir(&child[..end], &cdisp[..dend], name, opts, depth + 1,
+                           shell, state, out, stdin);
         } else {
-            opts.emit(&child[..end], &cdisp[..dend], name, entry.mode, depth + 1, out);
+            opts.emit(&child[..end], &cdisp[..dend], name, entry.mode, depth + 1,
+                      shell, state, out, stdin);
         }
     }
     ok
@@ -2578,7 +2782,7 @@ fn parse_find_size(b: &[u8]) -> Option<(u8, u64, u64)> {
     Some((cmp, v, unit))
 }
 
-pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
+pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Three shapes are accepted, the first two because they are what people
      * type out of muscle memory from GNU find:
      *
@@ -2592,7 +2796,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      * Predicates and the starting path may appear in any order, `--` ends the
      * predicates, and an unknown predicate is an error instead of a pattern
      * that matches nothing. */
-    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [{!|-not} PREDICATE]\n";
+    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n";
     let mut start: Option<&[u8]> = None;
     let mut pattern: Option<&[u8]> = None;
     let mut insensitive = false;
@@ -2612,6 +2816,12 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
     let mut size_unit = 512u64;
     let mut size_cmp = 0u8;
     let mut size_invert = false;
+    let mut print_explicit = false;
+    let mut print_early = false;
+    let mut exec_set = false;
+    let mut exec_plus = false;
+    let mut exec_argc = 0usize;
+    let mut exec_argv: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut negate = false;
     let mut k = 1usize;
     let mut operands_only = false;
@@ -2735,8 +2945,46 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
                 /* `-print` is the default action of GNU find; accepting it keeps
                  * the common `find . -type f -print` from failing. `-print0`
                  * switches the terminator to NUL for xargs -0 pipelines. */
-                b"-print" => {}
-                b"-print0" => print0 = true,
+                b"-exec" => {
+                    let start_idx = k;
+                    let mut j = k;
+                    let mut term_found = false;
+                    let mut plus = false;
+                    while j < cmd.argc {
+                        if cmd.argv[j] == b";" {
+                            term_found = true;
+                            break;
+                        }
+                        if cmd.argv[j] == b"+" {
+                            term_found = true;
+                            plus = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !term_found || j == start_idx {
+                        out.write(b"find: missing argument to '-exec'\n");
+                        out.write(USAGE);
+                        return 2;
+                    }
+                    exec_set = true;
+                    exec_plus = plus;
+                    exec_argc = j - start_idx;
+                    if exec_argc > MAX_ARGS { exec_argc = MAX_ARGS; }
+                    for ai in 0..exec_argc {
+                        exec_argv[ai] = cmd.argv[start_idx + ai];
+                    }
+                    k = j + 1;
+                }
+                b"-print" => {
+                    if !exec_set && !print_explicit { print_early = true; }
+                    print_explicit = true;
+                }
+                b"-print0" => {
+                    if !exec_set && !print_explicit { print_early = true; }
+                    print_explicit = true;
+                    print0 = true;
+                }
                 _ => {
                     out.write(b"find: unknown predicate '");
                     out.write(a);
@@ -2777,15 +3025,20 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
         empty, empty_invert,
         size_set, size_n, size_unit, size_cmp, size_invert,
         mindepth, maxdepth, print0,
+        print_explicit, print_early, exec_set, exec_plus, exec_argc, exec_argv,
     };
+    let mut exec_state = FindExecState { failed: false, batch_count: 0, batch_len: 0, batch: [0u8; 2048] };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers
      * whether that one name matches. The walker only knows how to open
      * directories, so a regular file used to come back as "cannot open" with
      * status 1, which reads as a broken file system rather than a filter that
      * did not match. */
     if st.mode != fs::MODE_DIR {
-        opts.emit(path, start, name, st.mode, 0, out);
-        return 0;
+        opts.emit(path, start, name, st.mode, 0, shell, &mut exec_state, out, stdin);
+        find_exec_flush_plus(&opts, shell, &mut exec_state, out, stdin);
+        return if exec_state.failed { 1 } else { 0 };
     }
-    if find_dir(path, start, name, &opts, 0, out) { 0 } else { 1 }
+    let walk_ok = find_dir(path, start, name, &opts, 0, shell, &mut exec_state, out, stdin);
+    find_exec_flush_plus(&opts, shell, &mut exec_state, out, stdin);
+    if walk_ok && !exec_state.failed { 0 } else { 1 }
 }
