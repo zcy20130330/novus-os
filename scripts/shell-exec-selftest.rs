@@ -13080,5 +13080,103 @@ fn test_shell_posix_619_numfmt(h: &mut Harness) {
         "numfmt: invalid padding value\nrc=1\n");
     h.expect_out("numfmt619.help", "numfmt --help | head -n 1", "Usage: numfmt [OPTION]... [NUMBER]...\n");
     h.expect_out("numfmt619.version", "numfmt --version", "numfmt (Novus OS nsh) 1.0\n");
+
+    /* ---- batch 620: column ---- */
+    h.expect_out("column620.table_basic",
+        "printf 'a b\nlonger x\n' | column -t", "a       b\nlonger  x\n");
+    h.expect_out("column620.table_long_opt",
+        "printf 'a b\nlonger x\n' | column --table", "a       b\nlonger  x\n");
+    h.expect_out("column620.table_sep",
+        "printf 'a:b:c\nlonger:x:z\n' | column -t -s:", "a       b  c\nlonger  x  z\n");
+    h.expect_out("column620.table_sep_long_opt",
+        "printf 'a:b:c\nlonger:x:z\n' | column -t --separator=:", "a       b  c\nlonger  x  z\n");
+    h.expect_out("column620.table_empty_fields",
+        "printf 'a::b\nlong:c:d\n' | column -t -s:", "a        b\nlong  c  d\n");
+    h.expect_out("column620.table_outsep",
+        "printf 'a b\nlonger x\n' | column -t -o ' | '", "a      | b\nlonger | x\n");
+    h.expect_out("column620.table_outsep_long",
+        "printf 'a b\nlonger x\n' | column -t --output-separator='|'", "a     |b\nlonger|x\n");
+    h.expect_out("column620.table_ws_collapse",
+        "printf 'a  b\n c   d\n' | column -t", "a  b\nc  d\n");
+    h.expect_out("column620.table_tabs",
+        "printf 'a\tb\nlong\tx\n' | column -t", "a     b\nlong  x\n");
+    h.expect_out("column620.table_varying",
+        "printf 'one two three\nfour five\n' | column -t", "one   two   three\nfour  five\n");
+    h.expect_out("column620.fill_default",
+        "printf 'alpha\nbeta\ngamma\ndelta\n' | column", "alpha  beta   gamma  delta\n");
+    h.expect_out("column620.fill_width",
+        "printf '1\n2\n3\n4\n5\n' | column -c 12", "1  3  5\n2  4\n");
+    h.expect_out("column620.fill_rows",
+        "printf '1\n2\n3\n4\n5\n' | column -c 12 -x", "1  2  3  4\n5\n");
+    h.expect_out("column620.fill_fillrows_long",
+        "printf '1\n2\n3\n4\n5\n' | column -c 12 --fillrows", "1  2  3  4\n5\n");
+    h.expect_out("column620.flags_cluster",
+        "printf '1\n2\n3\n4\n5\n' | column -xc12", "1  2  3  4\n5\n");
+    h.expect_out("column620.empty_input",
+        "printf '' | column -t; echo rc=$?", "rc=0\n");
+    h.expect_out("column620.version", "column --version", "column (Novus OS nsh) 1.0\n");
+    h.expect_out("column620.help", "column --help | head -n 1", "Usage: column [OPTION]... [FILE]...\n");
+    h.expect_out("column620.bad_long", "column --bad; echo rc=$?",
+        "column: unrecognized option '--bad'\nrc=1\n");
+    h.expect_out("column620.bad_short", "column -q; echo rc=$?",
+        "column: invalid option -- 'q'\nrc=1\n");
+    h.expect_out("column620.bad_width_zero", "column -c 0; echo rc=$?",
+        "column: invalid output width value\nrc=1\n");
+    h.expect_out("column620.bad_width_alpha", "column -c abc; echo rc=$?",
+        "column: invalid output width value\nrc=1\n");
+    h.expect_out("column620.empty_sep", "printf 'x\n' | column -t -s ''; echo rc=$?",
+        "column: separator cannot be empty\nrc=1\n");
+    h.expect_out("column620.missing_arg", "column -c; echo rc=$?",
+        "column: option requires an argument: '-c'\nrc=1\n");
+
+    /* ---- batch 620: numfmt GNU rounding/padding fixes ---- */
+    h.expect_out("numfmt620.auto_pad_leading",
+        "printf ' 999999\n' | numfmt --to=si", "   1.0M\n");
+    h.expect_out("numfmt620.auto_pad_negative",
+        "printf '  -9994\n' | numfmt --to=si", "   -10K\n");
+    h.expect_out("numfmt620.auto_pad_field",
+        "printf 'x 999999 y\n' | numfmt --to=si --field=2", "x   1.0M y\n");
+    h.expect_out("numfmt620.auto_pad_field_multi_ws",
+        "printf 'x  999999  y\n' | numfmt --to=si --field=2", "x    1.0M  y\n");
+    h.expect_out("numfmt620.no_auto_pad_at_start",
+        "printf '999999 x\n' | numfmt --to=si", "1.0M x\n");
+    h.expect_out("numfmt620.explicit_padding_field",
+        "printf 'x   1500 y\n' | numfmt --to=si --field=2 --padding=8", "x     1.5K y\n");
+    h.expect_out("numfmt620.explicit_padding_left",
+        "printf 'x   1500 y\n' | numfmt --to=si --field=2 --padding=-8", "x 1.5K     y\n");
+    h.expect_out("numfmt620.explicit_padding_line_lead",
+        "printf '  1500\n' | numfmt --to=si --padding=10", "      1.5K\n");
+    h.expect_out("numfmt620.neg_zero_tenths",
+        "printf -- '-0.4\n' | numfmt --to=si", "-0\n");
+    h.expect_out("numfmt620.neg_zero_down",
+        "printf -- '-0.04\n' | numfmt --to=si --round=down", "-0\n");
+    h.expect_out("numfmt620.neg_zero_up",
+        "printf -- '-0.04\n' | numfmt --to=si --round=up", "0\n");
+    h.expect_out("numfmt620.neg_zero_nearest",
+        "printf -- '-0.04\n' | numfmt --to=si --round=nearest", "0\n");
+    h.expect_out("numfmt620.neg_zero_to_unit",
+        "printf -- '-1\n' | numfmt --to=si --to-unit=1000", "-0\n");
+    h.expect_out("numfmt620.to_none_keeps_precision",
+        "printf '1234.567890\n' | numfmt --to=none", "1234.567890\n");
+    h.expect_out("numfmt620.to_none_trailing_zero",
+        "printf '1.50\n' | numfmt --to=none", "1.50\n");
+    h.expect_out("numfmt620.to_none_half",
+        "printf '0.50\n' | numfmt --to=none", "0.50\n");
+    h.expect_out("numfmt620.from_si_rounds_fraction",
+        "printf '1.2345K\n' | numfmt --from=si", "1235\n");
+    h.expect_out("numfmt620.from_si_towards_zero",
+        "printf '1.2345K\n' | numfmt --from=si --round=towards-zero", "1234\n");
+    h.expect_out("numfmt620.from_iec_nearest",
+        "printf '1.2345K\n' | numfmt --from=iec --round=nearest", "1264\n");
+    h.expect_out("numfmt620.from_iec_from_zero",
+        "printf '1.2345K\n' | numfmt --from=iec", "1265\n");
+    h.expect_out("numfmt620.to_unit_precision",
+        "printf '1.5\n1500\n1500.0\n' | numfmt --to=none --to-unit=1000", "0.1\n2\n1.5\n");
+    h.expect_out("numfmt620.from_prefix_to_unit",
+        "printf '1.50K\n' | numfmt --from=si --to=none --to-unit=1000", "2\n");
+    h.expect_out("numfmt620.round_carry_prefix",
+        "printf '9994\n999499\n12.50\n' | numfmt --to=si", "10K\n1.0M\n13\n");
+    h.expect_out("numfmt620.from_si_negative_zero",
+        "printf -- '-0.0001K\n' | numfmt --from=si --round=towards-zero", "0\n");
     h.sh = Shell::new(0);
 }

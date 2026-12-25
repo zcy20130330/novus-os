@@ -214,8 +214,8 @@ impl NumBuf {
 }
 
 /* Format a value scaled to 10^-p units with exactly p decimal places. */
-fn format_fixed(out: &mut dyn Sink, rounded: i128, p: u32, grouping: bool, suffix: &[u8], pad: i32) {
-    let neg = rounded < 0;
+fn format_fixed(out: &mut dyn Sink, rounded: i128, p: u32, grouping: bool, suffix: &[u8], pad: i32, force_neg: bool) {
+    let neg = rounded < 0 || force_neg;
     let a = if neg { -rounded } else { rounded };
     let div: i128 = if p == 0 { 1 } else if p == 1 { 10 } else if p == 2 { 100 } else if p == 3 { 1000 } else if p == 4 { 10000 } else if p == 5 { 100000 } else { 1000000 };
     let ip = (a / div) as u128;
@@ -250,7 +250,7 @@ fn format_fixed(out: &mut dyn Sink, rounded: i128, p: u32, grouping: bool, suffi
     }
     let mut body = [0u8; 128];
     let mut bl = 0usize;
-    if neg && (a != 0) { body[bl] = b'-'; bl += 1; }
+    if neg { body[bl] = b'-'; bl += 1; }
     let mut i = 0usize;
     while i < ipbuf.len { body[bl] = ipbuf.buf[i]; bl += 1; i += 1; }
     if fn_ > 0 {
@@ -315,6 +315,7 @@ fn parse_suffix_unit(tok: &[u8], mode: UnitMode) -> Option<(usize, usize)> {
 struct Parsed {
     micro: i128,
     frac_digits: u32,
+    had_prefix: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -399,7 +400,7 @@ fn parse_number(tok0: &[u8], o: &Opts) -> Result<Parsed, NumErr> {
         };
     }
     if neg { micro = -micro; }
-    Ok(Parsed { micro, frac_digits: written_frac })
+    Ok(Parsed { micro, frac_digits: written_frac, had_prefix: pidx > 0 })
 }
 
 fn report_err(out: &mut dyn Sink, tok: &[u8], e: NumErr, warn: bool) {
@@ -412,10 +413,16 @@ fn report_err(out: &mut dyn Sink, tok: &[u8], e: NumErr, warn: bool) {
     }
 }
 
-fn handle_field(field: &[u8], o: &mut Opts, out: &mut dyn Sink) -> bool {
+fn pad_leading(out: &mut dyn Sink, auto_width: usize, field_len: usize) {
+    let mut n = auto_width.saturating_sub(field_len);
+    while n > 0 { out.write(b" "); n -= 1; }
+}
+
+fn handle_field(field: &[u8], o: &mut Opts, out: &mut dyn Sink, auto_width: usize) -> bool {
     match parse_number(field, o) {
-        Ok(p) => { emit_converted(out, &p, o); true }
+        Ok(p) => { emit_converted(out, &p, o, auto_width); true }
         Err(e) => {
+            if o.invalid != InvalidMode::Abort { pad_leading(out, auto_width, field.len()); }
             match o.invalid {
                 InvalidMode::Abort => {
                     report_err(out, field, e, false);
@@ -441,21 +448,42 @@ fn handle_field(field: &[u8], o: &mut Opts, out: &mut dyn Sink) -> bool {
     }
 }
 
-fn emit_converted(out: &mut dyn Sink, p: &Parsed, o: &Opts) {
-    let mut v = p.micro;
-    if o.to_unit != 1 {
-        v /= o.to_unit as i128;
-    }
+fn scaled_ge(v: i128, to_unit: u128, whole: u128) -> bool {
+    let a = v.unsigned_abs();
+    let rhs = match to_unit.checked_mul(whole).and_then(|x| x.checked_mul(SCALE as u128)) {
+        Some(x) => x,
+        None => return false,
+    };
+    a >= rhs
+}
+
+fn emit_converted(out: &mut dyn Sink, p: &Parsed, o: &Opts, auto_width: usize) {
+    let v = p.micro;
+    let pad = if o.padding != 0 {
+        o.padding
+    } else if auto_width > 0 && auto_width <= i32::MAX as usize {
+        auto_width as i32
+    } else {
+        0
+    };
     let eff_suffix = &o.suffix[..o.suffix_len];
     if o.to == UnitMode::None {
         if o.to_unit == 1 {
-            /* Preserve up to six fractional digits, trimming trailing zeros. */
+            if p.had_prefix {
+                /* Scaling by an input prefix (K/M/...) yields an integer
+                 * result in GNU numfmt; fractional remainders are rounded
+                 * with the requested mode. */
+                let rounded = round_div(v, SCALE, o.round);
+                format_fixed(out, rounded, 0, o.grouping, eff_suffix, pad, false);
+                return;
+            }
+            /* GNU numfmt keeps the precision written in the input for
+             * --to=none instead of trimming trailing fractional zeros. */
+            let p_count = p.frac_digits.min(6);
             let neg = v < 0;
             let a = if neg { -v } else { v };
             let ip = (a / SCALE) as u128;
-            let mut fp = (a % SCALE) as u128;
-            let mut p_count = 6u32;
-            while p_count > 0 && fp % 10 == 0 { fp /= 10; p_count -= 1; }
+            let mut fp = ((a % SCALE) as u128) / pow10(6 - p_count as usize) as u128;
             let mut nb = NumBuf::new();
             if neg && a != 0 { nb.push(b'-'); }
             if o.grouping && ip >= 1000 {
@@ -482,12 +510,12 @@ fn emit_converted(out: &mut dyn Sink, p: &Parsed, o: &Opts) {
             }
             let mut i = 0usize;
             while i < eff_suffix.len() { nb.push(eff_suffix[i]); i += 1; }
-            let w = (if o.padding < 0 { -o.padding } else { o.padding }) as usize;
+            let w = (if pad < 0 { -pad } else { pad }) as usize;
             let bl = nb.len;
-            if o.padding > 0 && bl < w {
+            if pad > 0 && bl < w {
                 let mut n = w - bl; while n > 0 { out.write(b" "); n -= 1; }
                 out.write(nb.as_slice());
-            } else if o.padding < 0 && bl < w {
+            } else if pad < 0 && bl < w {
                 out.write(nb.as_slice());
                 let mut n = w - bl; while n > 0 { out.write(b" "); n -= 1; }
             } else {
@@ -495,71 +523,70 @@ fn emit_converted(out: &mut dyn Sink, p: &Parsed, o: &Opts) {
             }
             return;
         }
-        /* --to-unit without scaling: keep the input's written precision. */
-        let prec = p.frac_digits.min(6);
-        let unit = pow10(6 - prec as usize);
-        let rounded = round_div(v, unit, o.round);
-        format_fixed(out, rounded, prec, o.grouping, eff_suffix, o.padding);
+        /* --to-unit without scaling: keep the input's written precision
+         * (unless an input prefix already folded the value into an integer). */
+        let prec = if p.had_prefix { 0 } else { p.frac_digits.min(6) };
+        let denom = (o.to_unit as i128).saturating_mul(SCALE);
+        let rounded = round_div(v.saturating_mul(pow10(prec as usize)), denom, o.round);
+        format_fixed(out, rounded, prec, o.grouping, eff_suffix, pad, v < 0 && rounded == 0);
         return;
     }
     let base_mode = if o.to == UnitMode::Si { UnitMode::Si } else if o.to == UnitMode::Iec { UnitMode::Iec } else { UnitMode::IecI };
     let base: u128 = if base_mode == UnitMode::Si { 1000 } else { 1024 };
+    let den0 = (o.to_unit as i128).saturating_mul(SCALE);
+    /* Pick the initial prefix from the unrounded scaled magnitude. */
     let mut idx = 0usize;
-    let av = if v < 0 { -v } else { v };
     while idx < 8 {
         let f = prefix_factor(base_mode, idx + 1).map(|(f, _)| f).unwrap_or(u128::MAX);
         if f == u128::MAX { break; }
-        if av >= (f as i128).saturating_mul(SCALE) { idx += 1; } else { break; }
-    }
-    if idx == 0 {
-        /* No scaling suffix: GNU numfmt prints an integer, round-half-even. */
-        let rounded = round_even(v, SCALE);
-        format_fixed(out, rounded, 0, o.grouping, eff_suffix, o.padding);
-        return;
+        if scaled_ge(v, o.to_unit, f) { idx += 1; } else { break; }
     }
     loop {
-        let (f, name) = prefix_factor(base_mode, idx).unwrap_or((1, b""));
-        let denom = (f as i128) * SCALE;
-        let scaled_tenths = div_tenths(v, denom, o.round);
-        let abs_t = if scaled_tenths < 0 { -scaled_tenths } else { scaled_tenths };
-        /* Values at or above 10 units are rendered without a decimal digit,
-         * and values that round up to the base pass to the next prefix. */
-        let rounded_units = if abs_t >= 100 {
-            div_tenths(v, denom, o.round) / 10
-        } else { 0 };
-        let bumped = if abs_t >= 100 {
-            let abs_u = if rounded_units < 0 { -rounded_units } else { rounded_units };
-            abs_u >= base as i128
-        } else {
-            abs_t >= (base as i128) * 10
-        };
-        if bumped && idx < 8 {
-            idx += 1;
-            continue;
+        let factor = prefix_factor(base_mode, idx).map(|(f, _)| f).unwrap_or(1);
+        let name = prefix_factor(base_mode, idx).map(|(_, n)| n).unwrap_or(b"");
+        let den = den0.saturating_mul(factor as i128);
+        if idx == 0 {
+            if scaled_ge(v, o.to_unit, 10) {
+                let units = round_div(v, den0, o.round);
+                let au = if units < 0 { -units } else { units };
+                if au >= base as i128 && idx < 8 { idx += 1; continue; }
+                format_fixed(out, units, 0, o.grouping, eff_suffix, pad, v < 0 && units == 0);
+            } else {
+                /* Below ten whole units GNU rounds to one decimal first and
+                 * then applies the final integer half-even rounding. */
+                let tenths = round_div(v.saturating_mul(10), den0, o.round);
+                let units = round_even(tenths, 10);
+                let au = if units < 0 { -units } else { units };
+                if au >= base as i128 && idx < 8 { idx += 1; continue; }
+                format_fixed(out, units, 0, o.grouping, eff_suffix, pad, v < 0 && units == 0 && tenths != 0);
+            }
+            return;
         }
+        if scaled_ge(v, o.to_unit, (factor as u128).saturating_mul(10)) {
+            let units = round_div(v, den, o.round);
+            let au = if units < 0 { -units } else { units };
+            if au >= base as i128 && idx < 8 { idx += 1; continue; }
+            let mut sfx = [0u8; 32];
+            let mut sl = 0usize;
+            for &c in name { sfx[sl] = c; sl += 1; }
+            for &c in eff_suffix { sfx[sl] = c; sl += 1; }
+            format_fixed(out, units, 0, false, &sfx[..sl], pad, v < 0 && units == 0);
+            return;
+        }
+        let tenths = round_div(v.saturating_mul(10), den, o.round);
+        let abs_t = if tenths < 0 { -tenths } else { tenths };
         let mut sfx = [0u8; 32];
         let mut sl = 0usize;
         for &c in name { sfx[sl] = c; sl += 1; }
         for &c in eff_suffix { sfx[sl] = c; sl += 1; }
         if abs_t >= 100 {
-            /* Reformat at integer precision with the requested round mode. */
-            let (f2, name2) = prefix_factor(base_mode, idx).unwrap_or((1, b""));
-            let denom2 = (f2 as i128) * SCALE;
-            let units = round_div_unit(v, denom2, o.round);
-            let mut sfx2 = [0u8; 32];
-            let mut sl2 = 0usize;
-            for &c in name2 { sfx2[sl2] = c; sl2 += 1; }
-            for &c in eff_suffix { sfx2[sl2] = c; sl2 += 1; }
-            format_fixed(out, units, 0, false, &sfx2[..sl2], o.padding);
+            let units = round_even(tenths, 10);
+            format_fixed(out, units, 0, false, &sfx[..sl], pad, v < 0 && units == 0);
         } else {
-            format_fixed(out, scaled_tenths, 1, false, &sfx[..sl], o.padding);
+            format_fixed(out, tenths, 1, false, &sfx[..sl], pad, false);
         }
         return;
     }
-}
-
-fn round_div_unit(v: i128, denom: i128, mode: RoundMode) -> i128 {
-    round_div(v, denom, mode)
 }
 
 fn pow10(n: usize) -> i128 {
@@ -570,10 +597,6 @@ fn pow10(n: usize) -> i128 {
 }
 
 /* Compute round(value * 10 / denom) with the requested rounding mode. */
-fn div_tenths(v: i128, denom: i128, mode: RoundMode) -> i128 {
-    round_div(v.saturating_mul(10), denom, mode)
-}
-
 fn process_item(line: &[u8], o: &mut Opts, out: &mut dyn Sink, terminated: bool) -> bool {
     if o.header_done < o.header {
         o.header_done += 1;
@@ -594,7 +617,7 @@ fn process_item(line: &[u8], o: &mut Opts, out: &mut dyn Sink, terminated: bool)
                 idx += 1;
                 let field = &line[st..i];
                 if field_selected(o, idx) {
-                    if !handle_field(field, o, out) { return false; }
+                    if !handle_field(field, o, out, 0) { return false; }
                 } else {
                     putb(out, field);
                 }
@@ -607,25 +630,37 @@ fn process_item(line: &[u8], o: &mut Opts, out: &mut dyn Sink, terminated: bool)
         let mut i = 0usize;
         let mut idx: u32 = 0;
         while i < line.len() {
-            if line[i] == b' ' || line[i] == b'\t' {
-                let st = i;
-                while i < line.len() && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
-                putb(out, &line[st..i]);
-                continue;
+            /* GNU numfmt treats the whitespace run before a selected field
+             * as part of that field: the converted value is right-aligned to
+             * the full field width (leading blanks included), not appended
+             * after the prefix verbatim. */
+            let ws_start = i;
+            while i < line.len() && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
+            if i >= line.len() {
+                putb(out, &line[ws_start..i]);
+                break;
             }
+            let lead = i - ws_start;
             let st = i;
             while i < line.len() && line[i] != b' ' && line[i] != b'\t' { i += 1; }
             idx += 1;
             let field = &line[st..i];
             if field_selected(o, idx) {
-                if !handle_field(field, o, out) { return false; }
+                if o.padding != 0 && lead > 0 && idx > 1 {
+                    /* Explicit --padding measures the converted token; GNU
+                     * keeps one separator blank before it and drops any
+                     * extra input whitespace. */
+                    out.write(b" ");
+                }
+                let auto_width = if o.padding == 0 && lead > 0 { lead + field.len() } else { 0 };
+                if !handle_field(field, o, out, auto_width) { return false; }
             } else {
-                putb(out, field);
+                putb(out, &line[ws_start..i]);
             }
         }
         /* An empty or whitespace-only line still has an (empty) first field. */
         if idx == 0 && field_selected(o, 1) {
-            if !handle_field(b"", o, out) { return false; }
+            if !handle_field(b"", o, out, 0) { return false; }
         }
     }
     if terminated { out.write(if o.zero_term { b"\0" } else { b"\n" }); }

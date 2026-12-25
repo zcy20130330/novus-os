@@ -35,6 +35,7 @@ mod seq;
 mod fmt;
 mod fold;
 mod expand;
+mod column;
 mod factor;
 mod numfmt;
 mod unexpand;
