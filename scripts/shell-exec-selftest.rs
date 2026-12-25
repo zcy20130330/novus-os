@@ -14009,5 +14009,143 @@ rc=0
     h.expect_out("npatch.bad_header", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf -- \"--- f\\n+++ f\\n@@ bad @@\\n\" > p; patch -i p; echo rc=$?", "patch: **** Only garbage was found in the patch input.\nrc=2\n");
     h.expect_out("npatch.help_line", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; patch --help | head -n 1", "Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n");
     h.expect_out("npatch.version", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; patch --version", "patch (Novus OS nsh) 1.0\n");
+
+    h.expect_out("nsync.noargs", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.file", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.dir", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync d; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.multiple", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync f d; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.missing", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync missing; echo rc=$?",
+        "sync: error opening 'missing': No such file or directory\nrc=1\n");
+    h.expect_out("nsync.mixed", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync f missing; echo rc=$?",
+        "sync: error opening 'missing': No such file or directory\nrc=1\n");
+    h.expect_out("nsync.data_noarg", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -d; echo rc=$?",
+        "sync: --data needs at least one argument\nrc=1\n");
+    h.expect_out("nsync.data_file", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -d f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.fs_noarg", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.fs_file", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -f f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.conflict_dash", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -d -f; echo rc=$?",
+        "sync: cannot specify both --data and --file-system\nrc=1\n");
+    h.expect_out("nsync.conflict_long", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --data --file-system; echo rc=$?",
+        "sync: cannot specify both --data and --file-system\nrc=1\n");
+    h.expect_out("nsync.conflict_cluster", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -df f; echo rc=$?",
+        "sync: cannot specify both --data and --file-system\nrc=1\n");
+    h.expect_out("nsync.data_needs_arg", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --data; echo rc=$?",
+        "sync: --data needs at least one argument\nrc=1\n");
+    h.expect_out("nsync.long_data", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --data f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.long_prefix", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --dat f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.long_fs_prefix", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --f f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.arg_data", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --data=x f; echo rc=$?",
+        "sync: option '--data' doesn't allow an argument\nTry 'sync --help' for more information.\nrc=1\n");
+    h.expect_out("nsync.arg_help", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --help=x; echo rc=$?",
+        "sync: option '--help' doesn't allow an argument\nTry 'sync --help' for more information.\nrc=1\n");
+    h.expect_out("nsync.bad_long", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --bad; echo rc=$?",
+        "sync: unrecognized option '--bad'\nTry 'sync --help' for more information.\nrc=1\n");
+    h.expect_out("nsync.bad_short", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -x; echo rc=$?",
+        "sync: invalid option -- 'x'\nTry 'sync --help' for more information.\nrc=1\n");
+    h.expect_out("nsync.dash_operand", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -; echo rc=$?",
+        "sync: error opening '-': No such file or directory\nrc=1\n");
+    h.expect_out("nsync.dashdash_dash", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -- -; echo rc=$?",
+        "sync: error opening '-': No such file or directory\nrc=1\n");
+    h.expect_out("nsync.dashdash_data_dash", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync -d -- -; echo rc=$?",
+        "sync: error opening '-': No such file or directory\nrc=1\n");
+    h.expect_out("nsync.dashdash_empty", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsync.opt_after", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync f --bad; echo rc=$?",
+        "sync: unrecognized option '--bad'\nTry 'sync --help' for more information.\nrc=1\n");
+    h.expect_out("nsync.help_line", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --help | head -n 1",
+        "Usage: sync [OPTION] [FILE]...\n");
+    h.expect_out("nsync.version", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --version",
+        "sync (Novus OS nsh) 1.0\n");
+    h.expect_out("narch.basic", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch; echo rc=$?",
+        "x86_64\nrc=0\n");
+    h.expect_out("narch.dashdash", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch --; echo rc=$?",
+        "x86_64\nrc=0\n");
+    h.expect_out("narch.extra", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch foo; echo rc=$?",
+        "arch: extra operand 'foo'\nTry 'arch --help' for more information.\nrc=1\n");
+    h.expect_out("narch.dash_operand", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch -; echo rc=$?",
+        "arch: extra operand '-'\nTry 'arch --help' for more information.\nrc=1\n");
+    h.expect_out("narch.dashdash_x", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch -- -x; echo rc=$?",
+        "arch: extra operand '-x'\nTry 'arch --help' for more information.\nrc=1\n");
+    h.expect_out("narch.bad_short", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch -x; echo rc=$?",
+        "arch: invalid option -- 'x'\nTry 'arch --help' for more information.\nrc=1\n");
+    h.expect_out("narch.bad_long", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch --bad; echo rc=$?",
+        "arch: unrecognized option '--bad'\nTry 'arch --help' for more information.\nrc=1\n");
+    h.expect_out("narch.arg_help", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch --help=x; echo rc=$?",
+        "arch: option '--help' doesn't allow an argument\nTry 'arch --help' for more information.\nrc=1\n");
+    h.expect_out("narch.help_after", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch foo --help | head -n 1",
+        "Usage: arch [OPTION]...\n");
+    h.expect_out("narch.help_line", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch --help | head -n 1",
+        "Usage: arch [OPTION]...\n");
+    h.expect_out("narch.version", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch --version",
+        "arch (Novus OS nsh) 1.0\n");
+    h.expect_out("nlogname.ok", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname; echo rc=$?",
+        "user\nrc=0\n");
+    h.expect_out("nlogname.extra", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname foo; echo rc=$?",
+        "logname: extra operand 'foo'\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("nlogname.dash", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname -; echo rc=$?",
+        "logname: extra operand '-'\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("nlogname.dashdash_x", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname -- -x; echo rc=$?",
+        "logname: extra operand '-x'\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("nlogname.bad_short", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname -x; echo rc=$?",
+        "logname: invalid option -- 'x'\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("nlogname.bad_long", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname --bad; echo rc=$?",
+        "logname: unrecognized option '--bad'\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("nlogname.arg_help", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname --help=x; echo rc=$?",
+        "logname: option '--help' doesn't allow an argument\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("nlogname.help_after", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname foo --help | head -n 1",
+        "Usage: logname [OPTION]\n");
+    h.expect_out("nlogname.help_line", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname --help | head -n 1",
+        "Usage: logname [OPTION]\n");
+    h.expect_out("nlogname.version", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname --version",
+        "logname (Novus OS nsh) 1.0\n");
+    h.expect_out("ngroups.noargs", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups; echo rc=$?",
+        "user\nrc=0\n");
+    h.expect_out("ngroups.user", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups user; echo rc=$?",
+        "user : user\nrc=0\n");
+    h.expect_out("ngroups.two_users", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups user user; echo rc=$?",
+        "user : user\nuser : user\nrc=0\n");
+    h.expect_out("ngroups.unknown", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups nosuch; echo rc=$?",
+        "groups: 'nosuch': no such user\nrc=1\n");
+    h.expect_out("ngroups.mixed", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups user nosuch; echo rc=$?",
+        "user : user\ngroups: 'nosuch': no such user\nrc=1\n");
+    h.expect_out("ngroups.dash", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups -; echo rc=$?",
+        "groups: '-': no such user\nrc=1\n");
+    h.expect_out("ngroups.dashdash_user", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups -- user; echo rc=$?",
+        "user : user\nrc=0\n");
+    h.expect_out("ngroups.bad_short", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups -x; echo rc=$?",
+        "groups: invalid option -- 'x'\nTry 'groups --help' for more information.\nrc=1\n");
+    h.expect_out("ngroups.bad_long", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups --bad; echo rc=$?",
+        "groups: unrecognized option '--bad'\nTry 'groups --help' for more information.\nrc=1\n");
+    h.expect_out("ngroups.arg_help", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups --help=x; echo rc=$?",
+        "groups: option '--help' doesn't allow an argument\nTry 'groups --help' for more information.\nrc=1\n");
+    h.expect_out("ngroups.help_after", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups user --help | head -n 1",
+        "Usage: groups [OPTION]... [USERNAME]...\n");
+    h.expect_out("ngroups.help_line", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups --help | head -n 1",
+        "Usage: groups [OPTION]... [USERNAME]...\n");
+    h.expect_out("ngroups.version", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups --version",
+        "groups (Novus OS nsh) 1.0\n");
+    h.expect_out("nsync.data_long_prefix", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; sync --d f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ngroups.dashdash_nosuch", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups -- nosuch; echo rc=$?",
+        "groups: 'nosuch': no such user\nrc=1\n");
+    h.expect_out("ngroups.empty_arg", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups \"\"; echo rc=$?",
+        "groups: '': no such user\nrc=1\n");
+    h.expect_out("narch.help_long_exact", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; arch --help | head -n 2",
+        "Usage: arch [OPTION]...\nPrint machine architecture.\n");
+    h.expect_out("nlogname.help_exact", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; logname --help | head -n 2",
+        "Usage: logname [OPTION]\nPrint the name of the current user.\n");
+    h.expect_out("ngroups.help_exact", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups --help | head -n 2",
+        "Usage: groups [OPTION]... [USERNAME]...\nPrint group memberships for each USERNAME or, if no USERNAME is specified, for\n");
+
     h.sh = Shell::new(0);
 }

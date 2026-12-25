@@ -41,6 +41,8 @@ mod printenv;
 mod b2sum;
 mod dd;
 mod patch;
+mod sync;
+mod ident;
 mod pr;
 mod diff;
 mod shred;
