@@ -40,6 +40,7 @@ mod pathchk;
 mod printenv;
 mod b2sum;
 mod dd;
+mod patch;
 mod pr;
 mod diff;
 mod shred;

@@ -44,6 +44,7 @@ use super::tsort::cmd_tsort;
 use super::fmt::cmd_fmt;
 use super::sum::cmd_sum;
 use super::fslink::{cmd_link, cmd_unlink};
+use super::patch::cmd_patch;
 use super::basenc::cmd_basenc;
 use super::pathchk::cmd_pathchk;
 use super::printenv::cmd_printenv;
@@ -13182,6 +13183,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("pr", cmd_pr),
     ("diff", cmd_diff),
     ("shred", cmd_shred),
+    ("patch", cmd_patch),
     ("factor", cmd_factor),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
