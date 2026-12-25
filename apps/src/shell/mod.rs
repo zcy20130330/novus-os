@@ -33,6 +33,8 @@ mod truncate;
 mod tsort;
 mod seq;
 mod fmt;
+mod sum;
+mod fslink;
 mod fold;
 mod expand;
 mod column;

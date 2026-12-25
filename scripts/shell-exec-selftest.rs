@@ -1418,6 +1418,7 @@ fn main() {
     test_shell_posix_617_cmp_shuf(&mut h);
     test_shell_posix_618_tsort_fmt(&mut h);
     test_shell_posix_622_fmt_gnu(&mut h);
+    test_shell_posix_623_sum_link_unlink(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -13009,6 +13010,131 @@ fn test_shell_posix_610_ls(h: &mut Harness) {
 
 
 /// Round 619: `factor` builtin.
+fn test_shell_posix_623_sum_link_unlink(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* sum: BSD/SysV checksums, block counts, name-printing rules, operands,
+     * diagnostics; link/unlink: POSIX single-name link/remove with GNU
+     * operand/option diagnostics and errno wording. */
+    h.expect_out("sum623.stdin_empty", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf '' | sum; echo rc=$?",
+        "00000     0\nrc=0\n");
+    h.expect_out("sum623.stdin_abc", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' | sum; echo rc=$?",
+        "16556     1\nrc=0\n");
+    h.expect_out("sum623.stdin_sysv", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' | sum -s; echo rc=$?",
+        "294 1\nrc=0\n");
+    h.expect_out("sum623.stdin_long_sysv", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' | sum --sysv; echo rc=$?",
+        "294 1\nrc=0\n");
+    h.expect_out("sum623.stdin_dash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' | sum -s -; echo rc=$?",
+        "294 1 -\nrc=0\n");
+    h.expect_out("sum623.opt_order", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' | sum -rs; printf 'abc' | sum -sr",
+        "294 1\n16556     1\n");
+    h.expect_out("sum623.sysv_empty_stdin", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf '' | sum -s; echo rc=$?",
+        "0 0\nrc=0\n");
+    h.expect_out("sum623.file_bsd_single", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' > a3; sum a3; echo rc=$?",
+        "16556     1\nrc=0\n");
+    h.expect_out("sum623.file_bsd_multi", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'a' > a1; printf 'abc' > a3; sum a1 a3; echo rc=$?",
+        "00097     1 a1\n16556     1 a3\nrc=0\n");
+    h.expect_out("sum623.file_sysv_single", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' > a3; sum -s a3; echo rc=$?",
+        "294 1 a3\nrc=0\n");
+    h.expect_out("sum623.file_sysv_multi", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'a' > a1; printf 'abc' > a3; sum -s a1 a3; echo rc=$?",
+        "97 1 a1\n294 1 a3\nrc=0\n");
+    h.expect_out("sum623.blk1023", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf '%01023d' 0 > z; sum z; sum -s z",
+        "65127     1\n49104 2 z\n");
+    h.expect_out("sum623.blk1024", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf '%01024d' 0 > z; sum z; sum -s z",
+        "65379     1\n49152 2 z\n");
+    h.expect_out("sum623.blk1025", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf '%01025d' 0 > z; sum z; sum -s z",
+        "65505     2\n49200 3 z\n");
+    h.expect_out("sum623.err_missing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; sum nope; echo rc=$?",
+        "sum: nope: No such file or directory\nrc=1\n");
+    h.expect_out("sum623.err_missing_mid", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' > a; sum a nope a; echo rc=$?",
+        "16556     1 a\nsum: nope: No such file or directory\n16556     1 a\nrc=1\n");
+    h.expect_out("sum623.err_dir", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; sum dd; echo rc=$?",
+        "sum: dd: Is a directory\nrc=1\n");
+    h.expect_out("sum623.err_badopt", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; sum -x; echo rc=$?",
+        "sum: invalid option -- 'x'\nTry 'sum --help' for more information.\nrc=1\n");
+    h.expect_out("sum623.err_badlong", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; sum --bsd; echo rc=$?",
+        "sum: unrecognized option '--bsd'\nTry 'sum --help' for more information.\nrc=1\n");
+    h.expect_out("sum623.err_dashdash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; sum -- -x; echo rc=$?",
+        "sum: -x: No such file or directory\nrc=1\n");
+    h.expect_out("sum623.help", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; sum --help | head -n 1",
+        "Usage: sum [OPTION]... [FILE]...\n");
+    h.expect_out("sum623.opt_prefix", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'abc' | sum --sy; echo rc=$?",
+        "294 1\nrc=0\n");
+    h.expect_out("link623.help", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link --help | head -n 1",
+        "Usage: link FILE1 FILE2\n");
+    h.expect_out("link623.missing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link; echo rc=$?",
+        "link: missing operand\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect_out("link623.one", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link a; echo rc=$?",
+        "link: missing operand after 'a'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect_out("link623.extra", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link a b c; echo rc=$?",
+        "link: extra operand 'c'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect_out("link623.extra4", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link a b c d; echo rc=$?",
+        "link: extra operand 'c'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect_out("link623.badlong", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link --bad a b; echo rc=$?",
+        "link: unrecognized option '--bad'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect_out("link623.badshort", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link -x a b; echo rc=$?",
+        "link: invalid option -- 'x'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect_out("link623.noexist", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link nope dest; echo rc=$?",
+        "link: cannot create link 'dest' to 'nope': No such file or directory\nrc=1\n");
+    h.expect_out("link623.create", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; link a b; printf 'x' >> b; echo rc=$?; cat a",
+        "rc=0\nhi\nx");
+    h.expect_out("link623.ref_after_rm", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; link a b; rm a; cat b; echo rc=$?",
+        "hi\nrc=0\n");
+    h.expect_out("link623.exists", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; touch b; link a b; echo rc=$?",
+        "link: cannot create link 'b' to 'a': File exists\nrc=1\n");
+    h.expect_out("link623.same", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; link a a; echo rc=$?",
+        "link: cannot create link 'a' to 'a': File exists\nrc=1\n");
+    h.expect_out("link623.dir_src", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; link dd x; echo rc=$?",
+        "link: cannot create link 'x' to 'dd': Operation not permitted\nrc=1\n");
+    h.expect_out("link623.dir_dst", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; printf 'hi\\n' > a; link a dd; echo rc=$?",
+        "link: cannot create link 'dd' to 'a': File exists\nrc=1\n");
+    h.expect_out("link623.dst_trailing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; printf 'hi\\n' > a; link a dd/; echo rc=$?",
+        "link: cannot create link 'dd/' to 'a': File exists\nrc=1\n");
+    h.expect_out("link623.dst_missing_slash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; link a nf/; echo rc=$?",
+        "link: cannot create link 'nf/' to 'a': No such file or directory\nrc=1\n");
+    h.expect_out("link623.src_trailing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; link a/ b; echo rc=$?",
+        "link: cannot create link 'b' to 'a/': Not a directory\nrc=1\n");
+    h.expect_out("link623.parent_missing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; link a nodir/x; echo rc=$?",
+        "link: cannot create link 'nodir/x' to 'a': No such file or directory\nrc=1\n");
+    h.expect_out("link623.parent_file", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; printf 'hi\\n' > a; touch f; link a f/x; echo rc=$?",
+        "link: cannot create link 'f/x' to 'a': Not a directory\nrc=1\n");
+    h.expect_out("unlink623.help", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink --help | head -n 1",
+        "Usage: unlink FILE\n");
+    h.expect_out("unlink623.missing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink; echo rc=$?",
+        "unlink: missing operand\nTry 'unlink --help' for more information.\nrc=1\n");
+    h.expect_out("unlink623.extra", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink a b; echo rc=$?",
+        "unlink: extra operand 'b'\nTry 'unlink --help' for more information.\nrc=1\n");
+    h.expect_out("unlink623.badlong", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink --bad a; echo rc=$?",
+        "unlink: unrecognized option '--bad'\nTry 'unlink --help' for more information.\nrc=1\n");
+    h.expect_out("unlink623.badshort", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink -x a; echo rc=$?",
+        "unlink: invalid option -- 'x'\nTry 'unlink --help' for more information.\nrc=1\n");
+    h.expect_out("unlink623.noexist", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink nope; echo rc=$?",
+        "unlink: cannot unlink 'nope': No such file or directory\nrc=1\n");
+    h.expect_out("unlink623.remove", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; touch a; unlink a; echo rc=$?; test -e a; echo exists=$?",
+        "rc=0\nexists=1\n");
+    h.expect_out("unlink623.dir", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; unlink dd; echo rc=$?",
+        "unlink: cannot unlink 'dd': Is a directory\nrc=1\n");
+    h.expect_out("unlink623.dir_slash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; unlink dd/; echo rc=$?",
+        "unlink: cannot unlink 'dd/': Is a directory\nrc=1\n");
+    h.expect_out("unlink623.dir_dot_slash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; mkdir dd; unlink dd/.; echo rc=$?",
+        "unlink: cannot unlink 'dd/.': Is a directory\nrc=1\n");
+    h.expect_out("unlink623.file_slash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; touch a; unlink a/; echo rc=$?",
+        "unlink: cannot unlink 'a/': Not a directory\nrc=1\n");
+    h.expect_out("unlink623.dotslash", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; touch a; unlink ./a; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("unlink623.parent_file", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; touch f; unlink f/x; echo rc=$?",
+        "unlink: cannot unlink 'f/x': Not a directory\nrc=1\n");
+    h.expect_out("unlink623.parent_missing", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink nope/x; echo rc=$?",
+        "unlink: cannot unlink 'nope/x': No such file or directory\nrc=1\n");
+    h.expect_out("sum623.version", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; sum --version | head -n 1",
+        "sum (Novus OS nsh) 1.0\n");
+    h.expect_out("link623.version", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; link --version | head -n 1",
+        "link (Novus OS nsh) 1.0\n");
+    h.expect_out("unlink623.version", "rm -rf /tmp/t623; mkdir -p /tmp/t623; cd /tmp/t623; unlink --version | head -n 1",
+        "unlink (Novus OS nsh) 1.0\n");
+    h.sh = Shell::new(0);
+}
+
 fn test_shell_posix_619_factor(h: &mut Harness) {
     h.sh = Shell::new(0);
     h.expect_out("factor619.small", "factor 12", "12: 2 2 3\n");

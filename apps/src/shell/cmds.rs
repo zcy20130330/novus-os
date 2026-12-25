@@ -42,6 +42,8 @@ use super::sed::{cmd_sed, compile_re, re_capture_at, re_has_groups, ReProg};
 use super::shuf::cmd_shuf;
 use super::tsort::cmd_tsort;
 use super::fmt::cmd_fmt;
+use super::sum::cmd_sum;
+use super::fslink::{cmd_link, cmd_unlink};
 use super::column::cmd_column;
 use super::factor::cmd_factor;
 use super::numfmt::cmd_numfmt;
@@ -13161,6 +13163,9 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("shuf", cmd_shuf),
     ("tsort", cmd_tsort),
     ("fmt", cmd_fmt),
+    ("sum", cmd_sum),
+    ("link", cmd_link),
+    ("unlink", cmd_unlink),
     ("factor", cmd_factor),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
