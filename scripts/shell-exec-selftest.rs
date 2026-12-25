@@ -13178,5 +13178,116 @@ fn test_shell_posix_619_numfmt(h: &mut Harness) {
         "printf '9994\n999499\n12.50\n' | numfmt --to=si", "10K\n1.0M\n13\n");
     h.expect_out("numfmt620.from_si_negative_zero",
         "printf -- '-0.0001K\n' | numfmt --from=si --round=towards-zero", "0\n");
+
+    /* ---- batch 621: csplit GNU line/regex pieces ---- */
+    h.expect_out("csplit621.basic_quiet",
+        "mkdir -p /tmp/c621/basic; cd /tmp/c621/basic; printf '1\\n2\\n3\\n4\\n' > in; csplit -s in 3; echo rc=$?; cat xx00; echo SEP; cat xx01", "rc=0\n1\n2\nSEP\n3\n4\n");
+    h.expect_out("csplit621.counts",
+        "mkdir -p /tmp/c621/cnt; cd /tmp/c621/cnt; printf '1\\n2\\n3\\n4\\n5\\n' > in; csplit in 3", "4\n6\n");
+    h.expect_out("csplit621.prefix_digits",
+        "mkdir -p /tmp/c621/pd; cd /tmp/c621/pd; printf '1\\n2\\n3\\n' > in; csplit -s -f part -n 3 in 2; ls part*", "part000\npart001\n");
+    h.expect_out("csplit621.digits_zero",
+        "mkdir -p /tmp/c621/d0; cd /tmp/c621/d0; printf '1\\n2\\n3\\n' > in; csplit -s -n 0 in 2; ls xx*", "xx0\nxx1\n");
+    h.expect_out("csplit621.suffix_fmt",
+        "mkdir -p /tmp/c621/sf; cd /tmp/c621/sf; printf '1\\n2\\n3\\n' > in; csplit -s -f p -b %03d in 2; ls p*", "p000\np001\n");
+    h.expect_out("csplit621.suffix_lit",
+        "mkdir -p /tmp/c621/sl; cd /tmp/c621/sl; printf '1\\n2\\n3\\n' > in; csplit -s -f p -b x%dy in 2; ls p*", "px0y\npx1y\n");
+    h.expect_out("csplit621.suffix_pct",
+        "mkdir -p /tmp/c621/sp; cd /tmp/c621/sp; printf '1\\n2\\n3\\n' > in; csplit -s -f p -b %%x%dy in 2; ls p*", "p%x0y\np%x1y\n");
+    h.expect_out("csplit621.suffix_prec",
+        "mkdir -p /tmp/c621/sc; cd /tmp/c621/sc; printf '1\\n2\\n3\\n' > in; csplit -s -f t -b %.3d in 2; ls t*", "t000\nt001\n");
+    h.expect_out("csplit621.suffix_width_prec",
+        "mkdir -p /tmp/c621/sw; cd /tmp/c621/sw; printf '1\\n2\\n3\\n' > in; csplit -s -f t -b %5.3d in 2; ls t*", "t  000\nt  001\n");
+    h.expect_out("csplit621.suffix_bad_missing",
+        "mkdir -p /tmp/c621/em; cd /tmp/c621/em; printf '1\\n2\\n3\\n' > in; csplit -s -b xyz in 2; echo rc=$?", "csplit: missing % conversion specification in suffix\nrc=1\n");
+    h.expect_out("csplit621.suffix_bad_spec",
+        "mkdir -p /tmp/c621/es; cd /tmp/c621/es; printf '1\\n2\\n3\\n' > in; csplit -s -b %s in 2; echo rc=$?", "csplit: invalid conversion specifier in suffix: s\nrc=1\n");
+    h.expect_out("csplit621.suffix_bad_flags",
+        "mkdir -p /tmp/c621/eg; cd /tmp/c621/eg; printf '1\\n2\\n3\\n' > in; csplit -s -b %#d in 2; echo rc=$?", "csplit: invalid flags in conversion specification: %#d\nrc=1\n");
+    h.expect_out("csplit621.regex_basic",
+        "mkdir -p /tmp/c621/re; cd /tmp/c621/re; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit -s in /c/; cat xx00; echo SEP; cat xx01", "a\nb\nSEP\nc\nd\ne\nf\n");
+    h.expect_out("csplit621.regex_anchor_start",
+        "mkdir -p /tmp/c621/ra; cd /tmp/c621/ra; printf 'a\\nbb\\nc\\n' > in; csplit -s in /^b/; cat xx00; echo SEP; cat xx01", "a\nSEP\nbb\nc\n");
+    h.expect_out("csplit621.regex_anchor_end",
+        "mkdir -p /tmp/c621/rb; cd /tmp/c621/rb; printf 'a\\nbb\\nc\\n' > in; csplit -s in /b$/; cat xx00; echo SEP; cat xx01", "a\nSEP\nbb\nc\n");
+    h.expect_out("csplit621.regex_offset_p1",
+        "mkdir -p /tmp/c621/rp; cd /tmp/c621/rp; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit -s in /c/+1; cat xx00; echo SEP; cat xx01", "a\nb\nc\nSEP\nd\ne\nf\n");
+    h.expect_out("csplit621.regex_offset_m1",
+        "mkdir -p /tmp/c621/rm; cd /tmp/c621/rm; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit -s in /c/-1; cat xx00; echo SEP; cat xx01", "a\nSEP\nb\nc\nd\ne\nf\n");
+    h.expect_out("csplit621.pct_skip",
+        "mkdir -p /tmp/c621/ps; cd /tmp/c621/ps; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit -s in %c%; ls xx*; cat xx00", "xx00\nc\nd\ne\nf\n");
+    h.expect_out("csplit621.pct_two",
+        "mkdir -p /tmp/c621/p2; cd /tmp/c621/p2; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit -s in %c% %e%; cat xx00", "e\nf\n");
+    h.expect_out("csplit621.pct_star",
+        "mkdir -p /tmp/c621/pst; cd /tmp/c621/pst; printf 'a\\nc\\nb\\nc\\nd\\n' > in; csplit -s in %c% {*}; echo rc=$?; ls", "rc=0\nin\n");
+    h.expect_out("csplit621.line_repeat",
+        "mkdir -p /tmp/c621/lr; cd /tmp/c621/lr; seq 1 10 > in; csplit -s in 3 {2}; cat xx01; echo SEP; cat xx03", "3\n4\n5\nSEP\n9\n10\n");
+    h.expect_out("csplit621.line_repeat_zero",
+        "mkdir -p /tmp/c621/lz; cd /tmp/c621/lz; printf '1\\n2\\n3\\n' > in; csplit -s in 2 {0}; cat xx00", "1\n");
+    h.expect_out("csplit621.regex_repeat",
+        "mkdir -p /tmp/c621/rr; cd /tmp/c621/rr; printf 'a\\nc\\nb\\nc\\nd\\n' > in; csplit -s in /c/ {1}; cat xx00; echo SEP; cat xx01; echo SEP; cat xx02", "a\nSEP\nc\nb\nSEP\nc\nd\n");
+    h.expect_out("csplit621.regex_star_stop",
+        "mkdir -p /tmp/c621/rs; cd /tmp/c621/rs; printf 'a\\nb\\nc\\nd\\ne\\n' > in; csplit -s in /c/ {*}; echo rc=$?; cat xx01", "rc=0\nc\nd\ne\n");
+    h.expect_out("csplit621.regex_floor_same",
+        "mkdir -p /tmp/c621/rf; cd /tmp/c621/rf; printf 'a\\nc\\nb\\nc\\nd\\n' > in; csplit -s in /c/ /c/; cat xx01", "c\nb\n");
+    h.expect_out("csplit621.regex_floor_p1",
+        "mkdir -p /tmp/c621/fp; cd /tmp/c621/fp; printf 'a\\nc\\nb\\nc\\nd\\n' > in; csplit -s in /c/+1 /c/; cat xx01", "b\n");
+    h.expect_out("csplit621.regex_floor_m1",
+        "mkdir -p /tmp/c621/fm; cd /tmp/c621/fm; printf 'a\\nc\\nb\\nc\\nd\\n' > in; csplit -s in /c/-1 /c/; cat xx01", "a\nc\nb\n");
+    h.expect_out("csplit621.line_after_regex",
+        "mkdir -p /tmp/c621/lf; cd /tmp/c621/lf; printf 'a\\nc\\nb\\nc\\nd\\n' > in; csplit -s in /c/ 2 /c/; cat xx01; echo SEP; cat xx02", "SEP\nc\nb\n");
+    h.expect_out("csplit621.supp_int",
+        "mkdir -p /tmp/c621/si; cd /tmp/c621/si; printf 'a\\nb\\nc\\nd\\ne\\n' > in; csplit --suppress-matched -s in 2; cat xx00; echo SEP; cat xx01", "a\nSEP\nc\nd\ne\n");
+    h.expect_out("csplit621.supp_regex_pair",
+        "mkdir -p /tmp/c621/sr; cd /tmp/c621/sr; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit --suppress-matched -s in /c/ /e/; cat xx00; echo SEP; cat xx01; echo SEP; cat xx02", "a\nb\nSEP\nd\nSEP\ne\nf\n");
+    h.expect_out("csplit621.supp_regex_last",
+        "mkdir -p /tmp/c621/sl2; cd /tmp/c621/sl2; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit --suppress-matched -s in /c/; cat xx01", "c\nd\ne\nf\n");
+    h.expect_out("csplit621.supp_offset",
+        "mkdir -p /tmp/c621/so; cd /tmp/c621/so; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; csplit --suppress-matched -s in /c/+1 /e/; cat xx00; echo SEP; cat xx01; echo SEP; cat xx02", "a\nb\nc\nSEP\nSEP\ne\nf\n");
+    h.expect_out("csplit621.empty_input",
+        "mkdir -p /tmp/c621/ei; cd /tmp/c621/ei; printf '' > in; csplit in 1; echo rc=$?; ls xx*", "csplit: input disappeared\nrc=1\nxx00\n");
+    h.expect_out("csplit621.out_of_range_cleanup",
+        "mkdir -p /tmp/c621/or; cd /tmp/c621/or; printf '1\\n2\\n3\\n' > in; csplit -s in 99; echo rc=$?; ls", "csplit: '99': line number out of range\nrc=1\nin\n");
+    h.expect_out("csplit621.keep_out_of_range",
+        "mkdir -p /tmp/c621/ko; cd /tmp/c621/ko; printf '1\\n2\\n3\\n' > in; csplit -k -s in 99; echo rc=$?; cat xx00", "csplit: '99': line number out of range\nrc=1\n1\n2\n3\n");
+    h.expect_out("csplit621.zero_line",
+        "mkdir -p /tmp/c621/zl; cd /tmp/c621/zl; printf '1\\n2\\n3\\n' > in; csplit -s in 0; echo rc=$?", "csplit: 0: line number must be greater than zero\nrc=1\n");
+    h.expect_out("csplit621.smaller_line",
+        "mkdir -p /tmp/c621/sm; cd /tmp/c621/sm; printf '1\\n2\\n3\\n' > in; csplit -s in 2 1; echo rc=$?; ls", "csplit: line number '1' is smaller than preceding line number, 2\nrc=1\nin\n");
+    h.expect_out("csplit621.invalid_pattern",
+        "mkdir -p /tmp/c621/ip; cd /tmp/c621/ip; printf '1\\n2\\n3\\n' > in; csplit -s in abc; echo rc=$?", "csplit: 'abc': invalid pattern\nrc=1\n");
+    h.expect_out("csplit621.match_not_found",
+        "mkdir -p /tmp/c621/mn; cd /tmp/c621/mn; printf 'a\\nb\\nc\\n' > in; csplit -s in /zzz/; echo rc=$?", "csplit: '/zzz/': match not found\nrc=1\n");
+    h.expect_out("csplit621.invalid_offset",
+        "mkdir -p /tmp/c621/io; cd /tmp/c621/io; printf 'a\\nb\\nc\\n' > in; csplit -s in /c/x; echo rc=$?", "csplit: '/c/x': integer expected after delimiter\nrc=1\n");
+    h.expect_out("csplit621.missing_operand",
+        "mkdir -p /tmp/c621/mo; cd /tmp/c621/mo; csplit; echo rc=$?", "csplit: missing operand\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit621.missing_after_file",
+        "mkdir -p /tmp/c621/mf; cd /tmp/c621/mf; printf '1\\n' > in; csplit in; echo rc=$?", "csplit: missing operand after 'in'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit621.missing_file",
+        "mkdir -p /tmp/c621/nf; cd /tmp/c621/nf; csplit -s missing 2; echo rc=$?", "csplit: cannot open 'missing' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("csplit621.bad_long_option",
+        "mkdir -p /tmp/c621/bo; cd /tmp/c621/bo; csplit --bad; echo rc=$?", "csplit: unrecognized option '--bad'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit621.bad_short_option",
+        "mkdir -p /tmp/c621/bs; cd /tmp/c621/bs; csplit -2; echo rc=$?", "csplit: invalid option -- '2'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit621.same_line_warning",
+        "mkdir -p /tmp/c621/wn; cd /tmp/c621/wn; printf '1\\n2\\n' > in; csplit -s in 1 1; echo rc=$?", "csplit: warning: line number '1' is the same as preceding line number\nrc=0\n");
+    h.expect_out("csplit621.stdin_dash",
+        "mkdir -p /tmp/c621/sd; cd /tmp/c621/sd; printf 'a\\nb\\nc\\n' | csplit -s - 2; cat xx00; echo SEP; cat xx01", "a\nSEP\nb\nc\n");
+    h.expect_out("csplit621.no_trailing_nl",
+        "mkdir -p /tmp/c621/nt; cd /tmp/c621/nt; printf 'a\\nb\\nc' > in; csplit -s in /c/; od -An -tx1 xx01", " 63\n");
+    h.expect_out("csplit621.elide_empty",
+        "mkdir -p /tmp/c621/ee; cd /tmp/c621/ee; printf 'a\nb\nc\n' > in; csplit -z -s in /^a/ 2; echo rc=$?; cat xx00; echo SEP; cat xx01", "rc=0\na\nSEP\nb\nc\n");
+    h.expect_out("csplit621.option_after_file",
+        "mkdir -p /tmp/c621/oa; cd /tmp/c621/oa; printf '1\\n2\\n3\\n' > in; csplit in -s 2; cat xx00", "1\n");
+    h.expect_out("csplit621.long_options",
+        "mkdir -p /tmp/c621/lo; cd /tmp/c621/lo; printf '1\\n2\\n3\\n' > in; csplit --quiet --prefix=pp --digits=4 in 2; ls pp*", "pp0000\npp0001\n");
+    h.expect_out("csplit621.dashdash",
+        "mkdir -p /tmp/c621/dd; cd /tmp/c621/dd; printf '1\\n2\\n3\\n' > in; csplit -s -- in 2; cat xx00", "1\n");
+    h.expect_out("csplit621.version",
+        "csplit --version", "csplit (Novus OS nsh) 1.0\n");
+    h.expect_out("csplit621.help",
+        "csplit --help | head -n 1", "Usage: csplit [OPTION]... FILE PATTERN...\n");
+
     h.sh = Shell::new(0);
 }

@@ -56,6 +56,7 @@ mod sha384sum;
 mod sha512sum;
 mod shuf;
 mod split;
+mod csplit;
 mod sort;
 mod od;
 mod join;
