@@ -1417,6 +1417,7 @@ fn main() {
     test_shell_posix_616_expr(&mut h);
     test_shell_posix_617_cmp_shuf(&mut h);
     test_shell_posix_618_tsort_fmt(&mut h);
+    test_shell_posix_622_fmt_gnu(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12519,13 +12520,13 @@ fn test_shell_posix_618_tsort_fmt(h: &mut Harness) {
      * -p prefix pass-through, -WIDTH abbreviation, diagnostics and help. */
     let fsetup = "mkdir -p /tmp/f618; printf 'one two three four five six seven eight nine ten\\n' >/tmp/f618/w; printf '> a b c d e f\\n> g h\\nplain line here\\n' >/tmp/f618/q; printf 'one two\\nthree four\\n\\nfive six\\n' >/tmp/f618/p; ";
     h.expect_out("fmt618.wrap10", "printf 'one two three four five six seven eight nine ten\\n' | fmt -w 10 | cat -A",
-        "one two$\nthree four$\nfive six$\nseven$\neight nine$\nten$\n");
+        "one two$\nthree$\nfour five$\nsix seven$\neight$\nnine ten$\n");
     h.expect_out("fmt618.paragraph", &format!("{}fmt /tmp/f618/p | cat -A", fsetup),
         "one two three four$\n$\nfive six$\n");
     h.expect_out("fmt618.join_lines", "printf 'one two\\nthree four\\n' | fmt -w 20 | cat -A",
         "one two three four$\n");
     h.expect_out("fmt618.split_only", &format!("{}fmt -s -w 10 /tmp/f618/p | cat -A", fsetup),
-        "one two$\nthree four$\n$\nfive six$\n");
+        "one two$\nthree$\nfour$\n$\nfive six$\n");
     h.expect_out("fmt618.long_word", "printf 'abcdefghij\\n' | fmt -w 4 | cat -A",
         "abcdefghij$\n");
     h.expect_out("fmt618.indent", "printf '  a b c d e\\n' | fmt -w 8 | cat -A",
@@ -12550,6 +12551,66 @@ fn test_shell_posix_618_tsort_fmt(h: &mut Harness) {
         "fmt: /tmp/f618/nope: No such file or directory\nrc=1\n");
     h.expect_out("fmt618.help", "fmt --help | head -n 1",
         "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_622_fmt_gnu(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* fmt: GNU optimal line-breaking cost model (goal width, raggedness,
+     * sentence/widow/orphan costs), -c crown margin, -t tagged paragraph,
+     * -g goal, -p prefix trimming and pass-through, tab-aware output,
+     * multi-file/stdin operands and GNU diagnostics. */
+    h.expect_out("fmt622.crown", "printf '  first line words here\\n  second line more words\\n  third line continued\\nnormal\\n' | fmt -c -w 20 | cat -A",
+        "  first line words$\n  here second line$\n  more words third$\n  line continued$\nnormal$\n");
+    h.expect_out("fmt622.crown_indent", "printf '  first line words here\\n    second line more words\\n    third continued\\nnormal\\n' | fmt -c -w 20 | cat -A",
+        "  first line words$\n    here second$\n    line more words$\n    third continued$\nnormal$\n");
+    h.expect_out("fmt622.tagged", "printf 'first line words here\\n  second line more words\\n  third line continued\\nnormal\\n' | fmt -t -w 20 | cat -A",
+        "first line words$\n  here second line$\n  more words third$\n  line continued$\nnormal$\n");
+    h.expect_out("fmt622.tagged_indent", "printf '  first line words here\\nsecond line more words\\nsecond continued\\n' | fmt -t -w 16 | cat -A",
+        "  first$\nline words$\nhere second$\nline more$\nwords second$\ncontinued$\n");
+    h.expect_out("fmt622.goal_default_w", "printf 'one two three four five six seven eight nine ten\\n' | fmt -g 8 | cat -A",
+        "one two three$\nfour five$\nsix seven$\neight nine ten$\n");
+    h.expect_out("fmt622.goal_with_w", "printf 'one two three four five six seven eight nine ten\\n' | fmt -g 8 -w 14 | cat -A",
+        "one two three$\nfour five six$\nseven eight$\nnine ten$\n");
+    h.expect_out("fmt622.sentences", "printf 'This is sentence one. This is sentence two! Is this three? Yes it is. End.\\n' | fmt -w 15 | cat -A",
+        "This is$\nsentence$\none. This$\nis sentence$\ntwo! Is this$\nthree? Yes it$\nis. End.$\n");
+    h.expect_out("fmt622.prefix_trim", "printf '> a b c d e f\\n> g h\\nplain line here\\n' | fmt -p '> ' -w 12 | cat -A",
+        "> a b c d e$\n> f g h$\nplain line here$\n");
+    h.expect_out("fmt622.prefix_lead", "printf '  > a b c d e f\\n> g h\\nplain\\n' | fmt -p ' > ' -w 12 | cat -A",
+        "  > a b c d$\n  > e f$\n> g h$\nplain$\n");
+    h.expect_out("fmt622.prefix_nomatch", "printf '>> a b c d\\n> e f g h\\nplain line here\\n' | fmt -p '> ' -w 12 | cat -A",
+        ">> a b c d$\n> e f g h$\nplain line here$\n");
+    h.expect_out("fmt622.tabs_words", "printf 'a\\tb\\tc\\td\\te\\tf\\tg\\th\\n' | fmt -w 18 | cat -A",
+        "a^Ib^Ic$\nd^Ie^If$\ng^Ih$\n");
+    h.expect_out("fmt622.tabs_indent", "printf '\\tindented words here and more words follow now\\n' | fmt -w 18 | cat -A",
+        "^Iindented$\n^Iwords$\n^Ihere and$\n^Imore$\n^Iwords$\n^Ifollow$\n^Inow$\n");
+    h.expect_out("fmt622.two_files", "mkdir -p /tmp/f622; printf 'a b c d e f\\n' >/tmp/f622/a; printf 'one two three four five\\n' >/tmp/f622/b; fmt -w 10 /tmp/f622/a /tmp/f622/b | cat -A",
+        "a b c d$\ne f$\none two$\nthree$\nfour five$\n");
+    h.expect_out("fmt622.stdin_file", "mkdir -p /tmp/f622; printf 'a b c d e f\\n' >/tmp/f622/a; printf 'x y z w\\n' | fmt -w 5 - /tmp/f622/a | cat -A",
+        "x y$\nz w$\na b$\nc d$\ne f$\n");
+    h.expect_out("fmt622.uniform_sentence", "printf 'a   b.  c   d\\n' | fmt -u -w 10 | cat -A",
+        "a b.  c d$\n");
+    h.expect_out("fmt622.long_crown_opt", "printf '  a b c d e f g\\n  h i j\\n' | fmt --crown-margin --width=10 | cat -A",
+        "  a b c d$\n  e f g h$\n  i j$\n");
+    h.expect_out("fmt622.long_tagged_opt", "printf 'a b c d e\\n  f g h i\\n' | fmt --tagged-paragraph --width=8 | cat -A",
+        "a b c d$\n  e f g$\n  h i$\n");
+    h.expect_out("fmt622.widow_paren", "printf '(one two three four) five six seven eight nine ten\\n' | fmt -w 14 | cat -A",
+        "(one two$\nthree four)$\nfive six$\nseven eight$\nnine ten$\n");
+    h.expect_out("fmt622.blank_copy", "printf '\\n\\n> one two three four\\nplain line\\n  spaced\\n' | fmt -p '>' -w 10 | cat -A",
+        "$\n$\n> one two$\n> three$\n> four$\nplain line$\n  spaced$\n");
+    h.expect_out("fmt622.no_final_nl", "printf 'one two three' | fmt -w 6 | cat -A",
+        "one$\ntwo$\nthree$\n");
+    h.expect_out("fmt622.err_goal_range", "fmt -g 15 -w 12 </dev/null; echo rc=$?",
+        "fmt: invalid width: '15': Numerical result out of range\nrc=1\n");
+    h.expect_out("fmt622.err_width_range", "fmt -w 2501 </dev/null; echo rc=$?",
+        "fmt: invalid width: '2501': Numerical result out of range\nrc=1\n");
+    h.expect_out("fmt622.err_bad_goal", "fmt -g abc </dev/null; echo rc=$?",
+        "fmt: invalid width: 'abc'\nrc=1\n");
+    h.expect_out("fmt622.err_goal_missing", "fmt --goal </dev/null; echo rc=$?",
+        "fmt: option '--goal' requires an argument\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt622.err_p_missing", "fmt -p </dev/null; echo rc=$?",
+        "fmt: option requires an argument -- 'p'\nTry 'fmt --help' for more information.\nrc=1\n");
     h.sh = Shell::new(0);
 }
 
