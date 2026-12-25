@@ -1414,6 +1414,7 @@ fn main() {
     test_shell_posix_615_ls_more_test_unary(&mut h);
     test_shell_posix_616_expr(&mut h);
     test_shell_posix_617_cmp_shuf(&mut h);
+    test_shell_posix_618_tsort_fmt(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12474,6 +12475,81 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
 
 
 
+
+
+
+fn test_shell_posix_618_tsort_fmt(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* tsort: DAG ordering, duplicate edges, Kahn order, loop diagnostics with
+     * rc=1, odd tokens, file/stdin modes, option errors and help. */
+    h.expect_out("tsort618.chain", "printf 'a b\\nb c\\n' | tsort; echo rc=$?",
+        "a\nb\nc\nrc=0\n");
+    h.expect_out("tsort618.two_edges", "printf 'a b\\nc d\\n' | tsort; echo rc=$?",
+        "a\nc\nb\nd\nrc=0\n");
+    h.expect_out("tsort618.duplicate", "printf 'a b\\na b\\n' | tsort; echo rc=$?",
+        "a\nb\nrc=0\n");
+    h.expect_out("tsort618.cycle2",
+        "printf 'a b\\nb a\\n' | tsort; echo rc=$?",
+        "tsort: -: input contains a loop:\ntsort: a\ntsort: b\na\nb\nrc=1\n");
+    h.expect_out("tsort618.cycle3",
+        "printf 'a b\\nb c\\nc a\\n' | tsort; echo rc=$?",
+        "tsort: -: input contains a loop:\ntsort: a\ntsort: b\ntsort: c\na\nb\nc\nrc=1\n");
+    h.expect_out("tsort618.odd", "printf 'a b c\\n' | tsort; echo rc=$?",
+        "tsort: -: input contains an odd number of tokens\nrc=1\n");
+    h.expect_out("tsort618.empty", "printf '' | tsort; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("tsort618.stdin_dash", "printf 'x y\\n' | tsort -; echo rc=$?",
+        "x\ny\nrc=0\n");
+    let tsetup = "mkdir -p /tmp/t618; printf 'a b\\nb c\\n' >/tmp/t618/g; printf 'a b\\nb a\\n' >/tmp/t618/loop; ";
+    h.expect_out("tsort618.file", &format!("{}tsort /tmp/t618/g; echo rc=$?", tsetup),
+        "a\nb\nc\nrc=0\n");
+    h.expect_out("tsort618.file_loop", &format!("{}tsort /tmp/t618/loop; echo rc=$?", tsetup),
+        "tsort: /tmp/t618/loop: input contains a loop:\ntsort: a\ntsort: b\na\nb\nrc=1\n");
+    h.expect_out("tsort618.missing_file", "tsort /tmp/t618/nope; echo rc=$?",
+        "tsort: /tmp/t618/nope: No such file or directory\nrc=1\n");
+    h.expect_out("tsort618.bad_option", "tsort --bad; echo rc=$?",
+        "tsort: unrecognized option '--bad'\nTry 'tsort --help' for more information.\nrc=1\n");
+    h.expect_out("tsort618.help", "tsort --help | head -n 1",
+        "Usage: tsort [OPTION] [FILE]\n");
+
+    /* fmt: greedy wrapping at -w, paragraph join, -s split-only, indentation,
+     * -p prefix pass-through, -WIDTH abbreviation, diagnostics and help. */
+    let fsetup = "mkdir -p /tmp/f618; printf 'one two three four five six seven eight nine ten\\n' >/tmp/f618/w; printf '> a b c d e f\\n> g h\\nplain line here\\n' >/tmp/f618/q; printf 'one two\\nthree four\\n\\nfive six\\n' >/tmp/f618/p; ";
+    h.expect_out("fmt618.wrap10", "printf 'one two three four five six seven eight nine ten\\n' | fmt -w 10 | cat -A",
+        "one two$\nthree four$\nfive six$\nseven$\neight nine$\nten$\n");
+    h.expect_out("fmt618.paragraph", &format!("{}fmt /tmp/f618/p | cat -A", fsetup),
+        "one two three four$\n$\nfive six$\n");
+    h.expect_out("fmt618.join_lines", "printf 'one two\\nthree four\\n' | fmt -w 20 | cat -A",
+        "one two three four$\n");
+    h.expect_out("fmt618.split_only", &format!("{}fmt -s -w 10 /tmp/f618/p | cat -A", fsetup),
+        "one two$\nthree four$\n$\nfive six$\n");
+    h.expect_out("fmt618.long_word", "printf 'abcdefghij\\n' | fmt -w 4 | cat -A",
+        "abcdefghij$\n");
+    h.expect_out("fmt618.indent", "printf '  a b c d e\\n' | fmt -w 8 | cat -A",
+        "  a b c$\n  d e$\n");
+    h.expect_out("fmt618.split_indent", "printf '  one two three four five\\n' | fmt -s -w 10 | cat -A",
+        "  one two$\n  three$\n  four$\n  five$\n");
+    h.expect_out("fmt618.prefix", &format!("{}fmt -p '> ' -w 10 /tmp/f618/q | cat -A", fsetup),
+        "> a b c d$\n> e f g h$\nplain line here$\n");
+    h.expect_out("fmt618.width_abbrev", &format!("{}fmt -10 /tmp/f618/w | head -n 1", fsetup),
+        "one two\n");
+    h.expect_out("fmt618.default75", &format!("{}fmt /tmp/f618/w | cat -A", fsetup),
+        "one two three four five six seven eight nine ten$\n");
+    h.expect_out("fmt618.uniform", "printf 'a   b  c\\n' | fmt -u -w 20 | cat -A",
+        "a b c$\n");
+    h.expect_out("fmt618.empty", "printf '' | fmt -w 10 | cat -A; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("fmt618.bad_width", "fmt -w abc; echo rc=$?",
+        "fmt: invalid width: 'abc'\nrc=1\n");
+    h.expect_out("fmt618.bad_option", "fmt --bad; echo rc=$?",
+        "fmt: unrecognized option '--bad'\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt618.missing_file", "fmt /tmp/f618/nope; echo rc=$?",
+        "fmt: /tmp/f618/nope: No such file or directory\nrc=1\n");
+    h.expect_out("fmt618.help", "fmt --help | head -n 1",
+        "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\n");
+    h.sh = Shell::new(0);
+}
 
 
 fn test_shell_posix_617_cmp_shuf(h: &mut Harness) {

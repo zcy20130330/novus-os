@@ -39,6 +39,8 @@ use super::od::cmd_od;
 use super::join::cmd_join;
 use super::sed::{cmd_sed, compile_re, re_capture_at, re_has_groups, ReProg};
 use super::shuf::cmd_shuf;
+use super::tsort::cmd_tsort;
+use super::fmt::cmd_fmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
@@ -13152,6 +13154,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("sleep", cmd_sleep),
     ("expr", cmd_expr),
     ("shuf", cmd_shuf),
+    ("tsort", cmd_tsort),
+    ("fmt", cmd_fmt),
     ("mount", cmd_mount),
     ("umount", cmd_umount),
     ("nuomi", cmd_nuomi),
