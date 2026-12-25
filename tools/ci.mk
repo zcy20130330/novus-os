@@ -2,6 +2,8 @@
 # Automated test pipeline (included from the top-level Makefile)
 # ---------------------------------------------------------------------------
 #   make check-host       host C and Python regressions; no QEMU
+#   make check-drivers    driver separation contract (tests/unit/driver-layout.sh)
+#   make check-reference  host unit tests of drivers/reference/ (not in the image)
 #   make check            fast hard gate: syntax, generated drift, hygiene,
 #                         cargo check for both freestanding Rust crates
 #   make check-lint       clippy/rustfmt baseline gate (fails on new issues)
@@ -45,7 +47,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-drivers check-reference check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-timecalls check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -53,8 +55,17 @@ PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
 $(CI_DIR):
 	mkdir -p $@
 
-check-host: | $(CI_DIR)
+# Driver separation contract: directory skeleton, public headers, build wiring.
+check-drivers: | $(CI_DIR)
+	bash tests/unit/driver-layout.sh
+
+check-host: check-drivers | $(CI_DIR)
 	HOSTCC="$(HOSTCC)" $(PYTHON) scripts/ci_host.py
+
+# Standalone reference drivers (drivers/reference/): not linked into the image,
+# gated by their own host unit tests.
+check-reference: | $(CI_DIR)
+	bash drivers/reference/tests/run-all.sh
 
 check: | $(CI_DIR)
 	$(PYTHON) scripts/ci_check.py
@@ -101,6 +112,13 @@ check-proccalls: | $(CI_DIR)
 # Section 2.4: exercise actual dispatch, scheduler, IRQ context and SNTP.
 check-time: | $(CI_DIR)
 	$(PYTHON) scripts/check_time.py
+
+# Section 2.7.4: time-call ABI - clock_gettime/gettimeofday registration and
+# semantics, monotonic immunity to wall-clock changes, the 2038 boundary, and
+# the absence of the POSIX timer calls Novus does not implement.
+check-timecalls: | $(CI_DIR)
+	$(PYTHON) scripts/check_timecalls.py
+	bash scripts/time-selftest.sh
 
 # Section 2.5: mount safety, paths and names, allocation and crash recovery.
 check-fs: | $(CI_DIR)
