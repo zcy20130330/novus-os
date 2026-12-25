@@ -41,6 +41,8 @@ mod printenv;
 mod b2sum;
 mod dd;
 mod pr;
+mod diff;
+mod shred;
 mod fold;
 mod expand;
 mod column;

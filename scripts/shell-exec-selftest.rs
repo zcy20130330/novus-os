@@ -13861,5 +13861,99 @@ fn test_shell_posix_624_basenc_b2sum_pathchk_printenv(h: &mut Harness) {
     h.expect_out("npr.help_line", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --help | head -n 1",
         "Usage: pr [OPTION]... [FILE]...\n");
 
+
+    /* Batch 626: diff (GNU diffutils 3.8 subset) and shred (coreutils 8.32 subset). */
+    h.expect_out("ndiff.normal", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\nc\\n\" > a; printf \"a\\nx\\nc\\n\" > b; diff a b; echo rc=$?",
+        "2c2\n< b\n---\n> x\nrc=1\n");
+    h.expect_out("ndiff.same", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\n\" > a; printf \"a\\n\" > b; diff a b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ndiff.quiet", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\n\" > a; printf \"b\\n\" > b; diff -q a b; echo rc=$?",
+        "Files a and b differ\nrc=1\n");
+    h.expect_out("ndiff.report_same", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\n\" > a; printf \"a\\n\" > b; diff -s a b; echo rc=$?",
+        "Files a and b are identical\nrc=0\n");
+    h.expect_out("ndiff.unified", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\nc\\n\" > a; printf \"a\\nx\\nc\\n\" > b; diff -u a b; echo rc=$?",
+        "--- a\t2026-12-21 21:30:05.000000000 +0800\n+++ b\t2026-12-21 21:30:05.000000000 +0800\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\nrc=1\n");
+    h.expect_out("ndiff.unified_label", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\n\" > a; printf \"b\\n\" > b; diff -u --label old --label new a b; echo rc=$?",
+        "--- old\n+++ new\n@@ -1 +1 @@\n-a\n+b\nrc=1\n");
+    h.expect_out("ndiff.unified_ctx1", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"1\\n2\\n3\\n4\\n5\\n\" > a; printf \"1\\n2\\nx\\n4\\n5\\n\" > b; diff -U 1 a b; echo rc=$?",
+        "--- a\t2026-12-21 21:30:05.000000000 +0800\n+++ b\t2026-12-21 21:30:05.000000000 +0800\n@@ -2,3 +2,3 @@\n 2\n-3\n+x\n 4\nrc=1\n");
+    h.expect_out("ndiff.context", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\n\" > a; printf \"a\\nc\\n\" > b; diff -c a b; echo rc=$?",
+        "*** a\tMon Dec 21 21:30:05 2026\n--- b\tMon Dec 21 21:30:05 2026\n***************\n*** 1,2 ****\n  a\n! b\n--- 1,2 ----\n  a\n! c\nrc=1\n");
+    h.expect_out("ndiff.context_ctx1", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\n\" > a; printf \"a\\nc\\n\" > b; diff -C 1 a b; echo rc=$?",
+        "*** a\tMon Dec 21 21:30:05 2026\n--- b\tMon Dec 21 21:30:05 2026\n***************\n*** 1,2 ****\n  a\n! b\n--- 1,2 ----\n  a\n! c\nrc=1\n");
+    h.expect_out("ndiff.ed", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\n\" > a; printf \"a\\nc\\n\" > b; diff -e a b; echo rc=$?",
+        "2c\nc\n.\nrc=1\n");
+    h.expect_out("ndiff.rcs", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\n\" > a; printf \"a\\nc\\n\" > b; diff -n a b; echo rc=$?",
+        "d2 1\na2 1\nc\nrc=1\n");
+    h.expect_out("ndiff.no_newline", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\" > a; printf \"a\\n\" > b; diff -u a b; echo rc=$?",
+        "--- a\t2026-12-21 21:30:05.000000000 +0800\n+++ b\t2026-12-21 21:30:05.000000000 +0800\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\nrc=1\n");
+    h.expect_out("ndiff.ignore_case", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"Abc\\n\" > a; printf \"aBC\\n\" > b; diff -i a b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ndiff.ignore_all_space", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a b\\t c\\n\" > a; printf \"abc\\n\" > b; diff -w a b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ndiff.ignore_space_change", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a  b\\n\" > a; printf \"a b\\n\" > b; diff -b a b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ndiff.strip_cr", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\r\\n\" > a; printf \"a\\n\" > b; diff --strip-trailing-cr a b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ndiff.minimal", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\nb\\nc\\n\" > a; printf \"a\\nx\\nc\\n\" > b; diff --minimal a b; echo rc=$?",
+        "2c2\n< b\n---\n> x\nrc=1\n");
+    h.expect_out("ndiff.unidir_new", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\n\" > a; diff --unidirectional-new-file -u a b; echo rc=$?",
+        "diff: b: No such file or directory\nrc=2\n");
+    h.expect_out("ndiff.report_new", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"a\\n\" > a; diff -s -N a b; echo rc=$?",
+        "diff: b: No such file or directory\nrc=2\n");
+    h.expect_out("ndiff.dir_diff", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; mkdir -p d1 d2; printf \"1\\n\" > d1/f; printf \"2\\n\" > d2/f; printf \"x\\n\" > d1/only; diff -r d1 d2; echo rc=$?",
+        "diff -r d1/f d2/f\n1c1\n< 1\n---\n> 2\nOnly in d1: only\nrc=1\n");
+    h.expect_out("ndiff.dir_exclude", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; mkdir -p d1 d2; printf \"1\\n\" > d1/f; printf \"2\\n\" > d2/f; printf \"a\\n\" > d1/x; printf \"b\\n\" > d2/x; diff -r -x x d1 d2; echo rc=$?",
+        "diff -r -x x d1/f d2/f\n1c1\n< 1\n---\n> 2\nrc=1\n");
+    h.expect_out("ndiff.missing", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; diff a b; echo rc=$?",
+        "diff: a: No such file or directory\ndiff: b: No such file or directory\nrc=2\n");
+    h.expect_out("ndiff.help_line", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; diff --help | head -n 1",
+        "Usage: diff [OPTION]... FILES\n");
+    h.expect_out("ndiff.bad_opt", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; diff -y a b; echo rc=$?",
+        "diff: invalid option -- 'y'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("nshred._n0z", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf 1234567890 > f; shred -n 0 -z -v f; echo rc=$?; wc -c f; od -An -tx1 f | head -c 40",
+        "shred: f: pass 1/1 (000000)...\nrc=0\n4096 f\n 00 00 00 00 00 00 00 00 00 00 00 00 00 ");
+    h.expect_out("nshred._exact", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf 0123456789abcdef > f; printf 000102030405060708090a0b0c0d0e0f > src; shred -x -n 1 --random-source=src f; echo rc=$?; od -An -tx1 f",
+        "rc=0\n 30 30 30 31 30 32 30 33 30 34 30 35 30 36 30 37\n");
+    h.expect_out("nshred._two_stage", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf abcdef > f; printf 000102030405 > src; shred -v -n 2 --random-source=src f; echo rc=$?; wc -c f; od -An -tx1 f",
+        "shred: f: pass 1/2 (random)...\nshred: 'src': end of file\nrc=1\n6 f\n 30 33 30 34 30 35\n");
+    h.expect_out("nshred._eof", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf 0123456789abcdef > f; printf 123456 > src; shred -x -n 1 --random-source=src f; echo rc=$?; od -An -tx1 f",
+        "shred: 'src': end of file\nrc=1\n 30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66\n");
+    h.expect_out("nshred._nosrc", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf abc > f; shred -u -v -n 1 -z --random-source=src f; echo rc=$?; test -e f; echo ex=$?",
+        "shred: src: No such file or directory\nrc=1\nex=0\n");
+    h.expect_out("nshred._srcdir", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf abc > f; mkdir -p d; shred -n 1 --random-source=d f; echo rc=$?; od -An -tx1 f",
+        "shred: 'd': read error: Is a directory\nrc=1\n 61 62 63\n");
+    h.expect_out("nshred._remove", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf abc > f; shred -u -n 0 f; echo rc=$?; test -e f; echo ex=$?",
+        "rc=0\nex=1\n");
+    h.expect_out("nshred._size_extend", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf abc > f; shred -n 0 -z -s 10 f; echo rc=$?; wc -c f; od -An -tx1 f",
+        "rc=0\n10 f\n 00 00 00 00 00 00 00 00 00 00\n");
+    h.expect_out("nshred._size_part", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf 1234567890 > f; shred -s 4 -n 0 -z f; echo rc=$?; wc -c f; od -An -tx1 f",
+        "rc=0\n10 f\n 00 00 00 00 35 36 37 38 39 30\n");
+    h.expect_out("nshred._missing", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; shred missing; echo rc=$?",
+        "shred: missing: failed to open for writing: No such file or directory\nrc=1\n");
+    h.expect_out("nshred._dir", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; mkdir -p d; shred d; echo rc=$?",
+        "shred: d: failed to open for writing: Is a directory\nrc=1\n");
+    h.expect_out("nshred._dash", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; shred -; echo rc=$?",
+        "shred: -: invalid file type\nrc=1\n");
+    h.expect_out("nshred._noarg", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; shred; echo rc=$?",
+        "shred: missing file operand\nTry 'shred --help' for more information.\nrc=1\n");
+    h.expect_out("nshred._badn", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf a > f; shred -n bad f; echo rc=$?",
+        "shred: invalid number of passes: 'bad'\nrc=1\n");
+    h.expect_out("nshred._badsize", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf a > f; shred -s x f; echo rc=$?",
+        "shred: invalid file size: 'x'\nrc=1\n");
+    h.expect_out("nshred._badremove", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf a > f; shred --remove=bad f; echo rc=$?",
+        "shred: invalid argument 'bad' for '--remove'\nValid arguments are:\n  - 'unlink'\n  - 'wipe'\n  - 'wipesync'\nTry 'shred --help' for more information.\nrc=1\n");
+    h.expect_out("nshred._help_line", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; shred --help | head -n 1",
+        "Usage: shred [OPTION]... FILE...\n");
+    h.expect_out("nshred._multi", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf aaaa > f; printf bbbbb > g; shred -n 0 -z f missing g; echo rc=$?; wc -c f g",
+        "shred: missing: failed to open for writing: No such file or directory\nrc=1\n4096 f\n4096 g\n8192 total\n");
+    h.expect_out("nshred._pattern4", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" > f; printf \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\" > src; shred -x -n 4 --random-source=src -v f; echo rc=$?; od -An -tx1 f | head -c 48",
+        "shred: f: pass 1/4 (random)...
+shred: f: pass 2/4 (000000)...
+shred: f: pass 3/4 (ffffff)...
+shred: f: pass 4/4 (random)...
+rc=0
+ 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 61 62 63");
+
     h.sh = Shell::new(0);
 }
