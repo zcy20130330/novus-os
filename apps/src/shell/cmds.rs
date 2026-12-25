@@ -53,7 +53,7 @@ use super::printenv::cmd_printenv;
 use super::b2sum::cmd_b2sum;
 use super::dd::cmd_dd;
 use super::pr::cmd_pr;
-use super::diff::cmd_diff;
+use super::diff::{cmd_diff, cmd_sdiff};
 use super::shred::cmd_shred;
 use super::column::cmd_column;
 use super::factor::cmd_factor;
@@ -13184,6 +13184,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dd", cmd_dd),
     ("pr", cmd_pr),
     ("diff", cmd_diff),
+    ("sdiff", cmd_sdiff),
     ("shred", cmd_shred),
     ("patch", cmd_patch),
     ("sync", cmd_sync),

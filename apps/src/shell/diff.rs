@@ -1,4 +1,7 @@
 //! `diff`: compare files line by line (GNU diffutils 3.8 subset).
+//! `sdiff`: side-by-side comparison sharing the same comparison core and
+//! output layout rules as GNU sdiff 3.8 (without `-o` interactive merge and
+//! `-I` regexp line filtering).
 //!
 //! Implemented output formats: the default normal diff, `-q/--brief`,
 //! `-s/--report-identical-files`, unified (`-u`, `-U NUM`, `--unified`),
@@ -19,11 +22,14 @@
 
 use core::cell::UnsafeCell;
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
+use super::wcwidth::width as wcwidth;
 use crate::fs;
 
 const DIFF_URL: &str = "diff";
 const DIFF_TRY: &[u8] = b"Try 'diff --help' for more information.\n";
 const DIFF_HELP: &[u8] = b"Usage: diff [OPTION]... FILES\nCompare FILES line by line.\n\n      --normal                  output a normal diff (the default)\n  -q, --brief                   report only when files differ\n  -s, --report-identical-files  report when two files are the same\n  -c, -C NUM, --context[=NUM]   output NUM (default 3) lines of copied context\n  -u, -U NUM, --unified[=NUM]   output NUM (default 3) lines of unified context\n  -e, --ed                      output an ed script\n  -n, --rcs                     output an RCS format diff\n      --label LABEL             use LABEL instead of file name and timestamp\n                                  (can be repeated)\n\n  -r, --recursive               recursively compare any subdirectories found\n  -N, --new-file                treat absent files as empty\n      --unidirectional-new-file   treat absent first files as empty\n  -x, --exclude=PAT             exclude files that match PAT\n  -X, --exclude-from=FILE       exclude files that match any pattern in FILE\n  -S, --starting-file=FILE      start with FILE when comparing directories\n\n  -i, --ignore-case               ignore case differences in file contents\n  -E, --ignore-tab-expansion      ignore changes due to tab expansion\n  -Z, --ignore-trailing-space     ignore white space at line end\n  -b, --ignore-space-change       ignore changes in the amount of white space\n  -w, --ignore-all-space          ignore all white space\n  -B, --ignore-blank-lines        ignore changes where lines are all blank\n\n  -a, --text                      treat all files as text\n      --strip-trailing-cr         strip trailing carriage return on input\n      --minimal                   try hard to find a smaller set of changes\n      --help     display this help and exit\n      --version  output version information and exit\n";
+
+const SDIFF_HELP: &[u8] = b"Usage: sdiff [OPTION]... FILE1 FILE2\nSide-by-side merge of differences between FILE1 and FILE2.\n\nMandatory arguments to long options are mandatory for short options too.\n  -o, --output=FILE            operate interactively, sending output to FILE\n\n  -i, --ignore-case            consider upper- and lower-case to be the same\n  -E, --ignore-tab-expansion   ignore changes due to tab expansion\n  -Z, --ignore-trailing-space  ignore white space at line end\n  -b, --ignore-space-change    ignore changes in the amount of white space\n  -W, --ignore-all-space       ignore all white space\n  -B, --ignore-blank-lines     ignore changes whose lines are all blank\n  -I, --ignore-matching-lines=RE  ignore changes all whose lines match RE\n      --strip-trailing-cr      strip trailing carriage return on input\n  -a, --text                   treat all files as text\n\n  -w, --width=NUM              output at most NUM (default 130) print columns\n  -l, --left-column            output only the left column of common lines\n  -s, --suppress-common-lines  do not output common lines\n\n  -t, --expand-tabs            expand tabs to spaces in output\n      --tabsize=NUM            tab stops at every NUM (default 8) print columns\n\n  -d, --minimal                try hard to find a smaller set of changes\n  -H, --speed-large-files      assume large files, many scattered small changes\n      --diff-program=PROGRAM   use PROGRAM to compare files\n\n      --help                   display this help and exit\n  -v, --version                output version information and exit\n\nIf a FILE is '-', read standard input.\nExit status is 0 if inputs are the same, 1 if different, 2 if trouble.\n";
 
 const FILE_CAP: usize = 128 * 1024;
 const MAX_LINES: usize = 4096;
@@ -217,6 +223,7 @@ enum Mode {
     Context,
     Ed,
     Rcs,
+    SideBySide,
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +264,11 @@ struct Opts<'a> {
     nexcludes: usize,
     starting: Option<&'a [u8]>,
     cmp: CmpOpts,
+    width: usize,
+    tabsize: usize,
+    expand_tabs: bool,
+    left_column: bool,
+    suppress_common: bool,
     /* Original option tokens for the "diff ..." line GNU prints before
      * each recursively compared file pair. */
     disp: [&'a [u8]; MAX_DISP],
@@ -2126,6 +2138,380 @@ fn count_changes(o: CmpOpts) -> usize {
     n
 }
 
+/* ---- side-by-side output (sdiff / diff -y) --------------------------- */
+
+#[derive(Clone, Copy)]
+struct SideLayout {
+    half: usize,
+    c2o: usize,
+    marker: usize,
+    tabsize: usize,
+    expand: bool,
+    left_column: bool,
+    suppress: bool,
+}
+
+fn side_layout(o: &Opts) -> SideLayout {
+    let width = if o.width == 0 { 130 } else { o.width };
+    let tabsize = if o.tabsize == 0 { 8 } else { o.tabsize };
+    let expand = o.expand_tabs;
+    let t = if expand { 1usize } else { tabsize };
+    let t_plus_g = t + 3;
+    let unaligned = (width >> 1) + (t_plus_g >> 1) + (width & t_plus_g & 1);
+    let off = unaligned - unaligned % t;
+    let half = if off <= 3 || width <= off {
+        0
+    } else {
+        let a = off - 3;
+        let b = width - off;
+        if a < b { a } else { b }
+    };
+    let c2o = if half != 0 { off } else { width };
+    let marker = if half + c2o == 0 { 0 } else { (half + c2o - 1) / 2 };
+    SideLayout {
+        half,
+        c2o,
+        marker,
+        tabsize,
+        expand,
+        left_column: o.left_column,
+        suppress: o.suppress_common,
+    }
+}
+
+fn side_tab_from_to(
+    out: &mut dyn Sink,
+    mut from: usize,
+    to: usize,
+    tabsize: usize,
+    expand: bool,
+) -> usize {
+    if !expand && tabsize > 0 {
+        let mut tab = from + (tabsize - from % tabsize);
+        while tab <= to {
+            out.write(b"\t");
+            from = tab;
+            tab += tabsize;
+        }
+    }
+    if from < to {
+        const SP: [u8; 64] = [b' '; 64];
+        while from < to {
+            let mut n = to - from;
+            if n > SP.len() {
+                n = SP.len();
+            }
+            out.write(&SP[..n]);
+            from += n;
+        }
+    }
+    to
+}
+
+fn side_decode_utf8(b: &[u8]) -> Option<(u32, usize)> {
+    if b.is_empty() {
+        return None;
+    }
+    let c0 = b[0];
+    let n = if c0 < 0x80 {
+        1usize
+    } else if c0 >= 0xC2 && c0 <= 0xDF {
+        2
+    } else if c0 >= 0xE0 && c0 <= 0xEF {
+        3
+    } else if c0 >= 0xF0 && c0 <= 0xF4 {
+        4
+    } else {
+        return None;
+    };
+    if b.len() < n {
+        return None;
+    }
+    let st = core::str::from_utf8(&b[..n]).ok()?;
+    let ch = st.chars().next()?;
+    Some((ch as u32, n))
+}
+
+fn side_print_half_line(
+    out: &mut dyn Sink,
+    b: &[u8],
+    indent: usize,
+    out_bound: usize,
+    tabsize: usize,
+    expand: bool,
+) -> usize {
+    let mut in_position = 0usize;
+    let mut out_position = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\t' => {
+                let spaces = if tabsize == 0 { 8 } else { tabsize - in_position % tabsize };
+                if in_position == out_position {
+                    let tabstop = out_position + spaces;
+                    if expand {
+                        let mut lim = tabstop;
+                        if out_bound < lim {
+                            lim = out_bound;
+                        }
+                        while out_position < lim {
+                            out.write(b" ");
+                            out_position += 1;
+                        }
+                    } else if tabstop < out_bound {
+                        out_position = tabstop;
+                        out.write(b"\t");
+                    }
+                }
+                in_position += spaces;
+                i += 1;
+            }
+            b'\r' => {
+                out.write(b"\r");
+                side_tab_from_to(out, 0, indent, tabsize, expand);
+                in_position = 0;
+                out_position = 0;
+                i += 1;
+            }
+            b'\x08' => {
+                if in_position != 0 {
+                    in_position -= 1;
+                    if in_position < out_bound {
+                        if out_position <= in_position {
+                            while out_position < in_position {
+                                out.write(b" ");
+                                out_position += 1;
+                            }
+                        } else {
+                            out_position = in_position;
+                            out.write(b"\x08");
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'\n' => return out_position,
+            0x0b | 0x0c => {
+                if in_position < out_bound {
+                    out.write(&[c]);
+                }
+                i += 1;
+            }
+            _ => {
+                if c >= 0x20 && c < 0x7f {
+                    let old = in_position;
+                    in_position += 1;
+                    if old < out_bound {
+                        out_position = in_position;
+                        out.write(&[c]);
+                    }
+                    i += 1;
+                } else if let Some((cp, n)) = side_decode_utf8(&b[i..]) {
+                    let w = wcwidth(cp) as usize;
+                    if w > 0 {
+                        in_position += w;
+                    }
+                    if in_position <= out_bound {
+                        out_position = in_position;
+                        out.write(&b[i..i + n]);
+                    }
+                    i += n;
+                } else {
+                    if in_position < out_bound {
+                        out.write(&[c]);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    out_position
+}
+
+fn side_emit_line(
+    out: &mut dyn Sink,
+    lay: &SideLayout,
+    left: Option<(usize, usize)>,
+    sep: u8,
+    right: Option<(usize, usize)>,
+    o: CmpOpts,
+) {
+    let mut col = 0usize;
+    let mut put_newline = false;
+    if let Some((s, idx)) = left {
+        put_newline = line_nl(s, idx);
+        let b = line_bytes(s, idx, o.strip_cr);
+        col = side_print_half_line(out, b, 0, lay.half, lay.tabsize, lay.expand);
+    }
+    if sep != b' ' {
+        col = side_tab_from_to(out, col, lay.marker, lay.tabsize, lay.expand) + 1;
+        let mut ch = sep;
+        if sep == b'|' {
+            let rnl = match right {
+                Some((s, idx)) => line_nl(s, idx),
+                None => false,
+            };
+            if put_newline != rnl {
+                ch = if put_newline { b'/' } else { b'\\' };
+            }
+        }
+        out.write(&[ch]);
+    }
+    if let Some((s, idx)) = right {
+        put_newline |= line_nl(s, idx);
+        let b = line_bytes(s, idx, o.strip_cr);
+        if !b.is_empty() {
+            col = side_tab_from_to(out, col, lay.c2o, lay.tabsize, lay.expand);
+            side_print_half_line(out, b, col, lay.half, lay.tabsize, lay.expand);
+        }
+    }
+    if put_newline {
+        out.write(b"\n");
+    }
+}
+
+fn side_block_significant(bl: Block, a0: usize, b0: usize, o: CmpOpts) -> bool {
+    if bl.kind == 0 {
+        return false;
+    }
+    if !o.blank_lines {
+        return true;
+    }
+    let al = bl.alen as usize;
+    let bln = bl.blen as usize;
+    let mut i = 0usize;
+    while i < al {
+        if a0 + i < MAX_LINES && !line_bytes(0, a0 + i, o.strip_cr).is_empty() {
+            return true;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < bln {
+        if b0 + i < MAX_LINES && !line_bytes(1, b0 + i, o.strip_cr).is_empty() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn side_has_changes(o: CmpOpts) -> bool {
+    let blocks = unsafe { &*STORE.blocks.get() };
+    let nb = unsafe { *STORE.nblocks.get() };
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut k = 0usize;
+    while k < nb {
+        let bl = blocks[k];
+        if side_block_significant(bl, a, b, o) {
+            return true;
+        }
+        a += bl.alen as usize;
+        b += bl.blen as usize;
+        k += 1;
+    }
+    false
+}
+
+fn side_flush_common(
+    out: &mut dyn Sink,
+    lay: &SideLayout,
+    o: CmpOpts,
+    ls: usize,
+    lc: usize,
+    rs: usize,
+    rc: usize,
+) {
+    if lay.suppress || (lc == 0 && rc == 0) {
+        return;
+    }
+    if !lay.left_column {
+        let pair = if lc < rc { lc } else { rc };
+        let mut i = 0usize;
+        while i < pair {
+            side_emit_line(out, lay, Some((0, ls + i)), b' ', Some((1, rs + i)), o);
+            i += 1;
+        }
+        i = pair;
+        while i < rc {
+            side_emit_line(out, lay, None, b')', Some((1, rs + i)), o);
+            i += 1;
+        }
+        i = pair;
+        while i < lc {
+            side_emit_line(out, lay, Some((0, ls + i)), b'(', None, o);
+            i += 1;
+        }
+    } else {
+        let mut i = 0usize;
+        while i < lc {
+            side_emit_line(out, lay, Some((0, ls + i)), b'(', None, o);
+            i += 1;
+        }
+    }
+}
+
+fn emit_side_by_side(nlines_a: usize, nlines_b: usize, o: CmpOpts, opts: &Opts, out: &mut dyn Sink) {
+    let lay = side_layout(opts);
+    let blocks = unsafe { &*STORE.blocks.get() };
+    let nb = unsafe { *STORE.nblocks.get() };
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut run = false;
+    let mut ls = 0usize;
+    let mut lc = 0usize;
+    let mut rs = 0usize;
+    let mut rc = 0usize;
+    let mut k = 0usize;
+    while k < nb {
+        let bl = blocks[k];
+        let al = bl.alen as usize;
+        let bln = bl.blen as usize;
+        if !side_block_significant(bl, a, b, o) {
+            if !run {
+                run = true;
+                ls = a;
+                lc = 0;
+                rs = b;
+                rc = 0;
+            }
+            lc += al;
+            rc += bln;
+        } else {
+            if run {
+                side_flush_common(out, &lay, o, ls, lc, rs, rc);
+                run = false;
+            }
+            let pair = if al < bln { al } else { bln };
+            let mut i = 0usize;
+            while i < pair {
+                side_emit_line(out, &lay, Some((0, a + i)), b'|', Some((1, b + i)), o);
+                i += 1;
+            }
+            i = pair;
+            while i < bln {
+                side_emit_line(out, &lay, None, b'>', Some((1, b + i)), o);
+                i += 1;
+            }
+            i = pair;
+            while i < al {
+                side_emit_line(out, &lay, Some((0, a + i)), b'<', None, o);
+                i += 1;
+            }
+        }
+        a += al;
+        b += bln;
+        k += 1;
+    }
+    if run {
+        side_flush_common(out, &lay, o, ls, lc, rs, rc);
+    }
+    let _ = nlines_a;
+    let _ = nlines_b;
+}
+
 fn same_bytes(side_info: &[BufInfo; 2]) -> bool {
     if side_info[0].len != side_info[1].len {
         return false;
@@ -2157,8 +2543,25 @@ fn compare_pair(
     missing2: bool,
     in_dir: bool,
 ) -> i32 {
+    let both_stdin_side = name1 == b"-" && name2 == b"-" && opts.mode == Mode::SideBySide;
     let info1 = load_side(0, shell, name1, stdin, missing1, out);
-    let info2 = load_side(1, shell, name2, stdin, missing2, out);
+    let info2 = if both_stdin_side {
+        match info1 {
+            Some(i1) => {
+                let pa = data_ptr(0);
+                let pb = data_ptr(1);
+                let mut cp = 0usize;
+                while cp < i1.len {
+                    unsafe { *pb.add(cp) = *pa.add(cp); }
+                    cp += 1;
+                }
+                Some(parse_lines(1, i1.len))
+            }
+            None => None,
+        }
+    } else {
+        load_side(1, shell, name2, stdin, missing2, out)
+    };
     if info1.is_none() || info2.is_none() {
         return 2;
     }
@@ -2202,7 +2605,7 @@ fn compare_pair(
         puts(out, " differ\n");
         return 1;
     }
-    if same_bytes(&infos) {
+    if same_bytes(&infos) && opts.mode != Mode::SideBySide {
         if opts.mode == Mode::Ed && name1 != name2 && ed_missing {
             if info1.len > 0 && info1.nlines > 0 && !line_nl(0, info1.nlines - 1) {
                 puts(out, "diff: ");
@@ -2234,6 +2637,14 @@ fn compare_pair(
     if unsafe { *STORE.ovf.get() } {
         puts(out, "diff: edit script too large for nsh diff buffer\n");
         return 2;
+    }
+    if opts.mode == Mode::SideBySide {
+        if in_dir && !opts.brief {
+            write_dir_header(opts, name1, name2, out);
+        }
+        let differs = side_has_changes(cmp);
+        emit_side_by_side(info1.nlines, info2.nlines, cmp, opts, out);
+        return if differs { 1 } else { 0 };
     }
     let changes = count_changes(cmp);
     if changes == 0 {
@@ -2284,6 +2695,7 @@ fn compare_pair(
         }
         Mode::Ed => emit_ed(cmp, out),
         Mode::Rcs => emit_rcs(cmp, out),
+        Mode::SideBySide => emit_side_by_side(info1.nlines, info2.nlines, cmp, opts, out),
     }
     if opts.mode == Mode::Ed && ed_missing {
         if info1.len > 0 && info1.nlines > 0 && !line_nl(0, info1.nlines - 1) {
@@ -2702,6 +3114,11 @@ pub(super) fn cmd_diff(
         excludes: [b""; MAX_EXCLUDES],
         nexcludes: 0,
         starting: None,
+        width: 0,
+        tabsize: 0,
+        expand_tabs: false,
+        left_column: false,
+        suppress_common: false,
         cmp: CmpOpts {
             icase: false,
             tab_exp: false,
@@ -3046,6 +3463,536 @@ pub(super) fn cmd_diff(
         }
         /* One operand is a directory and the other is a file: GNU compares
          * the file with the same basename inside that directory. */
+        let (dpath, fpath): (&[u8], &[u8]) = if dir1 { (name1, name2) } else { (name2, name1) };
+        let mut bi = fpath.len();
+        while bi > 0 && fpath[bi - 1] != b'/' {
+            bi -= 1;
+        }
+        let base = &fpath[bi..];
+        if base.is_empty() {
+            puts(out, "diff: ");
+            putb(out, dpath);
+            puts(out, ": Is a directory\n");
+            return 2;
+        }
+        let mut joined = [0u8; PATH_MAX];
+        let jn = join_path(&mut joined, dpath, base);
+        if jn == 0 {
+            puts(out, "diff: path too long\n");
+            return 2;
+        }
+        if dir1 {
+            return compare_pair(
+                shell, &joined[..jn], name2, &opts, stdin, out, false, false, false,
+            );
+        } else {
+            return compare_pair(
+                shell, name1, &joined[..jn], &opts, stdin, out, false, false, false,
+            );
+        }
+    }
+    compare_pair(shell, name1, name2, &opts, stdin, out, false, false, false)
+}
+/* ---- sdiff entry ------------------------------------------------------ */
+
+const SDIFF_TRY: &[u8] = b"Try 'sdiff --help' for more information.\n";
+const SDIFF_MAX_NUM: usize = 1_000_000;
+
+const SL_DIFF_PROGRAM: u8 = 1;
+const SL_EXPAND_TABS: u8 = 2;
+const SL_HELP: u8 = 3;
+const SL_IGNORE_ALL_SPACE: u8 = 4;
+const SL_IGNORE_BLANK_LINES: u8 = 5;
+const SL_IGNORE_CASE: u8 = 6;
+const SL_IGNORE_MATCHING_LINES: u8 = 7;
+const SL_IGNORE_SPACE_CHANGE: u8 = 8;
+const SL_IGNORE_TAB_EXPANSION: u8 = 9;
+const SL_IGNORE_TRAILING_SPACE: u8 = 10;
+const SL_LEFT_COLUMN: u8 = 11;
+const SL_MINIMAL: u8 = 12;
+const SL_OUTPUT: u8 = 13;
+const SL_SPEED_LARGE_FILES: u8 = 14;
+const SL_STRIP_TRAILING_CR: u8 = 15;
+const SL_SUPPRESS_COMMON_LINES: u8 = 16;
+const SL_TABSIZE: u8 = 17;
+const SL_TEXT: u8 = 18;
+const SL_VERSION: u8 = 19;
+const SL_WIDTH: u8 = 20;
+
+struct SLongOpt {
+    name: &'static [u8],
+    arg: bool,
+    id: u8,
+}
+
+/* Same declaration order as GNU getopt_long's sdiff table so ambiguous
+ * abbreviation diagnostics list possibilities in the same order. */
+const SDIFF_LONGS: &[SLongOpt] = &[
+    SLongOpt { name: b"diff-program", arg: true, id: SL_DIFF_PROGRAM },
+    SLongOpt { name: b"expand-tabs", arg: false, id: SL_EXPAND_TABS },
+    SLongOpt { name: b"help", arg: false, id: SL_HELP },
+    SLongOpt { name: b"ignore-all-space", arg: false, id: SL_IGNORE_ALL_SPACE },
+    SLongOpt { name: b"ignore-blank-lines", arg: false, id: SL_IGNORE_BLANK_LINES },
+    SLongOpt { name: b"ignore-case", arg: false, id: SL_IGNORE_CASE },
+    SLongOpt { name: b"ignore-matching-lines", arg: true, id: SL_IGNORE_MATCHING_LINES },
+    SLongOpt { name: b"ignore-space-change", arg: false, id: SL_IGNORE_SPACE_CHANGE },
+    SLongOpt { name: b"ignore-tab-expansion", arg: false, id: SL_IGNORE_TAB_EXPANSION },
+    SLongOpt { name: b"ignore-trailing-space", arg: false, id: SL_IGNORE_TRAILING_SPACE },
+    SLongOpt { name: b"left-column", arg: false, id: SL_LEFT_COLUMN },
+    SLongOpt { name: b"minimal", arg: false, id: SL_MINIMAL },
+    SLongOpt { name: b"output", arg: true, id: SL_OUTPUT },
+    SLongOpt { name: b"speed-large-files", arg: false, id: SL_SPEED_LARGE_FILES },
+    SLongOpt { name: b"strip-trailing-cr", arg: false, id: SL_STRIP_TRAILING_CR },
+    SLongOpt { name: b"suppress-common-lines", arg: false, id: SL_SUPPRESS_COMMON_LINES },
+    SLongOpt { name: b"tabsize", arg: true, id: SL_TABSIZE },
+    SLongOpt { name: b"text", arg: false, id: SL_TEXT },
+    SLongOpt { name: b"version", arg: false, id: SL_VERSION },
+    SLongOpt { name: b"width", arg: true, id: SL_WIDTH },
+];
+
+fn sdiff_try_err(out: &mut dyn Sink) {
+    puts(out, "sdiff: ");
+    putb(out, SDIFF_TRY);
+}
+
+fn sdiff_add_disp<'a>(disp: &mut [&'a [u8]; MAX_DISP], ndisp: &mut usize, tok: &'a [u8]) {
+    if *ndisp < MAX_DISP {
+        disp[*ndisp] = tok;
+        *ndisp += 1;
+    }
+}
+
+fn sdiff_num(s: &[u8]) -> Option<usize> {
+    let mut t = s;
+    if !t.is_empty() && t[0] == b'+' {
+        t = &t[1..];
+    }
+    parse_num(t)
+}
+
+fn sdiff_invalid_num(out: &mut dyn Sink, what: &[u8], val: &[u8]) {
+    puts(out, "diff: invalid ");
+    putb(out, what);
+    puts(out, " '");
+    putb(out, val);
+    puts(out, "'\n");
+    puts(out, "diff: ");
+    putb(out, DIFF_TRY);
+}
+
+pub(super) fn cmd_sdiff<'a>(
+    shell: &mut Shell,
+    cmd: &Cmd<'a>,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut cmp = CmpOpts {
+        icase: false,
+        tab_exp: false,
+        trail_space: false,
+        space_change: false,
+        all_space: false,
+        blank_lines: false,
+        text: false,
+        strip_cr: false,
+        minimal: false,
+        ed_nl: false,
+    };
+    let mut expand_tabs = false;
+    let mut left_column = false;
+    let mut suppress_common = false;
+    let mut width_tok: Option<&'a [u8]> = None;
+    let mut tabsize_tok: Option<&'a [u8]> = None;
+    let mut output_tok: Option<&'a [u8]> = None;
+    let mut diff_prog: Option<&'a [u8]> = None;
+    let mut unsupported_i = false;
+    let mut disp: [&'a [u8]; MAX_DISP] = [b""; MAX_DISP];
+    let mut ndisp = 0usize;
+    let mut operands = [0usize; 4];
+    let mut nops = 0usize;
+    let mut only_operands = false;
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !only_operands && a == b"--" {
+            only_operands = true;
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let eq = body.iter().position(|&x| x == b'=');
+            let name = match eq {
+                Some(p) => &body[..p],
+                None => body,
+            };
+            let mut matches = [0usize; 20];
+            let mut nm = 0usize;
+            let mut exact: Option<usize> = None;
+            let mut mi = 0usize;
+            while mi < SDIFF_LONGS.len() {
+                let nmb = SDIFF_LONGS[mi].name;
+                if nmb == name {
+                    exact = Some(mi);
+                    break;
+                }
+                if !name.is_empty() && nmb.starts_with(name) && nm < matches.len() {
+                    matches[nm] = mi;
+                    nm += 1;
+                }
+                mi += 1;
+            }
+            let idx = if let Some(x) = exact {
+                x
+            } else if nm == 1 {
+                matches[0]
+            } else if nm > 1 {
+                puts(out, "sdiff: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut q = 0usize;
+                while q < nm {
+                    puts(out, " '--");
+                    putb(out, SDIFF_LONGS[matches[q]].name);
+                    puts(out, "'");
+                    q += 1;
+                }
+                out.write(b"\n");
+                sdiff_try_err(out);
+                return 2;
+            } else {
+                puts(out, "sdiff: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                sdiff_try_err(out);
+                return 2;
+            };
+            let opt = &SDIFF_LONGS[idx];
+            let eqval: Option<&'a [u8]> = match eq {
+                Some(p) => Some(&body[p + 1..]),
+                None => None,
+            };
+            let val: Option<&'a [u8]> = if opt.arg {
+                match eqval {
+                    Some(v) => Some(v),
+                    None => {
+                        if i + 1 < cmd.argc {
+                            i += 1;
+                            Some(cmd.argv[i])
+                        } else {
+                            puts(out, "sdiff: option '--");
+                            putb(out, opt.name);
+                            puts(out, "' requires an argument\n");
+                            sdiff_try_err(out);
+                            return 2;
+                        }
+                    }
+                }
+            } else {
+                if eqval.is_some() {
+                    puts(out, "sdiff: option '--");
+                    putb(out, opt.name);
+                    puts(out, "' doesn't allow an argument\n");
+                    sdiff_try_err(out);
+                    return 2;
+                }
+                None
+            };
+            match opt.id {
+                SL_HELP => {
+                    putb(out, SDIFF_HELP);
+                    return 0;
+                }
+                SL_VERSION => {
+                    puts(out, "sdiff (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+                SL_EXPAND_TABS => {
+                    expand_tabs = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-t");
+                }
+                SL_IGNORE_ALL_SPACE => {
+                    cmp.all_space = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-w");
+                }
+                SL_IGNORE_BLANK_LINES => {
+                    cmp.blank_lines = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-B");
+                }
+                SL_IGNORE_CASE => {
+                    cmp.icase = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-i");
+                }
+                SL_IGNORE_MATCHING_LINES => {
+                    unsupported_i = true;
+                    if let Some(v) = val {
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-I");
+                        sdiff_add_disp(&mut disp, &mut ndisp, v);
+                    }
+                }
+                SL_IGNORE_SPACE_CHANGE => {
+                    cmp.space_change = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-b");
+                }
+                SL_IGNORE_TAB_EXPANSION => {
+                    cmp.tab_exp = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-E");
+                }
+                SL_IGNORE_TRAILING_SPACE => {
+                    cmp.trail_space = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-Z");
+                }
+                SL_LEFT_COLUMN => {
+                    left_column = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"--left-column");
+                }
+                SL_MINIMAL => {
+                    cmp.minimal = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-d");
+                }
+                SL_OUTPUT => {
+                    output_tok = val;
+                }
+                SL_SPEED_LARGE_FILES => {
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-H");
+                }
+                SL_STRIP_TRAILING_CR => {
+                    cmp.strip_cr = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"--strip-trailing-cr");
+                }
+                SL_SUPPRESS_COMMON_LINES => {
+                    suppress_common = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"--suppress-common-lines");
+                }
+                SL_TABSIZE => {
+                    tabsize_tok = val;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"--tabsize");
+                    if let Some(v) = val {
+                        sdiff_add_disp(&mut disp, &mut ndisp, v);
+                    }
+                }
+                SL_TEXT => {
+                    cmp.text = true;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-a");
+                }
+                SL_WIDTH => {
+                    width_tok = val;
+                    sdiff_add_disp(&mut disp, &mut ndisp, b"-W");
+                    if let Some(v) = val {
+                        sdiff_add_disp(&mut disp, &mut ndisp, v);
+                    }
+                }
+                SL_DIFF_PROGRAM => {
+                    diff_prog = val;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if !only_operands && a.len() >= 2 && a[0] == b'-' {
+            let mut k = 1usize;
+            while k < a.len() {
+                let c = a[k];
+                if c == b'w' || c == b'o' || c == b'I' {
+                    let val: &'a [u8] = if k + 1 < a.len() {
+                        &a[k + 1..]
+                    } else if i + 1 < cmd.argc {
+                        i += 1;
+                        cmd.argv[i]
+                    } else {
+                        puts(out, "sdiff: option requires an argument -- '");
+                        out.write(&[c]);
+                        puts(out, "'\n");
+                        sdiff_try_err(out);
+                        return 2;
+                    };
+                    if c == b'w' {
+                        width_tok = Some(val);
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-W");
+                        sdiff_add_disp(&mut disp, &mut ndisp, val);
+                    } else if c == b'o' {
+                        output_tok = Some(val);
+                    } else {
+                        unsupported_i = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-I");
+                        sdiff_add_disp(&mut disp, &mut ndisp, val);
+                    }
+                    k = a.len();
+                    continue;
+                }
+                match c {
+                    b'a' => {
+                        cmp.text = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-a");
+                    }
+                    b'b' => {
+                        cmp.space_change = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-b");
+                    }
+                    b'B' => {
+                        cmp.blank_lines = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-B");
+                    }
+                    b'd' => {
+                        cmp.minimal = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-d");
+                    }
+                    b'E' => {
+                        cmp.tab_exp = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-E");
+                    }
+                    b'H' => {
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-H");
+                    }
+                    b'i' => {
+                        cmp.icase = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-i");
+                    }
+                    b'l' => {
+                        left_column = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"--left-column");
+                    }
+                    b's' => {
+                        suppress_common = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"--suppress-common-lines");
+                    }
+                    b't' => {
+                        expand_tabs = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-t");
+                    }
+                    b'v' => {
+                        puts(out, "sdiff (Novus OS nsh) 1.0\n");
+                        return 0;
+                    }
+                    b'W' => {
+                        cmp.all_space = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-w");
+                    }
+                    b'Z' => {
+                        cmp.trail_space = true;
+                        sdiff_add_disp(&mut disp, &mut ndisp, b"-Z");
+                    }
+                    _ => {
+                        puts(out, "sdiff: invalid option -- '");
+                        out.write(&[c]);
+                        puts(out, "'\n");
+                        sdiff_try_err(out);
+                        return 2;
+                    }
+                }
+                k += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if nops < 4 {
+            operands[nops] = i;
+        }
+        nops += 1;
+        i += 1;
+    }
+    if nops < 2 {
+        let prev: &[u8] = if nops == 1 { cmd.argv[operands[0]] } else { b"sdiff" };
+        puts(out, "sdiff: missing operand after '");
+        putb(out, prev);
+        puts(out, "'\n");
+        sdiff_try_err(out);
+        return 2;
+    }
+    if nops > 2 {
+        puts(out, "sdiff: extra operand '");
+        putb(out, cmd.argv[operands[2]]);
+        puts(out, "'\n");
+        sdiff_try_err(out);
+        return 2;
+    }
+    if output_tok.is_some() {
+        puts(out, "sdiff: interactive merge (-o) is not supported by nsh sdiff\n");
+        return 2;
+    }
+    if unsupported_i {
+        puts(out, "sdiff: option '-I' is not supported by nsh sdiff\n");
+        return 2;
+    }
+    if let Some(p) = diff_prog {
+        let base = match p.iter().rposition(|&x| x == b'/') {
+            Some(pos) => &p[pos + 1..],
+            None => p,
+        };
+        if base != b"diff" {
+            puts(out, "sdiff: subsidiary program '");
+            putb(out, p);
+            puts(out, "' is not supported by nsh sdiff\n");
+            return 2;
+        }
+    }
+    let mut width = 0usize;
+    if let Some(v) = width_tok {
+        match sdiff_num(v) {
+            Some(n) if n > 0 && n <= SDIFF_MAX_NUM => width = n,
+            _ => {
+                sdiff_invalid_num(out, b"width", v);
+                return 2;
+            }
+        }
+    }
+    let mut tabsize = 0usize;
+    if let Some(v) = tabsize_tok {
+        match sdiff_num(v) {
+            Some(n) if n > 0 && n <= SDIFF_MAX_NUM => tabsize = n,
+            _ => {
+                sdiff_invalid_num(out, b"tabsize", v);
+                return 2;
+            }
+        }
+    }
+    sdiff_add_disp(&mut disp, &mut ndisp, b"-y");
+    sdiff_add_disp(&mut disp, &mut ndisp, b"--");
+    let opts = Opts {
+        mode: Mode::SideBySide,
+        context: 3,
+        brief: false,
+        report_same: false,
+        labels: [None, None],
+        nlabels: 0,
+        recursive: false,
+        new_file: false,
+        unidir_new: false,
+        excludes: [b""; MAX_EXCLUDES],
+        nexcludes: 0,
+        starting: None,
+        cmp,
+        width,
+        tabsize,
+        expand_tabs,
+        left_column,
+        suppress_common,
+        disp,
+        ndisp,
+    };
+    let name1 = cmd.argv[operands[0]];
+    let name2 = cmd.argv[operands[1]];
+    let mut abs = [0u8; PATH_MAX];
+    let n1abs = shell.abs_path(name1, &mut abs);
+    let st1 = if n1abs > 0 && name1 != b"-" { fs::stat(to_str(&abs[..n1abs])) } else { None };
+    let n2abs = shell.abs_path(name2, &mut abs);
+    let st2 = if n2abs > 0 && name2 != b"-" { fs::stat(to_str(&abs[..n2abs])) } else { None };
+    let dir1 = st1.map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+    let dir2 = st2.map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+    if dir1 || dir2 {
+        if name1 == b"-" || name2 == b"-" {
+            if name1 == b"-" {
+                diag(out, name2, "Is a directory");
+            } else {
+                diag(out, name1, "Is a directory");
+            }
+            puts(out, "sdiff: Try 'sdiff --help' for more information.\n");
+            return 2;
+        }
+        if dir1 && dir2 {
+            return compare_dirs(shell, name1, name2, 0, &opts, stdin, out);
+        }
         let (dpath, fpath): (&[u8], &[u8]) = if dir1 { (name1, name2) } else { (name2, name1) };
         let mut bi = fpath.len();
         while bi > 0 && fpath[bi - 1] != b'/' {

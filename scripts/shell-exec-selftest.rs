@@ -14147,5 +14147,178 @@ rc=0
     h.expect_out("ngroups.help_exact", "rm -rf /tmp/t628; mkdir -p /tmp/t628; cd /tmp/t628; printf a > f; mkdir -p d; groups --help | head -n 2",
         "Usage: groups [OPTION]... [USERNAME]...\nPrint group memberships for each USERNAME or, if no USERNAME is specified, for\n");
 
+    h.expect_out("nsdiff.basic", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff f1 f2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tB\nc\t\t\t\t\t\t\t\tc\n\t\t\t\t\t\t\t      >\td\nrc=1\n");
+    h.expect_out("nsdiff.width20_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -t -w 20 f1 f2; echo rc=$?",
+        "a           a\nb        |  B\nc           c\n         >  d\nrc=1\n");
+    h.expect_out("nsdiff.expand_def", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -t f1 f2; echo rc=$?",
+        "a                                                                  a\nb                                                               |  B\nc                                                                  c\n                                                                >  d\nrc=1\n");
+    h.expect_out("nsdiff.w8", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w 8 f1 f2; echo rc=$?",
+        "\t\n   |\t\n\t\n   >\t\nrc=1\n");
+    h.expect_out("nsdiff.w9", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w 9 f1 f2; echo rc=$?",
+        "a\ta\nb   |\tB\nc\tc\n    >\td\nrc=1\n");
+    h.expect_out("nsdiff.w40_long", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\\n\" > l1; printf \"abcdefghijklmnopqrstuvwxyz\\n\" > l2; sdiff -w 40 l1 l2; echo rc=$?",
+        "0123456789ABCDEF   |\tabcdefghijklmnop\nrc=1\n");
+    h.expect_out("nsdiff.width_long_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --width=20 -t f1 f2; echo rc=$?",
+        "a           a\nb        |  B\nc           c\n         >  d\nrc=1\n");
+    h.expect_out("nsdiff.long_prefix", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --wid=20 --tabsize=4 f1 f2; echo rc=$?",
+        "a\t\t\ta\nb\t\t |\tB\nc\t\t\tc\n\t\t >\td\nrc=1\n");
+    h.expect_out("nsdiff.tabsize_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --tabsize=4 -t -w 20 f1 f2; echo rc=$?",
+        "a           a\nb        |  B\nc           c\n         >  d\nrc=1\n");
+    h.expect_out("nsdiff.left", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -l f1 f2; echo rc=$?",
+        "a\t\t\t\t\t\t\t      (\nb\t\t\t\t\t\t\t      |\tB\nc\t\t\t\t\t\t\t      (\n\t\t\t\t\t\t\t      >\td\nrc=1\n");
+    h.expect_out("nsdiff.suppress", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -s f1 f2; echo rc=$?",
+        "b\t\t\t\t\t\t\t      |\tB\n\t\t\t\t\t\t\t      >\td\nrc=1\n");
+    h.expect_out("nsdiff.left_t20", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -lt -w 20 f1 f2; echo rc=$?",
+        "a        (\nb        |  B\nc        (\n         >  d\nrc=1\n");
+    h.expect_out("nsdiff.supp_t20", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -st -w 20 f1 f2; echo rc=$?",
+        "b        |  B\n         >  d\nrc=1\n");
+    h.expect_out("nsdiff.identical", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\n\" > same1; printf \"x\\ny\\n\" > same2; sdiff same1 same2; echo rc=$?",
+        "x\t\t\t\t\t\t\t\tx\ny\t\t\t\t\t\t\t\ty\nrc=0\n");
+    h.expect_out("nsdiff.sup_same", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\n\" > same1; printf \"x\\ny\\n\" > same2; sdiff -s same1 same2; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsdiff.left_same", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\n\" > same1; printf \"x\\ny\\n\" > same2; sdiff -l same1 same2; echo rc=$?",
+        "x\t\t\t\t\t\t\t      (\ny\t\t\t\t\t\t\t      (\nrc=0\n");
+    h.expect_out("nsdiff.empty_both", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"\" > empty; sdiff empty empty; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsdiff.empty_right", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"\" > empty; printf \"a\\nb\\nc\\n\" > f1; sdiff empty f1; echo rc=$?",
+        "\t\t\t\t\t\t\t      >\ta\n\t\t\t\t\t\t\t      >\tb\n\t\t\t\t\t\t\t      >\tc\nrc=1\n");
+    h.expect_out("nsdiff.empty_left", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"\" > empty; sdiff f1 empty; echo rc=$?",
+        "a\t\t\t\t\t\t\t      <\nb\t\t\t\t\t\t\t      <\nc\t\t\t\t\t\t\t      <\nrc=1\n");
+    h.expect_out("nsdiff.no_nl", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\" > nonl1; printf \"a\\nc\" > nonl2; sdiff nonl1 nonl2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tcrc=1\n");
+    h.expect_out("nsdiff.no_nl_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\" > nonl1; printf \"a\\nc\" > nonl2; sdiff -t nonl1 nonl2; echo rc=$?",
+        "a                                                                  a\nb                                                               |  crc=1\n");
+    h.expect_out("nsdiff.no_nl_marker", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\" > nonl1; printf \"x\\ny\\n\" > nonls; sdiff nonl1 nonls; echo rc=$?",
+        "a\t\t\t\t\t\t\t      |\tx\nb\t\t\t\t\t\t\t      \\\ty\nrc=1\n");
+    h.expect_out("nsdiff.blank", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\n\\nb\\n\" > blank1; printf \"a\\nx\\n\\nb\\n\" > blank2; sdiff blank1 blank2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\n\t\t\t\t\t\t\t      >\tx\n\nb\t\t\t\t\t\t\t\tb\nrc=1\n");
+    h.expect_out("nsdiff.blank_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\n\\nb\\n\" > blank1; printf \"a\\nx\\n\\nb\\n\" > blank2; sdiff -t blank1 blank2; echo rc=$?",
+        "a                                                                  a\n                                                                >  x\n\nb                                                                  b\nrc=1\n");
+    h.expect_out("nsdiff.tabs", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\tb\\nc\\n\" > tab1; printf \"a\\tc\\nc\\n\" > tab2; sdiff tab1 tab2; echo rc=$?",
+        "a\tb\t\t\t\t\t\t      |\ta\tc\nc\t\t\t\t\t\t\t\tc\nrc=1\n");
+    h.expect_out("nsdiff.tabs_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\tb\\nc\\n\" > tab1; printf \"a\\tc\\nc\\n\" > tab2; sdiff -t tab1 tab2; echo rc=$?",
+        "a       b                                                       |  a       c\nc                                                                  c\nrc=1\n");
+    h.expect_out("nsdiff.utf8_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\344\\270\\255\\346\\226\\207z\\n\" > utf1; printf \"a\\344\\270\\255b\\346\\226\\207c\\n\" > utf2; sdiff -t utf1 utf2; echo rc=$?",
+        "a中文z                                                          |  a中b文c\nrc=1\n");
+    h.expect_out("nsdiff.utf8_raw", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\344\\270\\255\\346\\226\\207z\\n\" > utf1; printf \"a\\344\\270\\255b\\346\\226\\207c\\n\" > utf2; sdiff utf1 utf2; echo rc=$?",
+        "a中文z\t\t\t\t\t\t\t      |\ta中b文c\nrc=1\n");
+    h.expect_out("nsdiff.binary", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; printf \"a\\000b\\n\" > bin1; printf \"a\\000c\\n\" > bin2; sdiff bin1 bin2; echo rc=$?",
+        "Binary files bin1 and bin2 differ\nrc=1\n");
+    h.expect_out("nsdiff.binary_same", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\000b\\n\" > bin1; sdiff bin1 bin1; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsdiff.text_binary", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\000b\\n\" > bin1; printf \"a\\000c\\n\" > bin2; sdiff -a bin1 bin2 | od -An -tx1; echo rc=$?",
+        " 61 00 62 09 09 09 09 09 09 09 20 20 20 20 20 20\n 7c 09 61 00 63 0a\nrc=0\n");
+    h.expect_out("nsdiff.ignore_case", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\nz\\n\" > mix1; printf \"x\\nY\\nz\\nW\\n\" > mix2; sdiff -i mix1 mix2; echo rc=$?",
+        "x\t\t\t\t\t\t\t\tx\ny\t\t\t\t\t\t\t\tY\nz\t\t\t\t\t\t\t\tz\n\t\t\t\t\t\t\t      >\tW\nrc=1\n");
+    h.expect_out("nsdiff.ignore_blank_space", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\n \\nb\\n\" > b1; printf \"a\\n\\nb\\n\" > b2; sdiff -B b1 b2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\n \t\t\t\t\t\t\t      |\nb\t\t\t\t\t\t\t\tb\nrc=1\n");
+    h.expect_out("nsdiff.ignore_blank_insert", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\n\" > c1; printf \"a\\n\\nb\\n\" > c2; sdiff -B c1 c2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\n\t\t\t\t\t\t\t      )\tb\nrc=0\n");
+    h.expect_out("nsdiff.ignore_blank_insert_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\n\" > c1; printf \"a\\n\\nb\\n\" > c2; sdiff -t -B c1 c2; echo rc=$?",
+        "a                                                                  a\nb\n                                                                )  b\nrc=0\n");
+    h.expect_out("nsdiff.ignore_blank_ws_sig", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\n\" > c1; printf \"a\\n \\nb\\n\" > c3; sdiff -B c1 c3; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\n\t\t\t\t\t\t\t      >\t \nb\t\t\t\t\t\t\t\tb\nrc=1\n");
+    h.expect_out("nsdiff.space_change", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -b f1 f2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tB\nc\t\t\t\t\t\t\t\tc\n\t\t\t\t\t\t\t      >\td\nrc=1\n");
+    h.expect_out("nsdiff.all_space", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\tb\\nc\\n\" > tab1; printf \"a\\tc\\nc\\n\" > tab2; sdiff -W tab1 tab2; echo rc=$?",
+        "a\tb\t\t\t\t\t\t      |\ta\tc\nc\t\t\t\t\t\t\t\tc\nrc=1\n");
+    h.expect_out("nsdiff.trail_space", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\r\\nb\\r\\n\" > crlf1; printf \"a\\r\\nc\\r\\n\" > crlf2; sdiff -Z crlf1 crlf2; echo rc=$?",
+        "a\r\t\t\t\t\t\t\t\ta\r\t\t\t\t\t\t\t\t\nb\r\t\t\t\t\t\t\t      |\tc\r\t\t\t\t\t\t\t\t\nrc=1\n");
+    h.expect_out("nsdiff.strip_cr", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\r\\nb\\r\\n\" > crlf1; printf \"a\\r\\nc\\r\\n\" > crlf2; sdiff --strip-trailing-cr crlf1 crlf2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tc\nrc=1\n");
+    h.expect_out("nsdiff.cr_internal", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nX\\na\\n\" > cr1; printf \"a\\rZ\\na\\n\" > cr2; sdiff cr1 cr2; echo rc=$?",
+        "a\t\t\t\t\t\t\t      |\ta\r\t\t\t\t\t\t\t\tZ\nX\t\t\t\t\t\t\t      <\na\t\t\t\t\t\t\t\ta\nrc=1\n");
+    h.expect_out("nsdiff.cr_internal_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nX\\na\\n\" > cr1; printf \"a\\rZ\\na\\n\" > cr2; sdiff -t cr1 cr2; echo rc=$?",
+        "a                                                               |  a\r                                                                   Z\nX                                                               <\na                                                                  a\nrc=1\n");
+    h.expect_out("nsdiff.backspace_raw", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"ab\\bcZ\\n\" > bs1; printf \"ab\\bcY\\n\" > bs2; sdiff bs1 bs2; echo rc=$?",
+        "ab\x08cZ\t\t\t\t\t\t\t      |\tab\x08cY\nrc=1\n");
+    h.expect_out("nsdiff.backspace_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"ab\\bcZ\\n\" > bs1; printf \"ab\\bcY\\n\" > bs2; sdiff -t bs1 bs2; echo rc=$?",
+        "ab\x08cZ                                                             |  ab\x08cY\nrc=1\n");
+    h.expect_out("nsdiff.formfeed_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\fc\\tb\\n\" > ff1; printf \"a\\fc\\tX\\n\" > ff2; sdiff -t ff1 ff2; echo rc=$?",
+        "a\x0cc      b                                                       |  a\x0cc      X\nrc=1\n");
+    h.expect_out("nsdiff.long_trunc_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaleft\\n\" > long1; printf \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbright\\n\" > long2; sdiff -t -w 30 long1 long2; echo rc=$?",
+        "aaaaaaaaaaaaa |  bbbbbbbbbbbbb\nrc=1\n");
+    h.expect_out("nsdiff.long_trunc_raw", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaleft\\n\" > long1; printf \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbright\\n\" > long2; sdiff -w 30 long1 long2; echo rc=$?",
+        "aaaaaaaaaaaaa |\tbbbbbbbbbbbbb\nrc=1\n");
+    h.expect_out("nsdiff.w1_same", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\n\" > same1; printf \"x\\ny\\n\" > same2; sdiff -t -w 1 same1 same2; echo rc=$?",
+        " \n \nrc=0\n");
+    h.expect_out("nsdiff.w2", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -t -w 2 f1 f2; echo rc=$?",
+        "  \n| \n  \n> \nrc=1\n");
+    h.expect_out("nsdiff.w3", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w 3 f1 f2; echo rc=$?",
+        "   \n | \n   \n > \nrc=1\n");
+    h.expect_out("nsdiff.w4", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w 4 f1 f2; echo rc=$?",
+        "    \n |  \n    \n >  \nrc=1\n");
+    h.expect_out("nsdiff.dirs", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; mkdir -p d1 d2; printf \"x\\n\" > d1/a; printf \"y\\n\" > d2/a; printf \"z\\n\" > d1/b; printf \"z\\n\" > d2/b; sdiff d1 d2; echo rc=$?",
+        "diff -y -- d1/a d2/a\nx\t\t\t\t\t\t\t      |\ty\ndiff -y -- d1/b d2/b\nz\t\t\t\t\t\t\t\tz\nrc=1\n");
+    h.expect_out("nsdiff.dirs_t", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; mkdir -p d1 d2; printf \"x\\n\" > d1/a; printf \"y\\n\" > d2/a; printf \"z\\n\" > d1/b; printf \"z\\n\" > d2/b; sdiff -t d1 d2; echo rc=$?",
+        "diff -t -y -- d1/a d2/a\nx                                                               |  y\ndiff -t -y -- d1/b d2/b\nz                                                                  z\nrc=1\n");
+    h.expect_out("nsdiff.missing", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff missing f1; echo rc=$?",
+        "diff: missing: No such file or directory\nrc=2\n");
+    h.expect_out("nsdiff.no_operands", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; sdiff; echo rc=$?",
+        "sdiff: missing operand after 'sdiff'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.one_operand", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; sdiff f1; echo rc=$?",
+        "sdiff: missing operand after 'f1'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.extra_operand", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff f1 f2 f3; echo rc=$?",
+        "sdiff: extra operand 'f3'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.bad_short", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -q f1 f2; echo rc=$?",
+        "sdiff: invalid option -- 'q'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.bad_long", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --foo f1 f2; echo rc=$?",
+        "sdiff: unrecognized option '--foo'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.ambig_i", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --i f1 f2; echo rc=$?",
+        "sdiff: option '--i' is ambiguous; possibilities: '--ignore-all-space' '--ignore-blank-lines' '--ignore-case' '--ignore-matching-lines' '--ignore-space-change' '--ignore-tab-expansion' '--ignore-trailing-space'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.ambig_s", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --s f1 f2; echo rc=$?",
+        "sdiff: option '--s' is ambiguous; possibilities: '--speed-large-files' '--strip-trailing-cr' '--suppress-common-lines'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.ambig_t_eq", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --t=4 f1 f2; echo rc=$?",
+        "sdiff: option '--t=4' is ambiguous; possibilities: '--tabsize' '--text'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.long_noarg_value", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --ignore-case=x f1 f2; echo rc=$?",
+        "sdiff: option '--ignore-case' doesn't allow an argument\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.missing_long_arg", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --wid f1 f2; echo rc=$?",
+        "sdiff: missing operand after 'f2'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.missing_short_arg", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w; echo rc=$?",
+        "sdiff: option requires an argument -- 'w'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.bad_width0", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w 0 f1 f2; echo rc=$?",
+        "diff: invalid width '0'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.bad_width_alpha", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w abc f1 f2; echo rc=$?",
+        "diff: invalid width 'abc'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.bad_width_neg", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w -1 f1 f2; echo rc=$?",
+        "diff: invalid width '-1'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.bad_tabsize0", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --tabsize=0 f1 f2; echo rc=$?",
+        "diff: invalid tabsize '0'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("nsdiff.width_plus", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w +20 f1 f2; echo rc=$?",
+        "a\ta\nb     |\tB\nc\tc\n      >\td\nrc=1\n");
+    h.expect_out("nsdiff.width_leading0", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -w 020 f1 f2; echo rc=$?",
+        "a\ta\nb     |\tB\nc\tc\n      >\td\nrc=1\n");
+    h.expect_out("nsdiff.cluster_it", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -it f1 f2; echo rc=$?",
+        "a                                                                  a\nb                                                                  B\nc                                                                  c\n                                                                >  d\nrc=1\n");
+    h.expect_out("nsdiff.opts_after_operands", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff f1 f2 -t -w 20; echo rc=$?",
+        "a           a\nb        |  B\nc           c\n         >  d\nrc=1\n");
+    h.expect_out("nsdiff.dashdash", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -- -weird f2; echo rc=$?",
+        "diff: -weird: No such file or directory\nrc=2\n");
+    h.expect_out("nsdiff.unsupported_I", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -I x f1 f2; echo rc=$?",
+        "sdiff: option '-I' is not supported by nsh sdiff\nrc=2\n");
+    h.expect_out("nsdiff.unsupported_o", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff -o out f1 f2; echo rc=$?",
+        "sdiff: interactive merge (-o) is not supported by nsh sdiff\nrc=2\n");
+    h.expect_out("nsdiff.diff_program_diff", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --diff-program=diff f1 f2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tB\nc\t\t\t\t\t\t\t\tc\n\t\t\t\t\t\t\t      >\td\nrc=1\n");
+    h.expect_out("nsdiff.diff_program_cat", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff --diff-program=cat f1 f2; echo rc=$?",
+        "sdiff: subsidiary program 'cat' is not supported by nsh sdiff\nrc=2\n");
+    h.expect_out("nsdiff.suppress_mix", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\nz\\n\" > mix1; printf \"x\\nY\\nz\\nW\\n\" > mix2; sdiff -s -t -w 20 mix1 mix2; echo rc=$?",
+        "y        |  Y\n         >  W\nrc=1\n");
+    h.expect_out("nsdiff.left_mix", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"x\\ny\\nz\\n\" > mix1; printf \"x\\nY\\nz\\nW\\n\" > mix2; sdiff -l -w 20 mix1 mix2; echo rc=$?",
+        "x     (\ny     |\tY\nz     (\n      >\tW\nrc=1\n");
+    h.expect_out("nsdiff.help_line", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; sdiff --help | head -n 2",
+        "Usage: sdiff [OPTION]... FILE1 FILE2\nSide-by-side merge of differences between FILE1 and FILE2.\n");
+    h.expect_out("nsdiff.help_after_bad", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; printf \"a\\nB\\nc\\nd\\n\" > f2; sdiff f1 f2 --help | head -n 1",
+        "Usage: sdiff [OPTION]... FILE1 FILE2\n");
+    h.expect_out("nsdiff.version", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; sdiff --version",
+        "sdiff (Novus OS nsh) 1.0\n");
+    h.expect_out("nsdiff.version_short", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\nc\\n\" > f1; sdiff -v",
+        "sdiff (Novus OS nsh) 1.0\n");
+
+    h.expect_out("nsdiff.stdin_both", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\n\" | sdiff - -; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t\tb\nrc=0\n");
+    h.expect_out("nsdiff.stdin_both_t20", "rm -rf /tmp/t629; mkdir -p /tmp/t629; cd /tmp/t629; printf \"a\\nb\\n\" | sdiff -t -w 20 - -; echo rc=$?",
+        "a           a\nb           b\nrc=0\n");
     h.sh = Shell::new(0);
 }
