@@ -45,6 +45,7 @@ mod sync;
 mod ident;
 mod pr;
 mod diff;
+mod strings;
 mod shred;
 mod fold;
 mod expand;
