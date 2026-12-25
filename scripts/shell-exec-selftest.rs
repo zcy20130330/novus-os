@@ -13682,5 +13682,184 @@ fn test_shell_posix_624_basenc_b2sum_pathchk_printenv(h: &mut Harness) {
     h.expect_out("nprintenv.version", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printenv --version",
         "printenv (Novus OS nsh) 1.0\n");
 
+    h.expect_out("ndd.help", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd --help | head -n 1",
+        "Usage: dd [OPERAND]...\n");
+    h.expect_out("ndd.version", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd --version",
+        "dd (Novus OS nsh) 1.0\n");
+    h.expect_out("ndd.basic", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abc | dd status=none",
+        "abc");
+    h.expect_out("ndd.bs4", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcde | dd bs=4 status=none | od -An -tx1",
+        " 61 62 63 64 65\n");
+    h.expect_out("ndd.ibs_obs", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdef | dd ibs=3 obs=2 status=none",
+        "abcdef");
+    h.expect_out("ndd.sync", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abc | dd bs=4 conv=sync status=none | od -An -tx1",
+        " 61 62 63 00\n");
+    h.expect_out("ndd.swab_sync", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcde | dd conv=swab,sync bs=4 status=none | od -An -tx1",
+        " 62 61 64 63 00 65 00 00\n");
+    h.expect_out("ndd.ucase", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 'ab\\ncdEFG' | dd conv=ucase status=none | od -An -tx1",
+        " 41 42 0a 43 44 45 46 47\n");
+    h.expect_out("ndd.lcase", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 'AB\\nZaz' | dd conv=lcase status=none | od -An -tx1",
+        " 61 62 0a 7a 61 7a\n");
+    h.expect_out("ndd.count", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdef | dd bs=2 count=2 status=none | od -An -tx1",
+        " 61 62 63 64\n");
+    h.expect_out("ndd.count_bytes", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdef | dd bs=4 count=3 iflag=count_bytes status=none | od -An -tx1",
+        " 61 62 63\n");
+    h.expect_out("ndd.skip", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdef | dd bs=2 skip=1 status=none | od -An -tx1",
+        " 63 64 65 66\n");
+    h.expect_out("ndd.skip_bytes", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdef | dd bs=2 skip=1 iflag=skip_bytes status=none | od -An -tx1",
+        " 62 63 64 65 66\n");
+    h.expect_out("ndd.if_of", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdef > in; dd if=in of=out status=none; cat out",
+        "abcdef");
+    h.expect_out("ndd.notrunc", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 123456 > out; printf XY | dd of=out bs=2 conv=notrunc status=none; cat out",
+        "XY3456");
+    h.expect_out("ndd.seek_trunc", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 123456 > out; printf XY | dd of=out bs=2 seek=1 status=none; cat out",
+        "12XY");
+    h.expect_out("ndd.seek_notrunc", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 123456 > out; printf XY | dd of=out bs=2 seek=1 conv=notrunc status=none; cat out",
+        "12XY56");
+    h.expect_out("ndd.seek_bytes", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 123456 > out; printf XY | dd of=out bs=2 seek=1 oflag=seek_bytes conv=notrunc status=none; cat out",
+        "1XY456");
+    h.expect_out("ndd.append", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf old > out; printf XY | dd of=out oflag=append status=none; cat out",
+        "dd: you probably want conv=notrunc with oflag=append\nXY");
+    h.expect_out("ndd.excl_exists", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf old > out; printf XY | dd of=out conv=excl status=none; echo rc=$?; cat out",
+        "dd: failed to open 'out': File exists\nrc=1\nold");
+    h.expect_out("ndd.nocreat_missing", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf XY | dd of=nope conv=nocreat status=none; echo rc=$?",
+        "dd: failed to open 'nope': No such file or directory\nrc=1\n");
+    h.expect_out("ndd.if_missing", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd if=nope status=none; echo rc=$?",
+        "dd: failed to open 'nope': No such file or directory\nrc=1\n");
+    h.expect_out("ndd.if_dir", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; mkdir d; dd if=d status=none; echo rc=$?",
+        "dd: error reading 'd': Is a directory\nrc=1\n");
+    h.expect_out("ndd.bad_operand", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd foo status=none; echo rc=$?",
+        "dd: unrecognized operand 'foo'\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("ndd.bs_abc", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd bs=abc status=none; echo rc=$?",
+        "dd: invalid number: 'abc'\nrc=1\n");
+    h.expect_out("ndd.bs_0", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd bs=0 status=none; echo rc=$?",
+        "dd: invalid number: '0'\nrc=1\n");
+    h.expect_out("ndd.bs_1K", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abc | dd bs=1K status=none | od -An -tx1",
+        " 61 62 63\n");
+    h.expect_out("ndd.bs_2x3", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abcdefgh | dd bs=2x3 status=none",
+        "abcdefgh");
+    h.expect_out("ndd.noxfer", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf abc | dd bs=4 conv=sync status=noxfer; echo rc=$?",
+        "abc\x000+1 records in\n1+0 records out\nrc=0\n");
+    h.expect_out("ndd.bad_opt", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; dd --bogus; echo rc=$?",
+        "dd: unrecognized option '--bogus'\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("npr.help", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --help | head -n 1",
+        "Usage: pr [OPTION]... [FILE]...\n");
+    h.expect_out("npr.version", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --version",
+        "pr (Novus OS nsh) 1.0\n");
+    h.expect_out("npr.basic_l12", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr -l 12 -D X",
+        "\n\nX                                                                 Page 1\n\n\n1\n2\n\n\n\n\n\n");
+    h.expect_out("npr.empty", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf '' | pr -t; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("npr.omit", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t",
+        "1\n2\n3\n4\n5\n");
+    h.expect_out("npr.cols2", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -2",
+        "1\t\t\t\t    4\n2\t\t\t\t    5\n3\n");
+    h.expect_out("npr.balance4", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 10 | pr -t -4",
+        "1\t\t  4\t\t    7\t\t      9\n2\t\t  5\t\t    8\t\t      10\n3\t\t  6\n");
+    h.expect_out("npr.across3", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 10 | pr -t -3 -a",
+        "1\t\t\t2\t\t\t3\n4\t\t\t5\t\t\t6\n7\t\t\t8\t\t\t9\n10\n");
+    h.expect_out("npr.cols3_w30", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 10 | pr -t -3 -w 30",
+        "1\t  5\t    8\n2\t  6\t    9\n3\t  7\t    10\n4\n");
+    h.expect_out("npr.sep_colon", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -2 -s:",
+        "1:4\n2:5\n3\n");
+    h.expect_out("npr.sep_w10", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -2 -s: -w 10",
+        "1   :4\n2   :5\n3\n");
+    h.expect_out("npr.sep_extra", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 4 | pr -t -2 -s:3",
+        "1:33\n2:34\n");
+    h.expect_out("npr.sepstr", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -2 -S'|' -w 20",
+        "1\t |4\n2\t |5\n3\n");
+    h.expect_out("npr.join", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -2 -J",
+        "1\t4\n2\t5\n3\n");
+    h.expect_out("npr.num", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -n",
+        "    1\t1\n    2\t2\n    3\t3\n    4\t4\n    5\t5\n");
+    h.expect_out("npr.num_colon3", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -n:3",
+        "  1:1\n  2:2\n  3:3\n  4:4\n  5:5\n");
+    h.expect_out("npr.num_digits3", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -n3",
+        "  1\t1\n  2\t2\n  3\t3\n  4\t4\n  5\t5\n");
+    h.expect_out("npr.num_N10", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -n -N 10",
+        "   10\t1\n   11\t2\n   12\t3\n   13\t4\n   14\t5\n");
+    h.expect_out("npr.num_wrap", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 | pr -t -n:5 -N 99999",
+        "99999:1\n00000:2\n00001:3\n");
+    h.expect_out("npr.num_cols2", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 6 | pr -t -2 -n",
+        "    1\t1\t\t\t    \t4   4\n    2\t2\t\t\t    \t5   5\n    3\t3\t\t\t    \t6   6\n");
+    h.expect_out("npr.num_W4", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 | pr -t -n -W 4",
+        "    1\t1\n    2\t2\n    3\t3\n");
+    h.expect_out("npr.double", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 | pr -t -d",
+        "1\n\n2\n\n3\n\n");
+    h.expect_out("npr.double_cols", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -2 -d",
+        "1\t\t\t\t    4\n\n2\t\t\t\t    5\n\n3\n");
+    h.expect_out("npr.indent", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 | pr -t -o 3",
+        "   1\n   2\n   3\n");
+    h.expect_out("npr.indent_num", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 | pr -t -n:3 -o 3",
+        "     1:1\n     2:2\n     3:3\n");
+    h.expect_out("npr.header_h", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr -l 12 -D FIX -h TITLE",
+        "\n\nFIX                             TITLE                             Page 1\n\n\n1\n2\n\n\n\n\n\n");
+    h.expect_out("npr.date_fixed", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 1 | pr -l 12",
+        "\n\n2026-12-21 21:30                                                  Page 1\n\n\n1\n\n\n\n\n\n\n");
+    h.expect_out("npr.date_stamp", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 1 | pr -l 12 -D '%Y-%m-%d %H:%M'",
+        "\n\n2026-12-21 21:30                                                  Page 1\n\n\n1\n\n\n\n\n\n\n");
+    h.expect_out("npr.date_full", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 1 | pr -l 12 -D '%F %T'",
+        "\n\n2026-12-21 21:30:05                                               Page 1\n\n\n1\n\n\n\n\n\n\n");
+    h.expect_out("npr.date_words", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 1 | pr -l 12 -D '%a %b %e %Y %j %I %p'",
+        "\n\nMon Dec 21 2026 355 09 PM                                         Page 1\n\n\n1\n\n\n\n\n\n\n");
+    h.expect_out("npr.date_escape", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 1 | pr -l 12 -D '%Y %%'",
+        "\n\n2026 %                                                            Page 1\n\n\n1\n\n\n\n\n\n\n");
+    h.expect_out("npr.pages2", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -l 2 +2",
+        "3\n4\n5\n");
+    h.expect_out("npr.pages_range", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 8 | pr -l 8 -D X '+1:1'",
+        "1\n2\n3\n4\n5\n6\n7\n8\n");
+    h.expect_out("npr.pages_beyond", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr +2 -D X; echo rc=$?",
+        "pr: starting page number 2 exceeds page count 1\nrc=0\n");
+    h.expect_out("npr.formfeed", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 | pr -l 8 -F -D X | od -An -tx1",
+        " 31 0a 32 0a 33 0a\n");
+    h.expect_out("npr.files", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 > a; seq 3 > b; pr -t a b",
+        "1\n2\n1\n2\n3\n");
+    h.expect_out("npr.files_hdr", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 > a; pr -l 12 -D X a",
+        "\n\nX                                a                                Page 1\n\n\n1\n2\n\n\n\n\n\n");
+    h.expect_out("npr.stdin_dash", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; printf 'x\\n' | pr -t - a",
+        "x\npr: a: No such file or directory\n");
+    h.expect_out("npr.merge2", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 > a; seq 2 > b; pr -m -t a b",
+        "1\t\t\t\t    1\n2\t\t\t\t    2\n3\t\t\t\t    \n");
+    h.expect_out("npr.merge3", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 > a; seq 2 > b; seq 1 > c; pr -m -t a b c",
+        "1\t\t\t1\t\t\t1\n2\t\t\t2\t\t\t\n3\t\t\t\t\t\t\n");
+    h.expect_out("npr.merge_s", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 > a; seq 2 > b; pr -m -t -s: a b",
+        "1:1\n2:2\n3:\n");
+    h.expect_out("npr.merge_J", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 3 > a; seq 2 > b; pr -m -t -J a b",
+        "1\t1\n2\t2\n3\t\n");
+    h.expect_out("npr.merge_conflict", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 1 > a; seq 1 > b; pr -m -2 a b; echo rc=$?",
+        "pr: cannot specify number of columns when printing in parallel\nrc=1\n");
+    h.expect_out("npr.merge_hdr", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 > a; seq 2 > b; pr -m -l 12 -D X a b",
+        "\n\nX                                                                 Page 1\n\n\n1\t\t\t\t    1\n2\t\t\t\t    2\n\n\n\n\n\n");
+    h.expect_out("npr.r_missing", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 > f; pr -r -t nope f; echo rc=$?",
+        "1\n2\nrc=1\n");
+    h.expect_out("npr.missing", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 > f; pr -t nope f; echo rc=$?",
+        "pr: nope: No such file or directory\n1\n2\nrc=1\n");
+    h.expect_out("npr.dir", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; mkdir d; pr d; echo rc=$?",
+        "pr: d: Is a directory\nrc=1\n");
+    h.expect_out("npr.narrow", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t -4 -w 3; echo rc=$?",
+        "pr: page width too narrow\nrc=1\n");
+    h.expect_out("npr.l0", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr -l 0; echo rc=$?",
+        "pr: '-l PAGE_LENGTH' invalid number of lines: '0': Numerical result out of range\nrc=1\n");
+    h.expect_out("npr.bad_short", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr -Z; echo rc=$?",
+        "pr: invalid option -- 'Z'\nTry 'pr --help' for more information.\nrc=1\n");
+    h.expect_out("npr.bad_long", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --bogus; echo rc=$?",
+        "pr: unrecognized option '--bogus'\nTry 'pr --help' for more information.\nrc=1\n");
+    h.expect_out("npr.bad_long_eq", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --bogus=1; echo rc=$?",
+        "pr: unrecognized option '--bogus=1'\nTry 'pr --help' for more information.\nrc=1\n");
+    h.expect_out("npr.help_eq", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --help=1; echo rc=$?",
+        "pr: option '--help' doesn't allow an argument\nTry 'pr --help' for more information.\nrc=1\n");
+    h.expect_out("npr.cols_zero", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr -0; echo rc=$?",
+        "pr: invalid number of columns: '0': Numerical result out of range\nrc=1\n");
+    h.expect_out("npr.num_bad", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr -t -n::; echo rc=$?",
+        "pr: '-n' extra characters or invalid number in the argument: ':'\nTry 'pr --help' for more information.\nrc=1\n");
+    h.expect_out("npr.pages_bad", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr +abc; echo rc=$?",
+        "pr: invalid + argument 'abc'\nrc=1\n");
+    h.expect_out("npr.pages_badfile", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 2 | pr -t '+2:1'; echo rc=$?",
+        "pr: '+2:1': No such file or directory\nrc=1\n");
+    h.expect_out("npr.long_opts", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; seq 5 | pr -t --columns 2 --width=20 --separator=':'",
+        "1\t :4\n2\t :5\n3\n");
+    h.expect_out("npr.help_line", "rm -rf /tmp/t625; mkdir -p /tmp/t625; cd /tmp/t625; pr --help | head -n 1",
+        "Usage: pr [OPTION]... [FILE]...\n");
+
     h.sh = Shell::new(0);
 }

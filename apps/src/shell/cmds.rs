@@ -48,6 +48,8 @@ use super::basenc::cmd_basenc;
 use super::pathchk::cmd_pathchk;
 use super::printenv::cmd_printenv;
 use super::b2sum::cmd_b2sum;
+use super::dd::cmd_dd;
+use super::pr::cmd_pr;
 use super::column::cmd_column;
 use super::factor::cmd_factor;
 use super::numfmt::cmd_numfmt;
@@ -13174,6 +13176,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("pathchk", cmd_pathchk),
     ("printenv", cmd_printenv),
     ("b2sum", cmd_b2sum),
+    ("dd", cmd_dd),
+    ("pr", cmd_pr),
     ("factor", cmd_factor),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),

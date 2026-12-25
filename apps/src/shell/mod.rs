@@ -39,6 +39,8 @@ mod basenc;
 mod pathchk;
 mod printenv;
 mod b2sum;
+mod dd;
+mod pr;
 mod fold;
 mod expand;
 mod column;
