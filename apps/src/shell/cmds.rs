@@ -44,6 +44,10 @@ use super::tsort::cmd_tsort;
 use super::fmt::cmd_fmt;
 use super::sum::cmd_sum;
 use super::fslink::{cmd_link, cmd_unlink};
+use super::basenc::cmd_basenc;
+use super::pathchk::cmd_pathchk;
+use super::printenv::cmd_printenv;
+use super::b2sum::cmd_b2sum;
 use super::column::cmd_column;
 use super::factor::cmd_factor;
 use super::numfmt::cmd_numfmt;
@@ -13166,6 +13170,10 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("sum", cmd_sum),
     ("link", cmd_link),
     ("unlink", cmd_unlink),
+    ("basenc", cmd_basenc),
+    ("pathchk", cmd_pathchk),
+    ("printenv", cmd_printenv),
+    ("b2sum", cmd_b2sum),
     ("factor", cmd_factor),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),

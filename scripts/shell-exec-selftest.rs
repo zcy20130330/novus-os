@@ -1419,6 +1419,7 @@ fn main() {
     test_shell_posix_618_tsort_fmt(&mut h);
     test_shell_posix_622_fmt_gnu(&mut h);
     test_shell_posix_623_sum_link_unlink(&mut h);
+    test_shell_posix_624_basenc_b2sum_pathchk_printenv(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -13475,6 +13476,211 @@ fn test_shell_posix_619_numfmt(h: &mut Harness) {
         "csplit --version", "csplit (Novus OS nsh) 1.0\n");
     h.expect_out("csplit621.help",
         "csplit --help | head -n 1", "Usage: csplit [OPTION]... FILE PATTERN...\n");
+
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_624_basenc_b2sum_pathchk_printenv(h: &mut Harness) {
+    h.expect_out("nbasenc.b64_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base64",
+        "YWJj\n");
+    h.expect_out("nbasenc.b64url_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base64url",
+        "YWJj\n");
+    h.expect_out("nbasenc.b32_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base32",
+        "MFRGG===\n");
+    h.expect_out("nbasenc.b32hex_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base32hex",
+        "C5H66===\n");
+    h.expect_out("nbasenc.b16_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base16",
+        "616263\n");
+    h.expect_out("nbasenc.b2msb_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base2msbf",
+        "011000010110001001100011\n");
+    h.expect_out("nbasenc.b2lsb_abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' | basenc --base2lsbf",
+        "100001100100011011000110\n");
+    h.expect_out("nbasenc.z85_abcd", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abcd' | basenc --z85",
+        "vpA.S\n");
+    h.expect_out("nbasenc.empty_b16", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '' | basenc --base16",
+        "");
+    h.expect_out("nbasenc.wrap4_b16", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abcde' | basenc -w4 --base16",
+        "6162\n6364\n65\n");
+    h.expect_out("nbasenc.wrap0_b32", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abcdefghij' | basenc -w0 --base32",
+        "MFRGGZDFMZTWQ2LK");
+    h.expect_out("nbasenc.wrap7_b64", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abcdefghij' | basenc -w7 --base64",
+        "YWJjZGV\nmZ2hpag\n==\n");
+    h.expect_out("nbasenc.z85_wrap5", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abcdefgh' | basenc -w5 --z85",
+        "vpA.S\nwObN*\n");
+    h.expect_out("nbasenc.dec_b64", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '%s' 'YWJjZGVm' | basenc -d --base64",
+        "abcdef");
+    h.expect_out("nbasenc.dec_b64url", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '%s' '-_8=' | basenc -d --base64url | od -An -tx1",
+        " fb ff\n");
+    h.expect_out("nbasenc.dec_b32", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'MZXW6===' | basenc -d --base32",
+        "foo");
+    h.expect_out("nbasenc.dec_b32hex", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'C5H66===' | basenc -d --base32hex",
+        "abc");
+    h.expect_out("nbasenc.dec_b16", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '616263' | basenc -d --base16",
+        "abc");
+    h.expect_out("nbasenc.dec_b16_newline", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '4\\n1' | basenc -d --base16",
+        "A");
+    h.expect_out("nbasenc.dec_b2msb", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '00000001' | basenc -d --base2msbf | od -An -tx1",
+        " 01\n");
+    h.expect_out("nbasenc.dec_b2lsb", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '00000001' | basenc -d --base2lsbf | od -An -tx1",
+        " 80\n");
+    h.expect_out("nbasenc.dec_z85", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '00000' | basenc -d --z85 | od -An -tx1",
+        " 00 00 00 00\n");
+    h.expect_out("nbasenc.ignore_garbage", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '41 42' | basenc -di --base16",
+        "AB");
+    h.expect_out("nbasenc.invalid_b64", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'YW' | basenc -d --base64; echo rc=$?",
+        "abasenc: invalid input\nrc=1\n");
+    h.expect_out("nbasenc.invalid_b64_garbage", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'Y W J j' | basenc -d --base64; echo rc=$?",
+        "basenc: invalid input\nrc=1\n");
+    h.expect_out("nbasenc.invalid_b16_lower", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'ff' | basenc -d --base16; echo rc=$?",
+        "basenc: invalid input\nrc=1\n");
+    h.expect_out("nbasenc.invalid_b2_len", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '0000000' | basenc -d --base2msbf; echo rc=$?",
+        "basenc: invalid input\nrc=1\n");
+    h.expect_out("nbasenc.invalid_z85_len_enc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abcdef' | basenc --z85; echo rc=$?",
+        "basenc: invalid input (length must be multiple of 4 characters)\nrc=1\n");
+    h.expect_out("nbasenc.invalid_z85_len_dec", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '000001' | basenc -d --z85 > out; echo rc=$?; od -An -tx1 out",
+        "rc=1\n 00 00 00 00 62 61 73 65 6e 63 3a 20 69 6e 76 61\n 6c 69 64 20 69 6e 70 75 74 0a\n");
+    h.expect_out("nbasenc.missing_encoding", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; basenc; echo rc=$?",
+        "basenc: missing encoding type\nTry 'basenc --help' for more information.\nrc=1\n");
+    h.expect_out("nbasenc.ambiguous", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; basenc --base6; echo rc=$?",
+        "basenc: option '--base6' is ambiguous; possibilities: '--base64' '--base64url'\nTry 'basenc --help' for more information.\nrc=1\n");
+    h.expect_out("nbasenc.bad_wrap", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | basenc -w1x --base16; echo rc=$?",
+        "basenc: invalid wrap size: '1x'\nrc=1\n");
+    h.expect_out("nbasenc.extra_operand", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | basenc --base16 a b; echo rc=$?",
+        "basenc: extra operand 'b'\nTry 'basenc --help' for more information.\nrc=1\n");
+    h.expect_out("nbasenc.file", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'abc' > f; basenc --base16 f",
+        "616263\n");
+    h.expect_out("nbasenc.missing_file", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; basenc --base16 nope; echo rc=$?",
+        "basenc: nope: No such file or directory\nrc=1\n");
+    h.expect_out("nbasenc.dir", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; mkdir -p d; basenc --base16 d; echo rc=$?",
+        "basenc: read error: Is a directory\nrc=1\n");
+    h.expect_out("nbasenc.help", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; basenc --help | head -n 1",
+        "Usage: basenc [OPTION]... [FILE]\n");
+    h.expect_out("nbasenc.version", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; basenc --version",
+        "basenc (Novus OS nsh) 1.0\n");
+    h.expect_out("nb2sum.abc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum",
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923  -\n");
+    h.expect_out("nb2sum.empty", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '' | b2sum",
+        "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce  -\n");
+    h.expect_out("nb2sum.l256", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum -l 256",
+        "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319  -\n");
+    h.expect_out("nb2sum.l8", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum -l 8",
+        "6b  -\n");
+    h.expect_out("nb2sum.l64", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum -l 64",
+        "d8bb14d833d59559  -\n");
+    h.expect_out("nb2sum.l512", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum -l 512",
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923  -\n");
+    h.expect_out("nb2sum.tag", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum --tag",
+        "BLAKE2b (-) = ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923\n");
+    h.expect_out("nb2sum.tag256", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum --tag -l 256",
+        "BLAKE2b-256 (-) = bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319\n");
+    h.expect_out("nb2sum.binary", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum -b",
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923 *-\n");
+    h.expect_out("nb2sum.zero", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc | b2sum -z | od -An -tx1",
+        " 62 61 38 30 61 35 33 66 39 38 31 63 34 64 30 64\n 36 61 32 37 39 37 62 36 39 66 31 32 66 36 65 39\n 34 63 32 31 32 66 31 34 36 38 35 61 63 34 62 37\n 34 62 31 32 62 62 36 66 64 62 66 66 61 32 64 31\n 37 64 38 37 63 35 33 39 32 61 61 62 37 39 32 64\n 63 32 35 32 64 35 64 65 34 35 33 33 63 63 39 35\n 31 38 64 33 38 61 61 38 64 62 66 31 39 32 35 61\n 62 39 32 33 38 36 65 64 64 34 30 30 39 39 32 33\n 20 20 2d 00\n");
+    h.expect_out("nb2sum.file", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc > f; b2sum f",
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923  f\n");
+    h.expect_out("nb2sum.multi", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc > f; printf def > g; b2sum f g",
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923  f\n36badf2227521b798b78d1bd43c62520a35b9b541547ff223f35f74b1168da2cd3c8d102aaee1a0cc217b601258d80151067cdee3a6352517b8fc7f7106902d3  g\n");
+    h.expect_out("nb2sum.missing", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; b2sum nope; echo rc=$?",
+        "b2sum: nope: No such file or directory\nrc=1\n");
+    h.expect_out("nb2sum.dir", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; mkdir -p d; b2sum d; echo rc=$?",
+        "b2sum: d: Is a directory\nrc=1\n");
+    h.expect_out("nb2sum.badlen7", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | b2sum -l 7; echo rc=$?",
+        "b2sum: invalid length: '7'\nb2sum: length is not a multiple of 8\nrc=1\n");
+    h.expect_out("nb2sum.badlen520", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | b2sum -l 520; echo rc=$?",
+        "b2sum: invalid length: '520'\nb2sum: maximum digest length for 'blake2b' is 512 bits\nrc=1\n");
+    h.expect_out("nb2sum.badlenabc", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | b2sum -l abc; echo rc=$?",
+        "b2sum: invalid length: 'abc'\nrc=1\n");
+    h.expect_out("nb2sum.len0", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | b2sum -l 0",
+        "333fcb4ee1aa7c115355ec66ceac917c8bfd815bf7587d325aec1864edd24e34d5abe2c6b1b5ee3face62fed78dbef802f2a85cb91d455a8f5249d330853cb3c  -\n");
+    h.expect_out("nb2sum.len08", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | b2sum -l 08",
+        "de  -\n");
+    h.expect_out("nb2sum.badopt", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; b2sum --bogus; echo rc=$?",
+        "b2sum: unrecognized option '--bogus'\nTry 'b2sum --help' for more information.\nrc=1\n");
+    h.expect_out("nb2sum.check_stdin_bad", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'zz\\n' | b2sum -c; echo rc=$?",
+        "b2sum: 'standard input': no properly formatted BLAKE2 checksum lines found\nrc=1\n");
+    h.expect_out("nb2sum.check_ct", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf a | b2sum -ct; echo rc=$?",
+        "b2sum: the --binary and --text options are meaningless when verifying checksums\nTry 'b2sum --help' for more information.\nrc=1\n");
+    h.expect_out("nb2sum.help", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; b2sum --help | head -n 1",
+        "Usage: b2sum [OPTION]... [FILE]...\n");
+    h.expect_out("nb2sum.version", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; b2sum --version",
+        "b2sum (Novus OS nsh) 1.0\n");
+    h.expect_out("nb2sum.check_ok", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc > f; b2sum f > sums; b2sum -c sums; echo rc=$?",
+        "f: OK\nrc=0\n");
+    h.expect_out("nb2sum.check_quiet", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc > f; b2sum f > sums; b2sum -cq sums; echo rc=$?",
+        "b2sum: invalid option -- 'q'\nTry 'b2sum --help' for more information.\nrc=1\n");
+    h.expect_out("nb2sum.check_fail", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc > f; b2sum f > sums; printf def > f; b2sum -c sums; echo rc=$?",
+        "f: FAILED\nb2sum: WARNING: 1 computed checksum did NOT match\nrc=1\n");
+    h.expect_out("nb2sum.check_tag", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf abc > f; b2sum --tag -l 256 f > sums; b2sum -c sums; echo rc=$?",
+        "f: OK\nrc=0\n");
+    h.expect_out("nb2sum.check_malformed", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf 'zz x\\n' > mal; b2sum -c mal; echo rc=$?",
+        "b2sum: mal: no properly formatted BLAKE2 checksum lines found\nrc=1\n");
+    h.expect_out("nb2sum.check_missing", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printf '%s  nope\\n' 'ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923' > lst; b2sum -c lst; echo rc=$?",
+        "b2sum: nope: No such file or directory\nnope: FAILED open or read\nb2sum: WARNING: 1 listed file could not be read\nrc=1\n");
+    h.expect_out("npathchk.normal", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk a/b c/",
+        "");
+    h.expect_out("npathchk.dash", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("npathchk.empty_default", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk ''; echo rc=$?",
+        "pathchk: '': No such file or directory\nrc=1\n");
+    h.expect_out("npathchk.empty_p", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -p ''; echo rc=$?",
+        "pathchk: empty file name\nrc=1\n");
+    h.expect_out("npathchk.empty_P", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -P ''; echo rc=$?",
+        "pathchk: empty file name\nrc=1\n");
+    h.expect_out("npathchk.lead_dash", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -P a/-b; echo rc=$?",
+        "pathchk: leading '-' in a component of file name 'a/-b'\nrc=1\n");
+    h.expect_out("npathchk.lead_dash_ok", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -p a/-b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("npathchk.dashdash", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -- -; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("npathchk.comp15_p", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -p 123456789012345; echo rc=$?",
+        "pathchk: limit 14 exceeded by length 15 of file name component '123456789012345'\nrc=1\n");
+    h.expect_out("npathchk.comp14_p", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -p 12345678901234; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("npathchk.portability", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk --portability a/-b; echo rc=$?",
+        "pathchk: leading '-' in a component of file name 'a/-b'\nrc=1\n");
+    h.expect_out("npathchk.multi_err", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -P a -b/-c c; echo rc=$?",
+        "pathchk: leading '-' in a component of file name '-b/-c'\nrc=1\n");
+    h.expect_out("npathchk.missing_op", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk; echo rc=$?",
+        "pathchk: missing operand\nTry 'pathchk --help' for more information.\nrc=1\n");
+    h.expect_out("npathchk.bad_opt", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk -x a; echo rc=$?",
+        "pathchk: invalid option -- 'x'\nTry 'pathchk --help' for more information.\nrc=1\n");
+    h.expect_out("npathchk.bad_long", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk --bogus a; echo rc=$?",
+        "pathchk: unrecognized option '--bogus'\nTry 'pathchk --help' for more information.\nrc=1\n");
+    h.expect_out("npathchk.help", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk --help | head -n 1",
+        "Usage: pathchk [OPTION]... NAME...\n");
+    h.expect_out("npathchk.version", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; pathchk --version",
+        "pathchk (Novus OS nsh) 1.0\n");
+    h.expect_out("nprintenv.one", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv FOO",
+        "bar\n");
+    h.expect_out("nprintenv.one_newline", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv FOO | od -An -tx1",
+        " 62 61 72 0a\n");
+    h.expect_out("nprintenv.missing", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv NOPE; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("nprintenv.mix", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv FOO NOPE; echo rc=$?",
+        "bar\nrc=1\n");
+    h.expect_out("nprintenv.two", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar BAR=baz printenv FOO BAR",
+        "bar\nbaz\n");
+    h.expect_out("nprintenv.null", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv -0 FOO | od -An -tx1",
+        " 62 61 72 00\n");
+    h.expect_out("nprintenv.long_null", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv --null FOO | od -An -tx1",
+        " 62 61 72 00\n");
+    h.expect_out("nprintenv.empty_val", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO= printenv FOO | od -An -tx1",
+        " 0a\n");
+    h.expect_out("nprintenv.dashdash", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv -- FOO",
+        "bar\n");
+    h.expect_out("nprintenv.all_grep", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv | grep '^FOO=bar$'",
+        "FOO=bar\n");
+    h.expect_out("nprintenv.all_null_grep", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; FOO=bar printenv -0 | tr '\\0' '\\n' | grep '^FOO=bar$'",
+        "FOO=bar\n");
+    h.expect_out("nprintenv.bad_short", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printenv -x; echo rc=$?",
+        "printenv: invalid option -- 'x'\nTry 'printenv --help' for more information.\nrc=2\n");
+    h.expect_out("nprintenv.bad_long", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printenv --bogus; echo rc=$?",
+        "printenv: unrecognized option '--bogus'\nTry 'printenv --help' for more information.\nrc=2\n");
+    h.expect_out("nprintenv.help", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printenv --help | head -n 1",
+        "Usage: printenv [OPTION]... [VARIABLE]...\n");
+    h.expect_out("nprintenv.version", "rm -rf /tmp/t624; mkdir -p /tmp/t624; cd /tmp/t624; printenv --version",
+        "printenv (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);
 }
