@@ -1407,6 +1407,8 @@ fn main() {
     test_shell_posix_608_target_ln(&mut h);
     test_shell_posix_609_date_find(&mut h);
     test_shell_posix_610_ls(&mut h);
+    test_shell_posix_619_factor(&mut h);
+    test_shell_posix_619_numfmt(&mut h);
     test_shell_posix_611_env_posix(&mut h);
     test_shell_posix_612_coreutils_find_size(&mut h);
     test_shell_posix_613_ls_inode_find_exec(&mut h);
@@ -12941,5 +12943,142 @@ fn test_shell_posix_610_ls(h: &mut Harness) {
         "tree:\na.txt\nkeep\n\ntree/keep:\nk.txt\n");
     h.expect_out("ls610.hide_missing_arg", "ls --hide; echo rc=$?",
         "ls: option '--hide' requires an argument\nTry 'ls --help' for more information.\nrc=2\n");
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 619: `factor` builtin.
+fn test_shell_posix_619_factor(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect_out("factor619.small", "factor 12", "12: 2 2 3\n");
+    h.expect_out("factor619.prime", "factor 97", "97: 97\n");
+    h.expect_out("factor619.zero", "factor 0", "0:\n");
+    h.expect_out("factor619.one", "factor 1", "1:\n");
+    h.expect_out("factor619.multi_args", "factor 2 3 4 16", "2: 2\n3: 3\n4: 2 2\n16: 2 2 2 2\n");
+    h.expect_out("factor619.leading_zero", "factor 000012", "12: 2 2 3\n");
+    h.expect_out("factor619.power_two", "factor 4294967296",
+        "4294967296: 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2\n");
+    h.expect_out("factor619.large_composite", "factor 18446744073709551615",
+        "18446744073709551615: 3 5 17 257 641 65537 6700417\n");
+    h.expect_out("factor619.large_prime", "factor 9223372036854775783",
+        "9223372036854775783: 9223372036854775783\n");
+    h.expect_out("factor619.semiprime", "factor 1000000016000000063",
+        "1000000016000000063: 1000000007 1000000009\n");
+    h.expect_out("factor619.stdin", "printf '12\n15 16\n' | factor",
+        "12: 2 2 3\n15: 3 5\n16: 2 2 2 2\n");
+    h.expect_out("factor619.stdin_empty", "printf '' | factor; echo rc=$?", "rc=0\n");
+    h.expect_out("factor619.invalid_arg", "factor 12 abc 15; echo rc=$?",
+        "factor: 'abc' is not a valid positive integer\n12: 2 2 3\n15: 3 5\nrc=1\n");
+    h.expect_out("factor619.invalid_stdin", "printf '12 abc 15' | factor; echo rc=$?",
+        "factor: 'abc' is not a valid positive integer\n12: 2 2 3\n15: 3 5\nrc=1\n");
+    h.expect_out("factor619.overflow", "factor 18446744073709551616; echo rc=$?",
+        "factor: '18446744073709551616' is not a valid positive integer\nrc=1\n");
+    h.expect_out("factor619.negative_after_dashdash", "factor -- -1; echo rc=$?",
+        "factor: '-1' is not a valid positive integer\nrc=1\n");
+    h.expect_out("factor619.negative_option", "factor -1; echo rc=$?",
+        "factor: invalid option -- '1'\nTry 'factor --help' for more information.\nrc=1\n");
+    h.expect_out("factor619.unknown_long", "factor --bad; echo rc=$?",
+        "factor: unrecognized option '--bad'\nTry 'factor --help' for more information.\nrc=1\n");
+    h.expect_out("factor619.help", "factor --help | head -n 1", "Usage: factor [NUMBER]...\n");
+    h.expect_out("factor619.version", "factor --version | head -n 1", "factor (Novus OS nsh) 1.0\n");
+    h.expect_out("factor619.dashdash", "factor -- 8 9", "8: 2 2 2\n9: 3 3\n");
+    h.sh = Shell::new(0);
+}
+
+
+/// Round 619: `numfmt` builtin.
+fn test_shell_posix_619_numfmt(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect_out("numfmt619.default_none", "printf '1500\n' | numfmt", "1500\n");
+    h.expect_out("numfmt619.si_1500", "printf '1500\n' | numfmt --to=si", "1.5K\n");
+    h.expect_out("numfmt619.si_1024_ceil", "printf '1024\n' | numfmt --to=si", "1.1K\n");
+    h.expect_out("numfmt619.si_scale_chain",
+        "printf '999\n1000\n999999\n1000000\n' | numfmt --to=si",
+        "999\n1.0K\n1.0M\n1.0M\n");
+    h.expect_out("numfmt619.si_large_units",
+        "printf '9980\n10001\n15400\n999949\n15000000\n' | numfmt --to=si",
+        "10K\n11K\n16K\n1.0M\n15M\n");
+    h.expect_out("numfmt619.si_yotta", "printf '1000000000000000000000000\n' | numfmt --to=si", "1.0Y\n");
+    h.expect_out("numfmt619.iec",
+        "printf '1023\n1024\n1048575\n1048576\n' | numfmt --to=iec",
+        "1023\n1.0K\n1.0M\n1.0M\n");
+    h.expect_out("numfmt619.iec_i", "printf '1048576\n' | numfmt --to=iec-i", "1.0Mi\n");
+    h.expect_out("numfmt619.unscaled_round_even",
+        "printf '1.234\n1.5\n2.5\n3.5\n-1.5\n' | numfmt --to=si",
+        "1\n2\n2\n4\n-2\n");
+    h.expect_out("numfmt619.round_up_down",
+        "printf '1234\n-1234\n1250\n' | numfmt --to=si --round=up; printf '1234\n-1234\n1250\n' | numfmt --to=si --round=down",
+        "1.3K\n-1.2K\n1.3K\n1.2K\n-1.3K\n1.2K\n");
+    h.expect_out("numfmt619.round_from_zero",
+        "printf '1234\n-1234\n9999\n-9999\n' | numfmt --to=si --round=from-zero",
+        "1.3K\n-1.3K\n10K\n-10K\n");
+    h.expect_out("numfmt619.round_towards_zero",
+        "printf '1234\n-1234\n9999\n-9999\n' | numfmt --to=si --round=towards-zero",
+        "1.2K\n-1.2K\n9.9K\n-9.9K\n");
+    h.expect_out("numfmt619.round_nearest",
+        "printf '1250\n1350\n1234\n' | numfmt --to=si --round=nearest",
+        "1.3K\n1.4K\n1.2K\n");
+    h.expect_out("numfmt619.operand_negative", "numfmt --to=si -- -1500 2000", "-1.5K\n2.0K\n");
+    h.expect_out("numfmt619.operand_default", "numfmt 1500", "1500\n");
+    h.expect_out("numfmt619.stdin_no_newline", "printf '1500' | numfmt --to=si; echo rc=$?", "1.5Krc=0\n");
+    h.expect_out("numfmt619.stdin_empty", "printf '' | numfmt --to=si; echo rc=$?", "rc=0\n");
+    h.expect_out("numfmt619.whitespace_fields",
+        "printf 'x   1500   y\n' | numfmt --to=si --field=2", "x   1.5K   y\n");
+    h.expect_out("numfmt619.multi_fields",
+        "printf '1500 x 2000\n' | numfmt --to=si --field=1,3", "1.5K x 2.0K\n");
+    h.expect_out("numfmt619.range_fields",
+        "printf '1 1500 2000\n' | numfmt --to=si --field=2-3", "1 1.5K 2.0K\n");
+    h.expect_out("numfmt619.delimiter",
+        "printf 'a:1500:b\n1:2000:3\n' | numfmt --to=si -d: --field=2",
+        "a:1.5K:b\n1:2.0K:3\n");
+    h.expect_out("numfmt619.delimiter_long",
+        "printf 'a,1500\n' | numfmt --to=si --delimiter=, --field=2", "a,1.5K\n");
+    h.expect_out("numfmt619.missing_field_unchanged", "printf 'a b\n' | numfmt --to=si --field=5", "a b\n");
+    h.expect_out("numfmt619.padding_right", "printf '1500\n' | numfmt --to=si --padding=8", "    1.5K\n");
+    h.expect_out("numfmt619.padding_left", "printf '1500\n' | numfmt --to=si --padding=-8", "1.5K    \n");
+    h.expect_out("numfmt619.padding_with_field", "printf 'x 1500 y\n' | numfmt --to=si --field=2 --padding=8",
+        "x     1.5K y\n");
+    h.expect_out("numfmt619.from_si", "printf '1.5K\n' | numfmt --from=si", "1500\n");
+    h.expect_out("numfmt619.from_auto", "printf '1Ki\n1K\n' | numfmt --from=auto --to=si", "1.1K\n1.0K\n");
+    h.expect_out("numfmt619.from_iec_i", "printf '1Ki\n' | numfmt --from=iec-i", "1024\n");
+    h.expect_out("numfmt619.suffix",
+        "printf '1500\n1500B\n' | numfmt --to=si --suffix=B", "1.5KB\n1.5KB\n");
+    h.expect_out("numfmt619.suffix_and_from",
+        "printf '1.5KB\n1500B\n' | numfmt --from=si --suffix=B", "1500B\n1500B\n");
+    h.expect_out("numfmt619.from_unit", "printf '1500\n' | numfmt --to=si --from-unit=1000", "1.5M\n");
+    h.expect_out("numfmt619.to_unit", "printf '1500\n' | numfmt --to=si --to-unit=1000", "2\n");
+    h.expect_out("numfmt619.to_unit_precision",
+        "printf '0\n3\n1.5\n1.4\n-3\n' | numfmt --to=none --to-unit=2",
+        "0\n2\n0.8\n0.7\n-2\n");
+    h.expect_out("numfmt619.grouping", "printf '1234567\n' | numfmt --to=none --grouping", "1,234,567\n");
+    h.expect_out("numfmt619.grouping_to_error", "printf '1500\n' | numfmt --to=si --grouping; echo rc=$?",
+        "numfmt: grouping cannot be combined with --to\nrc=1\n");
+    h.expect_out("numfmt619.header", "printf 'abc\n1500\n' | numfmt --to=si --header", "abc\n1.5K\n");
+    h.expect_out("numfmt619.header_two", "printf 'abc\ndef\n1500\n' | numfmt --to=si --header=2", "abc\ndef\n1.5K\n");
+    h.expect_out("numfmt619.zero_terminated", "printf '1500\0' | numfmt --to=si -z",
+        "1.5K\0");
+    h.expect_out("numfmt619.invalid_abort", "printf 'abc\n1500\n' | numfmt --to=si; echo rc=$?",
+        "numfmt: invalid number: 'abc'\nrc=2\n");
+    h.expect_out("numfmt619.invalid_fail", "printf 'abc\n1500\n' | numfmt --to=si --invalid=fail; echo rc=$?",
+        "numfmt: invalid number: 'abc'\nabc\n1.5K\nrc=2\n");
+    h.expect_out("numfmt619.invalid_warn", "printf 'abc\n1500\n' | numfmt --to=si --invalid=warn; echo rc=$?",
+        "numfmt: invalid number: 'abc'\nabc\n1.5K\nrc=0\n");
+    h.expect_out("numfmt619.invalid_ignore", "printf 'abc\n1500\n' | numfmt --to=si --invalid=ignore; echo rc=$?",
+        "abc\n1.5K\nrc=0\n");
+    h.expect_out("numfmt619.blank_line_fields",
+        "printf '\n1500\n' | numfmt --to=si --field=2; echo rc=$?", "\n1500\nrc=0\n");
+    h.expect_out("numfmt619.blank_line_error",
+        "printf '\n1500\n' | numfmt --to=si; echo rc=$?", "numfmt: invalid number: ''\nrc=2\n");
+    h.expect_out("numfmt619.bad_suffix", "printf '1x\n' | numfmt --to=si; echo rc=$?",
+        "numfmt: invalid suffix in input: '1x'\nrc=2\n");
+    h.expect_out("numfmt619.bad_option", "numfmt --to-unknown; echo rc=$?",
+        "numfmt: unrecognized option '--to-unknown'\nrc=1\n");
+    h.expect_out("numfmt619.bad_short", "numfmt -q; echo rc=$?", "numfmt: invalid option -- 'q'\nrc=1\n");
+    h.expect_out("numfmt619.bad_delimiter", "numfmt -d=: ; echo rc=$?",
+        "numfmt: the delimiter must be a single character\nrc=1\n");
+    h.expect_out("numfmt619.bad_padding", "numfmt --padding=0 1500; echo rc=$?",
+        "numfmt: invalid padding value\nrc=1\n");
+    h.expect_out("numfmt619.help", "numfmt --help | head -n 1", "Usage: numfmt [OPTION]... [NUMBER]...\n");
+    h.expect_out("numfmt619.version", "numfmt --version", "numfmt (Novus OS nsh) 1.0\n");
     h.sh = Shell::new(0);
 }

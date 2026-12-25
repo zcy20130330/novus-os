@@ -35,6 +35,8 @@ mod seq;
 mod fmt;
 mod fold;
 mod expand;
+mod factor;
+mod numfmt;
 mod unexpand;
 mod paste;
 mod tee;
