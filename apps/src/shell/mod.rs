@@ -48,6 +48,7 @@ mod diff;
 mod host;
 mod file;
 mod cal;
+mod dircolors;
 mod strings;
 mod xxd;
 mod shred;

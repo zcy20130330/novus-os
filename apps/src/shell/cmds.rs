@@ -58,6 +58,7 @@ use super::shred::cmd_shred;
 use super::host::{cmd_domainname, cmd_dnsdomainname, cmd_hostname, cmd_nisdomainname, cmd_ypdomainname};
 use super::file::cmd_file;
 use super::cal::cmd_cal;
+use super::dircolors::cmd_dircolors;
 use super::strings::cmd_strings;
 use super::xxd::cmd_xxd;
 use super::column::cmd_column;
@@ -13198,6 +13199,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("ypdomainname", cmd_ypdomainname),
     ("file", cmd_file),
     ("cal", cmd_cal),
+    ("dircolors", cmd_dircolors),
     ("xxd", cmd_xxd),
     ("shred", cmd_shred),
     ("patch", cmd_patch),
