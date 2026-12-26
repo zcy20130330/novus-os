@@ -56,6 +56,7 @@ use super::pr::cmd_pr;
 use super::diff::{cmd_diff, cmd_sdiff};
 use super::shred::cmd_shred;
 use super::strings::cmd_strings;
+use super::xxd::cmd_xxd;
 use super::column::cmd_column;
 use super::factor::cmd_factor;
 use super::numfmt::cmd_numfmt;
@@ -13187,6 +13188,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("diff", cmd_diff),
     ("sdiff", cmd_sdiff),
     ("strings", cmd_strings),
+    ("xxd", cmd_xxd),
     ("shred", cmd_shred),
     ("patch", cmd_patch),
     ("sync", cmd_sync),
