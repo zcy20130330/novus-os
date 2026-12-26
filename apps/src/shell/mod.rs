@@ -47,6 +47,7 @@ mod pr;
 mod diff;
 mod host;
 mod file;
+mod cal;
 mod strings;
 mod xxd;
 mod shred;
