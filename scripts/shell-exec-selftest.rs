@@ -1420,6 +1420,7 @@ fn main() {
     test_shell_posix_622_fmt_gnu(&mut h);
     test_shell_posix_623_sum_link_unlink(&mut h);
     test_shell_posix_624_basenc_b2sum_pathchk_printenv(&mut h);
+    test_shell_posix_633_file(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -15146,5 +15147,381 @@ rc=0
         "Usage: hostname [-b] {hostname|-F file}         set host name (from file)\n       hostname [-a|-A|-d|-f|-i|-I|-s|-y]       display formatted name\n       hostname                                 display host name\n\n       {yp,nis,}domainname {nisdomain|-F file}  set NIS domain name (from file)\n       {yp,nis,}domainname                      display NIS domain name\n\n       dnsdomainname                            display dns domain name\n\n       hostname -V|--version|-h|--help          print info and exit\n\nProgram name:\n       {yp,nis,}domainname=hostname -y\n       dnsdomainname=hostname -d\n\nProgram options:\n    -a, --alias            alias names\n    -A, --all-fqdns        all long host names (FQDNs)\n    -b, --boot             set default hostname if none available\n    -d, --domain           DNS domain name\n    -f, --fqdn, --long     long host name (FQDN)\n    -F, --file             read host name or NIS domain name from given file\n    -i, --ip-address       addresses for the host name\n    -I, --all-ip-addresses all addresses for the host\n    -s, --short            short host name\n    -y, --yp, --nis        NIS/YP domain name\n\nDescription:\n   This command can get or set the host name or the NIS domain name. You can\n   also get the DNS domain or the FQDN (fully qualified domain name).\n   Unless you are using bind or NIS for host lookups you can change the\n   FQDN (Fully Qualified Domain Name) and the DNS domain name (which is\n   part of the FQDN) in the /etc/hosts file.\nrc=255\n");
     h.expect_out("nhost.yp_version", "ypdomainname -V; echo rc=$?",
         "hostname (Novus OS nsh) 1.0\nrc=0\n");
+    h.sh = Shell::new(0);
+}
+fn test_shell_posix_633_file(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect_out("nfile.setup_0", "rm -rf /tmp/t633; mkdir -p /tmp/t633/subdir; cd /tmp/t633; printf '' > empty; printf '\\x78' > one; printf '\\x68\\x65\\x6c\\x6c\\x6f\\x0a' > ascii; printf '\\x68\\x65\\x6c\\x6c\\x6f' > nonl; printf '\\x61\\x0d\\x0a\\x62\\x0d\\x0a' > crlf; printf '\\x61\\x0d\\x0a\\x62\\x0a' > crlflf; printf '\\x61\\x0d\\x62\\x0d' > cr; printf '\\x61\\x0d\\x62\\x0a' > mixed; printf '\\x68\\x65\\x6c\\x6c\\x6f\\x1b\\x5b\\x33\\x31\\x6d' > esc; printf '\\x61\\x09\\x62\\x0a' > tab; printf '\\xe4\\xbd\\xa0\\xe5\\xa5\\xbd\\x0a' > utf8; printf '\\xe4\\xbd\\xa0\\xe5\\xa5\\xbd' > utf8_nonl; printf '\\xef\\xbb\\xbf\\x68\\x65\\x6c\\x6c\\x6f\\x0a' > bom; printf '\\xef\\xbb\\xbf' > bom_only; printf '\\xff\\xfe\\x68\\x00\\x69\\x00\\x0a\\x00' > u16le; printf '\\xfe\\xff\\x00\\x68\\x00\\x69\\x00\\x0a' > u16be; printf '\\x63\\x61\\x66\\xe9\\x0a' > latin; printf '\\x80\\x61\\x62\\x63\\x0a' > noniso; printf '\\x61\\x01\\x62\\x0a' > ctrl; printf '\\x00\\x01\\x02\\x03\\x04' > bin; printf '\\x89\\x50\\x4e\\x47\\x0d\\x0a\\x1a\\x0a\\x00\\x00\\x00\\x0d\\x49\\x48\\x44\\x52\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x01\\x08\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > png_rgba; printf '\\x89\\x50\\x4e\\x47\\x0d\\x0a\\x1a\\x0a\\x00\\x00\\x00\\x0d\\x49\\x48\\x44\\x52\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x02\\x10\\x02\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > png_rgb16; printf '\\x89\\x50\\x4e\\x47\\x0d\\x0a\\x1a\\x0a\\x00\\x00\\x00\\x0d\\x49\\x48\\x44\\x52\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x02\\x08\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > png_gray; printf '\\x89\\x50\\x4e\\x47\\x0d\\x0a\\x1a\\x0a\\x00\\x00\\x00\\x0d\\x49\\x48\\x44\\x52\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x02\\x08\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > png_pal",
+        "");
+    h.expect_out("nfile.setup_1", "printf '\\x89\\x50\\x4e\\x47\\x0d\\x0a\\x1a\\x0a\\x00\\x00\\x00\\x0d\\x49\\x48\\x44\\x52\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x02\\x08\\x04\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > png_ga; printf '\\x89\\x50\\x4e\\x47\\x0d\\x0a\\x1a\\x0a\\x00\\x00\\x00\\x0d\\x49\\x48\\x44\\x52\\x00\\x00\\x00\\x05\\x00\\x00\\x00\\x07\\x08\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > png_il; printf '\\x47\\x49\\x46\\x38\\x39\\x61\\x01\\x00\\x01\\x00\\x00\\x00\\x00' > gif89; printf '\\x47\\x49\\x46\\x38\\x37\\x61\\x04\\x00\\x05\\x00\\x00\\x00\\x00' > gif87; printf '\\x25\\x50\\x44\\x46\\x2d\\x31\\x2e\\x34\\x0a\\x25\\x78\\x0a' > pdf; printf '\\x25\\x50\\x44\\x46\\x2d\\x31\\x2e\\x37\\x0a\\x68\\x65\\x6c\\x6c\\x6f\\x0a' > pdf17; printf '\\x42\\x5a\\x68\\x39\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > bz2; printf '\\x42\\x5a\\x68\\x31\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > bz21; printf '\\xfd\\x37\\x7a\\x58\\x5a\\x00\\x00\\x00\\x00\\x00' > xz_none; printf '\\xfd\\x37\\x7a\\x58\\x5a\\x00\\x00\\x01\\x00\\x00' > xz_crc32; printf '\\xfd\\x37\\x7a\\x58\\x5a\\x00\\x00\\x04\\x00\\x00' > xz_crc64; printf '\\xfd\\x37\\x7a\\x58\\x5a\\x00\\x00\\x0a\\x00\\x00' > xz_sha; printf '\\x1f\\x8b\\x08\\x00\\x00\\x00\\x00\\x00\\x00\\x03\\x61\\x62\\x63' > gzip; printf '\\xff\\xd8\\xff\\xe0\\x00\\x10\\x4a\\x46\\x49\\x46\\x00\\x01\\x01\\x00\\x00\\x01\\x00\\x01\\x00\\x00\\xff\\xd9' > jpeg; printf '\\xff\\xd8\\xff\\xe0\\x00\\x10\\x4a\\x46\\x49\\x46\\x00\\x01\\x02\\x01\\x00\\x48\\x00\\x48\\x00\\x00\\xff\\xd9' > jpeg_dpi; printf '\\x50\\x4b\\x05\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > zip_empty; printf '\\x50\\x4b\\x03\\x04\\x14\\x00\\x00\\x00\\x00\\x00\\xcb\\x55\\x9a\\x5d\\xe7\\x06\\x6b\\x91\\x01\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x78\\x68\\x50\\x4b\\x01\\x02\\x14\\x03\\x14\\x00\\x00\\x00\\x00\\x00\\xcb\\x55\\x9a\\x5d' > zip_ok",
+        "");
+    h.expect_out("nfile.setup_2", "printf '\\xe7\\x06\\x6b\\x91\\x01\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\x01\\x00\\x00\\x00\\x00\\x78\\x50\\x4b\\x05\\x06\\x00\\x00\\x00\\x00\\x01\\x00\\x01\\x00\\x2f\\x00\\x00\\x00\\x20' >> zip_ok; printf '\\x00\\x00\\x00\\x00\\x00' >> zip_ok; printf '\\x50\\x4b\\x05\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > zip_empty2; printf '\\x50\\x4b\\x03\\x04\\x14\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > zip_bad; printf '\\x78\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x30\\x30\\x30\\x30\\x36\\x34\\x34\\x00\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x00\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x00\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x31\\x00\\x30\\x30\\x30\\x30\\x30\\x30\\x30\\x30' >> tar_ok; printf '\\x30\\x30\\x30\\x00\\x30\\x30\\x36\\x31\\x32\\x36\\x00\\x20\\x30\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok",
+        "");
+    h.expect_out("nfile.setup_3", "printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x75\\x73\\x74\\x61\\x72\\x00\\x30\\x30\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_ok; printf '\\x68\\x65\\x6c\\x6c\\x6f\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > tar_bad",
+        "");
+    h.expect_out("nfile.setup_4", "printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x75\\x73\\x74\\x61\\x72\\x00\\x30\\x30\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad",
+        "");
+    h.expect_out("nfile.setup_5", "printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> tar_bad; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_min; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00' >> elf_min; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_pad; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pad; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pad",
+        "");
+    h.expect_out("nfile.setup_6", "printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_interp; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x02\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_interp; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xb0\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_interp; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x1c\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x2f\\x6c\\x69\\x62\\x36\\x34\\x2f\\x6c\\x64\\x2d\\x6c\\x69\\x6e\\x75\\x78\\x2d' >> elf_interp; printf '\\x78\\x38\\x36\\x2d\\x36\\x34\\x2e\\x73\\x6f\\x2e\\x32\\x00' >> elf_interp; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_load; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x01\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_load; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_load",
+        "");
+    h.expect_out("nfile.setup_7", "printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x78\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_sym; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x01\\x00\\x40\\x00\\x02\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_sym; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_sym; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x00\\x00' >> elf_sym; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_sym; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_sym; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x78\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_strip; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x01\\x00\\x40\\x00\\x01\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_strip",
+        "");
+    h.expect_out("nfile.setup_8", "printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_strip; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_strip; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x03\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xe8\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_pie; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x03\\x00\\x40\\x00\\x01\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x28\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pie; printf '\\x07\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pie; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x2f\\x01\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pie; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x20\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00' >> elf_pie",
+        "");
+    h.expect_out("nfile.setup_9", "printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pie; printf '\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x2f\\x6c\\x64\\x2e\\x73\\x6f\\x00\\xfb\\xff\\xff\\x6f\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' >> elf_pie; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x03\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_dyn; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00' >> elf_dyn; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_osabi; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00' >> elf_osabi; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_rel; printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00' >> elf_rel; printf '\\x7f\\x45\\x4c\\x46\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x04\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_core",
+        "");
+    h.expect_out("nfile.setup_10", "printf '\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00\\x00' >> elf_core; printf '\\x7f\\x45\\x4c\\x46\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x34\\x00\\x20\\x00\\x00\\x00\\x28\\x00' > elf32; printf '\\x00\\x00\\x00\\x00' >> elf32; printf '\\x7f\\x45\\x4c\\x46\\x02\\x02\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' > elf_be; printf '\\x00\\x00\\x00\\x00\\x00\\x40\\x00\\x38\\x00\\x00\\x00\\x40\\x00\\x00\\x00\\x00' >> elf_be",
+        "");
+    h.expect_out("nfile.desc_empty", "file empty; echo rc=$?",
+        "empty: empty\nrc=0\n");
+    h.expect_out("nfile.mime_empty", "file -i empty; echo rc=$?",
+        "empty: inode/x-empty; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_one", "file one; echo rc=$?",
+        "one: very short file (no magic)\nrc=0\n");
+    h.expect_out("nfile.mime_one", "file -i one; echo rc=$?",
+        "one: application/octet-stream; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_ascii", "file ascii; echo rc=$?",
+        "ascii: ASCII text\nrc=0\n");
+    h.expect_out("nfile.mime_ascii", "file -i ascii; echo rc=$?",
+        "ascii: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_nonl", "file nonl; echo rc=$?",
+        "nonl: ASCII text, with no line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_nonl", "file -i nonl; echo rc=$?",
+        "nonl: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_crlf", "file crlf; echo rc=$?",
+        "crlf: ASCII text, with CRLF line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_crlf", "file -i crlf; echo rc=$?",
+        "crlf: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_crlflf", "file crlflf; echo rc=$?",
+        "crlflf: ASCII text, with CRLF, LF line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_crlflf", "file -i crlflf; echo rc=$?",
+        "crlflf: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_cr", "file cr; echo rc=$?",
+        "cr: ASCII text, with CR line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_cr", "file -i cr; echo rc=$?",
+        "cr: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_mixed", "file mixed; echo rc=$?",
+        "mixed: ASCII text, with CR, LF line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_mixed", "file -i mixed; echo rc=$?",
+        "mixed: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_esc", "file esc; echo rc=$?",
+        "esc: ASCII text, with no line terminators, with escape sequences\nrc=0\n");
+    h.expect_out("nfile.mime_esc", "file -i esc; echo rc=$?",
+        "esc: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_tab", "file tab; echo rc=$?",
+        "tab: ASCII text\nrc=0\n");
+    h.expect_out("nfile.mime_tab", "file -i tab; echo rc=$?",
+        "tab: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_utf8", "file utf8; echo rc=$?",
+        "utf8: Unicode text, UTF-8 text\nrc=0\n");
+    h.expect_out("nfile.mime_utf8", "file -i utf8; echo rc=$?",
+        "utf8: text/plain; charset=utf-8\nrc=0\n");
+    h.expect_out("nfile.desc_utf8_nonl", "file utf8_nonl; echo rc=$?",
+        "utf8_nonl: Unicode text, UTF-8 text, with no line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_utf8_nonl", "file -i utf8_nonl; echo rc=$?",
+        "utf8_nonl: text/plain; charset=utf-8\nrc=0\n");
+    h.expect_out("nfile.desc_bom", "file bom; echo rc=$?",
+        "bom: Unicode text, UTF-8 (with BOM) text\nrc=0\n");
+    h.expect_out("nfile.mime_bom", "file -i bom; echo rc=$?",
+        "bom: text/plain; charset=utf-8\nrc=0\n");
+    h.expect_out("nfile.desc_bom_only", "file bom_only; echo rc=$?",
+        "bom_only: Unicode text, UTF-8 text, with no line terminators\nrc=0\n");
+    h.expect_out("nfile.mime_bom_only", "file -i bom_only; echo rc=$?",
+        "bom_only: text/plain; charset=utf-8\nrc=0\n");
+    h.expect_out("nfile.desc_u16le", "file u16le; echo rc=$?",
+        "u16le: Unicode text, UTF-16, little-endian text\nrc=0\n");
+    h.expect_out("nfile.mime_u16le", "file -i u16le; echo rc=$?",
+        "u16le: text/plain; charset=utf-16le\nrc=0\n");
+    h.expect_out("nfile.desc_u16be", "file u16be; echo rc=$?",
+        "u16be: Unicode text, UTF-16, big-endian text\nrc=0\n");
+    h.expect_out("nfile.mime_u16be", "file -i u16be; echo rc=$?",
+        "u16be: text/plain; charset=utf-16be\nrc=0\n");
+    h.expect_out("nfile.desc_latin", "file latin; echo rc=$?",
+        "latin: ISO-8859 text\nrc=0\n");
+    h.expect_out("nfile.mime_latin", "file -i latin; echo rc=$?",
+        "latin: text/plain; charset=iso-8859-1\nrc=0\n");
+    h.expect_out("nfile.desc_noniso", "file noniso; echo rc=$?",
+        "noniso: Non-ISO extended-ASCII text\nrc=0\n");
+    h.expect_out("nfile.mime_noniso", "file -i noniso; echo rc=$?",
+        "noniso: text/plain; charset=unknown-8bit\nrc=0\n");
+    h.expect_out("nfile.desc_ctrl", "file ctrl; echo rc=$?",
+        "ctrl: data\nrc=0\n");
+    h.expect_out("nfile.mime_ctrl", "file -i ctrl; echo rc=$?",
+        "ctrl: application/octet-stream; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_bin", "file bin; echo rc=$?",
+        "bin: data\nrc=0\n");
+    h.expect_out("nfile.mime_bin", "file -i bin; echo rc=$?",
+        "bin: application/octet-stream; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_png_rgba", "file png_rgba; echo rc=$?",
+        "png_rgba: PNG image data, 1 x 1, 8-bit/color RGBA, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mime_png_rgba", "file -i png_rgba; echo rc=$?",
+        "png_rgba: image/png; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_png_rgb16", "file png_rgb16; echo rc=$?",
+        "png_rgb16: PNG image data, 3 x 2, 16-bit/color RGB, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mime_png_rgb16", "file -i png_rgb16; echo rc=$?",
+        "png_rgb16: image/png; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_png_gray", "file png_gray; echo rc=$?",
+        "png_gray: PNG image data, 3 x 2, 8-bit grayscale, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mime_png_gray", "file -i png_gray; echo rc=$?",
+        "png_gray: image/png; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_png_pal", "file png_pal; echo rc=$?",
+        "png_pal: PNG image data, 3 x 2, 8-bit colormap, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mime_png_pal", "file -i png_pal; echo rc=$?",
+        "png_pal: image/png; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_png_ga", "file png_ga; echo rc=$?",
+        "png_ga: PNG image data, 3 x 2, 8-bit gray+alpha, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mime_png_ga", "file -i png_ga; echo rc=$?",
+        "png_ga: image/png; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_png_il", "file png_il; echo rc=$?",
+        "png_il: PNG image data, 5 x 7, 8-bit/color RGBA, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mime_png_il", "file -i png_il; echo rc=$?",
+        "png_il: image/png; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_gif89", "file gif89; echo rc=$?",
+        "gif89: GIF image data, version 89a, 1 x 1\nrc=0\n");
+    h.expect_out("nfile.mime_gif89", "file -i gif89; echo rc=$?",
+        "gif89: image/gif; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_gif87", "file gif87; echo rc=$?",
+        "gif87: GIF image data, version 87a, 4 x 5\nrc=0\n");
+    h.expect_out("nfile.mime_gif87", "file -i gif87; echo rc=$?",
+        "gif87: image/gif; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_pdf", "file pdf; echo rc=$?",
+        "pdf: PDF document, version 1.4\nrc=0\n");
+    h.expect_out("nfile.mime_pdf", "file -i pdf; echo rc=$?",
+        "pdf: application/pdf; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_pdf17", "file pdf17; echo rc=$?",
+        "pdf17: PDF document, version 1.7\nrc=0\n");
+    h.expect_out("nfile.mime_pdf17", "file -i pdf17; echo rc=$?",
+        "pdf17: application/pdf; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.desc_bz2", "file bz2; echo rc=$?",
+        "bz2: bzip2 compressed data, block size = 900k\nrc=0\n");
+    h.expect_out("nfile.mime_bz2", "file -i bz2; echo rc=$?",
+        "bz2: application/x-bzip2; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_bz21", "file bz21; echo rc=$?",
+        "bz21: bzip2 compressed data, block size = 100k\nrc=0\n");
+    h.expect_out("nfile.mime_bz21", "file -i bz21; echo rc=$?",
+        "bz21: application/x-bzip2; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_xz_none", "file xz_none; echo rc=$?",
+        "xz_none: XZ compressed data, checksum NONE\nrc=0\n");
+    h.expect_out("nfile.mime_xz_none", "file -i xz_none; echo rc=$?",
+        "xz_none: application/x-xz; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_xz_crc32", "file xz_crc32; echo rc=$?",
+        "xz_crc32: XZ compressed data, checksum CRC32\nrc=0\n");
+    h.expect_out("nfile.mime_xz_crc32", "file -i xz_crc32; echo rc=$?",
+        "xz_crc32: application/x-xz; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_xz_crc64", "file xz_crc64; echo rc=$?",
+        "xz_crc64: XZ compressed data, checksum CRC64\nrc=0\n");
+    h.expect_out("nfile.mime_xz_crc64", "file -i xz_crc64; echo rc=$?",
+        "xz_crc64: application/x-xz; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_xz_sha", "file xz_sha; echo rc=$?",
+        "xz_sha: XZ compressed data, checksum SHA-256\nrc=0\n");
+    h.expect_out("nfile.mime_xz_sha", "file -i xz_sha; echo rc=$?",
+        "xz_sha: application/x-xz; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_gzip", "file gzip; echo rc=$?",
+        "gzip: gzip compressed data, from Unix\nrc=0\n");
+    h.expect_out("nfile.mime_gzip", "file -i gzip; echo rc=$?",
+        "gzip: application/gzip; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_jpeg", "file jpeg; echo rc=$?",
+        "jpeg: JPEG image data, JFIF standard 1.01, aspect ratio, density 1x1, segment length 16\nrc=0\n");
+    h.expect_out("nfile.mime_jpeg", "file -i jpeg; echo rc=$?",
+        "jpeg: image/jpeg; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_jpeg_dpi", "file jpeg_dpi; echo rc=$?",
+        "jpeg_dpi: JPEG image data, JFIF standard 1.02, resolution (DPI), density 72x72, segment length 16\nrc=0\n");
+    h.expect_out("nfile.mime_jpeg_dpi", "file -i jpeg_dpi; echo rc=$?",
+        "jpeg_dpi: image/jpeg; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_zip_empty", "file zip_empty; echo rc=$?",
+        "zip_empty: Zip archive data (empty)\nrc=0\n");
+    h.expect_out("nfile.mime_zip_empty", "file -i zip_empty; echo rc=$?",
+        "zip_empty: application/zip; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_zip_empty2", "file zip_empty2; echo rc=$?",
+        "zip_empty2: Zip archive data (empty)\nrc=0\n");
+    h.expect_out("nfile.mime_zip_empty2", "file -i zip_empty2; echo rc=$?",
+        "zip_empty2: application/zip; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_zip_ok", "file zip_ok; echo rc=$?",
+        "zip_ok: Zip archive data, at least v2.0 to extract, compression method=store\nrc=0\n");
+    h.expect_out("nfile.mime_zip_ok", "file -i zip_ok; echo rc=$?",
+        "zip_ok: application/zip; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_zip_bad", "file zip_bad; echo rc=$?",
+        "zip_bad: data\nrc=0\n");
+    h.expect_out("nfile.mime_zip_bad", "file -i zip_bad; echo rc=$?",
+        "zip_bad: application/octet-stream; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_tar_ok", "file tar_ok; echo rc=$?",
+        "tar_ok: POSIX tar archive\nrc=0\n");
+    h.expect_out("nfile.mime_tar_ok", "file -i tar_ok; echo rc=$?",
+        "tar_ok: application/x-tar; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_tar_bad", "file tar_bad; echo rc=$?",
+        "tar_bad: data\nrc=0\n");
+    h.expect_out("nfile.mime_tar_bad", "file -i tar_bad; echo rc=$?",
+        "tar_bad: application/octet-stream; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_min", "file elf_min; echo rc=$?",
+        "elf_min: ELF 64-bit LSB executable, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mime_elf_min", "file -i elf_min; echo rc=$?",
+        "elf_min: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_pad", "file elf_pad; echo rc=$?",
+        "elf_pad: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), no program header, no section header\nrc=0\n");
+    h.expect_out("nfile.mime_elf_pad", "file -i elf_pad; echo rc=$?",
+        "elf_pad: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_interp", "file elf_interp; echo rc=$?",
+        "elf_interp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, interpreter /lib64/ld-linux-x86-64.so.2, no section header\nrc=0\n");
+    h.expect_out("nfile.mime_elf_interp", "file -i elf_interp; echo rc=$?",
+        "elf_interp: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_load", "file elf_load; echo rc=$?",
+        "elf_load: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, no section header\nrc=0\n");
+    h.expect_out("nfile.mime_elf_load", "file -i elf_load; echo rc=$?",
+        "elf_load: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_sym", "file elf_sym; echo rc=$?",
+        "elf_sym: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped\nrc=0\n");
+    h.expect_out("nfile.mime_elf_sym", "file -i elf_sym; echo rc=$?",
+        "elf_sym: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_strip", "file elf_strip; echo rc=$?",
+        "elf_strip: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped\nrc=0\n");
+    h.expect_out("nfile.mime_elf_strip", "file -i elf_strip; echo rc=$?",
+        "elf_strip: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_pie", "file elf_pie; echo rc=$?",
+        "elf_pie: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /ld.so, stripped\nrc=0\n");
+    h.expect_out("nfile.mime_elf_pie", "file -i elf_pie; echo rc=$?",
+        "elf_pie: application/x-pie-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_dyn", "file elf_dyn; echo rc=$?",
+        "elf_dyn: ELF 64-bit LSB shared object, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mime_elf_dyn", "file -i elf_dyn; echo rc=$?",
+        "elf_dyn: application/x-sharedlib; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_osabi", "file elf_osabi; echo rc=$?",
+        "elf_osabi: ELF 64-bit LSB executable, x86-64, version 1 (GNU/Linux)\nrc=0\n");
+    h.expect_out("nfile.mime_elf_osabi", "file -i elf_osabi; echo rc=$?",
+        "elf_osabi: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_rel", "file elf_rel; echo rc=$?",
+        "elf_rel: ELF 64-bit LSB relocatable, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mime_elf_rel", "file -i elf_rel; echo rc=$?",
+        "elf_rel: application/x-object; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_core", "file elf_core; echo rc=$?",
+        "elf_core: ELF 64-bit LSB core file, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mime_elf_core", "file -i elf_core; echo rc=$?",
+        "elf_core: application/x-coredump; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf32", "file elf32; echo rc=$?",
+        "elf32: ELF 32-bit LSB executable, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mime_elf32", "file -i elf32; echo rc=$?",
+        "elf32: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.desc_elf_be", "file elf_be; echo rc=$?",
+        "elf_be: ELF 64-bit MSB executable, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mime_elf_be", "file -i elf_be; echo rc=$?",
+        "elf_be: application/x-executable; charset=binary\nrc=0\n");
+    h.expect_out("nfile.br_ascii", "file -b ascii; echo rc=$?",
+        "ASCII text\nrc=0\n");
+    h.expect_out("nfile.mt_ascii", "file --mime-type ascii; echo rc=$?",
+        "ascii: text/plain\nrc=0\n");
+    h.expect_out("nfile.me_ascii", "file --mime-encoding ascii; echo rc=$?",
+        "ascii: us-ascii\nrc=0\n");
+    h.expect_out("nfile.br_png", "file -b png_rgba; echo rc=$?",
+        "PNG image data, 1 x 1, 8-bit/color RGBA, non-interlaced\nrc=0\n");
+    h.expect_out("nfile.mt_png", "file --mime-type png_rgba; echo rc=$?",
+        "png_rgba: image/png\nrc=0\n");
+    h.expect_out("nfile.me_png", "file --mime-encoding png_rgba; echo rc=$?",
+        "png_rgba: binary\nrc=0\n");
+    h.expect_out("nfile.br_elf", "file -b elf_min; echo rc=$?",
+        "ELF 64-bit LSB executable, x86-64, version 1 (SYSV)\nrc=0\n");
+    h.expect_out("nfile.mt_elf", "file --mime-type elf_min; echo rc=$?",
+        "elf_min: application/x-executable\nrc=0\n");
+    h.expect_out("nfile.me_elf", "file --mime-encoding elf_min; echo rc=$?",
+        "elf_min: binary\nrc=0\n");
+    h.expect_out("nfile.br_utf8", "file -b utf8; echo rc=$?",
+        "Unicode text, UTF-8 text\nrc=0\n");
+    h.expect_out("nfile.mt_utf8", "file --mime-type utf8; echo rc=$?",
+        "utf8: text/plain\nrc=0\n");
+    h.expect_out("nfile.me_utf8", "file --mime-encoding utf8; echo rc=$?",
+        "utf8: utf-8\nrc=0\n");
+    h.expect_out("nfile.br_empty", "file -b empty; echo rc=$?",
+        "empty\nrc=0\n");
+    h.expect_out("nfile.mt_empty", "file --mime-type empty; echo rc=$?",
+        "empty: inode/x-empty\nrc=0\n");
+    h.expect_out("nfile.me_empty", "file --mime-encoding empty; echo rc=$?",
+        "empty: binary\nrc=0\n");
+    h.expect_out("nfile.multi_default", "file ascii empty; echo rc=$?",
+        "ascii: ASCII text\nempty: empty\nrc=0\n");
+    h.expect_out("nfile.multi_nopad", "file -N ascii empty; echo rc=$?",
+        "ascii: ASCII text\nempty: empty\nrc=0\n");
+    h.expect_out("nfile.multi_brief", "file -b ascii empty; echo rc=$?",
+        "ASCII text\nempty\nrc=0\n");
+    h.expect_out("nfile.multi_mime", "file -i ascii empty; echo rc=$?",
+        "ascii: text/plain; charset=us-ascii\nempty: inode/x-empty; charset=binary\nrc=0\n");
+    h.expect_out("nfile.multi_sep", "file -F ',' ascii empty; echo rc=$?",
+        "ascii, ASCII text\nempty, empty\nrc=0\n");
+    h.expect_out("nfile.multi_sep_long", "file --separator=' => ' ascii empty; echo rc=$?",
+        "ascii =>  ASCII text\nempty =>  empty\nrc=0\n");
+    h.expect_out("nfile.multi_print0", "file -0 ascii empty; echo rc=$?",
+        "ascii\x00: ASCII text\nempty\x00: empty\nrc=0\n");
+    h.expect_out("nfile.multi_print0_nopad", "file -0N ascii empty; echo rc=$?",
+        "ascii\x00: ASCII text\nempty\x00: empty\nrc=0\n");
+    h.expect_out("nfile.multi_brief_mime", "file -bi ascii empty; echo rc=$?",
+        "text/plain; charset=us-ascii\ninode/x-empty; charset=binary\nrc=0\n");
+    h.expect_out("nfile.multi_cluster_bN", "file -bN ascii empty; echo rc=$?",
+        "ASCII text\nempty\nrc=0\n");
+    h.expect_out("nfile.multi_cluster_iF", "file -iF, ascii empty; echo rc=$?",
+        "ascii, text/plain; charset=us-ascii\nempty, inode/x-empty; charset=binary\nrc=0\n");
+    h.expect_out("nfile.multi_opt_after", "file ascii -b; echo rc=$?",
+        "ASCII text\nrc=0\n");
+    h.expect_out("nfile.multi_double_dash", "file -b -- ascii; echo rc=$?",
+        "ASCII text\nrc=0\n");
+    h.expect_out("nfile.multi_long_prefix", "file --mime-t ascii; echo rc=$?",
+        "ascii: text/plain\nrc=0\n");
+    h.expect_out("nfile.multi_long_no_pad", "file --no-p ascii empty; echo rc=$?",
+        "ascii: ASCII text\nempty: empty\nrc=0\n");
+    h.expect_out("nfile.multi_mime_both_flags", "file --mime-type --mime-encoding ascii; echo rc=$?",
+        "ascii: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.multi_i_overrides", "file --mime-type -i ascii; echo rc=$?",
+        "ascii: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.dir_desc", "file subdir; echo rc=$?",
+        "subdir: directory\nrc=0\n");
+    h.expect_out("nfile.dir_mime", "file -i subdir; echo rc=$?",
+        "subdir: inode/directory; charset=binary\nrc=0\n");
+    h.expect_out("nfile.missing_desc", "file missing; echo rc=$?",
+        "missing: cannot open `missing' (No such file or directory)\nrc=0\n");
+    h.expect_out("nfile.missing_brief", "file -b missing; echo rc=$?",
+        "cannot open `missing' (No such file or directory)\nrc=0\n");
+    h.expect_out("nfile.missing_mime", "file -i missing; echo rc=$?",
+        "missing: cannot open `missing' (No such file or directory)\nrc=0\n");
+    h.expect_out("nfile.dash_dir", "file -L -h ascii; echo rc=$?",
+        "ascii: ASCII text\nrc=0\n");
+    h.expect_out("nfile.stdin_ascii", "file - < ascii; echo rc=$?",
+        "/dev/stdin: ASCII text\nrc=0\n");
+    h.expect_out("nfile.stdin_brief", "file -b - < ascii; echo rc=$?",
+        "ASCII text\nrc=0\n");
+    h.expect_out("nfile.stdin_mime", "file -i - < ascii; echo rc=$?",
+        "/dev/stdin: text/plain; charset=us-ascii\nrc=0\n");
+    h.expect_out("nfile.stdin_empty", "file - < empty; echo rc=$?",
+        "/dev/stdin: empty\nrc=0\n");
+    h.expect_out("nfile.stdin_multi", "file - ascii < ascii; echo rc=$?",
+        "/dev/stdin:     ASCII text\nascii: ASCII text\nrc=0\n");
+    h.expect_out("nfile.stdin_multi_nopad", "file -N - ascii < ascii; echo rc=$?",
+        "/dev/stdin: ASCII text\nascii: ASCII text\nrc=0\n");
+    h.expect_out("nfile.stdin_multi_print0", "file -0 - ascii < ascii; echo rc=$?",
+        "/dev/stdin\x00:     ASCII text\nascii\x00: ASCII text\nrc=0\n");
+    h.expect_out("nfile.no_args", "file; echo rc=$?",
+        "Usage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.bad_long", "file --bad; echo rc=$?",
+        "file: unrecognized option '--bad'\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.bad_short", "file -x; echo rc=$?",
+        "file: invalid option -- 'x'\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.bad_short_cluster", "file -xN ascii; echo rc=$?",
+        "file: invalid option -- 'x'\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.ambiguous_long", "file --m; echo rc=$?",
+        "file: option '--m' is ambiguous; possibilities: '--magic-file' '--mime' '--mime-type' '--mime-encoding'\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.arg_not_allowed", "file --brief=x ascii; echo rc=$?",
+        "file: option '--brief' doesn't allow an argument\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.missing_sep_arg", "file --separator; echo rc=$?",
+        "file: option '--separator' requires an argument\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.missing_F_arg", "file -F; echo rc=$?",
+        "file: option requires an argument -- 'F'\nUsage: file [-bcCdEhikLlNnprsSvzZ0] [--apple] [--extension] [--mime-encoding]\n            [--mime-type] [-e <testname>] [-F <separator>]  [-f <namefile>]\n            [-m <magicfiles>] [-P <parameter=value>] [--exclude-quiet]\n            <file> ...\n       file -C [-m <magicfiles>]\n       file [--help]\nrc=1\n");
+    h.expect_out("nfile.unsupported_m", "file -m x ascii; echo rc=$?",
+        "file: option '-m' is not supported by nsh file\nrc=1\n");
+    h.expect_out("nfile.unsupported_Z", "file -Z ascii; echo rc=$?",
+        "file: option '-Z' is not supported by nsh file\nrc=1\n");
+    h.expect_out("nfile.unsupported_long", "file --magic-file=x ascii; echo rc=$?",
+        "file: option '--magic-file' is not supported by nsh file\nrc=1\n");
+    h.expect_out("nfile.version_v", "file -v; echo rc=$?",
+        "file (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("nfile.version_long", "file --version; echo rc=$?",
+        "file (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("nfile.help_long", "file --help; echo rc=$?",
+        "Usage: file [OPTION...] [FILE...]\nDetermine type of FILEs.\n\n      --help                 display this help and exit\n  -v, --version              output version information and exit\n  -m, --magic-file LIST      use LIST as a colon-separated list of magic\n                               number files\n  -z, --uncompress           try to look inside compressed files\n  -Z, --uncompress-noreport  only print the contents of compressed files\n  -b, --brief                do not prepend filenames to output lines\n  -c, --checking-printout    print the parsed form of the magic file, use in\n                               conjunction with -m to debug a new magic file\n                               before installing it\n  -e, --exclude TEST         exclude TEST from the list of test to be\n                               performed for file. Valid tests are:\n                               apptype, ascii, cdf, compress, csv, elf,\n                               encoding, soft, tar, json, text,\n                               tokens\n      --exclude-quiet TEST         like exclude, but ignore unknown tests\n  -f, --files-from FILE      read the filenames to be examined from FILE\n  -F, --separator STRING     use string as separator instead of `:'\n  -i, --mime                 output MIME type strings (--mime-type and\n                               --mime-encoding)\n      --apple                output the Apple CREATOR/TYPE\n      --extension            output a slash-separated list of extensions\n      --mime-type            output the MIME type\n      --mime-encoding        output the MIME encoding\n  -k, --keep-going           don't stop at the first match\n  -l, --list                 list magic strength\n  -L, --dereference          follow symlinks (default if POSIXLY_CORRECT is set)\n  -h, --no-dereference       don't follow symlinks (default if POSIXLY_CORRECT is not set) (default)\n  -n, --no-buffer            do not buffer output\n  -N, --no-pad               do not pad output\n  -0, --print0               terminate filenames with ASCII NUL\n  -p, --preserve-date        preserve access times on files\n  -P, --parameter            set file engine parameter limits\n                                   bytes 1048576 max bytes to look inside file\n                               elf_notes     256 max ELF notes processed\n                               elf_phnum    2048 max ELF prog sections processed\n                               elf_shnum   32768 max ELF sections processed\n                                encoding   65536 max bytes to scan for encoding\n                                   indir      50 recursion limit for indirection\n                                    name      50 use limit for name/use magic\n                                   regex    8192 length limit for REGEX searches\n  -r, --raw                  don't translate unprintable chars to \\ooo\n  -s, --special-files        treat special (block/char devices) files as\n                             ordinary ones\n  -S, --no-sandbox           disable system call sandboxing\n  -C, --compile              compile file specified by -m\n  -d, --debug                print debugging messages\n\nReport bugs to https://bugs.astron.com/\nrc=0\n");
     h.sh = Shell::new(0);
 }

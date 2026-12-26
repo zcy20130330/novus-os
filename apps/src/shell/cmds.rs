@@ -56,6 +56,7 @@ use super::pr::cmd_pr;
 use super::diff::{cmd_diff, cmd_sdiff};
 use super::shred::cmd_shred;
 use super::host::{cmd_domainname, cmd_dnsdomainname, cmd_hostname, cmd_nisdomainname, cmd_ypdomainname};
+use super::file::cmd_file;
 use super::strings::cmd_strings;
 use super::xxd::cmd_xxd;
 use super::column::cmd_column;
@@ -13194,6 +13195,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dnsdomainname", cmd_dnsdomainname),
     ("nisdomainname", cmd_nisdomainname),
     ("ypdomainname", cmd_ypdomainname),
+    ("file", cmd_file),
     ("xxd", cmd_xxd),
     ("shred", cmd_shred),
     ("patch", cmd_patch),

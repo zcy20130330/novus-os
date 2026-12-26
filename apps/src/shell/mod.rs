@@ -46,6 +46,7 @@ mod ident;
 mod pr;
 mod diff;
 mod host;
+mod file;
 mod strings;
 mod xxd;
 mod shred;
