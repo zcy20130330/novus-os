@@ -45,6 +45,7 @@ mod sync;
 mod ident;
 mod pr;
 mod diff;
+mod host;
 mod strings;
 mod xxd;
 mod shred;
