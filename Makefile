@@ -242,6 +242,8 @@ SRC := arch/x86_64/boot/main.c \
        kernel/apps.c \
 kernel/sysapps.c \
        kernel/install.c \
+       kernel/autoinst_cfg.c \
+       kernel/netcfg.c \
        kernel/lang.c \
        kernel/mountcfg.c \
        kernel/sysinfo.c \

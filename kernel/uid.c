@@ -11,6 +11,10 @@
 #include "uid.h"
 #include "irq.h"
 
+#ifndef CONFIG_NOVUS_SERVER
+#define CONFIG_NOVUS_SERVER 0
+#endif
+
 static uid_res_t g_uids[UID_MAX];
 static volatile int g_uid_lock;
 static UINT32      g_uid_live;
@@ -80,7 +84,14 @@ UINT32 uid_caps_for(const char *name) {
    * task's keystrokes or the kernel's trap frames. The time zone is a
    * separate bit again, so `date` needs both. */
   if (name[0] == 'n' && name[1] == 's' && name[2] == 'h' && name[3] == '\0') {
-    return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME;
+    caps = caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME;
+    /* Server edition has no desktop session manager: nsh is the console
+     * administrator. It needs POWER for reboot/poweroff/shutdown, plus NET
+     * and UPDATE for network checks and system updates. */
+#if CONFIG_NOVUS_SERVER
+    caps = caps | UID_CAP_POWER | UID_CAP_UPDATE | UID_CAP_NET;
+#endif
+    return caps;
   }
   /* The JPEG viewer decodes into its own vmem objects: the pixel buffer and
    * the decoder scratch both come from SYS_VMEM_ALLOC / SYS_VMEM_MAP, and

@@ -227,6 +227,9 @@ void net_udp_stats(UINT32 *ok, UINT32 *bad_len, UINT32 *bad_csum);
 void net_dhcp_input(const UINT8 *p, UINT32 len);
 void net_dhcp_tick(void);
 void net_dhcp_start(void);
+/* Stop retransmitting / renewing without clearing the configured address.
+ * Used when a persisted static configuration takes over from DHCP. */
+void net_dhcp_stop(void);
 void net_dhcp_apply(UINT32 ip, UINT32 mask, UINT32 gw);
 /* Drop the lease: address, mask and gateway go back to "not configured". Used
  * when the server NAKs the address or the lease runs out, so a stale address

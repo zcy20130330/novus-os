@@ -354,5 +354,16 @@ failed:
 
 int session_power_allowed(UINT64 caller_pid) {
   task_t *manager = sched_find_name("session");
-  return g_logged_in || (manager != NULL && manager->pid == caller_pid);
+  int manager_ok = (manager != NULL && manager->pid == caller_pid);
+  int server_shell = 0;
+
+#if CONFIG_NOVUS_SERVER
+  /* The server edition boots straight into nsh without a graphical login;
+   * that console shell is the administrator and may reboot/power off. */
+  {
+    task_t *shell = sched_find_name("nsh");
+    server_shell = (shell != NULL && shell->pid == caller_pid);
+  }
+#endif
+  return session_power_policy(g_logged_in != 0, manager_ok, server_shell);
 }

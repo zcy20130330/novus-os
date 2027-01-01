@@ -71,6 +71,7 @@
 #include "novu_service.h"
 #include "cabundle.h"
 #include "net_http.h"
+#include "netcfg.h"
 /* M9: Win32 compatibility layer and its PE loader. */
 #include "win32.h"
 #include "pe.h"
@@ -1604,6 +1605,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       novus_timeline("usb hub done");
       usblog_retry();
       (void)net_init();
+      netcfg_apply_file();
       net_ntp_init();
       devtab_refresh();
       nd_input_init();
@@ -1703,6 +1705,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
          * the applications, so the network app has a link to show, the device
          * manager sees the adapter, and the boot menu can read arrow keys. */
         (void)net_init();
+        netcfg_apply_file();
         /* B-12: three marks instead of one, because this block measured 7.3 s
          * on the EliteBook and the three calls do unrelated things - a PCI
          * log, the driver probes and a second device-table pass. */
@@ -1835,6 +1838,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     novus_timeline("usb hub done");
     usblog_retry();
     (void)net_init();
+    netcfg_apply_file();
     net_ntp_init();
     devtab_refresh();
     sysinfo_init();

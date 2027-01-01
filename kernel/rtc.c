@@ -15,6 +15,7 @@
 #include "clock.h"
 #include "rtc.h"
 #include "../fs/vfs.h"
+#include "nvus_paths.h"
 
 #define CMOS_INDEX 0x70u
 #define CMOS_DATA  0x71u
@@ -36,7 +37,7 @@ static UINT8 bcd_to_bin(UINT8 v) { return (UINT8)((v & 0x0Fu) + ((v >> 4) * 10u)
  * the calendar and the automatic light/dark switch all fell back to UTC. */
 static INT32 g_tz_offset;
 
-#define RTC_TZ_FILE  "/Novus/kernel/core/timezone.cfg"
+#define RTC_TZ_FILE  NVUS_TZ_FILE
 #define RTC_TZ_MAGIC 0x425A5456u /* "VTZB" */
 #define RTC_TZ_MAX   14
 

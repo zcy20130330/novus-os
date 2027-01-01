@@ -1070,6 +1070,7 @@ void net_udp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void
 void net_dhcp_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
 void net_dhcp_tick(void) {}
 void net_dhcp_start(void) {}
+void net_dhcp_stop(void) {}
 void net_dhcp_release(void) {}
 void net_tcp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
 void net_tcp_tick(void) {}

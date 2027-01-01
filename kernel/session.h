@@ -27,6 +27,14 @@ int session_handle(const session_req_t *req, UINT64 caller_pid);
 int session_logged_in(void);
 int session_power_allowed(UINT64 caller_pid);
 
+/* Policy table behind session_power_allowed(): an authenticated session, the
+ * session manager, or (server edition only) the console shell may power the
+ * machine off or reboot it. Kept pure so host tests can pin the truth table. */
+static inline int session_power_policy(int logged_in, int caller_is_manager,
+                                       int caller_is_server_shell) {
+  return logged_in || caller_is_manager || caller_is_server_shell;
+}
+
 /* Start the desktop environment. Called after session_init() (and after any
  * boot-menu choice) so the desktop can be skipped for a bare-shell boot. */
 void session_start_desktop(void);

@@ -213,6 +213,13 @@ static void dhcp_send(UINT8 type) {
   (void)net_udp_send(dst, 68u, 67u, msg, (UINT32)(p - msg));
 }
 
+void net_dhcp_stop(void) {
+  g_phase = 0;
+  g_bound = 0;
+  g_tries = 0;
+  g_renew = 0;
+}
+
 void net_dhcp_start(void) {
   /* The counter keeps two discoveries in the same tick from sharing an xid;
    * the clock keeps two boots from marching in lockstep. */
@@ -360,7 +367,7 @@ void net_dhcp_input(const UINT8 *p, UINT32 len) {
     off += (UINT32)olen + 2u;
   }
 
-  if (type == DHCP_NAK) {
+  if (type == DHCP_NAK && (g_phase != 0u || g_bound != 0u)) {
     /* The server refuses the address we hold (or asked for). Go back to the
      * beginning instead of retransmitting a REQUEST it will never accept
      * until the eight-try limit drops the host onto the QEMU fallback. */

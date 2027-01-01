@@ -13,6 +13,8 @@
 #define NVUS_FONT_DIR       "/Novus/font"   /* user drop folder: .ttf/.otf */
 #define NVUS_FONT_FILE      "/Novus/fonts/font.bin"
 #define NVUS_LANG_FILE      "/Novus/kernel/core/language.cfg"
+#define NVUS_TZ_FILE        "/Novus/kernel/core/timezone.cfg"
+#define NVUS_NET_CFG_FILE   "/Novus/kernel/core/network.cfg"
 #define NVUS_TERMS_FILE     "/Novus/kernel/core/terms.cfg"
 #define NVUS_USERS_DB_FILE  "/ProgramData/Security/users.db"
 #define NVUS_ICON_DIR       "/Novus/icons"  /* user drop folder: shell .ico */

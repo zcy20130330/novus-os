@@ -36,6 +36,10 @@
 #include "gpt.h"
 #include "novusfs.h"
 #include "nkm.h"
+#include "nvus_paths.h"
+#include "autoinst_cfg.h"
+#include "components.h"
+#include "novuslib_rs.h"
 
 #ifndef CONFIG_NOVUS_MERKLE
 #define CONFIG_NOVUS_MERKLE 1
@@ -187,7 +191,9 @@ static void say_line(const CHAR16 *s);
 static void say_ms(const char *tag);
 static void say_span(const char *tag, UINT64 from, UINT64 to);
 static UINT64 boot_ms(void);
+static UINT64 boot_rdtsc(void);
 static int prefetch_take(const CHAR16 *path, UINT8 **out_buf, UINT64 *out_len);
+static int esp_marker_named(const CHAR16 *name);
 
 /* Walk a device path: the PCI node before the USB node names the controller
  * function, the USB node names the root port the device hangs off. */
@@ -1709,41 +1715,309 @@ static void install_skip(blkdev_t *d, const char *why) {
   say_line(L"");
 }
 
-static blkdev_t *install_pick_target(void) {
+static int inst_streq(const char *a, const char *b) {
+  UINTN i = 0;
+
+  if (a == NULL || b == NULL) {
+    return 0;
+  }
+  while (a[i] != '\0' && a[i] == b[i]) {
+    i++;
+  }
+  return a[i] == b[i];
+}
+
+/* NULL when `d` is a valid install target, otherwise the reason it is not.
+ * Split out of install_pick_target so an answer file that names a disk can
+ * say exactly why that disk was refused instead of falling back to another. */
+static const char *install_reject_reason(blkdev_t *d) {
+  if ((d->flags & BLKDEV_FLAG_PARTITION) != 0) {
+    return "it is a partition, not a whole disk";
+  }
+  if ((d->flags & BLKDEV_FLAG_READONLY) != 0) {
+    return "read-only";
+  }
+  if ((d->flags & BLKDEV_FLAG_REMOVABLE) != 0) {
+    return "removable media";
+  }
+  if (d->sector_count < 4096u) {
+    return "too small";
+  }
+  if ((d->flags & BLKDEV_FLAG_BOOT_ONLY) != 0 || !gpt_install_target(d, 0)) {
+    return "boot medium, existing data or unreadable metadata";
+  }
+  return NULL;
+}
+
+static blkdev_t *install_pick_target(const char *want) {
   UINTN i;
+  int   named = (want != NULL && !inst_streq(want, "auto"));
+
+  if (named) {
+    for (i = 0; i < blkdev_count(); i++) {
+      blkdev_t *d = blkdev_get_at(i);
+      const char *why;
+
+      if (d == NULL || !inst_streq(d->name, want)) {
+        continue;
+      }
+      why = install_reject_reason(d);
+      if (why != NULL) {
+        say(L"[INST] disk ");
+        say_ascii(d->name);
+        say(L" refused: ");
+        say_ascii(why);
+        say_line(L"");
+        return NULL;
+      }
+      return d;
+    }
+    say(L"[INST] disk '");
+    say_ascii(want);
+    say_line(L"' not found");
+    return NULL;
+  }
 
   for (i = 0; i < blkdev_count(); i++) {
     blkdev_t *d = blkdev_get_at(i);
+    const char *why;
 
     if (d == NULL) {
       continue;
     }
-    if ((d->flags & BLKDEV_FLAG_PARTITION) != 0) {
-      install_skip(d, "it is a partition, not a whole disk");
-      continue;
-    }
-    if ((d->flags & BLKDEV_FLAG_READONLY) != 0) {
-      install_skip(d, "read-only");
-      continue;
-    }
-    if ((d->flags & BLKDEV_FLAG_REMOVABLE) != 0) {
-      install_skip(d, "removable media");
-      continue;
-    }
-    /* A device too small to hold a GPT and both partitions is not a
-     * usable target however willing it looks. */
-    if (d->sector_count < 4096u) {
-      install_skip(d, "too small");
-      continue;
-    }
-    if ((d->flags & BLKDEV_FLAG_BOOT_ONLY) != 0 ||
-        !gpt_install_target(d, 0)) {
-      install_skip(d, "boot medium, existing data or unreadable metadata");
+    why = install_reject_reason(d);
+    if (why != NULL) {
+      install_skip(d, why);
       continue;
     }
     return d;
   }
   return NULL;
+}
+
+/* ---- unattended provisioning into the new system volume --------------- */
+
+static void inst_zero(void *p, UINTN n) {
+  UINT8 *b = (UINT8 *)p;
+  UINTN i;
+
+  for (i = 0; i < n; i++) {
+    b[i] = 0;
+  }
+}
+
+static int inst_write_file(novusfs_fs_t *fs, const char *path,
+                           const void *data, UINT32 len) {
+  char   dir[128];
+  char   name[32];
+  UINT32 plen = 0;
+  UINT32 slash = 0;
+  UINT32 i;
+  UINT32 dir_ino;
+  UINT32 ino;
+
+  while (path[plen] != '\0' && plen + 1u < sizeof(dir)) {
+    plen++;
+  }
+  if (plen == 0u || path[plen] != '\0') {
+    return -1;
+  }
+  slash = plen;
+  for (i = plen; i > 0u; i--) {
+    if (path[i - 1u] == '/') {
+      slash = i - 1u;
+      break;
+    }
+  }
+  if (slash >= plen - 1u) {
+    return -1;
+  }
+  if (slash == 0u) {
+    dir[0] = '/';
+    dir[1] = '\0';
+  } else {
+    if (slash + 1u > sizeof(dir)) {
+      return -1;
+    }
+    for (i = 0; i < slash; i++) {
+      dir[i] = path[i];
+    }
+    dir[slash] = '\0';
+  }
+  {
+    UINT32 nlen = plen - slash - 1u;
+
+    if (nlen >= sizeof(name)) {
+      return -1;
+    }
+    for (i = 0; i < nlen; i++) {
+      name[i] = path[slash + 1u + i];
+    }
+    name[nlen] = '\0';
+  }
+  dir_ino = novusfs_mkdir_p(fs, dir);
+  if (dir_ino == 0u) {
+    return -1;
+  }
+  ino = novusfs_lookup_path(fs, fs->sb.root_inode, path);
+  if (ino == 0u) {
+    ino = novusfs_creat(fs, dir_ino, name);
+  } else if (novusfs_truncate(fs, ino) != 0) {
+    return -1;
+  }
+  if (ino == 0u) {
+    return -1;
+  }
+  if (len == 0u) {
+    return 0;
+  }
+  return (novusfs_write(fs, ino, 0, data, len) == (INT64)len) ? 0 : -1;
+}
+
+/* Same derivation as kernel/session.c: salted SHA-256 over
+ * username NUL password, then 1024 rounds of SHA-256(digest || salt). */
+static void inst_user_hash(const UINT8 salt[16], const char *user,
+                           const char *pass, UINT8 out[32]) {
+  UINT8  first[16 + 32 + 64 + 2];
+  UINTN  n = 0;
+  UINTN  i;
+  UINT32 round;
+
+  for (i = 0; i < 16u; i++) {
+    first[n++] = salt[i];
+  }
+  for (i = 0; user[i] != '\0' && i < 31u; i++) {
+    first[n++] = (UINT8)user[i];
+  }
+  first[n++] = 0u;
+  for (i = 0; pass[i] != '\0' && i < 63u; i++) {
+    first[n++] = (UINT8)pass[i];
+  }
+  novus_rs_sha256(first, n, out);
+  for (round = 0; round < NVUS_USER_HASH_ROUNDS; round++) {
+    UINT8 r[48];
+
+    for (i = 0; i < 32u; i++) {
+      r[i] = out[i];
+    }
+    for (i = 0; i < 16u; i++) {
+      r[32u + i] = salt[i];
+    }
+    novus_rs_sha256(r, sizeof(r), out);
+  }
+  inst_zero(first, sizeof(first));
+}
+
+static UINT64 g_inst_salt_counter;
+
+static void inst_make_salt(const char *user, UINT8 salt[16]) {
+  UINT8  seed[32];
+  UINT8  digest[32];
+  UINT64 tsc = boot_rdtsc();
+  UINTN  i;
+
+  inst_zero(seed, sizeof(seed));
+  for (i = 0; i < 8u; i++) {
+    seed[i] = (UINT8)(tsc >> (8u * i));
+    seed[8u + i] = (UINT8)(g_inst_salt_counter >> (8u * i));
+  }
+  g_inst_salt_counter++;
+  for (i = 0; user[i] != '\0' && 16u + i < 32u; i++) {
+    seed[16u + i] = (UINT8)user[i];
+  }
+  novus_rs_sha256(seed, sizeof(seed), digest);
+  for (i = 0; i < 16u; i++) {
+    salt[i] = digest[i];
+  }
+}
+
+static int install_write_config(novusfs_fs_t *fs, const autoinst_cfg_t *cfg) {
+  novus_terms_cfg_t terms;
+  novus_user_record_t user;
+  novus_lang_cfg_t lang;
+  novus_tz_cfg_t tz;
+  novus_net_cfg_t net;
+  UINTN i;
+
+  if (cfg->lang_set != 0u) {
+    inst_zero(&lang, sizeof(lang));
+    lang.magic = NVUS_LANG_MAGIC;
+    lang.lang = inst_streq(cfg->lang, "en") ? 1u : 0u;
+    if (inst_write_file(fs, NVUS_LANG_FILE, &lang, sizeof(lang)) != 0) {
+      say_line(L"[AUTOINST] FAIL: cannot write language.cfg");
+      return -1;
+    }
+  }
+
+  if (cfg->tz_set != 0u) {
+    inst_zero(&tz, sizeof(tz));
+    tz.magic = NVUS_TZ_MAGIC;
+    tz.hours = cfg->tz_hours;
+    if (inst_write_file(fs, NVUS_TZ_FILE, &tz, sizeof(tz)) != 0) {
+      say_line(L"[AUTOINST] FAIL: cannot write timezone.cfg");
+      return -1;
+    }
+  }
+
+  inst_zero(&terms, sizeof(terms));
+  terms.magic = NVUS_TERMS_MAGIC;
+  terms.accepted = 1u;
+  for (i = 0; i + 1u < sizeof(terms.version) &&
+              NOVUS_COMPONENT_TERMS_VERSION[i] != '\0'; i++) {
+    terms.version[i] = NOVUS_COMPONENT_TERMS_VERSION[i];
+  }
+  if (inst_write_file(fs, NVUS_TERMS_FILE, &terms, sizeof(terms)) != 0) {
+    say_line(L"[AUTOINST] FAIL: cannot write terms.cfg");
+    return -1;
+  }
+
+  inst_zero(&user, sizeof(user));
+  user.magic = NVUS_USER_MAGIC;
+  user.version = NVUS_USER_VERSION;
+  for (i = 0; cfg->username[i] != '\0' && i < sizeof(user.username) - 1u; i++) {
+    user.username[i] = cfg->username[i];
+  }
+  inst_make_salt(cfg->username, user.salt);
+  inst_user_hash(user.salt, cfg->username, cfg->password, user.digest);
+  if (inst_write_file(fs, NVUS_USERS_DB_FILE, &user, sizeof(user)) != 0) {
+    say_line(L"[AUTOINST] FAIL: cannot write users.db");
+    return -1;
+  }
+
+  if (cfg->net_mode == NVUS_NET_MODE_STATIC) {
+    inst_zero(&net, sizeof(net));
+    net.magic = NVUS_NET_CFG_MAGIC;
+    net.mode = NVUS_NET_MODE_STATIC;
+    net.ip = cfg->net_ip;
+    net.mask = cfg->net_mask;
+    net.gw = cfg->net_gw;
+    if (inst_write_file(fs, NVUS_NET_CFG_FILE, &net, sizeof(net)) != 0) {
+      say_line(L"[AUTOINST] FAIL: cannot write network.cfg");
+      return -1;
+    }
+  }
+  say_line(L"[AUTOINST] provisioned install: account, terms, language, timezone, network");
+  return 0;
+}
+
+static void install_reset_system(int shutdown) {
+  EFI_RUNTIME_SERVICES *rt = (g_st != NULL)
+                                 ? (EFI_RUNTIME_SERVICES *)g_st->RuntimeServices
+                                 : NULL;
+
+  if (rt != NULL && rt->ResetSystem != NULL) {
+    if (shutdown) {
+      say_line(L"[AUTOINST] powering off");
+    } else {
+      say_line(L"[AUTOINST] rebooting");
+    }
+    if (g_bs != NULL) {
+      g_bs->Stall(250000u);
+    }
+    rt->ResetSystem(shutdown ? EfiResetShutdown : EfiResetCold, EFI_SUCCESS,
+                    0u, NULL);
+  }
+  say_line(L"[AUTOINST] firmware reset service unavailable");
 }
 
 /* Copy `bytes` from `src` into `dev` starting at LBA `lba`. */
@@ -1802,14 +2076,82 @@ static int install_run(void) {
   UINT64          sys_lba;
   UINT64          sys_sectors;
   gpt_part_spec_t specs[2];
+  autoinst_cfg_t  cfg;
+  char            cfg_err[AUTOINST_ERR_MAX];
+  int             have_cfg = 0;
   int             rc = -1;
+  UINTN           i;
 
-  disk = install_pick_target();
+  /* Defaults keep the legacy INSTALL.YES path (no answer file) identical:
+   * first eligible disk, fixed GPT layout, no provisioning writes, return to
+   * the live menu when done. An AUTOINST.CFG upgrades this to a scripted,
+   * fail-closed unattended install. */
+  inst_zero(&cfg, sizeof(cfg));
+  for (i = 0u; i < 4u; i++) {
+    cfg.disk[i] = "auto"[i];
+  }
+  for (i = 0u; i < 4u; i++) {
+    cfg.action[i] = "none"[i];
+  }
+  cfg.net_mode = NVUS_NET_MODE_DHCP;
+
+  if (esp_marker_named(L"AUTOINST.CFG")) {
+    UINT8 *raw = NULL;
+    UINT64 raw_len = 0;
+
+    if (esp_read(L"AUTOINST.CFG", &raw, &raw_len) != 0) {
+      say_line(L"[AUTOINST] FAIL: AUTOINST.CFG is unreadable or empty");
+      say_line(L"[AUTOINST] install aborted; no disk was modified");
+      return -1;
+    }
+    if (autoinst_parse((const char *)raw, (UINT32)raw_len, &cfg, cfg_err,
+                       (UINT32)sizeof(cfg_err)) != 0) {
+      say(L"[AUTOINST] FAIL: ");
+      say_ascii(cfg_err);
+      say_line(L"");
+      say_line(L"[AUTOINST] install aborted; no disk was modified");
+      efi_free(raw);
+      return -1;
+    }
+    efi_free(raw);
+    have_cfg = 1;
+    say(L"[AUTOINST] config accepted: disk=");
+    say_ascii(cfg.disk);
+    say(L" user=");
+    say_ascii(cfg.username);
+    say(L" lang=");
+    say_ascii(cfg.lang_set ? cfg.lang : "default");
+    say(L" timezone=");
+    if (cfg.tz_set) {
+      if (cfg.tz_hours < 0) {
+        say(L"-");
+        boot_put_dec((UINT64)(-cfg.tz_hours));
+      } else {
+        say(L"+");
+        boot_put_dec((UINT64)cfg.tz_hours);
+      }
+    } else {
+      say(L"default");
+    }
+    say(L" network=");
+    say_ascii(cfg.net_mode == NVUS_NET_MODE_STATIC ? "static" : "dhcp");
+    say(L" action=");
+    say_ascii(cfg.action);
+    say_line(L"");
+  }
+
+  disk = install_pick_target(cfg.disk);
   if (disk == NULL) {
-    say_line(L"[INST] no writable whole disk found");
+    if (have_cfg) {
+      say_line(L"[AUTOINST] FAIL: no usable target disk; no disk was modified");
+    } else {
+      say_line(L"[INST] no writable whole disk found");
+    }
     return -1;
   }
   say(L"[INST] target ");
+  say_ascii(disk->name);
+  say(L" ");
   boot_put_dec(disk->sector_count);
   say_line(L" sectors");
 
@@ -1913,6 +2255,10 @@ static int install_run(void) {
       say_line(L"[INST] cannot mount the new system partition");
       goto done;
     }
+    if (have_cfg && install_write_config(&fs, &cfg) != 0) {
+      novusfs_unmount(&fs);
+      goto done;
+    }
     if (novusfs_merkle_build(&fs, root) != 0) {
       say_line(L"[INST] merkle build failed");
       novusfs_unmount(&fs);
@@ -1933,6 +2279,17 @@ done:
   }
   if (esp_blob != NULL) {
     efi_free(esp_blob);
+  }
+  if (rc != 0) {
+    say_line(L"[INST] install did not complete");
+  } else if (have_cfg) {
+    if (inst_streq(cfg.action, "reboot")) {
+      install_reset_system(0);
+    } else if (inst_streq(cfg.action, "poweroff")) {
+      install_reset_system(1);
+    } else {
+      say_line(L"[AUTOINST] install finished; action=none (staying in firmware)");
+    }
   }
   return rc;
 }
