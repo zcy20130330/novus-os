@@ -138,6 +138,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_SANDBOX] = {SYS_SANDBOX, "sandbox", 0u, 1u, SVC_A_OPAQUE, 0u},
     [SYS_NETPROTO] = {SYS_NETPROTO, "netproto", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_FTPD] = {SYS_FTPD, "ftpd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_NVGPU] = {SYS_NVGPU, "nvgpu", 0u, 1u, SVC_A_OPAQUE, 0u},
 };
 
 UINT32 svc_call_count(void) { return g_svc_calls; }

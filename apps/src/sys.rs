@@ -119,7 +119,8 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83 | 84 | 85 | 86)
+                 60 | 66 | 67 | 83 | 84 | 85 | 86 | 87)
+                 60 | 66 | 67 | 83 | 84)
 }
 
 /// One operation, by whichever path it travels on.
@@ -140,7 +141,7 @@ pub const SANDBOX_DENY_EXEC: u32 = 0x04;
 /// Add restrictive policy bits to the calling task. Bits cannot be cleared;
 /// children inherit them across fork/clone and execve preserves them.
 pub fn sandbox_enter(flags: u32) -> i64 {
-    call(84, flags as u64, 0, 0, 0)
+    call(85, flags as u64, 0, 0, 0)
 }
 
 /* ---- generic application-protocol transport (SYS_NETPROTO) ---- */
@@ -180,7 +181,7 @@ impl NetprotoReq {
 /// negative error (-1 bad request, -2 connect/send failed, -3 timeout/DNS).
 pub fn netproto(req: &NetprotoReq, out: &mut [u8]) -> i64 {
     call(
-        85,
+        86,
         req as *const NetprotoReq as u64,
         out.as_mut_ptr() as u64,
         out.len().min(NETPROTO_RX_MAX) as u64,
@@ -203,16 +204,16 @@ pub struct FtpdStatus {
 const _: [(); 24] = [(); core::mem::size_of::<FtpdStatus>()];
 
 pub fn ftpd_start(port: u16) -> i64 {
-    call(86, 0, port as u64, 0, 0)
+    call(87, 0, port as u64, 0, 0)
 }
 
 pub fn ftpd_stop() -> i64 {
-    call(86, 1, 0, 0, 0)
+    call(87, 1, 0, 0, 0)
 }
 
 pub fn ftpd_status(status: &mut FtpdStatus) -> i64 {
     call(
-        86,
+        87,
         2,
         0,
         status as *mut FtpdStatus as u64,
